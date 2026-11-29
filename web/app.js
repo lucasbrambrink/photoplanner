@@ -7703,6 +7703,155 @@ renderer.domElement.addEventListener(
 window.addEventListener("pointercancel", endGroundPanDrag);
 window.addEventListener("blur", endGroundPanDrag);
 
+// Capture-phase cursor-centered map zoom: keeps the 3D terrain point under the mouse locked on screen
+const _zoomAnchor = new THREE.Vector3();
+const _zoomLookDir = new THREE.Vector3();
+const _zoomAlignedTarget = new THREE.Vector3();
+const _zoomNextCam = new THREE.Vector3();
+const _zoomNextTarget = new THREE.Vector3();
+const _zoomToAnchor = new THREE.Vector3();
+const _zoomFallbackPlane = new THREE.Plane();
+const _zoomPlaneUp = new THREE.Vector3(0, 1, 0);
+
+renderer.domElement.addEventListener(
+  "wheel",
+  (e) => {
+    const inMapView = state.cameraMode === "orbit" || state.cameraMode === "map2d";
+    if (!inMapView) return;
+
+    e.preventDefault();
+    e.stopImmediatePropagation();
+
+    let dy = e.deltaY;
+    if (e.deltaMode === 1) dy *= 16;
+    else if (e.deltaMode === 2) dy *= 400;
+    if (!Number.isFinite(dy) || dy === 0) return;
+    dy = Math.max(-240, Math.min(240, dy));
+
+    // Smooth exponential zoom factor (< 1 zooms in toward cursor, > 1 zooms out from cursor)
+    const sensitivity = e.ctrlKey ? 0.0065 : 0.0018;
+    const requestedScale = Math.exp(dy * sensitivity);
+
+    if (groundPanState) endGroundPanDrag();
+
+    // 1. Intersect the 3D terrain heightfield directly under the mouse cursor
+    updatePointerNDCFromCoords(e.clientX, e.clientY);
+    raycaster.setFromCamera(pointerNDC, camera);
+
+    let hasAnchor = false;
+    if (terrainMeshRef && state.terrainPatch) {
+      const terrHit = intersectTerrainHeightfield(raycaster.ray);
+      if (terrHit) {
+        _zoomAnchor.copy(terrHit.point);
+        hasAnchor = true;
+      }
+    }
+    if (!hasAnchor) {
+      _zoomFallbackPlane.set(_zoomPlaneUp, -controls.target.y);
+      if (raycaster.ray.intersectPlane(_zoomFallbackPlane, _zoomAnchor)) {
+        const distToPlane = _zoomAnchor.distanceTo(camera.position);
+        const maxFallback = (state.terrainPatch?.span_m || 28000) * 3.5;
+        if (Number.isFinite(distToPlane) && distToPlane > 5 && distToPlane < maxFallback) {
+          hasAnchor = true;
+        }
+      }
+    }
+    if (!hasAnchor) {
+      _zoomAnchor.copy(controls.target);
+    }
+
+    // 2. Align OrbitControls target along the current view ray at the cursor anchor's depth
+    //    (keeps camera pitch/yaw identical while matching zoom distance limits to the hovered terrain)
+    _zoomLookDir.subVectors(controls.target, camera.position);
+    const curTargetDist = _zoomLookDir.length();
+    if (curTargetDist < 1e-4) return;
+    _zoomLookDir.divideScalar(curTargetDist);
+
+    const minDist = Math.max(controls.minDistance || 2.5, 45);
+    const maxDist = controls.maxDistance || 95000;
+    const anchorForwardDist = _zoomToAnchor
+      .subVectors(_zoomAnchor, camera.position)
+      .dot(_zoomLookDir);
+    const alignedDist =
+      Number.isFinite(anchorForwardDist) && anchorForwardDist > 1
+        ? Math.max(minDist, Math.min(maxDist, anchorForwardDist))
+        : curTargetDist;
+
+    _zoomAlignedTarget.copy(camera.position).addScaledVector(_zoomLookDir, alignedDist);
+
+    // 3. Clamp zoom scale to distance bounds
+    const distToAnchor = camera.position.distanceTo(_zoomAnchor);
+    const minScale = Math.max(
+      minDist / Math.max(alignedDist, 1e-4),
+      45 / Math.max(distToAnchor, 1e-4)
+    );
+    const maxScale = maxDist / Math.max(alignedDist, 1e-4);
+
+    if (minScale > 1.0 && requestedScale < 1.0) return;
+    if (maxScale < 1.0 && requestedScale > 1.0) return;
+
+    let scale = requestedScale;
+    if (requestedScale < 1.0) {
+      scale = Math.max(requestedScale, Math.min(1.0, minScale));
+    } else {
+      scale = Math.min(requestedScale, Math.max(1.0, maxScale));
+    }
+
+    // Apply uniform homothety around _zoomAnchor: _zoomAnchor projects to the exact same screen pixel
+    _zoomNextCam.subVectors(camera.position, _zoomAnchor).multiplyScalar(scale).add(_zoomAnchor);
+    _zoomNextTarget
+      .subVectors(_zoomAlignedTarget, _zoomAnchor)
+      .multiplyScalar(scale)
+      .add(_zoomAnchor);
+
+    // Keep camera safely above the local terrain surface when zooming in steeply
+    if (state.terrainPatch && scale < 1.0) {
+      const halfSpan = state.terrainPatch.span_m * 0.495;
+      if (Math.abs(_zoomNextCam.x) <= halfSpan && Math.abs(_zoomNextCam.z) <= halfSpan) {
+        const groundY = sampleLocalTerrainY(_zoomNextCam.x, -_zoomNextCam.z);
+        const minCamY = groundY + 25;
+        if (_zoomNextCam.y < minCamY) {
+          const denom = camera.position.y - _zoomAnchor.y;
+          if (Math.abs(denom) > 1e-3) {
+            const safeScale = (minCamY - _zoomAnchor.y) / denom;
+            if (safeScale >= 1.0) return;
+            scale = Math.max(scale, safeScale);
+            _zoomNextCam
+              .subVectors(camera.position, _zoomAnchor)
+              .multiplyScalar(scale)
+              .add(_zoomAnchor);
+            _zoomNextTarget
+              .subVectors(_zoomAlignedTarget, _zoomAnchor)
+              .multiplyScalar(scale)
+              .add(_zoomAnchor);
+          } else {
+            return;
+          }
+        }
+      }
+    }
+
+    // Keep target within horizontal map bounds
+    const bound = (state.terrainPatch?.span_m || 28000) * 0.72;
+    if (Math.abs(_zoomNextTarget.x) > bound || Math.abs(_zoomNextTarget.z) > bound) {
+      const clampedTx = Math.max(-bound, Math.min(bound, _zoomNextTarget.x));
+      const clampedTz = Math.max(-bound, Math.min(bound, _zoomNextTarget.z));
+      const shiftX = clampedTx - _zoomNextTarget.x;
+      const shiftZ = clampedTz - _zoomNextTarget.z;
+      _zoomNextTarget.x = clampedTx;
+      _zoomNextTarget.z = clampedTz;
+      _zoomNextCam.x += shiftX;
+      _zoomNextCam.z += shiftZ;
+    }
+
+    camera.position.copy(_zoomNextCam);
+    controls.target.copy(_zoomNextTarget);
+    camera.updateMatrixWorld();
+    wakeRenderLoop(true);
+  },
+  { capture: true, passive: false }
+);
+
 renderer.domElement.addEventListener("selectstart", (e) => e.preventDefault());
 
 renderer.domElement.addEventListener("pointerdown", (e) => {
