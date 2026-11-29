@@ -110,6 +110,8 @@ const state = {
   showQuietPins: true,
   trailColorMode: "photo", // "photo" (Live LOS + Golden Light Score) | "difficulty"
   trailLightFilter: "all", // "all" | "alpenglow" | "split" | "backlit"
+  recommendedTrails: [],
+  selectedRecTrailId: null,
   trailPhotoTarget: null, // optional { lat, lon, elevM, name } override when pivoting to clicked subject
   parkExplorerData: null,
   selectedQuietPinId: null,
@@ -795,10 +797,12 @@ worldScene.add(parkTrailsGroup);
 const lightFieldGroup = new THREE.Group();
 const sunBeamsGroup = new THREE.Group();
 const customPinGroup = new THREE.Group();
+const recommendedTrailGroup = new THREE.Group();
 const quietPinsGroup = new THREE.Group();
 overlayScene.add(lightFieldGroup);
 overlayScene.add(sunBeamsGroup);
 overlayScene.add(customPinGroup);
+overlayScene.add(recommendedTrailGroup);
 overlayScene.add(quietPinsGroup);
 
 let quietPinMeshes = [];
@@ -5421,6 +5425,7 @@ function setCameraMode(mode) {
     parkTrailsGroup.visible = state.showParkTrails;
     quietPinsGroup.visible = state.showQuietPins;
     customPinGroup.visible = true;
+    recommendedTrailGroup.visible = true;
     camera.fov = 40;
     camera.updateProjectionMatrix();
 
@@ -5449,6 +5454,7 @@ function setCameraMode(mode) {
     parkTrailsGroup.visible = state.showParkTrails;
     quietPinsGroup.visible = state.showQuietPins;
     customPinGroup.visible = true;
+    recommendedTrailGroup.visible = true;
     camera.fov = 48;
     camera.updateProjectionMatrix();
 
@@ -5476,6 +5482,7 @@ function setCameraMode(mode) {
   parkTrailsGroup.visible = false;
   quietPinsGroup.visible = false;
   customPinGroup.visible = false;
+  recommendedTrailGroup.visible = false;
   lightFieldGroup.visible = false;
   sunBeamsGroup.visible = false;
 
@@ -8849,6 +8856,11 @@ document.getElementById("btn-enter-custom-vf").addEventListener("click", () => {
 document.getElementById("btn-close-inspector").addEventListener("click", () => {
   inspectorCard.hidden = true;
   disposeObjectTree(customPinGroup);
+  disposeObjectTree(recommendedTrailGroup);
+  state.selectedRecTrailId = null;
+  document.querySelectorAll("#recommended-trails-list .rec-trail-card.is-active").forEach((el) => {
+    el.classList.remove("is-active");
+  });
   if (state.selectedVpIndex === -1) {
     state.selectedVpIndex = 0;
     highlightSelectedVpCard();
@@ -9064,6 +9076,7 @@ btnSunrise.addEventListener("click", () => {
   syncSliderValue(timeScrubber);
   fetchWeatherForCorridor("sunrise");
   updateSunRaysAndShader();
+  recomputeAndRenderRecommendedTrails();
 });
 
 btnSunset.addEventListener("click", () => {
@@ -9077,6 +9090,7 @@ btnSunset.addEventListener("click", () => {
   syncSliderValue(timeScrubber);
   fetchWeatherForCorridor("sunset");
   updateSunRaysAndShader();
+  recomputeAndRenderRecommendedTrails();
 });
 
 btnBlueHour?.addEventListener("click", () => {
@@ -10922,12 +10936,12 @@ function updateParkTrailShaderUniforms(sunDirWorld = null, elevationDeg = null) 
   }
 }
 
-function computeSubjectRockLightFromPoint(wx, wy, wz, visibleFacets = null) {
+function computeSubjectRockLightFromPoint(wx, wy, wz, visibleFacets = null, sunOverride = null) {
   const targetInfo = getActiveTrailPhotoTargetWorld();
-  if (!targetInfo || !state.terrainPatch || !parkTrailCoreMat) return null;
-  const u = parkTrailCoreMat.uniforms;
-  const sunDir = u.uSunDirWorld.value;
-  const elDeg = u.uSunElDeg.value;
+  if (!targetInfo || !state.terrainPatch || (!parkTrailCoreMat && !sunOverride)) return null;
+  const u = parkTrailCoreMat?.uniforms;
+  const sunDir = sunOverride?.sunDir || u.uSunDirWorld.value;
+  const elDeg = sunOverride?.elDeg !== undefined ? sunOverride.elDeg : u.uSunElDeg.value;
   const tx = targetInfo.pos.x;
   const ty = targetInfo.pos.y;
   const tz = targetInfo.pos.z;
@@ -11273,6 +11287,8 @@ function evaluateTrailPointPhotoScore(wx, wy, wz) {
 function buildParkTrailsAndQuietPins() {
   disposeObjectTree(parkTrailsGroup);
   disposeObjectTree(quietPinsGroup);
+  disposeObjectTree(recommendedTrailGroup);
+  state.selectedRecTrailId = null;
   quietPinMeshes = [];
   quietPinEntries = [];
   renderedTrailIndex = [];
@@ -11455,8 +11471,673 @@ function buildParkTrailsAndQuietPins() {
     quietPinEntries.push({ beaconMesh, haloMesh, vp });
   }
   quietPinsGroup.visible = state.showQuietPins && (state.cameraMode === "orbit" || state.cameraMode === "map2d");
+  recommendedTrailGroup.visible = state.cameraMode === "orbit" || state.cameraMode === "map2d";
   updateQuietPinGlowForTime(state.currentMinutes);
+  recomputeAndRenderRecommendedTrails();
   wakeRenderLoop(true);
+}
+
+// ============================================================================
+// Lighting-Aware Trail Recommendation Engine (Synced with 3D Massif & Filters)
+// ============================================================================
+function sunDirWorldFromAngles(azimuthDeg, elevationDeg) {
+  const azRad = (azimuthDeg * Math.PI) / 180;
+  const elRad = (elevationDeg * Math.PI) / 180;
+  return new THREE.Vector3(
+    Math.sin(azRad) * Math.cos(elRad),
+    Math.sin(elRad),
+    -Math.cos(azRad) * Math.cos(elRad)
+  ).normalize();
+}
+
+function findSolarPhaseReferenceMinutes(isSunrise) {
+  const track = state.shootReport?.daily_solar_track;
+  let goldenMin = isSunrise ? 6 * 60 + 20 : 18 * 60 + 30;
+  let horizonMin = isSunrise ? 6 * 60 : 19 * 60;
+
+  if (Array.isArray(track) && track.length >= 6) {
+    const startM = isSunrise ? 4 * 60 : 14 * 60;
+    const endM = isSunrise ? 11 * 60 : 22 * 60;
+    let bestGoldErr = Infinity;
+    let bestHorErr = Infinity;
+    for (let m = startM; m <= endM; m += 3) {
+      const { elevationDeg } = getSolarAnglesAtMinutes(m);
+      const gErr = Math.abs(elevationDeg - 3.6);
+      if (gErr < bestGoldErr) {
+        bestGoldErr = gErr;
+        goldenMin = m;
+      }
+      const hErr = Math.abs(elevationDeg - 0.0);
+      if (hErr < bestHorErr) {
+        bestHorErr = hErr;
+        horizonMin = m;
+      }
+    }
+  } else {
+    const win = state.shootReport?.golden_hour_windows?.find((w) =>
+      w.phase.toLowerCase().includes(isSunrise ? "sunrise" : "sunset")
+    );
+    if (win?.peak_time_local) {
+      goldenMin = parseHHMMToMinutes(win.peak_time_local);
+      horizonMin = isSunrise ? goldenMin - 18 : goldenMin + 18;
+    }
+  }
+  return { goldenMin, horizonMin };
+}
+
+function formatMinutes12h(totalMinutes) {
+  const mNorm = ((Math.round(totalMinutes) % 1440) + 1440) % 1440;
+  const h24 = Math.floor(mNorm / 60);
+  const mm = mNorm % 60;
+  const ampm = h24 >= 12 ? "PM" : "AM";
+  const h12 = h24 % 12 === 0 ? 12 : h24 % 12;
+  return `${h12}:${String(mm).padStart(2, "0")} ${ampm}`;
+}
+
+function computeLightingTrailRecommendations() {
+  const lm = state.shootReport?.target_landmark;
+  const patch = state.terrainPatch;
+  const targetInfo = getActiveTrailPhotoTargetWorld();
+  if (!lm || !patch || !targetInfo || renderedTrailIndex.length === 0) {
+    return [];
+  }
+
+  const isSunrise = Boolean(document.getElementById("tab-corridor-sunrise")?.classList.contains("is-active"));
+  const { goldenMin, horizonMin } = findSolarPhaseReferenceMinutes(isSunrise);
+  const baseAngles = getSolarAnglesAtMinutes(goldenMin);
+  const baseSunDir = sunDirWorldFromAngles(baseAngles.azimuthDeg, baseAngles.elevationDeg);
+  const baseSunHLen = Math.max(1e-5, Math.hypot(baseSunDir.x, baseSunDir.z));
+  const baseSunHX = baseSunDir.x / baseSunHLen;
+  const baseSunHZ = baseSunDir.z / baseSunHLen;
+
+  const tx = targetInfo.pos.x;
+  const tz = targetInfo.pos.z;
+  const rimWorlds = targetInfo.rimWorlds || [targetInfo.pos];
+  const minZ = patch.min_elevation_m ?? 0;
+
+  // Quick 14-step multi-aspect crown LOS check matching our 3D shader
+  const quickClearLos = (px, py, pz) => {
+    const eyeY = py + 2.4;
+    const dx = tx - px;
+    const dz = tz - pz;
+    const distM = Math.hypot(dx, dz);
+    if (distM < 220 || distM > 16500) return false;
+
+    const evalPt = (aimPt, selfClearM) => {
+      const adx = aimPt.x - px;
+      const adz = aimPt.z - pz;
+      const adM = Math.max(10, Math.hypot(adx, adz));
+      const aty = aimPt.y + 8.0;
+      const tStart = 0.06;
+      const tEnd = Math.max(tStart + 0.05, 1.0 - Math.min(0.22, selfClearM / adM));
+      for (let i = 0; i < 14; i++) {
+        const t = tStart + (tEnd - tStart) * (i / 13);
+        const sx = px + adx * t;
+        const sz = pz + adz * t;
+        const sy = eyeY + (aty - eyeY) * t - (adM * t * adM * (1 - t)) / 14698000.0;
+        const gy = sampleLocalTerrainY(sx, -sz);
+        if (gy - sy > 8.5) return false;
+      }
+      return true;
+    };
+
+    if (evalPt(targetInfo.pos, 200)) return true;
+    const toCamX = (px - tx) / distM;
+    const toCamZ = (pz - tz) / distM;
+    let facingRim = rimWorlds[0];
+    let bestDot = -2;
+    for (const rim of rimWorlds) {
+      const rx = rim.x - tx;
+      const rz = rim.z - tz;
+      const rl = Math.hypot(rx, rz);
+      const d = rl > 1 ? (rx / rl) * toCamX + (rz / rl) * toCamZ : -1;
+      if (d > bestDot) {
+        bestDot = d;
+        facingRim = rim;
+      }
+    }
+    return facingRim ? evalPt(facingRim, 120) : false;
+  };
+
+  // Pass 1: Broad fast scan across all named real trails in renderedTrailIndex
+  const bestByTrailStyle = new Map();
+  for (const item of renderedTrailIndex) {
+    const rawName = String(item.trail?.name || "").trim();
+    if (
+      !rawName ||
+      rawName.toLowerCase().includes("connector") ||
+      rawName.startsWith("Mapped ") ||
+      rawName.toLowerCase() === "unnamed trail"
+    ) {
+      continue;
+    }
+    const pts = item.pts || [];
+    if (pts.length < 2) continue;
+
+    const sampleStride = Math.max(1, Math.floor(pts.length / 9));
+    for (let idx = 0; idx < pts.length; idx += sampleStride) {
+      const p = pts[idx];
+      const dx = p.x - tx;
+      const dz = p.z - tz;
+      const distM = Math.hypot(dx, dz);
+      if (distM < 240 || distM > 15500) continue;
+      if (!quickClearLos(p.x, p.y, p.z)) continue;
+
+      const cosLight = (dx / distM) * baseSunHX + (dz / distM) * baseSunHZ;
+      const angleDeg = (Math.acos(Math.max(-1, Math.min(1, cosLight))) * 180) / Math.PI;
+      const prelimStyle = angleDeg <= 45 ? "alpenglow" : angleDeg >= 122 ? "backlit" : "split";
+
+      // Ideal framing sweet spot (0.5..5.5 mi) + elevation prominence
+      const distMi = distM / 1609.344;
+      const distScore = distMi >= 0.45 && distMi <= 5.5 ? 1.0 : Math.max(0.25, 1.0 - Math.abs(distMi - 2.5) * 0.12);
+      const sunstarAlign = prelimStyle === "backlit" ? Math.max(0, -cosLight) * 1.35 : 0;
+      const prelimScore = distScore * 45 + (p.y / 2000) * 18 + sunstarAlign * 22;
+
+      const key = `${rawName.toLowerCase()}::${prelimStyle}`;
+      const existing = bestByTrailStyle.get(key);
+      if (!existing || prelimScore > existing.prelimScore) {
+        bestByTrailStyle.set(key, {
+          item,
+          pt: p,
+          ptIdx: idx,
+          trailName: rawName,
+          prelimStyle,
+          prelimScore,
+          distM,
+        });
+      }
+    }
+  }
+
+  // Keep a balanced pool across all 3 lighting styles for exact whole-subject 3D massif scoring
+  const allPrelim = Array.from(bestByTrailStyle.values()).sort((a, b) => b.prelimScore - a.prelimScore);
+  const pool = [];
+  const seenKeys = new Set();
+  for (const style of ["alpenglow", "split", "backlit"]) {
+    let added = 0;
+    for (const c of allPrelim) {
+      if (c.prelimStyle === style && added < 9) {
+        const k = `${c.trailName.toLowerCase()}::${c.prelimStyle}`;
+        if (!seenKeys.has(k)) {
+          seenKeys.add(k);
+          pool.push(c);
+          added++;
+        }
+      }
+    }
+  }
+
+  const tu = terrainShaderMaterial?.uniforms;
+  const fogStrength = tu?.uFogStrength?.value ?? 0;
+  const fogTopM = tu?.uFogTopM?.value ?? 0;
+  const knownVps = state.parkExplorerData?.viewpoints || [];
+  const results = [];
+
+  for (const cand of pool) {
+    const ptVec = new THREE.Vector3(cand.pt.x, cand.pt.y, cand.pt.z);
+    const wholeVis = analyzeWholeSubjectVisibility(ptVec, lm);
+    if (!wholeVis || !wholeVis.isVisible || wholeVis.visiblePct < 16) continue;
+
+    // Pinpoint exact peak light minute for this specific vantage & lighting style
+    let peakMin = goldenMin;
+    let peakRockLight = computeSubjectRockLightFromPoint(
+      cand.pt.x,
+      cand.pt.y,
+      cand.pt.z,
+      wholeVis.visibleFacets,
+      { sunDir: baseSunDir, elDeg: baseAngles.elevationDeg }
+    );
+    if (!peakRockLight) continue;
+
+    if (cand.prelimStyle === "backlit" || peakRockLight.kind === "backlit") {
+      // Search around golden hour for the exact minute the sun sits +1.4° above the rock crest (sunstar!)
+      let bestSunstarErr = Infinity;
+      for (let off = -24; off <= 16; off += 4) {
+        const testM = goldenMin + off;
+        const angs = getSolarAnglesAtMinutes(testM);
+        if (angs.elevationDeg < -1.0 || angs.elevationDeg > 16.0) continue;
+        const sDir = sunDirWorldFromAngles(angs.azimuthDeg, angs.elevationDeg);
+        const rl = computeSubjectRockLightFromPoint(
+          cand.pt.x,
+          cand.pt.y,
+          cand.pt.z,
+          wholeVis.visibleFacets,
+          { sunDir: sDir, elDeg: angs.elevationDeg }
+        );
+        if (!rl) continue;
+        const err = Math.abs(rl.elAboveCrestDeg - 1.4) + rl.azBehindDeg * 0.08;
+        if (err < bestSunstarErr) {
+          bestSunstarErr = err;
+          peakMin = testM;
+          peakRockLight = rl;
+        }
+      }
+    } else {
+      // Check goldenMin - 8 and goldenMin + 8 to maximize direct sunlit golden-hour warmth
+      let bestWarmScore = -Infinity;
+      for (const off of [-8, 0, 8]) {
+        const testM = goldenMin + off;
+        const angs = getSolarAnglesAtMinutes(testM);
+        if (angs.elevationDeg < 0.2 || angs.elevationDeg > 14.0) continue;
+        const sDir = sunDirWorldFromAngles(angs.azimuthDeg, angs.elevationDeg);
+        const rl = computeSubjectRockLightFromPoint(
+          cand.pt.x,
+          cand.pt.y,
+          cand.pt.z,
+          wholeVis.visibleFacets,
+          { sunDir: sDir, elDeg: angs.elevationDeg }
+        );
+        if (!rl) continue;
+        const warmth = Math.max(0, 1.0 - Math.abs(angs.elevationDeg - 3.0) / 10.0);
+        const targetLit = rl.kind === "split" ? 1.0 - Math.abs(rl.litPct - 50) / 55 : rl.litPct / 100;
+        const s = targetLit * 0.65 + warmth * 0.35;
+        if (s > bestWarmScore) {
+          bestWarmScore = s;
+          peakMin = testM;
+          peakRockLight = rl;
+        }
+      }
+    }
+
+    // Measure real 3D hike distance & gain along this trail segment up to the sweet spot
+    const pts = cand.item.pts;
+    let segDistM = 0;
+    let segGainM = 0;
+    for (let i = 1; i <= cand.ptIdx; i++) {
+      segDistM += Math.hypot(pts[i].x - pts[i - 1].x, pts[i].z - pts[i - 1].z);
+      const dy = pts[i].y - pts[i - 1].y;
+      if (dy > 0) segGainM += dy;
+    }
+    const trailTotalMi = Number(cand.item.trail.distance_miles || 0);
+    const segMi = segDistM / 1609.344;
+    const hikeOneWayMi = Number(
+      Math.max(0.25, Math.min(14.0, segMi >= 0.22 ? segMi : trailTotalMi > 0.25 ? trailTotalMi * 0.55 : 0.9)).toFixed(1)
+    );
+    const gainFt = Math.max(
+      40,
+      Math.round(segGainM > 15 ? segGainM * 3.28084 : hikeOneWayMi * 240)
+    );
+    // Tobler-inspired hike duration (minutes one-way) + 15-min tripod setup buffer
+    const hikeMinutes = Math.max(12, Math.round(hikeOneWayMi * 22 + gainFt / 32));
+    const leaveMin = peakMin - hikeMinutes - 15;
+    const headlampTag = !isSunrise && peakMin + hikeMinutes > horizonMin + 15
+      ? "Headlamp return"
+      : isSunrise && leaveMin < horizonMin - 15
+        ? "Headlamp start"
+        : null;
+
+    const { lat, lon } = worldToLatLonElev(ptVec);
+    const elevM = minZ + cand.pt.y;
+    const elevFt = Math.round(elevM * 3.28084);
+
+    // Match crowd tier from nearest park explorer viewpoint or infer from distance/difficulty
+    let crowdTier = "low_crowd";
+    let matchedDist = 1100;
+    for (const vp of knownVps) {
+      const vpW = latLonElevToWorld(vp.lat, vp.lon, vp.elev_m || 0);
+      const d = Math.hypot(vpW.x - cand.pt.x, vpW.z - cand.pt.z);
+      if (d < matchedDist) {
+        matchedDist = d;
+        crowdTier = vp.crowd_tier || "low_crowd";
+      }
+    }
+    if (matchedDist >= 1100) {
+      const diffLower = String(cand.item.trail.difficulty || "").toLowerCase();
+      if (hikeOneWayMi >= 2.8 || diffLower.includes("hard")) crowdTier = "quiet_gem";
+      else if (hikeOneWayMi < 0.8 && diffLower.includes("easy")) crowdTier = "iconic";
+      else crowdTier = "low_crowd";
+    }
+
+    // Fog-lid clearance check
+    let fogStatus = "clear";
+    if (fogStrength > 0.2 && fogTopM > minZ + 30) {
+      if (elevM < fogTopM - 15) fogStatus = "in_fog";
+      else if (elevM > fogTopM + 35) fogStatus = "above_fog";
+    }
+
+    // Composite Photography Recommendation Score (0..100)
+    const distMi = Number((cand.distM / 1609.344).toFixed(1));
+    const distScore = distMi >= 0.45 && distMi <= 5.5 ? 100 : Math.max(40, 100 - Math.abs(distMi - 2.5) * 11);
+    const lightDramaScore =
+      peakRockLight.kind === "backlit"
+        ? peakRockLight.isSunBehindCorridor
+          ? 98
+          : 80
+        : peakRockLight.kind === "split"
+          ? Math.max(68, 96 - Math.abs(peakRockLight.litPct - 50) * 0.7)
+          : Math.max(66, Math.min(96, peakRockLight.litPct * 1.05));
+    const fogAdj = fogStatus === "above_fog" ? 8 : fogStatus === "in_fog" ? -34 : 0;
+    const quietAdj = crowdTier === "quiet_gem" ? 7 : crowdTier === "low_crowd" ? 3 : 0;
+    const totalScore = Math.max(
+      18,
+      Math.min(
+        99,
+        Math.round(wholeVis.visiblePct * 0.42 + lightDramaScore * 0.36 + distScore * 0.14 + fogAdj + quietAdj)
+      )
+    );
+
+    results.push({
+      id: `${cand.trailName.toLowerCase().replace(/[^a-z0-9]+/g, "_")}_${peakRockLight.kind}_${Math.round(cand.pt.x)}`,
+      trailName: cand.trailName,
+      difficulty: cand.item.trail.difficulty || "Moderate",
+      lightKind: peakRockLight.kind, // "alpenglow" | "split" | "backlit"
+      rockLight: peakRockLight,
+      wholeVis,
+      lat,
+      lon,
+      elevM,
+      elevFt,
+      worldPt: ptVec,
+      trailPts: pts,
+      vantageIdx: cand.ptIdx,
+      distToSubjectMi: distMi,
+      hikeOneWayMi,
+      gainFt,
+      hikeMinutes,
+      peakMin,
+      leaveMin,
+      headlampTag,
+      crowdTier,
+      fogStatus,
+      score: totalScore,
+      isSunrise,
+      subjectName: lm.name,
+    });
+  }
+
+  // Deduplicate exact trailName + lightKind keeping highest score
+  const dedup = new Map();
+  for (const r of results) {
+    const k = `${r.trailName.toLowerCase()}::${r.lightKind}`;
+    const prev = dedup.get(k);
+    if (!prev || r.score > prev.score) dedup.set(k, r);
+  }
+  return Array.from(dedup.values()).sort((a, b) => b.score - a.score);
+}
+
+function highlightRecommendedTrailIn3D(rec) {
+  disposeObjectTree(recommendedTrailGroup);
+  if (!rec || !rec.trailPts || rec.trailPts.length < 2) return;
+
+  const colorHex =
+    rec.lightKind === "alpenglow"
+      ? 0xff6b35
+      : rec.lightKind === "backlit"
+        ? 0xe879f9
+        : 0xfbbf24;
+
+  // Trace the trail segment up to the sweet-spot vantage (and full local segment for context)
+  const sliceEnd = Math.max(2, Math.min(rec.trailPts.length, rec.vantageIdx + 1));
+  const rawPts = rec.trailPts.slice(0, sliceEnd).map((p) => new THREE.Vector3(p.x, p.y + 18, p.z));
+  const dedup = [];
+  for (const pt of rawPts) {
+    if (dedup.length === 0 || dedup[dedup.length - 1].distanceTo(pt) > 4.0) {
+      dedup.push(pt);
+    }
+  }
+  if (dedup.length >= 2) {
+    const curve = new THREE.CatmullRomCurve3(dedup);
+    const segs = Math.min(140, Math.max(16, dedup.length * 2));
+    const tubeGeo = new THREE.TubeGeometry(curve, segs, 14, 8, false);
+    const tubeMat = new THREE.MeshBasicMaterial({
+      color: colorHex,
+      transparent: true,
+      opacity: 0.92,
+      depthWrite: false,
+    });
+    recommendedTrailGroup.add(new THREE.Mesh(tubeGeo, tubeMat));
+
+    // Trailhead / start marker pill
+    const startPt = dedup[0];
+    const startSprite = makeTextSprite(
+      `🥾 ${rec.trailName} (Leave ${formatMinutes12h(rec.leaveMin)})`,
+      "#0f172a",
+      rec.lightKind === "alpenglow" ? "#ff6b35" : rec.lightKind === "backlit" ? "#e879f9" : "#fbbf24",
+      "#ffffff"
+    );
+    startSprite.scale.set(340, 68, 1);
+    startSprite.position.set(startPt.x, startPt.y + 120, startPt.z);
+    recommendedTrailGroup.add(startSprite);
+  }
+  recommendedTrailGroup.visible = state.cameraMode === "orbit" || state.cameraMode === "map2d";
+}
+
+function selectRecommendedTrail(rec, enterTripod = false) {
+  if (!rec || !state.terrainPatch) return;
+  state.selectedRecTrailId = rec.id;
+
+  document.querySelectorAll("#recommended-trails-list .rec-trail-card").forEach((el) => {
+    el.classList.toggle("is-active", el.dataset.recId === rec.id);
+  });
+
+  // 1. Auto-scrub the 24-hour clock to this hike's exact peak light minute!
+  state.currentMinutes = rec.peakMin;
+  if (timeScrubber) {
+    timeScrubber.value = String(Math.round(rec.peakMin));
+    syncSliderValue(timeScrubber);
+  }
+
+  // 2. Highlight the hike path in 3D
+  highlightRecommendedTrailIn3D(rec);
+
+  // 3. Drop the custom tripod pin, paint the 3D whole-subject outline ray-cast fan & open Inspector
+  state.lastClickedSpot = {
+    lat: rec.lat,
+    lon: rec.lon,
+    elevM: rec.elevM,
+    label: `${rec.trailName} (${rec.rockLight.label})`,
+  };
+  const reqId = ++tripodRequestSeq;
+  const instantReport = buildInstantClientTripodReport(rec.lat, rec.lon, rec.elevM);
+  if (instantReport) {
+    instantReport.whole_subject_vis = rec.wholeVis;
+    state.customTripodReport = instantReport;
+    renderCustomTripodPinAndCrossSection(instantReport);
+  }
+  inspectSpotLightAt(rec.lat, rec.lon, reqId, `${rec.trailName} · ${rec.rockLight.label}`);
+
+  // 4. Jump into Tripod Viewfinder or smoothly frame the trail vantage + lit subject on the 3D map
+  if (enterTripod) {
+    previewQuietViewpointInTripod({
+      lat: rec.lat,
+      lon: rec.lon,
+      elev_m: rec.elevM,
+      name: rec.trailName,
+    });
+    return;
+  }
+
+  const lm = state.shootReport?.target_landmark;
+  if (lm) {
+    const subjWorld = latLonElevToWorld(lm.summit_lat, lm.summit_lon, lm.summit_elevation_m);
+    const midX = rec.worldPt.x * 0.65 + subjWorld.x * 0.35;
+    const midZ = rec.worldPt.z * 0.65 + subjWorld.z * 0.35;
+    const midY = rec.worldPt.y * 0.55 + subjWorld.y * 0.45;
+    if (state.cameraMode === "map2d") {
+      controls.target.set(midX, midY, midZ);
+      camera.position.set(midX, camera.position.y, midZ + 180);
+      controls.update();
+    } else if (state.cameraMode === "orbit") {
+      // Position camera slightly behind & above the trail vantage looking across toward the lit rock!
+      const dx = rec.worldPt.x - subjWorld.x;
+      const dz = rec.worldPt.z - subjWorld.z;
+      const dLen = Math.max(100, Math.hypot(dx, dz));
+      const backDist = Math.max(1150, Math.min(2800, dLen * 0.72));
+      controls.target.set(midX, midY + 60, midZ);
+      camera.position.set(
+        rec.worldPt.x + (dx / dLen) * backDist,
+        Math.max(rec.worldPt.y, subjWorld.y) + backDist * 0.52,
+        rec.worldPt.z + (dz / dLen) * backDist
+      );
+      controls.update();
+    }
+  }
+  updateSunRaysAndShader();
+  wakeRenderLoop(true);
+}
+
+function setTrailLightFilter(nextFilter) {
+  state.trailLightFilter = nextFilter || "all";
+  document.querySelectorAll("[data-light-filter]").forEach((b) => {
+    b.setAttribute("aria-pressed", String((b.dataset.lightFilter || "all") === state.trailLightFilter));
+  });
+  updateParkTrailShaderUniforms();
+  renderRecommendedTrailsList();
+  wakeRenderLoop(true);
+}
+
+function recomputeAndRenderRecommendedTrails() {
+  state.recommendedTrails = computeLightingTrailRecommendations();
+  renderRecommendedTrailsList();
+}
+
+function renderRecommendedTrailsList() {
+  const listEl = document.getElementById("recommended-trails-list");
+  const countEl = document.getElementById("tab-trails-count");
+  const statusEl = document.getElementById("quiet-status-line");
+  if (!listEl) return;
+
+  const allRecs = state.recommendedTrails || [];
+  const filter = state.trailLightFilter || "all";
+  const crowd = state.crowdFilter || "all";
+  const maxMi = Number(state.quietMaxMiles || 14);
+
+  let filtered = allRecs.filter((r) => {
+    if (filter !== "all" && r.lightKind !== filter) return false;
+    if (r.hikeOneWayMi > maxMi + 0.05) return false;
+    if (crowd === "quiet_gem" && r.crowdTier !== "quiet_gem") return false;
+    if (crowd === "low_crowd" && r.crowdTier === "iconic") return false;
+    return true;
+  });
+
+  // Relax crowd filter gracefully if strict Quiet Gem returns 0 for a short/specific lighting filter
+  let relaxedNote = "";
+  if (filtered.length === 0 && crowd !== "all") {
+    filtered = allRecs.filter((r) => {
+      if (filter !== "all" && r.lightKind !== filter) return false;
+      if (r.hikeOneWayMi > maxMi + 0.05) return false;
+      return true;
+    });
+    if (filtered.length > 0) relaxedNote = " · showing all crowd tiers";
+  }
+
+  // When showing "All" lighting styles, ensure the #1 trail for each style is surfaced near the top
+  let displayList = filtered;
+  if (filter === "all" && filtered.length > 3) {
+    const picked = [];
+    const pickedIds = new Set();
+    for (const style of ["alpenglow", "split", "backlit"]) {
+      const top = filtered.find((r) => r.lightKind === style && !pickedIds.has(r.id));
+      if (top) {
+        picked.push(top);
+        pickedIds.add(top.id);
+      }
+    }
+    for (const r of filtered) {
+      if (!pickedIds.has(r.id) && picked.length < 10) {
+        picked.push(r);
+        pickedIds.add(r.id);
+      }
+    }
+    displayList = picked;
+  } else {
+    displayList = filtered.slice(0, 10);
+  }
+
+  if (countEl) {
+    countEl.textContent = displayList.length > 0 ? String(displayList.length) : "";
+    countEl.hidden = displayList.length === 0;
+  }
+  if (statusEl && renderedTrailIndex.length > 0) {
+    const subjName = state.shootReport?.target_landmark?.name || "subject";
+    const styleTxt =
+      filter === "alpenglow"
+        ? "Alpenglow"
+        : filter === "split"
+          ? "Split-Light"
+          : filter === "backlit"
+            ? "Backlit"
+            : "all lighting";
+    statusEl.textContent = `${displayList.length} recommended ${styleTxt} trails framing ${subjName}${relaxedNote}`;
+  }
+
+  if (displayList.length === 0) {
+    const hint =
+      renderedTrailIndex.length === 0
+        ? "Loading mapped park trails…"
+        : `No mapped trails matched this filter within ≤ ${maxMi} mi. Try raising max hike distance or switching lighting to "All".`;
+    listEl.innerHTML = `<p class="empty-hint">${escapeHtml(hint)}</p>`;
+    return;
+  }
+
+  listEl.innerHTML = "";
+  for (const rec of displayList) {
+    const card = document.createElement("article");
+    card.className = `rec-trail-card is-${rec.lightKind}`;
+    if (rec.id === state.selectedRecTrailId) card.classList.add("is-active");
+    if (rec.fogStatus === "in_fog") card.classList.add("is-in-fog");
+    card.dataset.recId = rec.id;
+
+    const styleBadge =
+      rec.lightKind === "alpenglow"
+        ? `☀ Alpenglow · ${rec.rockLight.litPct}% lit`
+        : rec.lightKind === "backlit"
+          ? rec.rockLight.isSunBehindCorridor
+            ? `✦ Backlit Sunstar`
+            : `◐ Backlit Rim`
+          : `◑ Split ${rec.rockLight.litPct}/${rec.rockLight.shadowPct}`;
+
+    const tierLabel =
+      rec.crowdTier === "quiet_gem" ? "Quiet Gem" : rec.crowdTier === "low_crowd" ? "Low-Crowd" : "Iconic";
+    const tierCls =
+      rec.crowdTier === "quiet_gem" ? "ql-badge-quiet" : rec.crowdTier === "iconic" ? "ql-badge-iconic" : "";
+    const fogBadge =
+      rec.fogStatus === "above_fog"
+        ? `<span class="ql-badge ql-badge-fog-above">Above Fog</span>`
+        : rec.fogStatus === "in_fog"
+          ? `<span class="ql-badge ql-badge-fog-in">In Fog</span>`
+          : "";
+    const headlampBadge = rec.headlampTag
+      ? `<span class="ql-badge rec-badge-headlamp">🔦 ${escapeHtml(rec.headlampTag)}</span>`
+      : "";
+
+    card.innerHTML = `
+      <header class="rec-card-head">
+        <div class="rec-title-wrap">
+          <h4 class="rec-card-title">${escapeHtml(rec.trailName)}</h4>
+          <span class="rec-face-sub">${escapeHtml(rec.wholeVis.faceLabel)} · <strong>${rec.wholeVis.visiblePct}%</strong> of ${escapeHtml(rec.subjectName)} visible</span>
+        </div>
+        <span class="rec-score-pill is-${rec.lightKind}">${rec.score}</span>
+      </header>
+      <div class="rec-badges-row">
+        <span class="rec-style-pill is-${rec.lightKind}">${styleBadge}</span>
+        <span class="ql-badge ${tierCls}">${tierLabel}</span>
+        ${fogBadge}
+        ${headlampBadge}
+      </div>
+      <div class="rec-hike-strip">
+        <span>🥾 ${rec.hikeOneWayMi} mi · +${rec.gainFt.toLocaleString()} ft</span>
+        <span>Leave <strong>${formatMinutes12h(rec.leaveMin)}</strong> → Peak <strong>${formatMinutes12h(rec.peakMin)}</strong></span>
+      </div>
+      <footer class="rec-card-footer">
+        <span class="rec-dist-sub">${rec.distToSubjectMi} mi from rock · ${rec.elevFt.toLocaleString()} ft</span>
+        <div class="ql-card-actions">
+          <button type="button" class="btn-subtle btn-xs" data-rec-action="preview">Map &amp; Rays</button>
+          <button type="button" class="btn-subtle btn-xs" data-rec-action="tripod">Tripod</button>
+        </div>
+      </footer>
+    `;
+
+    card.addEventListener("click", (ev) => {
+      const actBtn = ev.target.closest("[data-rec-action]");
+      if (actBtn?.dataset.recAction === "tripod") {
+        selectRecommendedTrail(rec, true);
+        return;
+      }
+      selectRecommendedTrail(rec, false);
+    });
+    listEl.appendChild(card);
+  }
 }
 
 function renderBestDaysStrip(days) {
@@ -11543,6 +12224,7 @@ function previewQuietViewpointInTripod(vp) {
   parkTrailsGroup.visible = false;
   quietPinsGroup.visible = false;
   customPinGroup.visible = false;
+  recommendedTrailGroup.visible = false;
   lightFieldGroup.visible = false;
   sunBeamsGroup.visible = false;
   vfOverlay.hidden = false;
@@ -11762,12 +12444,14 @@ document.querySelectorAll("#quiet-tier-group [data-crowd-filter]").forEach((btn)
       b.classList.toggle("is-active", active);
       b.setAttribute("aria-pressed", String(active));
     });
+    renderRecommendedTrailsList();
     loadParkExplorer();
   });
 });
 
 document.getElementById("quiet-max-miles")?.addEventListener("change", (e) => {
   state.quietMaxMiles = parseFloat(e.target.value) || 6.0;
+  renderRecommendedTrailsList();
   loadParkExplorer();
 });
 
@@ -11791,19 +12475,13 @@ document.querySelectorAll("#layers-trail-color-group [data-trail-color]").forEac
   });
 });
 
-// Accessible Trail Rock-Lighting Filter Toolbar (All | Alpenglow | Split | Backlit)
-const trailLightFilterBar = document.getElementById("trail-light-filter-bar");
-if (trailLightFilterBar) {
-  const filterBtns = Array.from(trailLightFilterBar.querySelectorAll("[data-light-filter]"));
+// Accessible Trail Rock-Lighting Filter Toolbars (two-way synced between Map Legend & Trails Sidebar)
+function wireLightingFilterToolbar(toolbarEl) {
+  if (!toolbarEl) return;
+  const filterBtns = Array.from(toolbarEl.querySelectorAll("[data-light-filter]"));
   filterBtns.forEach((btn) => {
     btn.addEventListener("click", () => {
-      const next = btn.dataset.lightFilter || "all";
-      state.trailLightFilter = next;
-      filterBtns.forEach((b) => {
-        b.setAttribute("aria-pressed", String((b.dataset.lightFilter || "all") === state.trailLightFilter));
-      });
-      updateParkTrailShaderUniforms();
-      wakeRenderLoop(true);
+      setTrailLightFilter(btn.dataset.lightFilter || "all");
     });
   });
 
@@ -11812,17 +12490,17 @@ if (trailLightFilterBar) {
     filterBtns.forEach((b, i) => {
       b.tabIndex = i === 0 ? 0 : -1;
     });
-    trailLightFilterBar.addEventListener("focusin", ({ target }) => {
+    toolbarEl.addEventListener("focusin", ({ target }) => {
       if (filterBtns.includes(target)) {
         filterBtns.forEach((b) => {
           b.tabIndex = b === target ? 0 : -1;
         });
       }
     });
-    trailLightFilterBar.addEventListener("keydown", (e) => {
+    toolbarEl.addEventListener("keydown", (e) => {
       const idx = filterBtns.indexOf(document.activeElement);
       if (idx < 0) return;
-      const rtl = getComputedStyle(trailLightFilterBar).direction === "rtl";
+      const rtl = getComputedStyle(toolbarEl).direction === "rtl";
       let nextIdx = -1;
       if (e.key === "ArrowRight") nextIdx = (idx + (rtl ? -1 : 1) + filterBtns.length) % filterBtns.length;
       else if (e.key === "ArrowLeft") nextIdx = (idx + (rtl ? 1 : -1) + filterBtns.length) % filterBtns.length;
@@ -11835,6 +12513,9 @@ if (trailLightFilterBar) {
     });
   }
 }
+
+wireLightingFilterToolbar(document.getElementById("trail-light-filter-bar"));
+wireLightingFilterToolbar(document.getElementById("sidebar-light-filter-bar"));
 
 document.getElementById("toggle-quiet-pins")?.addEventListener("change", (e) => {
   state.showQuietPins = Boolean(e.target.checked);

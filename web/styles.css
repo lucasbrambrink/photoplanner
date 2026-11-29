@@ -4125,3 +4125,216 @@ button {
     display: none;
   }
 }
+
+/* ==========================================================================
+   Lighting-Aware Trail Recommendation Cards & Synced Filter Bar
+   ========================================================================== */
+.tab-count-pill {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-inline-size: 16px;
+  padding: 0 5px;
+  margin-inline-start: 4px;
+  border-radius: 999px;
+  background: rgba(251, 191, 36, 0.22);
+  color: #fde68a;
+  font-size: 10px;
+  font-weight: 700;
+  line-height: 1.5;
+}
+
+.tab-count-pill[hidden] {
+  display: none;
+}
+
+.sidebar-light-filter {
+  display: flex;
+  align-items: center;
+  padding: 4px 6px;
+  border-radius: 10px;
+  border: 1px solid var(--hairline);
+  background: color-mix(in srgb, var(--surface-elevated, #1e293b) 62%, transparent);
+  margin-bottom: 6px;
+}
+
+.sidebar-light-filter .tsl-filter-group {
+  width: 100%;
+  justify-content: space-between;
+}
+
+.sidebar-light-filter .tsl-filter-btn {
+  flex: 1 1 auto;
+  font-size: 10.5px;
+  padding: 2px 6px;
+}
+
+.rec-trails-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-bottom: 10px;
+}
+
+.rec-trail-card {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 10px 11px;
+  border-radius: 12px;
+  border: 1px solid var(--hairline);
+  border-inline-start: 3px solid var(--hairline-strong);
+  background: color-mix(in srgb, var(--surface-elevated, #1e293b) 72%, transparent);
+  cursor: pointer;
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .rec-trail-card {
+    transition: border-color 140ms ease, background-color 140ms ease, transform 140ms ease;
+  }
+}
+
+@media (hover: hover) {
+  .rec-trail-card:hover {
+    background: color-mix(in srgb, var(--surface-elevated, #1e293b) 92%, transparent);
+    border-color: var(--hairline-strong);
+  }
+}
+
+.rec-trail-card.is-alpenglow {
+  border-inline-start-color: #ff6b35;
+}
+
+.rec-trail-card.is-split {
+  border-inline-start-color: #fbbf24;
+}
+
+.rec-trail-card.is-backlit {
+  border-inline-start-color: #e879f9;
+}
+
+.rec-trail-card.is-active {
+  background: color-mix(in srgb, var(--surface-elevated, #1e293b) 96%, rgba(251, 191, 36, 0.14));
+  border-color: rgba(251, 191, 36, 0.55);
+  box-shadow: 0 0 0 1px rgba(251, 191, 36, 0.25);
+}
+
+.rec-trail-card.is-in-fog {
+  opacity: 0.72;
+}
+
+.rec-card-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.rec-title-wrap {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.rec-card-title {
+  margin: 0;
+  font-size: 12.5px;
+  font-weight: 700;
+  color: var(--text-primary, #f8fafc);
+  line-height: 1.25;
+}
+
+.rec-face-sub {
+  font-size: 11px;
+  color: var(--text-soft);
+}
+
+.rec-face-sub strong {
+  color: #6ee7b7;
+}
+
+.rec-score-pill {
+  flex: 0 0 auto;
+  min-inline-size: 28px;
+  padding: 2px 7px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 700;
+  text-align: center;
+  background: rgba(251, 191, 36, 0.16);
+  color: #fde68a;
+}
+
+.rec-score-pill.is-alpenglow {
+  background: rgba(255, 107, 53, 0.18);
+  color: #fdba74;
+}
+
+.rec-score-pill.is-backlit {
+  background: rgba(232, 121, 249, 0.18);
+  color: #f5d0fe;
+}
+
+.rec-badges-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+
+.rec-style-pill {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 7px;
+  border-radius: 999px;
+  font-size: 10.5px;
+  font-weight: 700;
+}
+
+.rec-style-pill.is-alpenglow {
+  background: rgba(255, 107, 53, 0.2);
+  color: #ff9c75;
+}
+
+.rec-style-pill.is-split {
+  background: rgba(251, 191, 36, 0.18);
+  color: #fde047;
+}
+
+.rec-style-pill.is-backlit {
+  background: rgba(232, 121, 249, 0.2);
+  color: #f0abfc;
+}
+
+.rec-badge-headlamp {
+  background: rgba(245, 158, 11, 0.14);
+  color: #fcd34d;
+}
+
+.rec-hike-strip {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  gap: 4px 8px;
+  padding: 5px 8px;
+  border-radius: 8px;
+  background: rgba(15, 23, 42, 0.45);
+  font-size: 10.5px;
+  color: var(--text-soft);
+}
+
+.rec-hike-strip strong {
+  color: var(--text-primary, #f8fafc);
+}
+
+.rec-card-footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+
+.rec-dist-sub {
+  font-size: 10.5px;
+  color: var(--text-muted);
+}

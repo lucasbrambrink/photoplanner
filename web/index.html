@@ -18,7 +18,7 @@
   <title>LightFinder — 3D Light &amp; Lens Viewfinder</title>
   <meta name="description" content="LightFinder — 3D topographic terrain, 7-archetype probabilistic light engine, and 16–200mm lens viewfinder." />
   <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%23f59e0b' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Ccircle cx='12' cy='8' r='3.5'/%3E%3Cpath d='M3 20l6-8 4 5 3-4 5 7H3z'/%3E%3C/svg%3E" />
-  <link rel="stylesheet" href="/styles.css?v=20261129h" />
+  <link rel="stylesheet" href="/styles.css?v=20261129i" />
   <script type="importmap">
     {
       "imports": {
@@ -213,7 +213,7 @@
             Brief
           </button>
           <button type="button" class="sheet-tab" id="tab-sheet-viewpoints" data-sheet-tab="viewpoints" role="tab" aria-selected="false">
-            Viewpoints
+            Trails <span class="tab-count-pill" id="tab-trails-count" hidden></span>
           </button>
           <button type="button" class="sheet-tab" id="tab-sheet-hunt" data-sheet-tab="hunt" role="tab" aria-selected="false">
             Hunt
@@ -310,6 +310,16 @@
               <div class="best-days-strip" id="best-days-strip" role="group" aria-label="7-Day Forecast Light Quality"></div>
             </div>
 
+            <!-- Lighting-Style Trail Filter Bar (two-way synced with 3D map legend) -->
+            <div class="sidebar-light-filter" id="sidebar-light-filter-bar" role="toolbar" focusgroup="toolbar wrap" aria-label="Filter recommended trails by rock lighting">
+              <div class="tsl-filter-group" role="group" aria-label="Rock lighting style">
+                <button type="button" class="tsl-filter-btn" data-light-filter="all" aria-pressed="true">All</button>
+                <button type="button" class="tsl-filter-btn" data-light-filter="alpenglow" aria-pressed="false"><i class="tsl-dot tsl-dot-alpenglow" aria-hidden="true"></i>Alpenglow</button>
+                <button type="button" class="tsl-filter-btn" data-light-filter="split" aria-pressed="false"><i class="tsl-dot tsl-dot-split" aria-hidden="true"></i>Split</button>
+                <button type="button" class="tsl-filter-btn" data-light-filter="backlit" aria-pressed="false"><i class="tsl-dot tsl-dot-backlit" aria-hidden="true"></i>Backlit</button>
+              </div>
+            </div>
+
             <!-- Quiet Light Solitude & Hike Filter Bar -->
             <div class="quiet-filter-bar" id="quiet-filter-bar">
               <div class="segmented quiet-tier-seg" id="quiet-tier-group" role="group" aria-label="Crowd Tier Filter">
@@ -324,7 +334,12 @@
               </select>
             </div>
             <div class="quiet-status-line" id="quiet-status-line">Scanning mapped trails &amp; DEM cliff safety…</div>
-            <div id="quiet-vp-list" class="quiet-vp-list" aria-label="Safe Reachable Quiet Light Viewpoints"></div>
+            <div id="recommended-trails-list" class="rec-trails-list" aria-label="Recommended Lighting Trails"></div>
+
+            <details class="classic-vp-details" id="park-spots-details">
+              <summary class="classic-vp-summary">Park-Wide Quiet Spots</summary>
+              <div id="quiet-vp-list" class="quiet-vp-list" aria-label="Safe Reachable Quiet Light Viewpoints"></div>
+            </details>
 
             <details class="classic-vp-details" id="classic-vp-details">
               <summary class="classic-vp-summary">Subject Trail Sightlines (Top 3)</summary>
@@ -1037,6 +1052,6 @@
     </div>
   </main>
 
-  <script type="module" src="/app.js?v=20261129q"></script>
+  <script type="module" src="/app.js?v=20261129r"></script>
 </body>
 </html>
