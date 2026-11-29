@@ -7726,11 +7726,11 @@ renderer.domElement.addEventListener(
     if (e.deltaMode === 1) dy *= 16;
     else if (e.deltaMode === 2) dy *= 400;
     if (!Number.isFinite(dy) || dy === 0) return;
-    dy = Math.max(-240, Math.min(240, dy));
+    dy = Math.max(-320, Math.min(320, dy));
 
-    // Smooth exponential zoom factor (< 1 zooms in toward cursor, > 1 zooms out from cursor)
-    const sensitivity = e.ctrlKey ? 0.0065 : 0.0018;
-    const requestedScale = Math.exp(dy * sensitivity);
+    // Snappy exponential zoom factor (< 1 zooms in toward cursor, > 1 zooms out from cursor)
+    const sensitivity = e.ctrlKey ? 0.015 : 0.0045;
+    const requestedScale = Math.max(0.28, Math.min(3.5, Math.exp(dy * sensitivity)));
 
     if (groundPanState) endGroundPanDrag();
 
