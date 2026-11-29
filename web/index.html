@@ -7,7 +7,7 @@
   <title>LightFinder — 3D Light &amp; Lens Viewfinder</title>
   <meta name="description" content="LightFinder — 3D topographic terrain, 7-archetype probabilistic light engine, and 16–200mm lens viewfinder." />
   <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%23f59e0b' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Ccircle cx='12' cy='8' r='3.5'/%3E%3Cpath d='M3 20l6-8 4 5 3-4 5 7H3z'/%3E%3C/svg%3E" />
-  <link rel="stylesheet" href="/styles.css?v=20261126c" />
+  <link rel="stylesheet" href="/styles.css?v=20261129a" />
   <script type="importmap">
     {
       "imports": {
@@ -134,6 +134,14 @@
             <option value="Cathedral Peak">Cathedral Peak</option>
             <option value="Tenaya Lake">Tenaya Lake</option>
           </select>
+
+          <div class="park-pills-row" id="park-pills-row" role="group" aria-label="Flagship Parks">
+            <button type="button" class="park-pill" data-park-id="yosemite" data-park-landmark="Half Dome">Yosemite</button>
+            <button type="button" class="park-pill is-active" data-park-id="sf_coast" data-park-landmark="Montara Mountain">SF Coast</button>
+            <button type="button" class="park-pill" data-park-id="zion" data-park-landmark="The Watchman" data-park-lat="37.1846" data-park-lon="-112.9571">Zion</button>
+            <button type="button" class="park-pill" data-park-id="grand_teton" data-park-landmark="Grand Teton" data-park-lat="43.7412" data-park-lon="-110.8024">Tetons</button>
+            <button type="button" class="park-pill" data-park-id="olympic" data-park-landmark="Hurricane Ridge" data-park-lat="47.9693" data-park-lon="-123.4986">Olympic</button>
+          </div>
 
           <div class="sheet-date-phase-row">
             <input type="date" id="shoot-date" class="input-date" name="date" value="2025-06-05" aria-label="Shoot Date" />
@@ -269,17 +277,55 @@
           </button>
         </nav>
 
-        <!-- Tab 1: Recommended Viewpoints -->
+        <!-- Tab 1: Quiet Light Explorer & Recommended Viewpoints -->
         <div class="sheet-panel is-active" id="panel-brief" role="tabpanel">
-          <div id="vp-cards-container" class="vp-cards-list"></div>
+          <!-- 7-Day Best Light Strip -->
+          <div class="best-days-block" id="best-days-block">
+            <div class="best-days-head">
+              <span class="best-days-title">7-Day Best Light</span>
+              <span class="best-days-sub" id="best-days-sub">Scanning week…</span>
+            </div>
+            <div class="best-days-strip" id="best-days-strip" role="group" aria-label="7-Day Forecast Light Quality"></div>
+          </div>
 
-          <!-- 1-Tap Post-Shoot Crowd Ground-Truth Verification Strip -->
-          <div class="feedback-strip" id="field-feedback-strip">
-            <span class="feedback-label" id="feedback-status-label">Did it happen?</span>
-            <div class="feedback-btns" role="group" aria-label="Log observed light outcome">
-              <button type="button" class="feedback-btn" data-report-outcome="epic">Epic</button>
-              <button type="button" class="feedback-btn" data-report-outcome="partial">Partial</button>
-              <button type="button" class="feedback-btn" data-report-outcome="bust">Bust</button>
+          <!-- Quiet Light Solitude & Hike Filter Bar -->
+          <div class="quiet-filter-bar" id="quiet-filter-bar">
+            <div class="segmented quiet-tier-seg" id="quiet-tier-group" role="group" aria-label="Crowd Tier Filter">
+              <button type="button" class="seg-btn is-active" data-crowd-filter="quiet_gem" aria-pressed="true">Quiet Gems</button>
+              <button type="button" class="seg-btn" data-crowd-filter="low_crowd" aria-pressed="false">Low-Crowd</button>
+              <button type="button" class="seg-btn" data-crowd-filter="all" aria-pressed="false">All</button>
+            </div>
+            <select id="quiet-max-miles" class="input-select input-select-xs" aria-label="Max Hike Distance">
+              <option value="2.5">≤ 2.5 mi</option>
+              <option value="6" selected>≤ 6 mi</option>
+              <option value="14">≤ 14 mi</option>
+            </select>
+          </div>
+          <div class="quiet-status-line" id="quiet-status-line">Scanning mapped trails &amp; DEM cliff safety…</div>
+          <div id="quiet-vp-list" class="quiet-vp-list" aria-label="Safe Reachable Quiet Light Viewpoints"></div>
+
+          <details class="classic-vp-details" id="classic-vp-details">
+            <summary class="classic-vp-summary">Subject Trail Sightlines (Top 3)</summary>
+            <div id="vp-cards-container" class="vp-cards-list"></div>
+          </details>
+
+          <!-- 1-Tap Post-Shoot Light + Crowd Ground-Truth Check-In -->
+          <div class="feedback-strip feedback-strip-dual" id="field-feedback-strip">
+            <div class="feedback-row">
+              <span class="feedback-label" id="feedback-status-label">Did it happen?</span>
+              <div class="feedback-btns" role="group" aria-label="Log observed light outcome">
+                <button type="button" class="feedback-btn" data-report-outcome="epic">Epic</button>
+                <button type="button" class="feedback-btn" data-report-outcome="partial">Partial</button>
+                <button type="button" class="feedback-btn" data-report-outcome="bust">Bust</button>
+              </div>
+            </div>
+            <div class="feedback-row">
+              <span class="feedback-label">Crowd level?</span>
+              <div class="feedback-btns" role="group" aria-label="Select observed crowd level">
+                <button type="button" class="feedback-btn" data-report-crowd="empty" aria-pressed="false">Empty</button>
+                <button type="button" class="feedback-btn" data-report-crowd="moderate" aria-pressed="false">Moderate</button>
+                <button type="button" class="feedback-btn" data-report-crowd="packed" aria-pressed="false">Packed</button>
+              </div>
             </div>
           </div>
 
@@ -354,6 +400,9 @@
          ===================================================================== -->
     <div class="top-right-controls" role="toolbar" aria-label="Viewport Tools">
       <div class="camera-mode-switch" role="group" aria-label="Camera Perspective">
+        <button type="button" class="cam-mode-btn" id="btn-map2d-mode" data-mode="map2d" title="North-up 2D top-down trail &amp; Quiet Light explorer">
+          <span>2D Map</span>
+        </button>
         <button type="button" class="cam-mode-btn is-active" id="btn-orbit-mode" data-mode="orbit" title="Aerial 3D terrain overview — orbit trails, ridges &amp; drop pins (Esc)">
           <span>3D Map</span>
         </button>
@@ -393,27 +442,35 @@
       </button>
     </div>
 
-    <!-- Contextual Clicked Tripod Sightline Inspector (Only appears when user clicks 3D terrain) -->
-    <aside class="tripod-inspector-card" id="tripod-inspector-card" hidden aria-label="Custom Tripod Line-of-Sight Inspector">
-      <div class="inspector-header">
-        <div class="inspector-title-wrap">
-          <span class="eyebrow" id="inspector-eyebrow">CUSTOM SIGHTLINE</span>
-          <h4 class="inspector-title" id="inspector-title">Clicked Vantage Point</h4>
+    <!-- Unified Click-Anywhere Spot Light & Sightline Inspector Card -->
+    <aside class="tripod-inspector-card" id="tripod-inspector-card" hidden aria-label="Spot Light and Sightline Inspector">
+      <article class="spot-light-card">
+        <header class="inspector-header">
+          <div class="inspector-title-wrap">
+            <span class="eyebrow" id="inspector-eyebrow">SPOT LIGHT INSPECTOR</span>
+            <h4 class="inspector-title" id="inspector-title">Clicked Terrain Spot</h4>
+          </div>
+          <div class="inspector-header-actions">
+            <button type="button" class="btn-subtle btn-xs" id="btn-enter-custom-vf">Tripod</button>
+            <button type="button" class="icon-btn icon-btn-xs" id="btn-close-inspector" aria-label="Close Spot Light Inspector">✕</button>
+          </div>
+        </header>
+        <div class="spot-light-summary" id="spot-light-summary">
+          <div class="spot-light-loading">Computing 360° terrain horizon, ideal light &amp; trail safety…</div>
         </div>
-        <div class="inspector-header-actions">
-          <button type="button" class="btn-subtle btn-xs" id="btn-enter-custom-vf">Viewfinder</button>
-          <button type="button" class="icon-btn icon-btn-xs" id="btn-close-inspector" aria-label="Close Sightline Inspector">✕</button>
+        <div class="inspector-status-row" id="inspector-status-row"></div>
+        <div class="cross-section-box">
+          <div class="cross-section-label-row">
+            <span id="cross-section-title-label">Elevation Profile</span>
+            <span id="cross-section-dist-label">1.66 mi</span>
+          </div>
+          <svg id="cross-section-svg" class="cross-section-svg" viewBox="0 0 420 105" preserveAspectRatio="none" aria-label="Sightline elevation profile"></svg>
         </div>
-      </div>
-      <div class="inspector-status-row" id="inspector-status-row"></div>
-      <div class="cross-section-box">
-        <div class="cross-section-label-row">
-          <span>Elevation Profile</span>
-          <span id="cross-section-dist-label">1.66 mi</span>
-        </div>
-        <svg id="cross-section-svg" class="cross-section-svg" viewBox="0 0 420 105" preserveAspectRatio="none" aria-label="Sightline elevation profile"></svg>
-      </div>
-      <div class="mini-stats-grid" id="inspector-meta-grid"></div>
+        <div class="mini-stats-grid" id="inspector-meta-grid"></div>
+        <footer class="spot-card-footer">
+          <button type="button" class="btn-accent btn-xs" id="btn-spot-find-vps">Find Quiet Viewpoints Looking Here</button>
+        </footer>
+      </article>
     </aside>
 
     <!-- Side-by-Side Scientific Webcam Split-View Drawer (Only opens when requested from Lab) -->
@@ -803,6 +860,8 @@
       <div class="popover-block">
         <div class="block-caption">3D Layers</div>
         <div class="check-list">
+          <label class="check-row"><input type="checkbox" id="toggle-park-trails" checked /><span>Mapped Trail Network</span></label>
+          <label class="check-row"><input type="checkbox" id="toggle-quiet-pins" checked /><span>Quiet Light Pins</span></label>
           <label class="check-row"><input type="checkbox" id="toggle-sightlines" checked /><span>Trails &amp; Sightlines</span></label>
           <label class="check-row"><input type="checkbox" id="toggle-alpenglow-zone" /><span>Alpenglow Landing Zone</span></label>
           <label class="check-row"><input type="checkbox" id="toggle-viewshed" /><span>Unobstructed Viewshed</span></label>
@@ -913,6 +972,6 @@
     </div>
   </main>
 
-  <script type="module" src="/app.js?v=20261126c"></script>
+  <script type="module" src="/app.js?v=20261129a"></script>
 </body>
 </html>

@@ -36,7 +36,18 @@ from pydantic import BaseModel, Field
 
 from planner.field_reports import submit_field_report, summarize_field_reports
 from planner.gpx_trail_analyzer import analyze_uploaded_trail
+from planner.quiet_light import (
+    discover_quiet_viewpoints,
+    fetch_7day_best_days,
+    inspect_spot_light,
+)
 from planner.rust_worker import get_rust_worker, shutdown_rust_worker
+from planner.trail_packs import (
+    FLAGSHIP_PARKS,
+    detect_park_for_coord,
+    get_trails_in_bbox,
+    list_flagship_parks,
+)
 from planner.seo_guides import (
     REGION_LABELS,
     build_spot_guide_payload,
@@ -190,6 +201,7 @@ class FieldReportCreateRequest(BaseModel):
     phase: str = "sunset"
     outcome: str = Field(..., description="epic | partial | bust")
     phenomenon: str = "other"
+    crowd_level: str | None = Field(default=None, description="empty | moderate | packed")
     predicted_p50_pct: float | None = None
     predicted_alpenglow_score: float | None = None
     predicted_fog_top_ft: float | None = None
@@ -293,6 +305,175 @@ def api_search_spots(
         limit=limit,
         allow_remote=remote,
         country_code=country_code,
+    )
+
+
+@app.get("/api/parks")
+def api_parks() -> dict[str, Any]:
+    """Lists LightFinder's 5 flagship parks with bundled trail pack & subject metadata."""
+    return {"parks": list_flagship_parks()}
+
+
+@app.get("/api/park-explorer")
+def api_park_explorer(
+    park: str | None = None,
+    lat: float | None = None,
+    lon: float | None = None,
+    date: str | None = None,
+    phase: str = "sunset",
+    crowd: str = "quiet_gem",
+    max_miles: float = Query(default=8.0, ge=0.5, le=25.0),
+    span_m: float = Query(default=28000.0, ge=6000.0, le=64000.0),
+    target_lat: float | None = None,
+    target_lon: float | None = None,
+    target_name: str | None = None,
+    fog_lid_ft: float | None = None,
+    fog_pct: float | None = None,
+    low_pct: float | None = None,
+    high_pct: float | None = None,
+    light_odds_pct: float | None = None,
+    archetype_label: str | None = None,
+    include_best_days: bool = True,
+) -> dict[str, Any]:
+    """
+    Map-First Quiet Light Park Explorer endpoint:
+      - Returns draped mapped trail polylines in the active bbox
+      - Returns up to 16 DEM-safe (slope <= 28°, no > 45° cliff), mapped-trail-only,
+        weather-intertwined viewpoints scored by Solitude + Sun-Azimuth Framing + Live Weather
+      - Returns cached 7-day sunrise/sunset Best Day strip
+    """
+    resolved_date = (date or _today_pacific()).strip()
+    park_id = (park or "").strip().lower() or None
+    if park_id and park_id in FLAGSHIP_PARKS:
+        pmeta = FLAGSHIP_PARKS[park_id]
+        c_lat = float(lat) if lat is not None else float(pmeta["center_lat"])
+        c_lon = float(lon) if lon is not None else float(pmeta["center_lon"])
+    elif lat is not None and lon is not None:
+        c_lat = float(lat)
+        c_lon = float(lon)
+        park_id = detect_park_for_coord(c_lat, c_lon)
+    else:
+        park_id = "yosemite"
+        pmeta = FLAGSHIP_PARKS[park_id]
+        c_lat = float(pmeta["center_lat"])
+        c_lon = float(pmeta["center_lon"])
+
+    raster = legacy_server.fetch_or_load_full_3dep_raster(c_lat, c_lon, span_m)
+    trails, trail_source = get_trails_in_bbox(c_lat, c_lon, span_m=span_m, allow_overpass=True, max_trails=110)
+
+    weather_hint: dict[str, Any] | None = None
+    if any(v is not None for v in (fog_lid_ft, fog_pct, low_pct, high_pct, light_odds_pct, archetype_label)):
+        weather_hint = {
+            "fog_top_p50_ft": fog_lid_ft,
+            "valley_inversion_fog_pct": fog_pct or 0.0,
+            "cloud_low_pct": low_pct or 0.0,
+            "cloud_high_pct": high_pct or 0.0,
+            "calibrated_light_odds_pct": light_odds_pct or 58.0,
+            "light_archetypes": [
+                {"id": "active", "label": archetype_label or "Golden Alpenglow", "probability_pct": light_odds_pct or 58.0}
+            ],
+        }
+
+    target_subj = None
+    if target_lat is not None and target_lon is not None:
+        target_subj = {
+            "name": (target_name or "Selected Subject").strip()[:80],
+            "lat": float(target_lat),
+            "lon": float(target_lon),
+        }
+
+    viewpoints = discover_quiet_viewpoints(
+        raster,
+        trails,
+        c_lat,
+        c_lon,
+        resolved_date,
+        park_id=park_id,
+        phase=phase if phase in ("sunrise", "sunset") else "sunset",
+        target_subject=target_subj,
+        weather_report=weather_hint,
+        crowd_filter=crowd,
+        max_miles=max_miles,
+        span_m=span_m,
+        limit=16,
+    )
+
+    best_days = fetch_7day_best_days(c_lat, c_lon) if include_best_days else []
+    compact_trails = [
+        {
+            "id": t["id"],
+            "name": t["name"],
+            "distance_miles": t["distance_miles"],
+            "elevation_gain_ft": t.get("elevation_gain_ft", 0),
+            "difficulty": t.get("difficulty", "Moderate"),
+            "coords": t["coords"],
+        }
+        for t in trails[:85]
+    ]
+    return {
+        "park_id": park_id,
+        "park_name": FLAGSHIP_PARKS[park_id]["name"] if park_id in FLAGSHIP_PARKS else "Custom Exploration Area",
+        "center_lat": c_lat,
+        "center_lon": c_lon,
+        "date": resolved_date,
+        "phase": phase,
+        "crowd_filter": crowd,
+        "trail_source": trail_source,
+        "trail_count": len(trails),
+        "trails": compact_trails,
+        "viewpoints": viewpoints,
+        "best_days": best_days,
+    }
+
+
+@app.get("/api/spot-light")
+def api_spot_light(
+    lat: float,
+    lon: float,
+    date: str | None = None,
+    phase: str = "sunset",
+    center_lat: float | None = None,
+    center_lon: float | None = None,
+    span_m: float = Query(default=28000.0, ge=6000.0, le=64000.0),
+    fog_lid_ft: float | None = None,
+    fog_pct: float | None = None,
+    low_pct: float | None = None,
+    high_pct: float | None = None,
+    light_odds_pct: float | None = None,
+    archetype_label: str | None = None,
+) -> dict[str, Any]:
+    """
+    Instant Click-Anywhere Spot Light Inspector:
+    Returns terrain-blocked sunrise/sunset, ideal light window, weather archetype & fog clearance,
+    best season of year, 360° horizon profile, and DEM slope/cliff + nearest-trail reachability.
+    """
+    resolved_date = (date or _today_pacific()).strip()
+    r_lat = float(center_lat) if center_lat is not None else float(lat)
+    r_lon = float(center_lon) if center_lon is not None else float(lon)
+    raster = legacy_server.fetch_or_load_full_3dep_raster(r_lat, r_lon, span_m)
+    trails, _ = get_trails_in_bbox(lat, lon, span_m=min(span_m, 16000.0), allow_overpass=False, max_trails=90)
+
+    weather_hint: dict[str, Any] | None = None
+    if any(v is not None for v in (fog_lid_ft, fog_pct, low_pct, high_pct, light_odds_pct, archetype_label)):
+        weather_hint = {
+            "fog_top_p50_ft": fog_lid_ft,
+            "valley_inversion_fog_pct": fog_pct or 0.0,
+            "cloud_low_pct": low_pct or 0.0,
+            "cloud_high_pct": high_pct or 0.0,
+            "calibrated_light_odds_pct": light_odds_pct or 58.0,
+            "light_archetypes": [
+                {"id": "active", "label": archetype_label or "Golden Alpenglow", "probability_pct": light_odds_pct or 58.0}
+            ],
+        }
+
+    return inspect_spot_light(
+        raster,
+        lat,
+        lon,
+        resolved_date,
+        phase=phase if phase in ("sunrise", "sunset") else "sunset",
+        weather_report=weather_hint,
+        trails=trails,
     )
 
 

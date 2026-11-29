@@ -22,6 +22,7 @@ DEFAULT_FIELD_REPORTS_DB = ROOT_DIR / "data" / "field_reports.sqlite3"
 
 VALID_OUTCOMES = ("epic", "partial", "bust")
 VALID_PHENOMENA = ("cloud_sea", "alpenglow", "cirrus_burner", "mirror_lake", "astro", "fogged_in", "other")
+VALID_CROWD_LEVELS = ("empty", "moderate", "packed")
 
 
 def _init_db(db_path: Path | None = None) -> sqlite3.Connection:
@@ -40,6 +41,7 @@ def _init_db(db_path: Path | None = None) -> sqlite3.Connection:
             phase TEXT NOT NULL DEFAULT 'sunset',
             outcome TEXT NOT NULL,
             phenomenon TEXT NOT NULL DEFAULT 'other',
+            crowd_level TEXT,
             predicted_p50_pct REAL,
             predicted_alpenglow_score REAL,
             predicted_fog_top_ft REAL,
@@ -48,6 +50,9 @@ def _init_db(db_path: Path | None = None) -> sqlite3.Connection:
         )
         """
     )
+    cols = {r[1] for r in conn.execute("PRAGMA table_info(field_reports)").fetchall()}
+    if "crowd_level" not in cols:
+        conn.execute("ALTER TABLE field_reports ADD COLUMN crowd_level TEXT")
     conn.commit()
     return conn
 
@@ -61,13 +66,14 @@ def submit_field_report(
     phase: str = "sunset",
     outcome: str,
     phenomenon: str = "other",
+    crowd_level: str | None = None,
     predicted_p50_pct: float | None = None,
     predicted_alpenglow_score: float | None = None,
     predicted_fog_top_ft: float | None = None,
     note: str | None = None,
     db_path: Path | None = None,
 ) -> dict[str, Any]:
-    """Persists a 1-tap post-shoot photographer ground-truth report."""
+    """Persists a 1-tap post-shoot photographer ground-truth report (light outcome + crowd level)."""
     out_l = str(outcome or "").strip().lower()
     if out_l not in VALID_OUTCOMES:
         raise ValueError(f"`outcome` must be one of {VALID_OUTCOMES}.")
@@ -77,6 +83,12 @@ def submit_field_report(
     phen_l = str(phenomenon or "other").strip().lower()
     if phen_l not in VALID_PHENOMENA:
         phen_l = "other"
+    crowd_l: str | None = None
+    if crowd_level is not None and str(crowd_level).strip():
+        cand = str(crowd_level).strip().lower()
+        if cand not in VALID_CROWD_LEVELS:
+            raise ValueError(f"`crowd_level` must be one of {VALID_CROWD_LEVELS}.")
+        crowd_l = cand
     if not str(spot_name or "").strip():
         raise ValueError("`spot_name` must be non-empty.")
 
@@ -88,10 +100,10 @@ def submit_field_report(
         conn.execute(
             """
             INSERT INTO field_reports (
-                id, spot_name, lat, lon, date, phase, outcome, phenomenon,
+                id, spot_name, lat, lon, date, phase, outcome, phenomenon, crowd_level,
                 predicted_p50_pct, predicted_alpenglow_score, predicted_fog_top_ft,
                 note, created_at_utc
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 report_id,
@@ -102,6 +114,7 @@ def submit_field_report(
                 ph_l,
                 out_l,
                 phen_l,
+                crowd_l,
                 float(predicted_p50_pct) if predicted_p50_pct is not None else None,
                 float(predicted_alpenglow_score) if predicted_alpenglow_score is not None else None,
                 float(predicted_fog_top_ft) if predicted_fog_top_ft is not None else None,
@@ -140,9 +153,10 @@ def summarize_field_reports(
     spot_name: str | None = None,
     db_path: Path | None = None,
 ) -> dict[str, Any]:
-    """Aggregates crowd-verified outcomes & hit-rate vs predicted P50 light odds."""
+    """Aggregates crowd-verified outcomes, crowd density, and hit-rate vs predicted P50 light odds."""
     rows = list_field_reports(spot_name=spot_name, limit=200, db_path=db_path)
     counts = {"epic": 0, "partial": 0, "bust": 0}
+    crowd_counts = {"empty": 0, "moderate": 0, "packed": 0}
     pred_by_outcome: dict[str, list[float]] = {"epic": [], "partial": [], "bust": []}
     for r in rows:
         o = r["outcome"]
@@ -150,6 +164,9 @@ def summarize_field_reports(
             counts[o] += 1
             if r["predicted_p50_pct"] is not None:
                 pred_by_outcome[o].append(float(r["predicted_p50_pct"]))
+        cl = r.get("crowd_level")
+        if cl in crowd_counts:
+            crowd_counts[cl] += 1
 
     total = len(rows)
     hit_rate_pct = round(100.0 * (counts["epic"] + counts["partial"]) / total, 1) if total > 0 else None
@@ -157,11 +174,64 @@ def summarize_field_reports(
         k: (round(sum(vals) / len(vals), 1) if vals else None)
         for k, vals in pred_by_outcome.items()
     }
+    crowd_total = sum(crowd_counts.values())
+    dominant_crowd = (
+        max(crowd_counts.items(), key=lambda kv: kv[1])[0]
+        if crowd_total > 0
+        else None
+    )
     return {
         "spot_name": spot_name,
         "total_reports": total,
         "counts": counts,
+        "crowd_counts": crowd_counts,
+        "crowd_reports_total": crowd_total,
+        "dominant_crowd_level": dominant_crowd,
         "positive_rate_pct": hit_rate_pct,
         "mean_predicted_p50_by_outcome": mean_pred,
         "recent": rows[:10],
+    }
+
+
+def get_crowd_feedback_near(
+    lat: float,
+    lon: float,
+    *,
+    radius_m: float = 450.0,
+    db_path: Path | None = None,
+) -> dict[str, Any]:
+    """Returns crowd density check-ins recorded within `radius_m` of a coordinate."""
+    import math
+
+    dlat = radius_m / 111_132.92
+    dlon = radius_m / max(10_000.0, 111_412.84 * math.cos(math.radians(lat)))
+    crowd_counts = {"empty": 0, "moderate": 0, "packed": 0}
+    with _init_db(db_path) as conn:
+        rows = conn.execute(
+            """
+            SELECT crowd_level FROM field_reports
+            WHERE crowd_level IS NOT NULL
+              AND lat BETWEEN ? AND ?
+              AND lon BETWEEN ? AND ?
+            ORDER BY created_at_utc DESC
+            LIMIT 100
+            """,
+            (lat - dlat, lat + dlat, lon - dlon, lon + dlon),
+        ).fetchall()
+    for r in rows:
+        cl = r["crowd_level"]
+        if cl in crowd_counts:
+            crowd_counts[cl] += 1
+    total = sum(crowd_counts.values())
+    if total == 0:
+        return {"total": 0, "counts": crowd_counts, "solitude_delta": 0.0, "dominant": None}
+    # empty = +10, moderate = 0, packed = -18 (capped by confidence weight)
+    raw = (crowd_counts["empty"] * 10.0 - crowd_counts["packed"] * 18.0) / total
+    weight = min(1.0, total / 3.0)
+    dominant = max(crowd_counts.items(), key=lambda kv: kv[1])[0]
+    return {
+        "total": total,
+        "counts": crowd_counts,
+        "solitude_delta": round(raw * weight, 1),
+        "dominant": dominant,
     }

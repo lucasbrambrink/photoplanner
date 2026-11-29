@@ -465,6 +465,48 @@ pub fn haversine_m(lat1: f64, lon1: f64, lat2: f64, lon2: f64) -> f64 {
     2.0 * r * a.sqrt().asin()
 }
 
+/// Evaluates local DEM slope and 15 m radial dropoff to reject steep/cliff viewpoints.
+pub fn is_safe_viewpoint_terrain(
+    terrain: &dyn ElevationSurface,
+    lat: f64,
+    lon: f64,
+    max_slope_deg: f64,
+    max_dropoff_deg: f64,
+) -> bool {
+    let step_m = 15.0_f64;
+    let dlat = step_m / METERS_PER_DEG_LAT;
+    let dlon = step_m / meters_per_deg_lon(lat);
+    let z_c = terrain.elevation_m(lat, lon);
+    let z_n = terrain.elevation_m(lat + dlat, lon);
+    let z_s = terrain.elevation_m(lat - dlat, lon);
+    let z_e = terrain.elevation_m(lat, lon + dlon);
+    let z_w = terrain.elevation_m(lat, lon - dlon);
+    let dz_dy = (z_n - z_s) / (2.0 * step_m);
+    let dz_dx = (z_e - z_w) / (2.0 * step_m);
+    let slope_deg = dz_dx.hypot(dz_dy).atan().to_degrees();
+    if slope_deg > max_slope_deg {
+        return false;
+    }
+    let diag = step_m / 2.0_f64.sqrt();
+    let diag_dlat = diag / METERS_PER_DEG_LAT;
+    let diag_dlon = diag / meters_per_deg_lon(lat);
+    let ring = [
+        z_n,
+        z_s,
+        z_e,
+        z_w,
+        terrain.elevation_m(lat + diag_dlat, lon + diag_dlon),
+        terrain.elevation_m(lat + diag_dlat, lon - diag_dlon),
+        terrain.elevation_m(lat - diag_dlat, lon + diag_dlon),
+        terrain.elevation_m(lat - diag_dlat, lon - diag_dlon),
+    ];
+    let max_drop_m = ring
+        .iter()
+        .fold(0.0_f64, |acc, &z| acc.max((z_c - z).max(0.0)));
+    let max_dropoff_deg_15m = (max_drop_m / step_m).atan().to_degrees();
+    max_dropoff_deg_15m <= max_dropoff_deg
+}
+
 /// Tobler's Hiking Function: returns walking speed in meters per minute given slope `dz / dx`.
 #[inline]
 pub fn tobler_speed_m_per_min(slope: f64) -> f64 {
@@ -894,6 +936,9 @@ pub fn find_best_viewpoints_for_seed(
                 if !los.is_visible {
                     continue;
                 }
+                if !is_safe_viewpoint_terrain(terrain, lat1, lon1, 28.0, 45.0) {
+                    continue;
+                }
 
                 let mut schedules = Vec::new();
                 let mut best_light_bonus = 0.0_f64;
@@ -1015,7 +1060,7 @@ pub fn find_best_viewpoints_for_seed(
                 let v_lat = target_3d.summit_lat + d_north_m / m_per_lat;
                 let v_lon = target_3d.summit_lon + d_east_m / m_per_lon;
                 let z1 = terrain.elevation_m(v_lat, v_lon);
-                if z1 > 8.0 {
+                if z1 > 8.0 && is_safe_viewpoint_terrain(terrain, v_lat, v_lon, 22.0, 35.0) {
                     ridge_pts.push((v_lat, v_lon, z1, az_deg, rad_idx));
                 }
             }

@@ -103,6 +103,15 @@ const state = {
   activeArchetypeId: "filtered_gold",
   activeArchetypeDist: null,
   activePhysicalAtmo: null,
+  parkId: null,
+  crowdFilter: "quiet_gem", // "quiet_gem" | "low_crowd" | "all"
+  quietMaxMiles: 6.0,
+  showParkTrails: true,
+  showQuietPins: true,
+  parkExplorerData: null,
+  selectedQuietPinId: null,
+  lastClickedSpot: null,
+  selectedCrowdReport: null, // "empty" | "moderate" | "packed"
 };
 
 const LIGHT_ARCHETYPE_ORDER = [
@@ -685,6 +694,7 @@ const toggleWebcamGhostEl = document.getElementById("toggle-webcam-ghost");
 const webcamGhostOpacityEl = document.getElementById("webcam-ghost-opacity");
 const valWebcamGhostOpacityEl = document.getElementById("val-webcam-ghost-opacity");
 const weatherDisclosure = document.getElementById("weather-disclosure");
+const btnMap2dMode = document.getElementById("btn-map2d-mode");
 const btnOrbitMode = document.getElementById("btn-orbit-mode");
 const viewportStageEl = document.getElementById("viewport-stage");
 const hudClickModeGroup = document.getElementById("hud-click-mode-group");
@@ -768,9 +778,16 @@ worldScene.add(trailsGroup);
 const lightFieldGroup = new THREE.Group();
 const sunBeamsGroup = new THREE.Group();
 const customPinGroup = new THREE.Group();
+const parkTrailsGroup = new THREE.Group();
+const quietPinsGroup = new THREE.Group();
 overlayScene.add(lightFieldGroup);
 overlayScene.add(sunBeamsGroup);
 overlayScene.add(customPinGroup);
+overlayScene.add(parkTrailsGroup);
+overlayScene.add(quietPinsGroup);
+
+let quietPinMeshes = [];
+let quietPinEntries = [];
 
 // Initialize GPU WebGL2 Volumetric Atmosphere (enabled & evolving by default)
 const volumetricEngine = new VolumetricAtmosphereEngine(renderer, camera);
@@ -4674,6 +4691,7 @@ function updateSunRaysAndShader() {
   if (timeOutput && timeOutput.title !== `${hhmm} · ${phaseLabel}`) {
     timeOutput.title = `${hhmm} · ${phaseLabel}`;
   }
+  updateQuietPinGlowForTime(state.currentMinutes);
   wakeRenderLoop(false);
 }
 
@@ -4820,15 +4838,21 @@ function aimTripodCamera(eyeWorld, targetOrDir, isDirection = false) {
 }
 
 function syncCameraModeButtons() {
+  const isMap2d = state.cameraMode === "map2d";
   const isOrbit = state.cameraMode === "orbit";
+  const isTripod = !isMap2d && !isOrbit;
+  if (btnMap2dMode) {
+    btnMap2dMode.classList.toggle("is-active", isMap2d);
+    btnMap2dMode.setAttribute("aria-pressed", String(isMap2d));
+  }
   if (btnOrbitMode) {
     btnOrbitMode.hidden = false;
     btnOrbitMode.classList.toggle("is-active", isOrbit);
     btnOrbitMode.setAttribute("aria-pressed", String(isOrbit));
   }
   if (btnEnterVpVf) {
-    btnEnterVpVf.classList.toggle("is-active", !isOrbit);
-    btnEnterVpVf.setAttribute("aria-pressed", String(!isOrbit));
+    btnEnterVpVf.classList.toggle("is-active", isTripod);
+    btnEnterVpVf.setAttribute("aria-pressed", String(isTripod));
   }
   const vpCount = state.shootReport?.top_viewpoints?.length || 0;
   document.querySelectorAll("#vf-vp-switcher [data-vf-vp]").forEach((btn) => {
@@ -4843,7 +4867,7 @@ let _lastVfWheelMs = 0;
 renderer.domElement.addEventListener(
   "wheel",
   (e) => {
-    if (state.cameraMode === "orbit" || state.cameraMode === "webcam-snap") return;
+    if (state.cameraMode === "orbit" || state.cameraMode === "map2d" || state.cameraMode === "webcam-snap") return;
     e.preventDefault();
     const now = performance.now();
     if (now - _lastVfWheelMs < 130) return;
@@ -4867,12 +4891,42 @@ function setCameraMode(mode) {
   }
   syncWebcamGhostOverlay();
 
+  if (mode === "map2d") {
+    configureControlsForMode(false);
+    if (hudClickModeGroup) hudClickModeGroup.hidden = false;
+    viewportStageEl?.classList.remove("is-viewfinder", "is-webcam-snap");
+    vfOverlay.hidden = true;
+    trailsGroup.visible = state.showSightlines;
+    parkTrailsGroup.visible = state.showParkTrails;
+    quietPinsGroup.visible = state.showQuietPins;
+    customPinGroup.visible = true;
+    camera.fov = 40;
+    camera.updateProjectionMatrix();
+
+    if (state.shootReport && state.terrainPatch) {
+      const lm = state.shootReport.target_landmark;
+      const targetPos = latLonElevToWorld(lm.summit_lat, lm.summit_lon, lm.summit_elevation_m);
+      const spanM = state.terrainPatch.span_m || 28000;
+      const altY = Math.min(36000, Math.max(9500, spanM * 0.85));
+      controls.target.copy(targetPos);
+      // North-up (+Z is South in Three.js world because Z = -northMeters, so +Z puts North at top)
+      camera.position.set(targetPos.x, targetPos.y + altY, targetPos.z + altY * 0.08);
+      controls.update();
+    }
+    syncCameraModeButtons();
+    updateSunRaysAndShader();
+    wakeRenderLoop(true);
+    return;
+  }
+
   if (mode === "orbit") {
     configureControlsForMode(false);
     if (hudClickModeGroup) hudClickModeGroup.hidden = false;
     viewportStageEl?.classList.remove("is-viewfinder", "is-webcam-snap");
     vfOverlay.hidden = true;
     trailsGroup.visible = state.showSightlines;
+    parkTrailsGroup.visible = state.showParkTrails;
+    quietPinsGroup.visible = state.showQuietPins;
     customPinGroup.visible = true;
     camera.fov = 48;
     camera.updateProjectionMatrix();
@@ -4898,6 +4952,8 @@ function setCameraMode(mode) {
   viewportStageEl?.classList.add("is-viewfinder");
   viewportStageEl?.classList.toggle("is-webcam-snap", mode === "webcam-snap");
   trailsGroup.visible = false;
+  parkTrailsGroup.visible = false;
+  quietPinsGroup.visible = false;
   customPinGroup.visible = false;
   sunBeamsGroup.visible = false;
 
@@ -7116,10 +7172,11 @@ async function loadLandmarkScenario(customCoord = undefined) {
     buildTerrainMesh();
     buildTrailsAndSightlines();
     renderSidebar();
-    setCameraMode("orbit");
+    setCameraMode(state.cameraMode === "map2d" ? "map2d" : "orbit");
     updateSunRaysAndShader();
     wakeRenderLoop(true);
     loadingEl.hidden = true;
+    loadParkExplorer(null, signal);
 
     // Stream weather corridor asynchronously with full error isolation
     weatherPromise
@@ -7144,6 +7201,7 @@ async function loadLandmarkScenario(customCoord = undefined) {
         renderWebcamChromaComparison();
         updateSunRaysAndShader();
         updateViewfinderReadout();
+        loadParkExplorer(null, signal);
         wakeRenderLoop(true);
       })
       .catch((wErr) => {
@@ -7504,7 +7562,7 @@ renderer.domElement.addEventListener("pointerdown", (e) => {
 });
 
 renderer.domElement.addEventListener("pointerup", async (e) => {
-  if (e.button !== 0 || state.cameraMode !== "orbit") return;
+  if (e.button !== 0 || (state.cameraMode !== "orbit" && state.cameraMode !== "map2d")) return;
   const moveDist = Math.hypot(e.clientX - pointerDownPos.x, e.clientY - pointerDownPos.y);
   if (moveDist > 14 || !terrainMeshRef || !state.terrainPatch || !state.shootReport) return;
 
@@ -7513,6 +7571,19 @@ renderer.domElement.addEventListener("pointerup", async (e) => {
 
   const terrHit = intersectTerrainHeightfield(raycaster.ray);
   const hits = terrHit ? [terrHit] : [];
+
+  // 0. Check if user clicked directly on a Glowing Quiet Light Pin
+  if (state.showQuietPins && quietPinMeshes.length > 0) {
+    const qHits = raycaster.intersectObjects(quietPinMeshes, false);
+    if (
+      qHits.length > 0 &&
+      qHits[0].object.userData?.quietVp &&
+      (hits.length === 0 || qHits[0].distance <= hits[0].distance + 120)
+    ) {
+      selectQuietViewpointPin(qHits[0].object.userData.quietVp, true);
+      return;
+    }
+  }
 
   // 1. Check if the user clicked directly on a 3D Viewpoint Marker Pillar (VP1..VP3)
   const vpHits = raycaster.intersectObjects(vpMarkerMeshes, false);
@@ -7526,13 +7597,14 @@ renderer.domElement.addEventListener("pointerup", async (e) => {
     return;
   }
 
-  // 2. Otherwise intersect any point on the 3D terrain mesh
+  // 2. Otherwise intersect any point on the 3D/2D terrain mesh -> Unified Spot Light Card
   if (hits.length === 0) return;
 
   const { lat, lon, elevM } = worldToLatLonElev(hits[0].point);
+  state.lastClickedSpot = { lat, lon, elevM };
 
   if (state.clickMode === "target") {
-    // Mode B: Set Clicked Peak/Cliff as the New Target Subject & Enable Viewshed Heatmap
+    // Explicit legacy Target click mode
     state.showViewshed = true;
     document.getElementById("toggle-viewshed").checked = true;
     const customName = `Custom Peak (${lat.toFixed(4)}, ${lon.toFixed(4)})`;
@@ -7540,7 +7612,7 @@ renderer.domElement.addEventListener("pointerup", async (e) => {
     return;
   }
 
-  // Mode A (Default): Collapse VP cards & Immediately Render Instant Client-Side Pin + Sightline (<16ms)
+  // Unified Instant Spot Light Inspector + Sightline Enrichment (<300ms)
   state.selectedVpIndex = -1;
   highlightSelectedVpCard();
   buildTrailsAndSightlines();
@@ -7552,6 +7624,7 @@ renderer.domElement.addEventListener("pointerup", async (e) => {
     renderCustomTripodPinAndCrossSection(instantReport);
     updateSunRaysAndShader();
   }
+  inspectSpotLightAt(lat, lon, reqId);
 
   // Sub-millisecond (<0.3 ms) Rust WASM curved-Earth sightline & 360° DEM horizon refinement
   const lmTarget = state.shootReport.target_landmark;
@@ -9371,7 +9444,19 @@ function animate(nowMs = performance.now()) {
     }, 1800);
   });
 
-  // 10. 1-Tap Post-Shoot Crowd Ground-Truth Feedback (/api/field-reports)
+  // 10. 1-Tap Post-Shoot Light + Crowd Ground-Truth Feedback (/api/field-reports)
+  document.querySelectorAll("[data-report-crowd]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const level = btn.dataset.reportCrowd;
+      state.selectedCrowdReport = state.selectedCrowdReport === level ? null : level;
+      document.querySelectorAll("[data-report-crowd]").forEach((b) => {
+        const active = b.dataset.reportCrowd === state.selectedCrowdReport;
+        b.classList.toggle("is-active", active);
+        b.setAttribute("aria-pressed", String(active));
+      });
+    });
+  });
+
   document.querySelectorAll("[data-report-outcome]").forEach((btn) => {
     btn.addEventListener("click", async () => {
       const outcome = btn.dataset.reportOutcome;
@@ -9394,19 +9479,525 @@ function animate(nowMs = performance.now()) {
             date: state.date,
             phase: isSunrise ? "sunrise" : "sunset",
             outcome,
+            crowd_level: state.selectedCrowdReport,
             predicted_p50_pct: cal.transmittance_p50_pct ?? wr?.ray_transmittance_pct ?? null,
             predicted_alpenglow_score: wr?.alpenglow_score ?? null,
             predicted_fog_top_ft: inv.fog_top_p50_ft ?? inv.fog_top_ft ?? null,
           }),
         });
         if (!res.ok) throw new Error(`HTTP ${res.status}`);
-        if (statusEl) statusEl.textContent = `Logged (${outcome}) · Thanks`;
+        const crowdSuffix = state.selectedCrowdReport ? ` · ${state.selectedCrowdReport}` : "";
+        if (statusEl) statusEl.textContent = `Logged (${outcome}${crowdSuffix}) · Thanks`;
       } catch (_) {
         if (statusEl) statusEl.textContent = "Did it happen?";
       }
     });
   });
 })();
+
+// ============================================================================
+// Map-First Quiet Light Explorer: Draped Trails, Glowing Pins & Spot Light Card
+// ============================================================================
+let _parkExplorerSeq = 0;
+
+function getActiveWeatherQueryParams() {
+  const wr = state.weatherReport;
+  if (!wr) return "";
+  const inv = wr.inversion_model || {};
+  const fogFt = inv.fog_top_p50_ft ?? inv.fog_top_ft ?? wr.fog_top_p50_ft;
+  const fogPct = wr.valley_inversion_fog_pct ?? 0;
+  const lowPct = wr.cloud_low_pct ?? 0;
+  const highPct = wr.cloud_high_pct ?? 0;
+  const odds = wr.calibrated_probabilities?.transmittance_p50_pct ?? wr.alpenglow_score ?? 58;
+  const archMeta = LIGHT_ARCHETYPES[state.activeArchetypeId];
+  const parts = [];
+  if (Number.isFinite(Number(fogFt))) parts.push(`fog_lid_ft=${encodeURIComponent(Number(fogFt).toFixed(0))}`);
+  parts.push(`fog_pct=${encodeURIComponent(Number(fogPct).toFixed(1))}`);
+  parts.push(`low_pct=${encodeURIComponent(Number(lowPct).toFixed(1))}`);
+  parts.push(`high_pct=${encodeURIComponent(Number(highPct).toFixed(1))}`);
+  parts.push(`light_odds_pct=${encodeURIComponent(Number(odds).toFixed(1))}`);
+  if (archMeta?.name) parts.push(`archetype_label=${encodeURIComponent(archMeta.name)}`);
+  return parts.length ? `&${parts.join("&")}` : "";
+}
+
+function syncActiveParkPill(parkId) {
+  state.parkId = parkId || null;
+  document.querySelectorAll("#park-pills-row .park-pill").forEach((btn) => {
+    const active = Boolean(parkId && btn.dataset.parkId === parkId);
+    btn.classList.toggle("is-active", active);
+    btn.setAttribute("aria-pressed", String(active));
+  });
+}
+
+function updateQuietPinGlowForTime(minutesLocal) {
+  if (!quietPinEntries.length) return;
+  const isSunrise = document.getElementById("tab-corridor-sunrise")?.classList.contains("is-active");
+  for (const entry of quietPinEntries) {
+    const vp = entry.vp;
+    const winSr = vp.sunrise_window_min || [360, 430];
+    const winSs = vp.sunset_window_min || [1010, 1085];
+    const distToWin = (win) => {
+      if (minutesLocal >= win[0] && minutesLocal <= win[1]) return 0;
+      return Math.min(Math.abs(minutesLocal - win[0]), Math.abs(minutesLocal - win[1]));
+    };
+    const dMin = Math.min(distToWin(winSr), distToWin(winSs));
+    const phaseBias = isSunrise ? distToWin(winSr) : distToWin(winSs);
+    const activeGlow = Math.max(0.18, 1.0 - Math.min(dMin, phaseBias * 1.15) / 70.0);
+    const isSelected = state.selectedQuietPinId === vp.id;
+    const isFogged = vp.fog_status === "in_fog";
+    const scaleBase = isSelected ? 1.42 : 0.85 + activeGlow * 0.55;
+    entry.haloMesh.scale.set(scaleBase, scaleBase, 1);
+    entry.haloMesh.material.opacity = isFogged ? 0.16 : Math.min(0.92, 0.25 + activeGlow * 0.65);
+    entry.beaconMesh.scale.setScalar(isSelected ? 1.32 : 0.85 + activeGlow * 0.35);
+    if (entry.beaconMesh.material?.emissiveIntensity !== undefined) {
+      entry.beaconMesh.material.emissiveIntensity = isFogged ? 0.15 : 0.35 + activeGlow * 1.1;
+    }
+  }
+}
+
+function buildParkTrailsAndQuietPins() {
+  disposeObjectTree(parkTrailsGroup);
+  disposeObjectTree(quietPinsGroup);
+  quietPinMeshes = [];
+  quietPinEntries = [];
+
+  const data = state.parkExplorerData;
+  const patch = state.terrainPatch;
+  if (!data || !patch) return;
+
+  // 1. Drape real OSM / recreation.db trail polylines directly onto the 3D terrain mesh
+  const trails = data.trails || [];
+  const halfSpan = (patch.span_m || 28000) * 0.495;
+  for (const trail of trails) {
+    const coords = trail.coords || [];
+    if (coords.length < 2) continue;
+    const pts = [];
+    for (const c of coords) {
+      const wPos = latLonElevToWorld(c[0], c[1], 0);
+      if (Math.abs(wPos.x) > halfSpan || Math.abs(wPos.z) > halfSpan) continue;
+      const groundY = sampleLocalTerrainY(wPos.x, -wPos.z);
+      pts.push(new THREE.Vector3(wPos.x, groundY + 11.0, wPos.z));
+    }
+    if (pts.length < 2) continue;
+    const diff = String(trail.difficulty || "Moderate").toLowerCase();
+    const color = diff.includes("easy") ? 0x34d399 : diff.includes("hard") ? 0xf59e0b : 0x38bdf8;
+    const geo = new THREE.BufferGeometry().setFromPoints(pts);
+    const mat = new THREE.LineBasicMaterial({
+      color,
+      transparent: true,
+      opacity: 0.62,
+      depthTest: true,
+    });
+    const line = new THREE.Line(geo, mat);
+    line.userData = { trail };
+    parkTrailsGroup.add(line);
+  }
+  parkTrailsGroup.visible = state.showParkTrails && (state.cameraMode === "orbit" || state.cameraMode === "map2d");
+
+  // 2. Render dynamic Glowing Ideal-Light Pins for safe, reachable viewpoints
+  const viewpoints = data.viewpoints || [];
+  for (const vp of viewpoints) {
+    const wPos = latLonElevToWorld(vp.lat, vp.lon, vp.elev_m || 0);
+    if (Math.abs(wPos.x) > halfSpan || Math.abs(wPos.z) > halfSpan) continue;
+    const groundY = sampleLocalTerrainY(wPos.x, -wPos.z);
+    const isQuiet = vp.crowd_tier === "quiet_gem";
+    const isFogged = vp.fog_status === "in_fog";
+    const pinColor = isFogged ? 0x94a3b8 : isQuiet ? 0x10b981 : vp.crowd_tier === "low_crowd" ? 0x38bdf8 : 0xf59e0b;
+
+    const beaconGeo = new THREE.SphereGeometry(52, 16, 12);
+    const beaconMat = new THREE.MeshStandardMaterial({
+      color: pinColor,
+      emissive: pinColor,
+      emissiveIntensity: isFogged ? 0.15 : 0.85,
+      roughness: 0.35,
+      metalness: 0.1,
+    });
+    const beaconMesh = new THREE.Mesh(beaconGeo, beaconMat);
+    beaconMesh.position.set(wPos.x, groundY + 88, wPos.z);
+    beaconMesh.userData = { quietVp: vp };
+    quietPinsGroup.add(beaconMesh);
+    quietPinMeshes.push(beaconMesh);
+
+    // Vertical stem down to terrain surface
+    const stemGeo = new THREE.BufferGeometry().setFromPoints([
+      new THREE.Vector3(wPos.x, groundY + 8, wPos.z),
+      new THREE.Vector3(wPos.x, groundY + 82, wPos.z),
+    ]);
+    const stemMat = new THREE.LineBasicMaterial({ color: pinColor, transparent: true, opacity: 0.75 });
+    quietPinsGroup.add(new THREE.Line(stemGeo, stemMat));
+
+    // Glowing ground ring halo (pulses brighter as scrubbed time enters ideal light window!)
+    const haloGeo = new THREE.RingGeometry(64, 126, 28);
+    const haloMat = new THREE.MeshBasicMaterial({
+      color: pinColor,
+      side: THREE.DoubleSide,
+      transparent: true,
+      opacity: 0.55,
+      depthWrite: false,
+    });
+    const haloMesh = new THREE.Mesh(haloGeo, haloMat);
+    haloMesh.rotation.x = -Math.PI * 0.5;
+    haloMesh.position.set(wPos.x, groundY + 14, wPos.z);
+    haloMesh.userData = { quietVp: vp };
+    quietPinsGroup.add(haloMesh);
+    quietPinMeshes.push(haloMesh);
+
+    quietPinEntries.push({ beaconMesh, haloMesh, vp });
+  }
+  quietPinsGroup.visible = state.showQuietPins && (state.cameraMode === "orbit" || state.cameraMode === "map2d");
+  updateQuietPinGlowForTime(state.currentMinutes);
+  wakeRenderLoop(true);
+}
+
+function renderBestDaysStrip(days) {
+  const stripEl = document.getElementById("best-days-strip");
+  const subEl = document.getElementById("best-days-sub");
+  if (!stripEl) return;
+  if (!Array.isArray(days) || days.length === 0) {
+    if (subEl) subEl.textContent = "Live 7-day forecast unavailable";
+    stripEl.innerHTML = "";
+    return;
+  }
+  let topDay = days[0];
+  for (const d of days) {
+    if (d.best_score > topDay.best_score) topDay = d;
+  }
+  if (subEl) {
+    subEl.textContent = `Best: ${topDay.day_label} ${topDay.best_phase === "sunrise" ? "AM" : "PM"} (${topDay.best_score}% · ${topDay.tag})`;
+  }
+  stripEl.innerHTML = "";
+  for (const d of days) {
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = "best-day-btn";
+    if (d.date === state.date) btn.classList.add("is-active");
+    if (d.date === topDay.date) btn.classList.add("is-top-day");
+    btn.title = `${d.date}: Sunrise ${d.sunrise_score}% · Sunset ${d.sunset_score}% (${d.tag})`;
+    btn.innerHTML = `
+      <span class="best-day-lbl">${d.day_label}</span>
+      <span class="best-day-score">${d.best_score}%</span>
+      <span class="best-day-phase">${d.best_phase === "sunrise" ? "AM" : "PM"}</span>
+    `;
+    btn.addEventListener("click", () => {
+      state.date = d.date;
+      const dtInp = document.getElementById("shoot-date");
+      if (dtInp) dtInp.value = d.date;
+      loadLandmarkScenario(state.customCoord);
+    });
+    stripEl.appendChild(btn);
+  }
+}
+
+function selectQuietViewpointPin(vp, openInspector = true) {
+  if (!vp) return;
+  state.selectedQuietPinId = vp.id;
+  document.querySelectorAll("#quiet-vp-list .ql-card").forEach((el) => {
+    el.classList.toggle("is-active", el.dataset.vpId === vp.id);
+  });
+  updateQuietPinGlowForTime(state.currentMinutes);
+
+  if (state.terrainPatch) {
+    const wPos = latLonElevToWorld(vp.lat, vp.lon, vp.elev_m || 0);
+    const groundY = sampleLocalTerrainY(wPos.x, -wPos.z);
+    if (state.cameraMode === "map2d") {
+      controls.target.set(wPos.x, groundY, wPos.z);
+      camera.position.set(wPos.x, camera.position.y, wPos.z + 180);
+      controls.update();
+    } else if (state.cameraMode === "orbit") {
+      controls.target.set(wPos.x, groundY + 80, wPos.z);
+      controls.update();
+    }
+  }
+  if (openInspector) {
+    state.lastClickedSpot = { lat: vp.lat, lon: vp.lon, elevM: vp.elev_m || 0, label: vp.name };
+    const reqId = ++tripodRequestSeq;
+    const instantReport = buildInstantClientTripodReport(vp.lat, vp.lon, vp.elev_m || 0);
+    if (instantReport) {
+      state.customTripodReport = instantReport;
+      renderCustomTripodPinAndCrossSection(instantReport);
+    }
+    inspectSpotLightAt(vp.lat, vp.lon, reqId, vp.name);
+  }
+  wakeRenderLoop(true);
+}
+
+function previewQuietViewpointInTripod(vp) {
+  if (!vp || !state.terrainPatch) return;
+  const lm = state.shootReport?.target_landmark;
+  const eye = latLonElevToWorld(vp.lat, vp.lon, vp.elev_m || 0);
+  eye.y = sampleLocalTerrainY(eye.x, -eye.z) + 2.2;
+  state.cameraMode = "custom-tripod";
+  configureControlsForMode(true);
+  viewportStageEl?.classList.add("is-viewfinder");
+  trailsGroup.visible = false;
+  parkTrailsGroup.visible = false;
+  quietPinsGroup.visible = false;
+  customPinGroup.visible = false;
+  vfOverlay.hidden = false;
+
+  if (lm) {
+    const targetWorld = latLonElevToWorld(lm.summit_lat, lm.summit_lon, lm.summit_elevation_m);
+    aimTripodCamera(eye, targetWorld, false);
+  } else {
+    const azRad = ((vp.view_azimuth_deg || 265) * Math.PI) / 180;
+    aimTripodCamera(eye, new THREE.Vector3(Math.sin(azRad), -0.02, -Math.cos(azRad)), true);
+  }
+  syncCameraModeButtons();
+  updateSunRaysAndShader();
+  wakeRenderLoop(true);
+}
+
+function renderQuietViewpointsList(data) {
+  const listEl = document.getElementById("quiet-vp-list");
+  const statusEl = document.getElementById("quiet-status-line");
+  if (!listEl) return;
+
+  const vps = data?.viewpoints || [];
+  if (statusEl) {
+    const srcLabel = data?.trail_source?.startsWith("park_pack:")
+      ? `${data.trail_count} mapped trails`
+      : data?.trail_count > 0
+        ? `${data.trail_count} OSM trails`
+        : "No mapped trails in bbox";
+    statusEl.textContent = `${vps.length} cliff-safe reachable spots · ${srcLabel}`;
+  }
+
+  if (vps.length === 0) {
+    listEl.innerHTML = `<p class="empty-hint">No cliff-safe mapped-trail viewpoints matched this filter. Try raising max hike distance or switching to "All".</p>`;
+    return;
+  }
+
+  const isSunrise = document.getElementById("tab-corridor-sunrise")?.classList.contains("is-active");
+  listEl.innerHTML = "";
+  for (const vp of vps) {
+    const card = document.createElement("article");
+    card.className = "ql-card";
+    if (vp.id === state.selectedQuietPinId) card.classList.add("is-active");
+    if (vp.fog_status === "in_fog") card.classList.add("is-in-fog");
+    card.dataset.vpId = vp.id;
+
+    const tierLabel =
+      vp.crowd_tier === "quiet_gem" ? "Quiet Gem" : vp.crowd_tier === "low_crowd" ? "Low-Crowd" : "Iconic";
+    const tierCls =
+      vp.crowd_tier === "quiet_gem" ? "ql-badge-quiet" : vp.crowd_tier === "iconic" ? "ql-badge-iconic" : "";
+    const fogBadge =
+      vp.fog_status === "above_fog"
+        ? `<span class="ql-badge ql-badge-fog-above">Above Fog Sea</span>`
+        : vp.fog_status === "in_fog"
+          ? `<span class="ql-badge ql-badge-fog-in">In Fog Lid</span>`
+          : "";
+    const winTxt = isSunrise ? `AM ${vp.sunrise_window_local}` : `PM ${vp.sunset_window_local}`;
+
+    card.innerHTML = `
+      <header class="ql-card-head">
+        <h4 class="ql-card-title">${vp.name}</h4>
+        <span class="ql-score-pill ${vp.fog_status === "in_fog" ? "is-fog" : ""}">${Math.round(vp.quiet_light_score)}</span>
+      </header>
+      <div class="ql-badges">
+        <span class="ql-badge ${tierCls}">${tierLabel}</span>
+        <span class="ql-badge">${vp.access_badge}</span>
+        <span class="ql-badge">${Math.round(vp.elev_ft).toLocaleString()} ft · ${vp.slope_deg}°</span>
+        ${fogBadge}
+      </div>
+      <p class="ql-why">${vp.why_tonight}</p>
+      <footer class="ql-card-footer">
+        <span class="ql-window-txt">${winTxt}</span>
+        <div class="ql-card-actions">
+          <button type="button" class="btn-subtle btn-xs" data-ql-action="inspect">Light</button>
+          <button type="button" class="btn-subtle btn-xs" data-ql-action="tripod">Tripod</button>
+        </div>
+      </footer>
+    `;
+
+    card.addEventListener("click", (ev) => {
+      const actBtn = ev.target.closest("[data-ql-action]");
+      if (actBtn?.dataset.qlAction === "tripod") {
+        previewQuietViewpointInTripod(vp);
+        return;
+      }
+      selectQuietViewpointPin(vp, true);
+    });
+    listEl.appendChild(card);
+  }
+}
+
+async function loadParkExplorer(targetSubjectOverride = null, signal = undefined) {
+  const lm = state.shootReport?.target_landmark;
+  if (!lm) return;
+  const seq = ++_parkExplorerSeq;
+  const isSunrise = document.getElementById("tab-corridor-sunrise")?.classList.contains("is-active");
+  const phase = isSunrise ? "sunrise" : "sunset";
+  const spanM = state.terrainSpanM || 28000;
+  let url =
+    `/api/park-explorer?lat=${lm.summit_lat}&lon=${lm.summit_lon}` +
+    `&date=${encodeURIComponent(state.date)}&phase=${phase}` +
+    `&crowd=${encodeURIComponent(state.crowdFilter)}&max_miles=${encodeURIComponent(state.quietMaxMiles)}` +
+    `&span_m=${encodeURIComponent(spanM)}${getActiveWeatherQueryParams()}`;
+  if (targetSubjectOverride) {
+    url +=
+      `&target_lat=${targetSubjectOverride.lat}&target_lon=${targetSubjectOverride.lon}` +
+      `&target_name=${encodeURIComponent(targetSubjectOverride.name || "Selected Subject")}`;
+  }
+
+  try {
+    const res = await fetch(url, { signal });
+    if (!res.ok || seq !== _parkExplorerSeq) return;
+    const data = await res.json();
+    if (seq !== _parkExplorerSeq) return;
+    state.parkExplorerData = data;
+    syncActiveParkPill(data.park_id);
+    renderBestDaysStrip(data.best_days);
+    renderQuietViewpointsList(data);
+    buildParkTrailsAndQuietPins();
+  } catch (err) {
+    if (err?.name !== "AbortError") {
+      console.warn("Park explorer sync warning:", err);
+    }
+  }
+}
+
+async function inspectSpotLightAt(lat, lon, reqId, customTitle = null) {
+  const summaryEl = document.getElementById("spot-light-summary");
+  const titleEl = document.getElementById("inspector-title");
+  const eyebrowEl = document.getElementById("inspector-eyebrow");
+  if (eyebrowEl) eyebrowEl.textContent = "SPOT LIGHT & REACHABILITY";
+  if (titleEl && customTitle) titleEl.textContent = customTitle;
+  if (summaryEl) {
+    summaryEl.innerHTML = `<div class="spot-light-loading">Computing 360° terrain horizon, ideal light &amp; trail safety…</div>`;
+  }
+  inspectorCard.hidden = false;
+
+  const lm = state.shootReport?.target_landmark;
+  const isSunrise = document.getElementById("tab-corridor-sunrise")?.classList.contains("is-active");
+  const phase = isSunrise ? "sunrise" : "sunset";
+  const spanM = state.terrainSpanM || 28000;
+  const cLat = lm ? lm.summit_lat : lat;
+  const cLon = lm ? lm.summit_lon : lon;
+
+  try {
+    const url =
+      `/api/spot-light?lat=${lat.toFixed(5)}&lon=${lon.toFixed(5)}&date=${encodeURIComponent(state.date)}` +
+      `&phase=${phase}&center_lat=${cLat}&center_lon=${cLon}&span_m=${spanM}${getActiveWeatherQueryParams()}`;
+    const res = await fetch(url);
+    if (!res.ok || reqId !== tripodRequestSeq) return;
+    const spot = await res.json();
+    if (reqId !== tripodRequestSeq) return;
+
+    const r = spot.reachability || {};
+    const safetyCls =
+      r.safety_tier === "cliff_hazard"
+        ? "is-hazard"
+        : r.safety_tier === "safe_trail"
+          ? ""
+          : "is-offtrail";
+    const srDelta =
+      spot.sunrise.delay_min > 2
+        ? `+${spot.sunrise.delay_min}m late (ridge)`
+        : "Open east horizon";
+    const ssDelta =
+      spot.sunset.early_min > 2
+        ? `-${spot.sunset.early_min}m early (ridge)`
+        : "Open west horizon";
+    const tierText =
+      spot.crowd_tier === "quiet_gem"
+        ? "Quiet Gem"
+        : spot.crowd_tier === "low_crowd"
+          ? "Low-Crowd"
+          : "Iconic";
+
+    if (titleEl && !customTitle) {
+      titleEl.textContent = r.nearest_trail?.on_trail
+        ? r.nearest_trail.trail_name
+        : `Spot (${lat.toFixed(4)}, ${lon.toFixed(4)})`;
+    }
+    if (summaryEl) {
+      summaryEl.innerHTML = `
+        <div class="spot-light-hero">
+          <span class="spot-light-ideal">Ideal: ${spot.ideal_phase === "sunrise" ? "Sunrise" : "Sunset"} · ${spot.ideal_window_local}</span>
+          <span class="ql-badge ${spot.crowd_tier === "quiet_gem" ? "ql-badge-quiet" : ""}">${tierText} · ${Math.round(spot.ideal_light_score)}%</span>
+        </div>
+        <div class="spot-light-times">
+          <div class="spot-time-box">
+            <span class="spot-time-lbl">True Sunrise</span>
+            <span class="spot-time-val">${spot.sunrise.true_local}</span>
+            <span class="spot-time-delta">${srDelta}</span>
+          </div>
+          <div class="spot-time-box">
+            <span class="spot-time-lbl">True Sunset</span>
+            <span class="spot-time-val">${spot.sunset.true_local}</span>
+            <span class="spot-time-delta">${ssDelta}</span>
+          </div>
+        </div>
+        <p class="ql-why">${spot.why_ideal} · Best season: ${spot.best_season.best_sunrise_month} AM / ${spot.best_season.best_sunset_month} PM</p>
+        <div class="spot-safety-pill ${safetyCls}">${r.safety_reason}</div>
+      `;
+    }
+  } catch (err) {
+    if (summaryEl && reqId === tripodRequestSeq) {
+      summaryEl.innerHTML = `<div class="spot-light-loading">Spot horizon check unavailable (${err.message}).</div>`;
+    }
+  }
+}
+
+// Wire Map-First Explorer Controls (2D Map, Flagship Park Pills, Quiet Tier Filter, Trail Toggles, Subject Pivot)
+btnMap2dMode?.addEventListener("click", () => setCameraMode("map2d"));
+
+document.querySelectorAll("#park-pills-row .park-pill").forEach((btn) => {
+  btn.addEventListener("click", () => {
+    const landmark = btn.dataset.parkLandmark || "Half Dome";
+    const pLat = parseFloat(btn.dataset.parkLat || "");
+    const pLon = parseFloat(btn.dataset.parkLon || "");
+    syncActiveParkPill(btn.dataset.parkId);
+    if (Number.isFinite(pLat) && Number.isFinite(pLon)) {
+      state.landmark = landmark;
+      loadLandmarkScenario({ lat: pLat, lon: pLon, name: landmark });
+    } else {
+      state.landmark = landmark;
+      loadLandmarkScenario(null);
+    }
+  });
+});
+
+document.querySelectorAll("#quiet-tier-group [data-crowd-filter]").forEach((btn) => {
+  btn.addEventListener("click", () => {
+    state.crowdFilter = btn.dataset.crowdFilter || "quiet_gem";
+    document.querySelectorAll("#quiet-tier-group [data-crowd-filter]").forEach((b) => {
+      const active = b.dataset.crowdFilter === state.crowdFilter;
+      b.classList.toggle("is-active", active);
+      b.setAttribute("aria-pressed", String(active));
+    });
+    loadParkExplorer();
+  });
+});
+
+document.getElementById("quiet-max-miles")?.addEventListener("change", (e) => {
+  state.quietMaxMiles = parseFloat(e.target.value) || 6.0;
+  loadParkExplorer();
+});
+
+document.getElementById("toggle-park-trails")?.addEventListener("change", (e) => {
+  state.showParkTrails = Boolean(e.target.checked);
+  parkTrailsGroup.visible = state.showParkTrails && (state.cameraMode === "orbit" || state.cameraMode === "map2d");
+  wakeRenderLoop(true);
+});
+
+document.getElementById("toggle-quiet-pins")?.addEventListener("change", (e) => {
+  state.showQuietPins = Boolean(e.target.checked);
+  quietPinsGroup.visible = state.showQuietPins && (state.cameraMode === "orbit" || state.cameraMode === "map2d");
+  wakeRenderLoop(true);
+});
+
+document.getElementById("btn-spot-find-vps")?.addEventListener("click", () => {
+  const spot = state.lastClickedSpot;
+  if (!spot) return;
+  const label = spot.label || `Subject (${spot.lat.toFixed(4)}, ${spot.lon.toFixed(4)})`;
+  state.showQuietPins = true;
+  const qpToggle = document.getElementById("toggle-quiet-pins");
+  if (qpToggle) qpToggle.checked = true;
+  loadParkExplorer({ lat: spot.lat, lon: spot.lon, name: label });
+  const statusEl = document.getElementById("quiet-status-line");
+  if (statusEl) statusEl.textContent = `Finding cliff-safe quiet viewpoints framing ${label}…`;
+});
 
 if (Number.isFinite(paramMm) && paramMm >= 14 && paramMm <= 300) {
   state.focalLengthMm = paramMm;
