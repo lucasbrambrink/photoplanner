@@ -3312,11 +3312,9 @@ function ensureGpuMonolithGrazing() {
 let isScrubbingTime = false;
 let corridorGatesSubGroup = null;
 let nightAstroSubGroup = null;
-let customPinRaySubGroup = null;
 let _cachedCorridorGates = null;
 let _lastCorridorGatesStaticKey = "";
 let _lastNightAstroStaticKey = "";
-let _lastCustomPinRayKey = "";
 
 function syncGpuLightOverlaysDem(heightTex, gridSize, spanM, minZ) {
   if (gpuValleyLightMat) {
@@ -3335,7 +3333,6 @@ function syncGpuLightOverlaysDem(heightTex, gridSize, spanM, minZ) {
   _lastSunBeamsExtrasKey = "";
   _lastCorridorGatesStaticKey = "";
   _lastNightAstroStaticKey = "";
-  _lastCustomPinRayKey = "";
 }
 
 function updateValleyLightField(sunDirWorld, elevationDeg) {
@@ -4359,10 +4356,8 @@ function updateSunRaysAndShader() {
   if (!corridorGatesSubGroup) {
     corridorGatesSubGroup = new THREE.Group();
     nightAstroSubGroup = new THREE.Group();
-    customPinRaySubGroup = new THREE.Group();
     sunBeamsDynamicExtrasGroup.add(corridorGatesSubGroup);
     sunBeamsDynamicExtrasGroup.add(nightAstroSubGroup);
-    sunBeamsDynamicExtrasGroup.add(customPinRaySubGroup);
   }
 
   const labDrawerVisible = Boolean(
@@ -4407,7 +4402,7 @@ function updateSunRaysAndShader() {
     mu.uIsOvercast.value = isOvercast ? 1.0 : 0.0;
   }
 
-  // Zero-allocation 3D Corridor Gates, Night Astro Streamlines & Custom Tripod Ray
+  // Zero-allocation 3D Corridor Gates & Night Astro Streamlines
   const astroAtm = state.weatherReport?.astro_atmosphere;
   const astroGeo = state.shootReport?.astro_night_summary;
   const showCorridorGates = Boolean(
@@ -4423,11 +4418,8 @@ function updateSunRaysAndShader() {
       (astroDisclosureEl?.open || elevationDeg <= -0.5) &&
       astroAtm
   );
-  const hasCustomPinRay = Boolean(
-    hasDaySunBeams && targetWorld && !inspectorCard.hidden && state.customTripodReport
-  );
 
-  if (!showCorridorGates && !showNightAstro && !hasCustomPinRay) {
+  if (!showCorridorGates && !showNightAstro) {
     sunBeamsDynamicExtrasGroup.visible = false;
   } else {
     sunBeamsDynamicExtrasGroup.visible = true;
@@ -4612,54 +4604,6 @@ function updateSunRaysAndShader() {
           gcSprite.scale.set(450, 86, 1);
           gcSprite.position.copy(gcEnd).add(new THREE.Vector3(0, 90, 0));
           nightAstroSubGroup.add(gcSprite);
-        }
-      }
-    }
-
-    // E. Custom tripod uprange grazing ray (only active when custom pin inspector is open)
-    customPinRaySubGroup.visible = hasCustomPinRay;
-    if (hasCustomPinRay) {
-      const rep = state.customTripodReport;
-      const pinRayKey = `${rep.tripod_lat.toFixed(4)}_${rep.tripod_lon.toFixed(4)}_${sunDirWorld.x.toFixed(2)}_${sunDirWorld.y.toFixed(2)}_${sunDirWorld.z.toFixed(2)}`;
-      if (pinRayKey !== _lastCustomPinRayKey) {
-        _lastCustomPinRayKey = pinRayKey;
-        disposeObjectTree(customPinRaySubGroup);
-
-        const SUN_DIST_M = 34000;
-        const propDir = sunDirWorld.clone().negate();
-        const halfSpan = state.terrainPatch.span_m * 0.485;
-        const pinWorld = latLonElevToWorld(rep.tripod_lat, rep.tripod_lon, rep.tripod_elevation_m);
-        let maxObstructionScore = -Infinity;
-        let occluderCrest = null;
-
-        for (let d = 80; d <= 3800; d += 30) {
-          const uPt = pinWorld.clone().addScaledVector(sunDirWorld, d);
-          if (Math.abs(uPt.x) > halfSpan || Math.abs(uPt.z) > halfSpan) break;
-          const ty = sampleLocalTerrainY(uPt.x, -uPt.z);
-          const rayHeightAtD = pinWorld.y + d * sunDirWorld.y;
-          const excess = ty - rayHeightAtD;
-          if (excess > maxObstructionScore) {
-            maxObstructionScore = excess;
-            occluderCrest = new THREE.Vector3(uPt.x, ty + 6, uPt.z);
-          }
-        }
-
-        if (occluderCrest) {
-          const grazeSrc = occluderCrest.clone().addScaledVector(sunDirWorld, SUN_DIST_M);
-          const grazePastPin = occluderCrest.clone().addScaledVector(propDir, 3600);
-          const customRayGeo = new THREE.BufferGeometry().setFromPoints([
-            grazeSrc,
-            occluderCrest,
-            grazePastPin,
-          ]);
-          const customRayMat = new THREE.LineBasicMaterial({
-            color: 0x34d399,
-            transparent: true,
-            opacity: 0.9,
-            blending: THREE.AdditiveBlending,
-            depthWrite: false,
-          });
-          customPinRaySubGroup.add(new THREE.Line(customRayGeo, customRayMat));
         }
       }
     }
