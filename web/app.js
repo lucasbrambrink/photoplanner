@@ -766,6 +766,17 @@ controls.enableDamping = true;
 controls.dampingFactor = 0.06;
 controls.maxDistance = 95000;
 controls.minDistance = 2.5;
+controls.screenSpacePanning = false;
+controls.panSpeed = 1.25;
+controls.mouseButtons = {
+  LEFT: THREE.MOUSE.PAN,
+  MIDDLE: THREE.MOUSE.DOLLY,
+  RIGHT: THREE.MOUSE.ROTATE,
+};
+controls.touches = {
+  ONE: THREE.TOUCH.PAN,
+  TWO: THREE.TOUCH.DOLLY_ROTATE,
+};
 controls.target.set(0, 900, 0);
 
 // World scene groups (rendered into `sceneRT` with hardware `DepthTexture` BEFORE 3D Volumetric Atmosphere)
@@ -4836,15 +4847,35 @@ function configureControlsForMode(isTripod) {
     controls.maxDistance = 3.0;
     controls.minPolarAngle = 0.08;
     controls.maxPolarAngle = Math.PI - 0.08;
+    controls.mouseButtons = {
+      LEFT: THREE.MOUSE.ROTATE,
+      MIDDLE: THREE.MOUSE.DOLLY,
+      RIGHT: THREE.MOUSE.ROTATE,
+    };
+    controls.touches = {
+      ONE: THREE.TOUCH.ROTATE,
+      TWO: THREE.TOUCH.DOLLY_ROTATE,
+    };
   } else {
-    // Full aerial 3D map exploration
+    // Free map exploration: Left-drag pans horizontally across terrain; hold Cmd/Ctrl/Shift or Right-drag to rotate
     controls.enablePan = true;
     controls.enableZoom = true;
+    controls.screenSpacePanning = false;
+    controls.panSpeed = 1.25;
     controls.rotateSpeed = 0.85;
     controls.minDistance = 2.5;
     controls.maxDistance = 95000;
     controls.minPolarAngle = 0.04;
     controls.maxPolarAngle = Math.PI * 0.495;
+    controls.mouseButtons = {
+      LEFT: THREE.MOUSE.PAN,
+      MIDDLE: THREE.MOUSE.DOLLY,
+      RIGHT: THREE.MOUSE.ROTATE,
+    };
+    controls.touches = {
+      ONE: THREE.TOUCH.PAN,
+      TWO: THREE.TOUCH.DOLLY_ROTATE,
+    };
   }
 }
 
@@ -7540,6 +7571,7 @@ renderer.domElement.addEventListener(
         const qHits = raycaster.intersectObjects(quietPinMeshes, false);
         if (qHits.length > 0 && qHits[0].object.userData?.quietVp) {
           const qvp = qHits[0].object.userData.quietVp;
+          renderer.domElement.style.cursor = "pointer";
           hideCloudHoverTooltip(true);
           cursorCoordsBar.textContent = `${qvp.name} • Score ${Math.round(qvp.quiet_light_score)} • ${qvp.access_badge} • Click for Ideal Light`;
           return;
@@ -7552,6 +7584,7 @@ renderer.domElement.addEventListener(
         const vpIdx = vpHits[0].object.userData.vpIndex;
         const vp = state.shootReport?.top_viewpoints?.[vpIdx];
         if (vp) {
+          renderer.domElement.style.cursor = "pointer";
           hideCloudHoverTooltip(true);
           cursorCoordsBar.textContent = `VP${vp.viewpoint_rank}: ${vp.viewpoint_label} (${vp.hike_distance_to_vp_miles} mi) • Click to highlight`;
           return;
@@ -7563,11 +7596,13 @@ renderer.domElement.addEventListener(
       if (terrHit) {
         const { lat, lon, elevM } = worldToLatLonElev(terrHit.point);
         const elevFt = Math.round(elevM * 3.28084);
-        const nearTrail = state.showParkTrails
-          ? findNearestRenderedTrail(terrHit.point.x, terrHit.point.z, 120)
+        const trailHit = state.showParkTrails
+          ? findNearestRenderedTrailHit(terrHit.point.x, terrHit.point.z, 170)
           : null;
-        if (nearTrail) {
-          const photoEval = evaluateTrailPointPhotoScore(terrHit.point.x, terrHit.point.y, terrHit.point.z);
+        if (trailHit) {
+          const nearTrail = trailHit.trail;
+          renderer.domElement.style.cursor = latestPointerButtons !== 0 ? "grabbing" : "pointer";
+          const photoEval = evaluateTrailPointPhotoScore(trailHit.x, trailHit.y, trailHit.z);
           if (photoEval) {
             const msg = `${photoEval.badge} · ${nearTrail.name} (${nearTrail.distance_miles} mi) → ${photoEval.subjectName} (${photoEval.detail})`;
             cursorCoordsBar.textContent = msg;
@@ -7576,14 +7611,16 @@ renderer.domElement.addEventListener(
               hoverBadgeEl.hidden = false;
             }
           } else {
-            cursorCoordsBar.textContent = `Trail: ${nearTrail.name} (${nearTrail.distance_miles} mi · ${nearTrail.difficulty}) • ${elevFt.toLocaleString()} ft • Click for Ideal Light`;
+            cursorCoordsBar.textContent = `Trail: ${nearTrail.name} (${nearTrail.distance_miles} mi · ${nearTrail.difficulty}) • ${elevFt.toLocaleString()} ft • Click to inspect`;
             if (hoverBadgeEl) hoverBadgeEl.hidden = true;
           }
         } else {
-          cursorCoordsBar.textContent = `${lat.toFixed(4)}, ${lon.toFixed(4)} • ${elevFt.toLocaleString()} ft • Click anywhere for Ideal Light`;
+          renderer.domElement.style.cursor = latestPointerButtons !== 0 ? "grabbing" : "grab";
+          cursorCoordsBar.textContent = `${lat.toFixed(4)}, ${lon.toFixed(4)} • ${elevFt.toLocaleString()} ft • Drag: Pan · ⌘+Drag: Rotate · Click a trail to inspect`;
           if (hoverBadgeEl) hoverBadgeEl.hidden = true;
         }
       } else {
+        renderer.domElement.style.cursor = latestPointerButtons !== 0 ? "grabbing" : "grab";
         if (hoverBadgeEl) hoverBadgeEl.hidden = true;
         const d = raycaster.ray.direction;
         // Local scene coordinates: +X = East, -Z = North, +Y = Up
@@ -7660,14 +7697,11 @@ renderer.domElement.addEventListener("pointerup", async (e) => {
     return;
   }
 
-  // 2. Otherwise intersect any point on the 3D/2D terrain mesh -> Unified Spot Light Card
+  // 2. Intersect terrain -> snap & calculate ONLY from mapped trails (when trails exist)
   if (hits.length === 0) return;
 
-  const { lat, lon, elevM } = worldToLatLonElev(hits[0].point);
-  state.lastClickedSpot = { lat, lon, elevM };
-
   if (state.clickMode === "target") {
-    // Explicit legacy Target click mode
+    const { lat, lon } = worldToLatLonElev(hits[0].point);
     state.showViewshed = true;
     document.getElementById("toggle-viewshed").checked = true;
     const customName = `Custom Peak (${lat.toFixed(4)}, ${lon.toFixed(4)})`;
@@ -7675,7 +7709,29 @@ renderer.domElement.addEventListener("pointerup", async (e) => {
     return;
   }
 
-  // Unified Instant Spot Light Inspector + Sightline Enrichment (<300ms)
+  let clickWorldPt = hits[0].point;
+  let clickedTrailName = null;
+  if (renderedTrailIndex.length > 0) {
+    const trailHit = findNearestRenderedTrailHit(hits[0].point.x, hits[0].point.z, 170);
+    if (!trailHit) {
+      // Ignore off-trail clicks so users only inspect reachable trail points
+      const hoverBadgeEl = document.getElementById("trail-hover-badge");
+      const hint = "Click on a trail to inspect light & sightline · Drag to pan · ⌘+Drag to rotate";
+      cursorCoordsBar.textContent = hint;
+      if (hoverBadgeEl) {
+        hoverBadgeEl.textContent = hint;
+        hoverBadgeEl.hidden = false;
+      }
+      return;
+    }
+    clickWorldPt = new THREE.Vector3(trailHit.x, trailHit.y, trailHit.z);
+    clickedTrailName = trailHit.trail.name;
+  }
+
+  const { lat, lon, elevM } = worldToLatLonElev(clickWorldPt);
+  state.lastClickedSpot = { lat, lon, elevM, label: clickedTrailName };
+
+  // Unified Instant Spot Light Inspector + Sightline Enrichment (<300ms) from snapped trail point
   state.selectedVpIndex = -1;
   highlightSelectedVpCard();
   buildTrailsAndSightlines();
@@ -7687,7 +7743,7 @@ renderer.domElement.addEventListener("pointerup", async (e) => {
     renderCustomTripodPinAndCrossSection(instantReport);
     updateSunRaysAndShader();
   }
-  inspectSpotLightAt(lat, lon, reqId);
+  inspectSpotLightAt(lat, lon, reqId, clickedTrailName);
 
   // Sub-millisecond (<0.3 ms) Rust WASM curved-Earth sightline & 360° DEM horizon refinement
   const lmTarget = state.shootReport.target_landmark;
@@ -9693,7 +9749,7 @@ function updateQuietPinGlowForTime(minutesLocal) {
   }
 }
 
-function findNearestRenderedTrail(wx, wz, maxDistM = 120) {
+function findNearestRenderedTrailHit(wx, wz, maxDistM = 170) {
   let best = null;
   let bestD2 = maxDistM * maxDistM;
   for (const item of renderedTrailIndex) {
@@ -9708,20 +9764,30 @@ function findNearestRenderedTrail(wx, wz, maxDistM = 120) {
     const pts = item.pts;
     for (let i = 1; i < pts.length; i++) {
       const ax = pts[i - 1].x;
+      const ay = pts[i - 1].y;
       const az = pts[i - 1].z;
       const bx = pts[i].x - ax;
+      const by = pts[i].y - ay;
       const bz = pts[i].z - az;
       const len2 = bx * bx + bz * bz;
       let t = 0;
       if (len2 > 1e-4) {
         t = Math.max(0, Math.min(1, ((wx - ax) * bx + (wz - az) * bz) / len2));
       }
-      const dx = wx - (ax + t * bx);
-      const dz = wz - (az + t * bz);
+      const px = ax + t * bx;
+      const pz = az + t * bz;
+      const dx = wx - px;
+      const dz = wz - pz;
       const d2 = dx * dx + dz * dz;
       if (d2 < bestD2) {
         bestD2 = d2;
-        best = item.trail;
+        best = {
+          trail: item.trail,
+          x: px,
+          y: ay + t * by,
+          z: pz,
+          distM: Math.sqrt(d2),
+        };
       }
     }
   }
