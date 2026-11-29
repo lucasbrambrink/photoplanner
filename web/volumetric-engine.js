@@ -1959,25 +1959,25 @@ const VOLUMETRIC_RAYMARCH_FRAGMENT_GLSL3 = /* glsl */ `
     return (1.0 - g2) / (4.0 * PI * denom);
   }
 
-  // 3-lobe Mie droplet phase: intense silver-lining diffraction peak + broad forward corona
-  // + opposition glory backscatter + subtle 39-deg primary fogbow!
+  // 3-lobe Mie droplet phase: crisp silver-lining rim without blinding whiteout near low sun
+  // + opposition glory backscatter + subtle 39-deg primary fogbow
   float liquidCloudPhase(float cosTheta) {
-    float silverPeak = hgPhase(cosTheta, 0.86);
-    float coronaGlow = hgPhase(cosTheta, 0.46);
-    float gloryBack  = hgPhase(cosTheta, -0.36);
+    float silverPeak = min(hgPhase(cosTheta, 0.80), 2.10);
+    float coronaGlow = min(hgPhase(cosTheta, 0.44), 0.72);
+    float gloryBack  = hgPhase(cosTheta, -0.34);
     float angleDeg   = degrees(acos(clamp(cosTheta, -1.0, 1.0)));
     float fogbow     = 0.036 * exp(-pow((angleDeg - 141.0) / 5.5, 2.0));
-    return 0.42 * silverPeak + 0.38 * coronaGlow + 0.20 * gloryBack + fogbow;
+    return 0.34 * silverPeak + 0.42 * coronaGlow + 0.24 * gloryBack + fogbow;
   }
 
-  // Hexagonal ice-crystal phase with crisp forward scattering + 22-deg halo + sundog glint
+  // Hexagonal ice-crystal phase with controlled forward scattering + 22-deg halo + sundog glint
   float cirrusIcePhase(float cosTheta) {
-    float forwardPeak = hgPhase(cosTheta, 0.88);
-    float broadIce    = hgPhase(cosTheta, 0.42);
-    float backGlint   = hgPhase(cosTheta, -0.40);
+    float forwardPeak = min(hgPhase(cosTheta, 0.82), 2.25);
+    float broadIce    = min(hgPhase(cosTheta, 0.40), 0.68);
+    float backGlint   = hgPhase(cosTheta, -0.38);
     float angleDeg    = degrees(acos(clamp(cosTheta, -1.0, 1.0)));
-    float halo22      = 0.115 * exp(-pow((angleDeg - 22.0) / 2.8, 2.0));
-    return 0.48 * forwardPeak + 0.34 * broadIce + 0.18 * backGlint + halo22;
+    float halo22      = 0.095 * exp(-pow((angleDeg - 22.0) / 2.8, 2.0));
+    return 0.36 * forwardPeak + 0.40 * broadIce + 0.24 * backGlint + halo22;
   }
 
   float sampleTerrainSunVisibility(vec3 posWorld, vec3 lightDir) {
@@ -2126,7 +2126,7 @@ const VOLUMETRIC_RAYMARCH_FRAGMENT_GLSL3 = /* glsl */ `
 
     float phaseLiq = liquidCloudPhase(cosTheta);
     float phaseIce = cirrusIcePhase(cosTheta);
-    float phaseHaze = mix(hgPhase(cosTheta, 0.68), 1.0 / (4.0 * PI), 0.35);
+    float phaseHaze = mix(min(hgPhase(cosTheta, 0.58), 0.85), 1.0 / (4.0 * PI), 0.45);
 
     // Golden-ratio temporal Halton sequence combined with isotropic 2D hash for 8x temporal supersampling!
     float isoHash = fract(isotropicPixelHash(gl_FragCoord.xy) + fract(uFrameIndex * 0.61803398875));
@@ -2283,7 +2283,7 @@ const VOLUMETRIC_RAYMARCH_FRAGMENT_GLSL3 = /* glsl */ `
           vec3 msDiff = 0.34 * exp(-sqrt(max(0.0, cloudTauSun)) * chromaKappa * 0.86) * isoPhase;
           vec3 multiScatter = ms0 + ms1 + msDiff;
 
-          float silverVeilBoost = 1.0 + 0.62 * gossamerFrac * exp(-cloudTauSun * 1.15) * smoothstep(-0.25, 0.92, cosTheta);
+          float silverVeilBoost = 1.0 + 0.34 * gossamerFrac * exp(-cloudTauSun * 1.15) * smoothstep(-0.25, 0.92, cosTheta);
           float corePowder = mix(
             0.66 + 0.34 * (1.0 - exp(-sigmaCloud * dt * 2.2)),
             1.0,
@@ -2292,20 +2292,23 @@ const VOLUMETRIC_RAYMARCH_FRAGMENT_GLSL3 = /* glsl */ `
 
           float skyVis = sampleSkyConeOcclusion(pos, zAsl);
           float bounceReach = exp(-max(0.0, zAsl - uZBaseM) / 3000.0);
-          vec3 hemiAmbient = skyZenithIrr * mix(skyVis, 1.0, 0.38 * iceFrac) * 1.32
-                           + groundBounceIrr * (0.28 + 0.72 * (1.0 - skyVis)) * bounceReach * 0.58;
+          vec3 hemiAmbient = skyZenithIrr * mix(skyVis, 1.0, 0.38 * iceFrac) * 1.18
+                           + groundBounceIrr * (0.28 + 0.72 * (1.0 - skyVis)) * bounceReach * 0.52;
 
-          vec3 cloudLum = directIrr * terrainVis * multiScatter * corePowder * silverVeilBoost * 3.65
-                        + hemiAmbient * mix(1.0, 1.28, iceFrac);
+          vec3 cloudLum = directIrr * terrainVis * multiScatter * corePowder * silverVeilBoost * 2.65
+                        + hemiAmbient * mix(1.0, 1.20, iceFrac);
 
           stepScatter += cloudLum * sigmaCloud;
         }
 
         if (sigmas.z > 1.0e-7) {
           float shaftShadow = terrainVis * exp(-cloudTauSun * 0.92) * clamp(0.20 + 0.80 * uBeamTrans, 0.0, 1.0);
-          float lowSunRayBoost = 1.0 + 1.45 * smoothstep(22.0, 2.0, localSunEl) * smoothstep(-2.5, 1.0, localSunEl);
-          float fwdShaftPhase = mix(phaseHaze, hgPhase(cosTheta, 0.78), 0.42);
-          vec3 shaftLum = directIrr * shaftShadow * fwdShaftPhase * (5.4 * lowSunRayBoost) + skyZenithIrr * 0.22;
+          float lowSunRayBoost = 1.0 + 0.42 * smoothstep(22.0, 2.0, localSunEl) * smoothstep(-2.5, 1.0, localSunEl);
+          float fwdShaftPhase = mix(phaseHaze, min(hgPhase(cosTheta, 0.66), 1.05), 0.34);
+          vec3 rawShaft = directIrr * shaftShadow * fwdShaftPhase * (1.65 * lowSunRayBoost);
+          // Soft knee prevents low-horizon valley air from blowing out to white glare
+          float shaftPeak = max(rawShaft.r, max(rawShaft.g, rawShaft.b));
+          vec3 shaftLum = rawShaft / (1.0 + 0.55 * shaftPeak) + skyZenithIrr * 0.16;
           stepScatter += shaftLum * sigmas.z;
         }
 
@@ -2482,7 +2485,9 @@ const COMPOSITE_FRAGMENT_GLSL3 = /* glsl */ `
     }
 
     vec4 vol = sumW > 1e-4 ? (accumVol / sumW) : texture(uVolumetricTex, vUv);
-    vec3 inScatter = vol.rgb;
+    vec3 rawScatter = max(vec3(0.0), vol.rgb);
+    float scPeak = max(rawScatter.r, max(rawScatter.g, rawScatter.b));
+    vec3 inScatter = rawScatter / (1.0 + 0.38 * scPeak);
     float trans = clamp(vol.a, 0.0, 1.0);
 
     vec3 combined = sceneCol.rgb * trans + inScatter;

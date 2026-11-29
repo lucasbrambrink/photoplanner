@@ -1,6 +1,6 @@
 import * as THREE from "three";
 import { OrbitControls } from "three/addons/controls/OrbitControls.js";
-import { VolumetricAtmosphereEngine } from "./volumetric-engine.js?v=20261126a";
+import { VolumetricAtmosphereEngine } from "./volumetric-engine.js?v=20261129d";
 
 // Conditional Popover API polyfill loader (content-first-noise-reduction)
 if (!Object.hasOwn(HTMLElement.prototype, "popover")) {
@@ -1114,14 +1114,14 @@ ${CORRIDOR_LUT_GLSL1}
     float earthShadow = smoothstep(0.07, -0.02, y) * pow(antiSunCos, 1.2);
     skyCol = mix(skyCol, vec3(0.042, 0.088, 0.235), earthShadow * (tBlueHour * 0.75 + tGolden * 0.44) * clearSkyOpen);
 
-    // Circumsolar Mie forward scatter & horizon twilight glow (gated by real corridor beam transmittance!)
+    // Circumsolar Mie forward scatter & horizon twilight glow (balanced so low sun never blinds terrain/horizon)
     float sunGlowVis = smoothstep(-6.5, 2.2, el);
-    float mieCore = pow(max(sunCos, 0.0), 7.5) * exp(-abs(y) * 2.5);
-    float mieBroad = pow(max(sunCos, 0.0), 2.0) * horizonFactor;
-    vec3 dawnDuskGlow = mix(vec3(0.96, 0.30, 0.26), vec3(1.0, 0.76, 0.36), smoothstep(-2.5, 7.5, el));
+    float mieCore = pow(max(sunCos, 0.0), 10.0) * exp(-abs(y) * 3.2);
+    float mieBroad = pow(max(sunCos, 0.0), 2.4) * horizonFactor;
+    vec3 dawnDuskGlow = mix(vec3(0.92, 0.32, 0.24), vec3(0.98, 0.70, 0.32), smoothstep(-2.5, 7.5, el));
     float corridorGlowFactor = 0.14 + 0.86 * clamp(uBeamTrans, 0.0, 1.0);
     float overcastDamp = 1.0 - smoothstep(0.68, 0.96, uLowCloud) * (1.0 - uBeamSpread * 0.65);
-    skyCol += dawnDuskGlow * (mieCore * 0.68 + mieBroad * (0.36 + 0.28 * uAodHaze)) * sunGlowVis * corridorGlowFactor * overcastDamp;
+    skyCol += dawnDuskGlow * (mieCore * 0.26 + mieBroad * (0.15 + 0.12 * uAodHaze)) * sunGlowVis * corridorGlowFactor * overcastDamp;
 
     // 2. Solar Disk & Veil Aureole (Beer-Lambert extinction across ALL cloud decks: low, mid, high cirrus veil)
     float skyCloudOcc = 0.0;
@@ -1141,17 +1141,17 @@ ${CORRIDOR_LUT_GLSL1}
       float sharpDiskVis = beamGate * exp(-tauDisk * 1.45) * (1.0 - smoothstep(0.55, 0.92, uLowCloud));
       float diskMask = 1.0 - smoothstep(0.24, 0.38, angDeg);
 
-      // In High Thin Veil (cirrostratus), direct beam scatters forward into a wide milky aureole + subtle 22-deg ice halo
+      // Controlled aureole so low horizon sun stays legible without washing out the sky or ridges
       float veilFactor = smoothstep(0.25, 0.80, uHighCloud) * (1.0 - smoothstep(0.45, 0.85, max(uLowCloud, uMidCloud)));
-      float aureoleWidth = mix(1.45, 4.6, veilFactor);
+      float aureoleWidth = mix(1.05, 3.2, veilFactor);
       float aureoleVis = beamGate * exp(-max(0.0, tauDisk - 1.35) * 0.58) * (1.0 - smoothstep(0.72, 0.96, max(uLowCloud, uMidCloud)));
-      float aureole = exp(-angDeg / aureoleWidth) * mix(0.52, 0.34, veilFactor)
-                    + exp(-angDeg / 7.5) * (0.14 + 0.24 * uAodHaze + 0.22 * veilFactor);
-      float iceHalo22 = 0.075 * veilFactor * exp(-pow((angDeg - 22.0) / 2.6, 2.0)) * beamGate;
-      vec3 veilMilkyCol = mix(sunExt, vec3(0.96, 0.94, 0.92), veilFactor * 0.45);
+      float aureole = exp(-angDeg / aureoleWidth) * mix(0.26, 0.18, veilFactor)
+                    + exp(-angDeg / 5.5) * (0.06 + 0.10 * uAodHaze + 0.10 * veilFactor);
+      float iceHalo22 = 0.055 * veilFactor * exp(-pow((angDeg - 22.0) / 2.6, 2.0)) * beamGate;
+      vec3 veilMilkyCol = mix(sunExt, vec3(0.96, 0.92, 0.86), veilFactor * 0.40);
 
-      skyCol += sunExt * (diskMask * 3.8 * sharpDiskVis) * horizonCut;
-      skyCol += veilMilkyCol * (aureole * 0.95 * aureoleVis + iceHalo22) * horizonCut;
+      skyCol += sunExt * (diskMask * 1.45 * sharpDiskVis) * horizonCut;
+      skyCol += veilMilkyCol * (aureole * 0.42 * aureoleVis + iceHalo22) * horizonCut;
     }
 
     // 3. Lunar Disk in twilight / night
@@ -1313,6 +1313,9 @@ ${CORRIDOR_LUT_GLSL1}
       }
     }
 
+    // Gentle highlight compression so the sky dome never clips into blinding whiteout near horizon
+    float skyPeak = max(skyCol.r, max(skyCol.g, skyCol.b));
+    skyCol = skyCol / (1.0 + 0.32 * max(0.0, skyPeak - 0.55));
     gl_FragColor = vec4(skyCol, 1.0);
   }
 `;
@@ -2925,37 +2928,37 @@ const GPU_VALLEY_LIGHT_VERTEX_SHADER = /* glsl */ `
       // 0: Sunward feeder start
       worldPt = crestOrigin - propDir * (maxRayDist * 0.26);
       col = uBaseColor;
-      alpha = 0.05 * cloudTrans;
+      alpha = 0.025 * cloudTrans;
     } else if (role < 1.5) {
       // 1: Crest origin (line)
       worldPt = crestOrigin;
       col = uGrazeColor;
-      alpha = 0.44 * cloudTrans;
+      alpha = 0.28 * cloudTrans;
     } else if (role < 2.5) {
       // 2: Leeward end (line)
       worldPt = endPos;
       col = uGrazeColor;
-      alpha = 0.30 * (1.0 - endDist / (maxRayDist * 1.3)) * cloudTrans;
+      alpha = 0.20 * (1.0 - endDist / (maxRayDist * 1.3)) * cloudTrans;
     } else if (role < 3.5) {
       // 3: Quad bottom-crest
       worldPt = crestOrigin;
       col = uGrazeColor;
-      alpha = 0.16 * cloudTrans;
+      alpha = 0.08 * cloudTrans;
     } else if (role < 4.5) {
       // 4: Quad bottom-leeward
       worldPt = endPos;
       col = uGrazeColor;
-      alpha = 0.11 * cloudTrans;
+      alpha = 0.055 * cloudTrans;
     } else if (role < 5.5) {
       // 5: Quad top-leeward
       worldPt = endPos + vec3(0.0, ribbonH * 0.48, 0.0);
       col = uBaseColor;
-      alpha = 0.012 * cloudTrans;
+      alpha = 0.008 * cloudTrans;
     } else {
       // 6: Quad top-crest
       worldPt = crestOrigin + vec3(0.0, ribbonH, 0.0);
       col = uBaseColor;
-      alpha = 0.02 * cloudTrans;
+      alpha = 0.012 * cloudTrans;
     }
 
     vColor = vec4(col * alpha, alpha);
@@ -3081,42 +3084,42 @@ const GPU_MONOLITH_GRAZING_VERTEX_SHADER = /* glsl */ `
       // 0: Edge line start (crest)
       worldPt = crest;
       col = aux > 0.5 ? uEdgeColor : uBeamColor;
-      alpha = (aux > 0.5 ? 0.82 : 0.48) * ct;
+      alpha = (aux > 0.5 ? 0.52 : 0.28) * ct;
     } else if (role < 1.5) {
       // 1: Edge line end (leewardEnd)
       worldPt = leeEnd;
       col = aux > 0.5 ? uEdgeColor : uBeamColor;
-      alpha = (aux > 0.5 ? 0.72 : 0.40) * ct;
+      alpha = (aux > 0.5 ? 0.44 : 0.22) * ct;
     } else if (role < 2.5) {
       // 2: Silhouette rim vertex
       worldPt = crest;
       col = vec3(0.984, 0.749, 0.141);
-      alpha = 0.90;
+      alpha = 0.65;
     } else if (role < 3.5) {
       // 3: Ground terminator vertex
       worldPt = leeEnd;
       col = vec3(0.961, 0.620, 0.043);
-      alpha = 0.82;
+      alpha = 0.58;
     } else if (role < 4.5) {
-      // 4: 34km Sunward feeder shaft start
+      // 4: 34km Sunward feeder shaft start (subtle so rays don't white-out the low sun)
       worldPt = crest + normalize(uSunDirWorld) * 34000.0;
       col = uBeamColor;
-      alpha = 0.18 * ct;
+      alpha = 0.055 * ct;
     } else if (role < 5.5) {
       // 5: Vertical curtain bottom (crest or leeEnd via aux: 0=crest, 1=leeEnd)
       worldPt = aux < 0.5 ? crest : leeEnd;
       col = uEdgeColor;
-      alpha = 0.19 * ct;
+      alpha = 0.08 * ct;
     } else if (role < 6.5) {
       // 6: Vertical curtain top (aux: 0=crest+85m, 1=leeEnd+46m)
       worldPt = (aux < 0.5 ? crest + vec3(0.0, 85.0, 0.0) : leeEnd + vec3(0.0, 46.0, 0.0));
       col = uBeamColor;
-      alpha = 0.03 * ct;
+      alpha = 0.015 * ct;
     } else {
       // 7: Ribbon sheet vertex (aux: 0=crest, 1=leeEnd)
       worldPt = aux < 0.5 ? crest : leeEnd;
       col = uBeamColor;
-      alpha = (aux < 0.5 ? 0.25 : 0.16) * ct;
+      alpha = (aux < 0.5 ? 0.11 : 0.065) * ct;
     }
 
     vColor = vec4(col * alpha, alpha);
