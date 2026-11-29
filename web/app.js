@@ -2037,40 +2037,49 @@ function intersectTerrainHeightfield(ray) {
 
 function makeTextSprite(text, bgColor = "#0f172a", borderColor = "#f59e0b", textColor = "#f8fafc") {
   const cacheKey = `${text}|${bgColor}|${borderColor}|${textColor}`;
-  let tex = spriteTextureCache.get(cacheKey);
-  if (!tex) {
+  let cached = spriteTextureCache.get(cacheKey);
+  if (!cached) {
     if (spriteTextureCache.size > 96) {
       const oldestKey = spriteTextureCache.keys().next().value;
-      const oldTex = spriteTextureCache.get(oldestKey);
-      oldTex?.dispose?.();
+      const oldEntry = spriteTextureCache.get(oldestKey);
+      (oldEntry?.tex || oldEntry)?.dispose?.();
       spriteTextureCache.delete(oldestKey);
     }
     const canvas = document.createElement("canvas");
     const ctx = canvas.getContext("2d");
-    canvas.width = 420;
-    canvas.height = 88;
+    const fontSpec = "700 26px -apple-system, BlinkMacSystemFont, 'Inter', sans-serif";
+    ctx.font = fontSpec;
+    const textW = Math.ceil(ctx.measureText(text).width);
+    const canvasW = Math.max(360, Math.min(1100, textW + 64));
+    const canvasH = 88;
+    canvas.width = canvasW;
+    canvas.height = canvasH;
 
     ctx.fillStyle = bgColor;
     ctx.strokeStyle = borderColor;
     ctx.lineWidth = 4;
     ctx.beginPath();
-    ctx.roundRect(8, 8, 404, 72, 18);
+    ctx.roundRect(8, 8, canvasW - 16, canvasH - 16, 18);
     ctx.fill();
     ctx.stroke();
 
     ctx.fillStyle = textColor;
-    ctx.font = "700 26px -apple-system, BlinkMacSystemFont, 'Inter', sans-serif";
+    ctx.font = fontSpec;
     ctx.textAlign = "center";
     ctx.textBaseline = "middle";
-    ctx.fillText(text, 210, 45);
+    ctx.fillText(text, canvasW / 2, canvasH / 2 + 1, canvasW - 44);
 
-    tex = new THREE.CanvasTexture(canvas);
-    spriteTextureCache.set(cacheKey, tex);
+    const tex = new THREE.CanvasTexture(canvas);
+    cached = { tex, aspect: canvasW / canvasH };
+    spriteTextureCache.set(cacheKey, cached);
   }
 
+  const tex = cached.tex || cached;
+  const aspect = cached.aspect || 420 / 88;
   const mat = new THREE.SpriteMaterial({ map: tex, depthTest: false });
   const sprite = new THREE.Sprite(mat);
-  sprite.scale.set(470, 98, 1);
+  sprite.userData.aspect = aspect;
+  sprite.scale.set(98 * aspect, 98, 1);
   sprite.renderOrder = 999;
   return sprite;
 }
@@ -4440,7 +4449,7 @@ function updateSunRaysAndShader() {
           "#38bdf8",
           "#e0f2fe"
         );
-        gate18Sprite.scale.set(1150, 235, 1);
+        gate18Sprite.scale.set(235 * (gate18Sprite.userData.aspect || 4.8), 235, 1);
         corridorGatesSubGroup.add(gate18Sprite);
 
         const gate75RingGeo = new THREE.RingGeometry(750, 1380, 32);
@@ -4461,19 +4470,19 @@ function updateSunRaysAndShader() {
           "#f59e0b",
           "#fef3c7"
         );
-        gate75Sprite.scale.set(1950, 400, 1);
+        gate75Sprite.scale.set(400 * (gate75Sprite.userData.aspect || 4.8), 400, 1);
         corridorGatesSubGroup.add(gate75Sprite);
 
         let fogSprite = null;
         if (inv) {
           const sign = inv.inversion_delta_t_f >= 0 ? "+" : "";
           fogSprite = makeTextSprite(
-            `FOG TOP ${inv.fog_top_ft.toLocaleString()} ft • ΔT ${sign}${inv.inversion_delta_t_f}°F • ${wr.temp_sunset_f}°F (${st0.cloud_high_pct}%H/${st0.cloud_low_pct}%L)`,
+            `FOG ${inv.fog_top_ft.toLocaleString()} ft • ΔT ${sign}${inv.inversion_delta_t_f}°F • ${wr.temp_sunset_f}°F`,
             "#0f172a",
             "#34d399",
             "#d1fae5"
           );
-          fogSprite.scale.set(540, 110, 1);
+          fogSprite.scale.set(110 * (fogSprite.userData.aspect || 4.8), 110, 1);
           corridorGatesSubGroup.add(fogSprite);
         }
 
@@ -5229,17 +5238,17 @@ function renderWeatherCard(w) {
       </text>
 
       <!-- Mid/Low Cloud Decks at Far Entry & Mid Keyhole Ridge -->
-      <rect x="14" y="24" width="76" height="11" rx="5" fill="rgba(148,163,184,0.25)" stroke="#64748b" stroke-width="0.8" />
-      <text x="52" y="32" fill="#cbd5e1" font-size="7" text-anchor="middle">${stFar.distance_km}km Deck (${stFar.cloud_low_pct}%L/${stFar.cloud_mid_pct}%M)</text>
+      <rect x="6" y="24" width="106" height="12" rx="6" fill="rgba(148,163,184,0.25)" stroke="#64748b" stroke-width="0.8" />
+      <text x="59" y="32.5" fill="#cbd5e1" font-size="6.6" text-anchor="middle">${stFar.distance_km}km Deck (${stFar.cloud_low_pct}%L/${stFar.cloud_mid_pct}%M)</text>
 
-      <rect x="128" y="31" width="74" height="11" rx="5" fill="rgba(56,189,248,0.18)" stroke="#38bdf8" stroke-width="0.8" />
-      <text x="165" y="39" fill="#bae6fd" font-size="7" text-anchor="middle">${stMid.distance_km}km Cap (${stMid.cloud_low_pct}%L/${stMid.cloud_mid_pct}%M)</text>
+      <rect x="122" y="31" width="92" height="12" rx="6" fill="rgba(56,189,248,0.18)" stroke="#38bdf8" stroke-width="0.8" />
+      <text x="168" y="39.5" fill="#bae6fd" font-size="6.6" text-anchor="middle">${stMid.distance_km}km Cap (${stMid.cloud_low_pct}%L/${stMid.cloud_mid_pct}%M)</text>
 
-      <!-- Terrain Silhouette: Far Foothills -> Mid Keyhole Ridge -> 0 km Monolith -->
+      <!-- Terrain Silhouette: Far Foothills -> Mid Keyhole Ridge -> 0 km Target -->
       <path d="M 8 84 L 8 72 L 65 70 L 125 66 L 158 49 L 172 56 L 188 47 L 235 74 L 296 74 L 316 34 L 335 34 L 348 84 Z"
             fill="rgba(30,41,59,0.88)" stroke="#64748b" stroke-width="1.2" />
 
-      <!-- Incoming Solar Ray Shaft from Far Entry -> Mid Keyhole -> 0 km Monolith Face -->
+      <!-- Incoming Solar Ray Shaft from Far Entry -> Mid Keyhole -> 0 km Target Face -->
       <line x1="16" y1="42" x2="172" y2="52" stroke="url(#beamGrad)" stroke-width="3.2" />
       <line x1="172" y1="52" x2="316" y2="41" stroke="url(#beamGrad)" stroke-width="3.2" />
       <!-- Reflected Alpenglow Rays up onto Overhead High Cirrus Canvas -->
@@ -5250,9 +5259,9 @@ function renderWeatherCard(w) {
       <circle cx="172" cy="52" r="4" fill="#38bdf8" />
       <circle cx="316" cy="41" r="4.5" fill="#f97316" />
 
-      <text x="20" y="81" fill="#94a3b8" font-size="7.2" font-weight="700">${stFar.distance_km} km Entry</text>
-      <text x="142" y="81" fill="#94a3b8" font-size="7.2" font-weight="700">${stMid.distance_km} km Keyhole</text>
-      <text x="292" y="81" fill="#fde68a" font-size="7.2" font-weight="700">0 km Monolith</text>
+      <text x="14" y="81" fill="#94a3b8" font-size="7" font-weight="700">${stFar.distance_km} km Entry</text>
+      <text x="168" y="81" fill="#94a3b8" font-size="7" font-weight="700" text-anchor="middle">${stMid.distance_km} km Keyhole</text>
+      <text x="352" y="81" fill="#fde68a" font-size="7" font-weight="700" text-anchor="end">0 km ${escapeHtmlText((state.landmark || "Target").length > 14 ? `${state.landmark.slice(0, 13)}…` : (state.landmark || "Target"))}</text>
     `;
 
     // Render 3-Column Station Cards
@@ -5577,12 +5586,14 @@ function getDayLightChapters() {
 
 function getActiveLightChapter(minutes, chapters) {
   if (!Array.isArray(chapters) || !chapters.length) return null;
-  for (const ch of chapters) {
-    if (minutes >= ch.start_minutes - 6 && minutes <= ch.end_minutes + 6) {
-      return ch;
-    }
+  // First check strict containment; when golden/blue touches midday boundary, prefer the narrower golden/blue chapter
+  const strictMatches = chapters.filter((ch) => minutes >= ch.start_minutes && minutes <= ch.end_minutes);
+  if (strictMatches.length === 1) return strictMatches[0];
+  if (strictMatches.length > 1) {
+    strictMatches.sort((a, b) => (a.end_minutes - a.start_minutes) - (b.end_minutes - b.start_minutes));
+    return strictMatches[0];
   }
-  // If between adjacent solar chapters (small 5-15m transition), snap to nearest within 24 min
+  // If between adjacent solar chapters (small transition gap), snap to nearest within 24 min
   let best = null;
   let bestDist = Infinity;
   for (const ch of chapters) {
@@ -5630,7 +5641,8 @@ function renderLightChaptersStrip(minutes) {
   const activeCh = getActiveLightChapter(minutes, chapters);
   if (rangeEl) {
     if (activeCh) {
-      rangeEl.textContent = `${activeCh.full_label} · ${activeCh.start_local}–${activeCh.end_local}`;
+      rangeEl.textContent = `${activeCh.label} · ${activeCh.start_local}–${activeCh.end_local}`;
+      rangeEl.title = `${activeCh.full_label} · ${activeCh.start_local}–${activeCh.end_local}`;
     } else {
       const { elevationDeg } = getSolarAnglesAtMinutes(minutes);
       rangeEl.textContent =
@@ -5913,15 +5925,15 @@ function renderLightArchetypeScenarioUI(dist, activeId, hourlyMet = null, physSt
     dotEl.style.background = dotCol;
     dotEl.style.boxShadow = `0 0 8px ${dotCol}88`;
   }
-  const realTag = realKey === "p10" ? "P10 THICKER" : realKey === "p90" ? "P90 CLEARER" : "P50 EXPECTED";
   const modeLabelEl = document.getElementById("archetype-mode-label");
   if (modeLabelEl) {
     if (state.weatherLoadState === "error" && !state.weatherReport) {
-      modeLabelEl.textContent = "FORECAST UNAVAILABLE";
+      modeLabelEl.textContent = "Forecast unavailable";
     } else if (state.weatherLoadState === "loading" && !state.weatherReport) {
-      modeLabelEl.textContent = "SYNCING LIVE HRRR 3KM + GOES…";
+      modeLabelEl.textContent = "Syncing HRRR 3 km + GOES…";
     } else {
-      modeLabelEl.textContent = `${realTag} · ${mixHeadline}`;
+      modeLabelEl.textContent = mixHeadline;
+      modeLabelEl.title = `${realKey.toUpperCase()} · ${mixHeadline}`;
     }
   }
   const timeChipEl = document.getElementById("archetype-time-chip");
@@ -6123,10 +6135,11 @@ function syncBriefVerdictHero(w) {
       if (diff >= 0) {
         fogEl.textContent = `${fogP50.toLocaleString()} ft (+${diff.toLocaleString()})`;
       } else if (diff < -1500) {
-        fogEl.textContent = `High Deck (${fogP50.toLocaleString()} ft)`;
+        fogEl.textContent = `${fogP50.toLocaleString()} ft · Deck`;
       } else {
-        fogEl.textContent = `${fogP50.toLocaleString()} ft (over)`;
+        fogEl.textContent = `${fogP50.toLocaleString()} ft · Over`;
       }
+      fogEl.title = `Fog top ${fogP50.toLocaleString()} ft ASL vs landmark ${lmElevFt.toLocaleString()} ft`;
     } else if (fogP50 > 0) {
       fogEl.textContent = `${fogP50.toLocaleString()} ft`;
     } else {
@@ -8400,22 +8413,47 @@ playBtn?.addEventListener("click", () => {
   playBtn.classList.toggle("is-active", state.isPlayingSun);
 });
 
-function syncThemeToggleButton(theme) {
+function applyTheme(theme, persist = true) {
+  const next = theme === "light" ? "light" : "dark";
+  document.documentElement.setAttribute("data-theme", next);
+  const metaScheme = document.querySelector('meta[name="color-scheme"]');
+  if (metaScheme) metaScheme.setAttribute("content", next);
+  if (persist) {
+    try {
+      localStorage.setItem("lightfinder-theme", next);
+    } catch (_) {}
+  }
   const iconEl = document.getElementById("theme-toggle-icon");
   const labelEl = document.getElementById("theme-toggle-label");
   const btn = document.getElementById("theme-toggle");
-  if (iconEl) iconEl.textContent = theme === "dark" ? "☀️" : "🌙";
-  if (labelEl) labelEl.textContent = theme === "dark" ? "Light" : "Dark";
-  btn?.setAttribute("aria-pressed", String(theme === "light"));
+  if (iconEl) iconEl.textContent = next === "dark" ? "☀️" : "🌙";
+  if (labelEl) labelEl.textContent = next === "dark" ? "Light" : "Dark";
+  btn?.setAttribute("aria-pressed", String(next === "light"));
+
+  document.querySelectorAll("[data-set-theme]").forEach((b) => {
+    const active = b.dataset.setTheme === next;
+    b.classList.toggle("is-active", active);
+    b.setAttribute("aria-pressed", String(active));
+  });
 }
 
-syncThemeToggleButton(document.documentElement.getAttribute("data-theme") || "dark");
+applyTheme(document.documentElement.getAttribute("data-theme") || "dark", false);
 
 document.getElementById("theme-toggle")?.addEventListener("click", () => {
-  const root = document.documentElement;
-  const next = root.getAttribute("data-theme") === "dark" ? "light" : "dark";
-  root.setAttribute("data-theme", next);
-  syncThemeToggleButton(next);
+  const current = document.documentElement.getAttribute("data-theme") || "dark";
+  applyTheme(current === "dark" ? "light" : "dark");
+});
+
+document.querySelectorAll("[data-set-theme]").forEach((btn) => {
+  btn.addEventListener("click", () => {
+    applyTheme(btn.dataset.setTheme);
+  });
+});
+
+window.addEventListener("storage", (e) => {
+  if (e.key === "lightfinder-theme" && (e.newValue === "light" || e.newValue === "dark")) {
+    applyTheme(e.newValue, false);
+  }
 });
 
 // Escape key closes Atmospheric Lab Drawer first, or exits Viewfinder back to 3D Orbit
@@ -8887,6 +8925,15 @@ function animate(nowMs = performance.now()) {
     _lastCamPos.copy(camera.position);
     _lastCamQuat.copy(camera.quaternion);
     camSettledAtMs = nowMs;
+    const compassRose = document.getElementById("viewport-compass-rose");
+    if (compassRose) {
+      const lookX = controls.target.x - camera.position.x;
+      const lookZ = controls.target.z - camera.position.z;
+      if (Math.hypot(lookX, lookZ) > 0.01) {
+        const headingDeg = (Math.atan2(lookX, -lookZ) * 180) / Math.PI;
+        compassRose.style.transform = `rotate(${(-headingDeg).toFixed(1)}deg)`;
+      }
+    }
   }
 
   volumetricEngine.renderPipeline(worldScene, overlayScene, dtRealS, state.showAtmosphere);
@@ -8901,29 +8948,67 @@ function animate(nowMs = performance.now()) {
   const toggleSheetBtn = document.getElementById("btn-toggle-sheet");
   toggleSheetBtn?.addEventListener("click", () => {
     const collapsed = sheetEl.classList.toggle("is-collapsed");
+    viewportStageEl?.classList.toggle("is-sheet-collapsed", collapsed);
     toggleSheetBtn.setAttribute("aria-expanded", String(!collapsed));
   });
 
-  // 2. Floating Sheet 3-Tab Switcher (Viewpoints | Hunt Tonight | Trail & Pin)
+  // Live North Compass reset button
+  document.getElementById("viewport-compass-btn")?.addEventListener("click", () => {
+    if (state.cameraMode === "viewfinder") return;
+    const offset = camera.position.clone().sub(controls.target);
+    const horizDist = Math.max(200, Math.hypot(offset.x, offset.z));
+    camera.position.set(controls.target.x, controls.target.y + offset.y, controls.target.z + horizDist);
+    controls.update();
+    wakeRenderLoop(true);
+  });
+
+  // 2. Floating Sheet 4-Tab Switcher (Brief | Viewpoints | Hunt | Trail & Pin)
+  const SHEET_TAB_IDS = ["brief", "viewpoints", "hunt", "trail"];
   let huntLoadedOnce = false;
-  document.querySelectorAll("[data-sheet-tab]").forEach((btn) => {
-    btn.addEventListener("click", () => {
-      const target = btn.dataset.sheetTab;
-      document.querySelectorAll("[data-sheet-tab]").forEach((b) => {
-        const active = b === btn;
-        b.classList.toggle("is-active", active);
-        b.setAttribute("aria-selected", String(active));
-      });
-      ["brief", "hunt", "trail"].forEach((id) => {
-        const panel = document.getElementById(`panel-${id}`);
-        if (panel) {
-          panel.hidden = id !== target;
-          panel.classList.toggle("is-active", id === target);
-        }
-      });
-      if (target === "hunt" && !huntLoadedOnce) {
-        huntLoadedOnce = true;
-        runRegionalLightHuntUI();
+  if (viewportStageEl) viewportStageEl.dataset.sheetTab = "brief";
+
+  const sheetTabButtons = Array.from(document.querySelectorAll("[data-sheet-tab]"));
+  function activateSheetTab(target, focusTab = false) {
+    if (!SHEET_TAB_IDS.includes(target)) return;
+    sheetTabButtons.forEach((b) => {
+      const active = b.dataset.sheetTab === target;
+      b.classList.toggle("is-active", active);
+      b.setAttribute("aria-selected", String(active));
+      b.tabIndex = active ? 0 : -1;
+      if (active && focusTab) b.focus();
+    });
+    SHEET_TAB_IDS.forEach((id) => {
+      const panel = document.getElementById(`panel-${id}`);
+      if (panel) {
+        panel.hidden = id !== target;
+        panel.classList.toggle("is-active", id === target);
+      }
+    });
+    if (viewportStageEl) viewportStageEl.dataset.sheetTab = target;
+    const scrollEl = document.getElementById("sheet-panels-scroll");
+    if (scrollEl) scrollEl.scrollTop = 0;
+    if (target === "hunt" && !huntLoadedOnce) {
+      huntLoadedOnce = true;
+      runRegionalLightHuntUI();
+    }
+  }
+
+  sheetTabButtons.forEach((btn, idx) => {
+    btn.tabIndex = btn.getAttribute("aria-selected") === "true" ? 0 : -1;
+    btn.addEventListener("click", () => activateSheetTab(btn.dataset.sheetTab));
+    btn.addEventListener("keydown", (e) => {
+      if (e.key === "ArrowRight") {
+        e.preventDefault();
+        activateSheetTab(sheetTabButtons[(idx + 1) % sheetTabButtons.length].dataset.sheetTab, true);
+      } else if (e.key === "ArrowLeft") {
+        e.preventDefault();
+        activateSheetTab(sheetTabButtons[(idx - 1 + sheetTabButtons.length) % sheetTabButtons.length].dataset.sheetTab, true);
+      } else if (e.key === "Home") {
+        e.preventDefault();
+        activateSheetTab(sheetTabButtons[0].dataset.sheetTab, true);
+      } else if (e.key === "End") {
+        e.preventDefault();
+        activateSheetTab(sheetTabButtons[sheetTabButtons.length - 1].dataset.sheetTab, true);
       }
     });
   });
@@ -9532,7 +9617,7 @@ function getActiveWeatherQueryParams() {
   const lowPct = wr.cloud_low_pct ?? 0;
   const highPct = wr.cloud_high_pct ?? 0;
   const odds = wr.calibrated_probabilities?.transmittance_p50_pct ?? wr.alpenglow_score ?? 58;
-  const archMeta = LIGHT_ARCHETYPES[state.activeArchetypeId];
+  const archMeta = LIGHT_ARCHETYPE_META[state.activeArchetypeId];
   const parts = [];
   if (Number.isFinite(Number(fogFt))) parts.push(`fog_lid_ft=${encodeURIComponent(Number(fogFt).toFixed(0))}`);
   parts.push(`fog_pct=${encodeURIComponent(Number(fogPct).toFixed(1))}`);

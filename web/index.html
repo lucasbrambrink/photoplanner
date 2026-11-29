@@ -2,12 +2,23 @@
 <html lang="en" data-theme="dark">
 <head>
   <meta charset="UTF-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
   <meta name="color-scheme" content="dark light" />
+  <script>
+    (function () {
+      try {
+        var saved = localStorage.getItem("lightfinder-theme");
+        var theme = saved === "light" || saved === "dark" ? saved : "dark";
+        document.documentElement.setAttribute("data-theme", theme);
+        var meta = document.querySelector('meta[name="color-scheme"]');
+        if (meta) meta.setAttribute("content", theme);
+      } catch (_) {}
+    })();
+  </script>
   <title>LightFinder — 3D Light &amp; Lens Viewfinder</title>
   <meta name="description" content="LightFinder — 3D topographic terrain, 7-archetype probabilistic light engine, and 16–200mm lens viewfinder." />
   <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%23f59e0b' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Ccircle cx='12' cy='8' r='3.5'/%3E%3Cpath d='M3 20l6-8 4 5 3-4 5 7H3z'/%3E%3C/svg%3E" />
-  <link rel="stylesheet" href="/styles.css?v=20261129c" />
+  <link rel="stylesheet" href="/styles.css?v=20261129e" />
   <script type="importmap">
     {
       "imports": {
@@ -165,72 +176,20 @@
 
       <!-- Collapsible Body of Floating Sheet -->
       <div class="sheet-body" id="sheet-body">
-        <!-- 7-Archetype Probabilistic 3D Scenario Switcher -->
-        <section class="verdict-hero archetype-hero" id="archetype-brief-section" aria-label="Probabilistic Light Archetypes">
-          <!-- Time-Separated Solar Light Chapters (Dawn Blue -> AM Gold -> Midday -> PM Gold -> Dusk Blue) -->
-          <div class="light-chapters-block" id="light-chapters-block">
-            <div class="light-chapters-head">
-              <span class="light-chapters-title">Day's Light Windows</span>
-              <span class="light-chapters-range" id="active-chapter-window">Solving solar chapters…</span>
-            </div>
-            <div class="light-chapters-strip" id="light-chapters-strip" role="group" aria-label="Day's Light Chapters"></div>
-          </div>
-
-          <div class="archetype-head-row">
+        <!-- Pinned 2-Line Verdict Strip (Always Visible Across All Tabs) -->
+        <section class="verdict-compact" id="archetype-verdict-bar" aria-label="Active Light Summary">
+          <div class="verdict-compact-top">
             <div class="archetype-status-wrap">
               <span class="archetype-dot" id="archetype-active-dot" aria-hidden="true"></span>
-              <span class="archetype-mode-label" id="archetype-mode-label">AUTO · SOLVING LIGHT</span>
+              <span class="archetype-mode-label" id="archetype-mode-label">Solving light…</span>
             </div>
             <div class="archetype-head-actions">
               <span class="archetype-time-chip" id="archetype-time-chip">17:18</span>
-              <button type="button" class="archetype-auto-btn is-active" id="btn-archetype-auto" title="Follow most likely archetype as you scrub the 24-hour timeline">
-                Auto
+              <button type="button" class="archetype-auto-btn is-active" id="btn-archetype-auto" title="Reset to P50 expected atmosphere">
+                P50
               </button>
             </div>
           </div>
-
-          <!-- Clickable 3D Preview Cards for every Archetype >= 20% (always >= 1) -->
-          <div class="scenario-cards-list" id="scenario-cards-list" role="group" aria-label="Likely Light Scenarios">
-            <div class="scenario-card-skeleton">Solving 380 km solar corridor &amp; 4-layer cloud column…</div>
-          </div>
-
-          <!-- Active Archetype Field Reference -->
-          <div class="archetype-field-ref" id="archetype-field-ref" aria-label="Active Light Archetype Field Reference">
-            <div class="field-ref-grid">
-              <div class="field-ref-item">
-                <span class="field-ref-label">Shadow Edge</span>
-                <strong class="field-ref-val" id="ref-shadow-edge">--</strong>
-              </div>
-              <div class="field-ref-item">
-                <span class="field-ref-label">Contrast</span>
-                <strong class="field-ref-val" id="ref-contrast">--</strong>
-              </div>
-              <div class="field-ref-item">
-                <span class="field-ref-label">Color Cast</span>
-                <strong class="field-ref-val" id="ref-color-cast">--</strong>
-              </div>
-              <div class="field-ref-item">
-                <span class="field-ref-label">Best For</span>
-                <strong class="field-ref-val" id="ref-best-for">--</strong>
-              </div>
-            </div>
-            <div class="field-ref-lever">
-              <span class="field-ref-lever-tag">Lever</span>
-              <span class="field-ref-lever-text" id="ref-tactical-lever">Solving corridor physics…</span>
-            </div>
-          </div>
-
-          <!-- Collapsible Holistic Light Mix Breakdown Bar -->
-          <details class="archetype-breakdown" id="archetype-breakdown-details">
-            <summary class="archetype-breakdown-summary">
-              <div class="archetype-breakdown-top">
-                <span>Light Mix Breakdown</span>
-                <span class="archetype-sum-pill" id="archetype-sum-label">100%</span>
-              </div>
-              <div class="archetype-stacked-bar" id="archetype-stacked-bar" aria-hidden="true"></div>
-            </summary>
-            <div class="archetype-all7-list" id="archetype-all7-list" role="group" aria-label="Full 7-Factor Light Mix Breakdown"></div>
-          </details>
 
           <div class="brief-tri-stats">
             <div class="tri-stat">
@@ -246,151 +205,214 @@
               <strong class="tri-val" id="brief-temp-wind">--</strong>
             </div>
           </div>
-
-          <div class="hero-action-row">
-            <button type="button" class="btn-subtle btn-xs hero-alert-btn" id="btn-open-alert-popover" popovertarget="alert-popover">
-              <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                <path d="M18 8A6 6 0 0 0 6 8c0 7-3 9-3 9h18s-3-2-3-9" />
-                <path d="M13.73 21a2 2 0 0 1-3.46 0" />
-              </svg>
-              <span>Alert Me</span>
-            </button>
-            <button type="button" class="btn-subtle btn-xs" id="btn-share-shoot" title="Copy shareable deep link for this spot, date &amp; lens">
-              <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                <circle cx="18" cy="5" r="3" /><circle cx="6" cy="12" r="3" /><circle cx="18" cy="19" r="3" />
-                <line x1="8.59" y1="13.51" x2="15.42" y2="17.49" /><line x1="15.41" y1="6.51" x2="8.59" y2="10.49" />
-              </svg>
-              <span id="share-btn-label">Share</span>
-            </button>
-          </div>
         </section>
 
-        <!-- 3 Clean Tabs: Brief (Viewpoints) | Hunt (Regional) | Trail (GPX & Pin) -->
+        <!-- 4 Focused Tabs Anchored Above the Scroll Area -->
         <nav class="sheet-tabs" role="tablist" aria-label="Planner Views">
-          <button type="button" class="sheet-tab is-active" data-sheet-tab="brief" role="tab" aria-selected="true">
+          <button type="button" class="sheet-tab is-active" id="tab-sheet-brief" data-sheet-tab="brief" role="tab" aria-selected="true">
+            Brief
+          </button>
+          <button type="button" class="sheet-tab" id="tab-sheet-viewpoints" data-sheet-tab="viewpoints" role="tab" aria-selected="false">
             Viewpoints
           </button>
-          <button type="button" class="sheet-tab" data-sheet-tab="hunt" role="tab" aria-selected="false">
-            Hunt Tonight
+          <button type="button" class="sheet-tab" id="tab-sheet-hunt" data-sheet-tab="hunt" role="tab" aria-selected="false">
+            Hunt
           </button>
-          <button type="button" class="sheet-tab" data-sheet-tab="trail" role="tab" aria-selected="false">
+          <button type="button" class="sheet-tab" id="tab-sheet-trail" data-sheet-tab="trail" role="tab" aria-selected="false">
             Trail &amp; Pin
           </button>
         </nav>
 
-        <!-- Tab 1: Quiet Light Explorer & Recommended Viewpoints -->
-        <div class="sheet-panel is-active" id="panel-brief" role="tabpanel">
-          <!-- 7-Day Best Light Strip -->
-          <div class="best-days-block" id="best-days-block">
-            <div class="best-days-head">
-              <span class="best-days-title">7-Day Best Light</span>
-              <span class="best-days-sub" id="best-days-sub">Scanning week…</span>
-            </div>
-            <div class="best-days-strip" id="best-days-strip" role="group" aria-label="7-Day Forecast Light Quality"></div>
+        <!-- Scrollable Tab Content Area -->
+        <div class="sheet-panels-scroll" id="sheet-panels-scroll">
+          <!-- Tab 1: Light Brief (Chapters, Realizations, Field Reference & Breakdown) -->
+          <div class="sheet-panel is-active" id="panel-brief" role="tabpanel" aria-labelledby="tab-sheet-brief">
+            <section class="verdict-hero archetype-hero" id="archetype-brief-section" aria-label="Probabilistic Light Archetypes">
+              <!-- Time-Separated Solar Light Chapters (Dawn Blue -> AM Gold -> Midday -> PM Gold -> Dusk Blue) -->
+              <div class="light-chapters-block" id="light-chapters-block">
+                <div class="light-chapters-head">
+                  <span class="light-chapters-title">Day's Light Windows</span>
+                  <span class="light-chapters-range" id="active-chapter-window">Solving solar chapters…</span>
+                </div>
+                <div class="light-chapters-strip" id="light-chapters-strip" role="group" aria-label="Day's Light Chapters"></div>
+              </div>
+
+              <!-- Clickable P10 / P50 / P90 Realization Cards + Telemetry + Provenance -->
+              <div class="scenario-cards-list" id="scenario-cards-list" role="group" aria-label="Likely Light Scenarios">
+                <div class="scenario-card-skeleton">Solving 380 km solar corridor &amp; 4-layer cloud column…</div>
+              </div>
+
+              <!-- Active Archetype Field Reference -->
+              <div class="archetype-field-ref" id="archetype-field-ref" aria-label="Active Light Archetype Field Reference">
+                <div class="field-ref-grid">
+                  <div class="field-ref-item">
+                    <span class="field-ref-label">Shadow Edge</span>
+                    <strong class="field-ref-val" id="ref-shadow-edge">--</strong>
+                  </div>
+                  <div class="field-ref-item">
+                    <span class="field-ref-label">Contrast</span>
+                    <strong class="field-ref-val" id="ref-contrast">--</strong>
+                  </div>
+                  <div class="field-ref-item">
+                    <span class="field-ref-label">Color Cast</span>
+                    <strong class="field-ref-val" id="ref-color-cast">--</strong>
+                  </div>
+                  <div class="field-ref-item">
+                    <span class="field-ref-label">Best For</span>
+                    <strong class="field-ref-val" id="ref-best-for">--</strong>
+                  </div>
+                </div>
+                <div class="field-ref-lever">
+                  <span class="field-ref-lever-tag">Lever</span>
+                  <span class="field-ref-lever-text" id="ref-tactical-lever">Solving corridor physics…</span>
+                </div>
+              </div>
+
+              <!-- Collapsible Holistic Light Mix Breakdown Bar -->
+              <details class="archetype-breakdown" id="archetype-breakdown-details">
+                <summary class="archetype-breakdown-summary">
+                  <div class="archetype-breakdown-top">
+                    <span>Light Mix Breakdown</span>
+                    <span class="archetype-sum-pill" id="archetype-sum-label">100%</span>
+                  </div>
+                  <div class="archetype-stacked-bar" id="archetype-stacked-bar" aria-hidden="true"></div>
+                </summary>
+                <div class="archetype-all7-list" id="archetype-all7-list" role="group" aria-label="Full 7-Factor Light Mix Breakdown"></div>
+              </details>
+
+              <div class="hero-action-row">
+                <button type="button" class="btn-subtle btn-xs hero-alert-btn" id="btn-open-alert-popover" popovertarget="alert-popover">
+                  <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <path d="M18 8A6 6 0 0 0 6 8c0 7-3 9-3 9h18s-3-2-3-9" />
+                    <path d="M13.73 21a2 2 0 0 1-3.46 0" />
+                  </svg>
+                  <span>Alert Me</span>
+                </button>
+                <button type="button" class="btn-subtle btn-xs" id="btn-share-shoot" title="Copy shareable deep link for this spot, date &amp; lens">
+                  <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <circle cx="18" cy="5" r="3" /><circle cx="6" cy="12" r="3" /><circle cx="18" cy="19" r="3" />
+                    <line x1="8.59" y1="13.51" x2="15.42" y2="17.49" /><line x1="15.41" y1="6.51" x2="8.59" y2="10.49" />
+                  </svg>
+                  <span id="share-btn-label">Share</span>
+                </button>
+              </div>
+            </section>
           </div>
 
-          <!-- Quiet Light Solitude & Hike Filter Bar -->
-          <div class="quiet-filter-bar" id="quiet-filter-bar">
-            <div class="segmented quiet-tier-seg" id="quiet-tier-group" role="group" aria-label="Crowd Tier Filter">
-              <button type="button" class="seg-btn is-active" data-crowd-filter="quiet_gem" aria-pressed="true">Quiet Gems</button>
-              <button type="button" class="seg-btn" data-crowd-filter="low_crowd" aria-pressed="false">Low-Crowd</button>
-              <button type="button" class="seg-btn" data-crowd-filter="all" aria-pressed="false">All</button>
+          <!-- Tab 2: Quiet Light Explorer & Recommended Viewpoints -->
+          <div class="sheet-panel" id="panel-viewpoints" role="tabpanel" aria-labelledby="tab-sheet-viewpoints" hidden>
+            <!-- 7-Day Best Light Strip -->
+            <div class="best-days-block" id="best-days-block">
+              <div class="best-days-head">
+                <span class="best-days-title">7-Day Best Light</span>
+                <span class="best-days-sub" id="best-days-sub">Scanning week…</span>
+              </div>
+              <div class="best-days-strip" id="best-days-strip" role="group" aria-label="7-Day Forecast Light Quality"></div>
             </div>
-            <select id="quiet-max-miles" class="input-select input-select-xs" aria-label="Max Hike Distance">
-              <option value="2.5">≤ 2.5 mi</option>
-              <option value="6" selected>≤ 6 mi</option>
-              <option value="14">≤ 14 mi</option>
-            </select>
-          </div>
-          <div class="quiet-status-line" id="quiet-status-line">Scanning mapped trails &amp; DEM cliff safety…</div>
-          <div id="quiet-vp-list" class="quiet-vp-list" aria-label="Safe Reachable Quiet Light Viewpoints"></div>
 
-          <details class="classic-vp-details" id="classic-vp-details">
-            <summary class="classic-vp-summary">Subject Trail Sightlines (Top 3)</summary>
-            <div id="vp-cards-container" class="vp-cards-list"></div>
-          </details>
+            <!-- Quiet Light Solitude & Hike Filter Bar -->
+            <div class="quiet-filter-bar" id="quiet-filter-bar">
+              <div class="segmented quiet-tier-seg" id="quiet-tier-group" role="group" aria-label="Crowd Tier Filter">
+                <button type="button" class="seg-btn is-active" data-crowd-filter="quiet_gem" aria-pressed="true">Quiet Gems</button>
+                <button type="button" class="seg-btn" data-crowd-filter="low_crowd" aria-pressed="false">Low-Crowd</button>
+                <button type="button" class="seg-btn" data-crowd-filter="all" aria-pressed="false">All</button>
+              </div>
+              <select id="quiet-max-miles" class="input-select input-select-xs" aria-label="Max Hike Distance">
+                <option value="2.5">≤ 2.5 mi</option>
+                <option value="6" selected>≤ 6 mi</option>
+                <option value="14">≤ 14 mi</option>
+              </select>
+            </div>
+            <div class="quiet-status-line" id="quiet-status-line">Scanning mapped trails &amp; DEM cliff safety…</div>
+            <div id="quiet-vp-list" class="quiet-vp-list" aria-label="Safe Reachable Quiet Light Viewpoints"></div>
 
-          <!-- 1-Tap Post-Shoot Light + Crowd Ground-Truth Check-In -->
-          <div class="feedback-strip feedback-strip-dual" id="field-feedback-strip">
-            <div class="feedback-row">
-              <span class="feedback-label" id="feedback-status-label">Did it happen?</span>
-              <div class="feedback-btns" role="group" aria-label="Log observed light outcome">
-                <button type="button" class="feedback-btn" data-report-outcome="epic">Epic</button>
-                <button type="button" class="feedback-btn" data-report-outcome="partial">Partial</button>
-                <button type="button" class="feedback-btn" data-report-outcome="bust">Bust</button>
+            <details class="classic-vp-details" id="classic-vp-details">
+              <summary class="classic-vp-summary">Subject Trail Sightlines (Top 3)</summary>
+              <div id="vp-cards-container" class="vp-cards-list"></div>
+            </details>
+
+            <!-- 1-Tap Post-Shoot Light + Crowd Ground-Truth Check-In -->
+            <div class="feedback-strip feedback-strip-dual" id="field-feedback-strip">
+              <div class="feedback-row">
+                <span class="feedback-label" id="feedback-status-label">Did it happen?</span>
+                <div class="feedback-btns" role="group" aria-label="Log observed light outcome">
+                  <button type="button" class="feedback-btn" data-report-outcome="epic">Epic</button>
+                  <button type="button" class="feedback-btn" data-report-outcome="partial">Partial</button>
+                  <button type="button" class="feedback-btn" data-report-outcome="bust">Bust</button>
+                </div>
+              </div>
+              <div class="feedback-row">
+                <span class="feedback-label">Crowd level?</span>
+                <div class="feedback-btns" role="group" aria-label="Select observed crowd level">
+                  <button type="button" class="feedback-btn" data-report-crowd="empty" aria-pressed="false">Empty</button>
+                  <button type="button" class="feedback-btn" data-report-crowd="moderate" aria-pressed="false">Moderate</button>
+                  <button type="button" class="feedback-btn" data-report-crowd="packed" aria-pressed="false">Packed</button>
+                </div>
               </div>
             </div>
-            <div class="feedback-row">
-              <span class="feedback-label">Crowd level?</span>
-              <div class="feedback-btns" role="group" aria-label="Select observed crowd level">
-                <button type="button" class="feedback-btn" data-report-crowd="empty" aria-pressed="false">Empty</button>
-                <button type="button" class="feedback-btn" data-report-crowd="moderate" aria-pressed="false">Moderate</button>
-                <button type="button" class="feedback-btn" data-report-crowd="packed" aria-pressed="false">Packed</button>
+
+            <div class="sheet-footer-links">
+              <button type="button" class="link-btn" id="btn-open-calendar" popovertarget="annual-calendar-popover">
+                365-Day Keyhole Dates
+              </button>
+              <a class="link-btn" href="/guides">Regional Guides</a>
+              <a class="link-btn" href="/api/backtest-report">Accuracy</a>
+            </div>
+          </div>
+
+          <!-- Tab 3: Regional "Where Tonight?" Light Hunter -->
+          <div class="sheet-panel" id="panel-hunt" role="tabpanel" aria-labelledby="tab-sheet-hunt" hidden>
+            <div class="hunt-controls-row">
+              <select id="hunt-region-select" class="input-select input-select-sm" aria-label="Hunt Region">
+                <option value="bay_area">Bay Area &amp; Marin</option>
+                <option value="sierra">Sierra &amp; Yosemite</option>
+                <option value="central_coast">Big Sur &amp; Central Coast</option>
+                <option value="pnw">Pacific Northwest</option>
+                <option value="rockies">Rocky Mountains</option>
+                <option value="southwest">American Southwest</option>
+                <option value="east_coast">East Coast &amp; Acadia</option>
+              </select>
+              <button type="button" class="btn-subtle btn-sm" id="btn-run-regional-hunt">
+                Scan Region
+              </button>
+            </div>
+            <div id="regional-hunt-results" class="hunt-results-list">
+              <p class="empty-hint">
+                Rank regional peaks, ridges &amp; alpine lakes for tonight's calibrated cloud-sea breakout, alpenglow, and mirror reflections.
+              </p>
+            </div>
+          </div>
+
+          <!-- Tab 4: Click-to-Inspect Terrain & GPX Trail Upload -->
+          <div class="sheet-panel" id="panel-trail" role="tabpanel" aria-labelledby="tab-sheet-trail" hidden>
+            <div class="trail-mode-block">
+              <div class="block-caption">Terrain Click Action</div>
+              <div class="segmented" id="hud-click-mode-group" role="group" aria-label="Terrain Click Action">
+                <button type="button" class="seg-btn is-active" id="btn-click-tripod" data-click-mode="tripod">
+                  Drop Tripod Pin
+                </button>
+                <button type="button" class="seg-btn" id="btn-click-target" data-click-mode="target">
+                  Set Subject Target
+                </button>
               </div>
+              <p class="cursor-hint" id="cursor-coords-bar">
+                Click any ridge or trail on the 3D terrain to inspect exact line-of-sight.
+              </p>
             </div>
-          </div>
 
-          <div class="sheet-footer-links">
-            <button type="button" class="link-btn" id="btn-open-calendar" popovertarget="annual-calendar-popover">
-              365-Day Keyhole Dates
-            </button>
-            <a class="link-btn" href="/guides">Regional Guides</a>
-            <a class="link-btn" href="/api/backtest-report">Accuracy</a>
-          </div>
-        </div>
-
-        <!-- Tab 2: Regional "Where Tonight?" Light Hunter -->
-        <div class="sheet-panel" id="panel-hunt" role="tabpanel" hidden>
-          <div class="hunt-controls-row">
-            <select id="hunt-region-select" class="input-select input-select-sm" aria-label="Hunt Region">
-              <option value="bay_area">Bay Area &amp; Marin</option>
-              <option value="sierra">Sierra &amp; Yosemite</option>
-              <option value="central_coast">Big Sur &amp; Central Coast</option>
-              <option value="pnw">Pacific Northwest</option>
-              <option value="rockies">Rocky Mountains</option>
-              <option value="southwest">American Southwest</option>
-              <option value="east_coast">East Coast &amp; Acadia</option>
-            </select>
-            <button type="button" class="btn-subtle btn-sm" id="btn-run-regional-hunt">
-              Scan Region
-            </button>
-          </div>
-          <div id="regional-hunt-results" class="hunt-results-list">
-            <p class="empty-hint">
-              Rank regional peaks, ridges &amp; alpine lakes for tonight's calibrated cloud-sea breakout, alpenglow, and mirror reflections.
-            </p>
-          </div>
-        </div>
-
-        <!-- Tab 3: Click-to-Inspect Terrain & GPX Trail Upload -->
-        <div class="sheet-panel" id="panel-trail" role="tabpanel" hidden>
-          <div class="trail-mode-block">
-            <div class="block-caption">Terrain Click Action</div>
-            <div class="segmented" id="hud-click-mode-group" role="group" aria-label="Terrain Click Action">
-              <button type="button" class="seg-btn is-active" id="btn-click-tripod" data-click-mode="tripod">
-                Drop Tripod Pin
-              </button>
-              <button type="button" class="seg-btn" id="btn-click-target" data-click-mode="target">
-                Set Subject Target
-              </button>
+            <div class="gpx-drop-block">
+              <div class="block-caption">Custom Route (.GPX / .GeoJSON)</div>
+              <label class="gpx-upload-zone" for="gpx-file-input">
+                <input type="file" id="gpx-file-input" accept=".gpx,.geojson,.json" hidden />
+                <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" />
+                  <polyline points="17 8 12 3 7 8" />
+                  <line x1="12" y1="3" x2="12" y2="15" />
+                </svg>
+                <span>Upload GPX or GeoJSON trail</span>
+              </label>
+              <div id="gpx-upload-results" class="gpx-results" hidden></div>
             </div>
-            <p class="cursor-hint" id="cursor-coords-bar">
-              Click any ridge or trail on the 3D terrain to inspect exact line-of-sight.
-            </p>
-          </div>
-
-          <div class="gpx-drop-block">
-            <div class="block-caption">Custom Route (.GPX / .GeoJSON)</div>
-            <label class="gpx-upload-zone" for="gpx-file-input">
-              <input type="file" id="gpx-file-input" accept=".gpx,.geojson,.json" hidden />
-              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" />
-                <polyline points="17 8 12 3 7 8" />
-                <line x1="12" y1="3" x2="12" y2="15" />
-              </svg>
-              <span>Upload GPX or GeoJSON trail</span>
-            </label>
-            <div id="gpx-upload-results" class="gpx-results" hidden></div>
           </div>
         </div>
       </div>
@@ -442,6 +464,15 @@
         </svg>
       </button>
     </div>
+
+    <!-- Live North Compass Indicator (Click to reset North-up) -->
+    <button type="button" class="compass-pill" id="viewport-compass-btn" title="Compass — click to align North-up" aria-label="Compass: click to align North-up">
+      <svg class="compass-rose" id="viewport-compass-rose" width="22" height="22" viewBox="0 0 24 24" aria-hidden="true">
+        <polygon points="12,3 14.8,12 12,10.2 9.2,12" fill="var(--accent)" />
+        <polygon points="12,21 14.8,12 12,13.8 9.2,12" fill="var(--text-muted)" opacity="0.55" />
+      </svg>
+      <span class="compass-n-label" aria-hidden="true">N</span>
+    </button>
 
     <!-- Unified Click-Anywhere Spot Light & Sightline Inspector Card -->
     <aside class="tripod-inspector-card" id="tripod-inspector-card" hidden aria-label="Spot Light and Sightline Inspector">
@@ -859,6 +890,14 @@
       </div>
 
       <div class="popover-block">
+        <div class="block-caption">Appearance</div>
+        <div class="segmented" id="layers-theme-group" role="group" aria-label="Color Theme">
+          <button type="button" class="seg-btn is-active" data-set-theme="dark" aria-pressed="true">Dark Studio</button>
+          <button type="button" class="seg-btn" data-set-theme="light" aria-pressed="false">Light Paper</button>
+        </div>
+      </div>
+
+      <div class="popover-block">
         <div class="block-caption">3D Layers</div>
         <div class="check-list">
           <label class="check-row"><input type="checkbox" id="toggle-park-trails" checked /><span>Mapped Trail Network</span></label>
@@ -973,6 +1012,6 @@
     </div>
   </main>
 
-  <script type="module" src="/app.js?v=20261129d"></script>
+  <script type="module" src="/app.js?v=20261129e"></script>
 </body>
 </html>
