@@ -767,7 +767,7 @@ controls.enableDamping = false;
 controls.maxDistance = 95000;
 controls.minDistance = 2.5;
 controls.screenSpacePanning = false;
-controls.panSpeed = 2.2;
+controls.panSpeed = 1.25;
 controls.rotateSpeed = 2.1;
 controls.zoomSpeed = 1.15;
 controls.mouseButtons = {
@@ -4951,7 +4951,7 @@ function configureControlsForMode(isTripod) {
     controls.enablePan = true;
     controls.enableZoom = true;
     controls.screenSpacePanning = false;
-    controls.panSpeed = 2.2;
+    controls.panSpeed = 1.25;
     controls.rotateSpeed = 2.1;
     controls.minDistance = 2.5;
     controls.maxDistance = 95000;
@@ -7820,10 +7820,9 @@ renderer.domElement.addEventListener(
     if (!raycaster.ray.intersectPlane(groundPanState.plane, _groundPanHit)) return;
 
     // Guard against near-horizon grazing rays projecting far away
-    const GROUND_PAN_SENSITIVITY = 1.75;
-    const rawDx = (groundPanState.anchor.x - _groundPanHit.x) * GROUND_PAN_SENSITIVITY;
-    const rawDz = (groundPanState.anchor.z - _groundPanHit.z) * GROUND_PAN_SENSITIVITY;
-    const maxStep = (state.terrainPatch?.span_m || 28000) * 1.65;
+    const rawDx = groundPanState.anchor.x - _groundPanHit.x;
+    const rawDz = groundPanState.anchor.z - _groundPanHit.z;
+    const maxStep = (state.terrainPatch?.span_m || 28000) * 1.15;
     if (!Number.isFinite(rawDx) || !Number.isFinite(rawDz) || Math.hypot(rawDx, rawDz) > maxStep) {
       return;
     }
