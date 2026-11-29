@@ -1276,53 +1276,115 @@ pub fn analyze_custom_tripod_point(
 ) -> Result<CustomTripodAnalysisReport> {
     let tripod_z = terrain.elevation_m(tripod_lat, tripod_lon);
     let target_3d = extract_landmark_3d_geometry(terrain, target_name, target_lat, target_lon);
-    let los = cast_camera_line_of_sight(terrain, tripod_lat, tripod_lon, tripod_z, &target_3d);
+    let mut los = cast_camera_line_of_sight(terrain, tripod_lat, tripod_lon, tripod_z, &target_3d);
 
-    // 1. Build 64-step Sightline Terrain Cross-Section Profile from Tripod -> Target Upper Face
+    // 1. Evaluate 64-step Sightline Terrain Cross-Section across the landmark's full 3D crown
+    //    (summit + 8 compass rim crests + primary upper face) so viewpoints from ANY 360° angle
+    //    aim at the unobstructed visible side of the monolith rather than shooting through it.
     let steps = 64usize;
-    let total_d_m = haversine_m(
-        tripod_lat,
-        tripod_lon,
+    let cam_eye_z = tripod_z + 1.75;
+
+    let mut aim_candidates: Vec<(f64, f64, f64, bool)> = Vec::with_capacity(11);
+    for (idx, &(clat, clon, cz)) in target_3d.crown_rim_points.iter().enumerate() {
+        aim_candidates.push((clat, clon, cz, idx == 0));
+    }
+    aim_candidates.push((
         target_3d.upper_face_lat,
         target_3d.upper_face_lon,
-    )
-    .max(10.0);
-    let cam_eye_z = tripod_z + 1.75;
-    let aim_z = target_3d.upper_face_z_m;
-    let drop_target = (total_d_m * total_d_m) / (2.0 * 6_371_000.0) * 0.87;
-    let eff_aim_z = aim_z - drop_target;
+        target_3d.upper_face_z_m,
+        false,
+    ));
 
-    let mut sightline_profile = Vec::with_capacity(steps + 1);
-    let mut max_obstruction_m = 0.0_f64;
-    let mut obstruction_dist_mi: Option<f64> = None;
+    let mut best_aim = (
+        target_3d.summit_lat,
+        target_3d.summit_lon,
+        target_3d.summit_elevation_m,
+    );
+    let mut best_profile: Vec<SightlineProfileSample> = Vec::new();
+    let mut best_max_obstruction_m = f64::INFINITY;
+    let mut best_obstruction_dist_mi: Option<f64> = None;
+    let mut best_rank_score = f64::NEG_INFINITY;
 
-    for s in 0..=steps {
-        let frac = (s as f64) / (steps as f64);
-        let d_m = frac * total_d_m;
-        let d_mi = d_m / 1609.344;
-        let slat = tripod_lat + frac * (target_3d.upper_face_lat - tripod_lat);
-        let slon = tripod_lon + frac * (target_3d.upper_face_lon - tripod_lon);
-        let tz = terrain.elevation_m(slat, slon);
-        let curv_drop = (d_m * d_m) / (2.0 * 6_371_000.0) * 0.87;
-        let eff_tz = tz - curv_drop;
-        let ray_z = cam_eye_z + frac * (eff_aim_z - cam_eye_z);
+    for (clat, clon, cz, is_summit) in aim_candidates {
+        let total_d_m = haversine_m(tripod_lat, tripod_lon, clat, clon).max(10.0);
+        let drop_target = (total_d_m * total_d_m) / (2.0 * 6_371_000.0) * 0.87;
+        let eff_aim_z = cz - drop_target;
 
-        if s > 2 && s < steps - 2 {
-            let diff = eff_tz - ray_z;
-            if diff > max_obstruction_m {
-                max_obstruction_m = diff;
-                obstruction_dist_mi = Some((d_mi * 100.0).round() / 100.0);
+        // Ignore the tripod's immediate foreground footing and the landmark's own immediate dome/shoulder
+        let start_clear_m = (total_d_m * 0.06).clamp(20.0, 90.0);
+        let self_clear_m = if is_summit {
+            (total_d_m * 0.18).clamp(55.0, 220.0)
+        } else {
+            (total_d_m * 0.12).clamp(35.0, 140.0)
+        };
+
+        let mut profile = Vec::with_capacity(steps + 1);
+        let mut max_obs_m = 0.0_f64;
+        let mut obs_dist_mi: Option<f64> = None;
+
+        for s in 0..=steps {
+            let frac = (s as f64) / (steps as f64);
+            let d_m = frac * total_d_m;
+            let d_mi = d_m / 1609.344;
+            let slat = tripod_lat + frac * (clat - tripod_lat);
+            let slon = tripod_lon + frac * (clon - tripod_lon);
+            let tz = terrain.elevation_m(slat, slon);
+            let curv_drop = (d_m * d_m) / (2.0 * 6_371_000.0) * 0.87;
+            let eff_tz = tz - curv_drop;
+            let ray_z = cam_eye_z + frac * (eff_aim_z - cam_eye_z);
+
+            if s > 1 && s < steps - 1 && d_m >= start_clear_m && d_m <= (total_d_m - self_clear_m) {
+                let diff = eff_tz - ray_z;
+                if diff > max_obs_m {
+                    max_obs_m = diff;
+                    obs_dist_mi = Some((d_mi * 100.0).round() / 100.0);
+                }
             }
+
+            profile.push(SightlineProfileSample {
+                distance_miles: (d_mi * 100.0).round() / 100.0,
+                distance_m: d_m.round(),
+                terrain_elevation_ft: (eff_tz * 3.28084).round(),
+                terrain_elevation_m: (eff_tz * 10.0).round() / 10.0,
+                sightline_elevation_ft: (ray_z * 3.28084).round(),
+                sightline_elevation_m: (ray_z * 10.0).round() / 10.0,
+            });
         }
 
-        sightline_profile.push(SightlineProfileSample {
-            distance_miles: (d_mi * 100.0).round() / 100.0,
-            distance_m: d_m.round(),
-            terrain_elevation_ft: (eff_tz * 3.28084).round(),
-            terrain_elevation_m: (eff_tz * 10.0).round() / 10.0,
-            sightline_elevation_ft: (ray_z * 3.28084).round(),
-            sightline_elevation_m: (ray_z * 10.0).round() / 10.0,
-        });
+        // Strongly prefer unobstructed crown points (<=4.5m); among clear points, prefer summit & high facing rims
+        let is_clear = max_obs_m <= 4.5;
+        let rank_score = if is_clear {
+            100_000.0 + cz + if is_summit { 35.0 } else { 0.0 } - total_d_m * 0.01
+        } else {
+            -max_obs_m * 10.0 + cz * 0.05
+        };
+
+        if rank_score > best_rank_score {
+            best_rank_score = rank_score;
+            best_aim = (clat, clon, cz);
+            best_profile = profile;
+            best_max_obstruction_m = max_obs_m;
+            best_obstruction_dist_mi = obs_dist_mi;
+        }
+    }
+
+    let sightline_profile = best_profile;
+    let max_obstruction_m = if best_max_obstruction_m.is_finite() {
+        best_max_obstruction_m
+    } else {
+        0.0
+    };
+    let obstruction_dist_mi = best_obstruction_dist_mi;
+
+    // Keep LOS verdict consistent with multi-aspect crown visibility (if a crown/summit point is
+    // clearly unobstructed, never report BLOCKED just because the far face is behind the monolith)
+    if max_obstruction_m <= 4.5 && !los.is_visible {
+        los.is_visible = true;
+        if los.visible_relief_fraction < 0.35 {
+            los.visible_relief_fraction = 0.45;
+            los.visible_vertical_relief_m = (target_3d.vertical_relief_m * 0.45).round();
+            los.visible_vertical_relief_ft = (los.visible_vertical_relief_m * 3.28084).round();
+        }
     }
 
     // 2. Snap to the nearest trail route in `recreation/db.sqlite3` and compute the hike up to the closest vertex
@@ -1474,10 +1536,10 @@ pub fn analyze_custom_tripod_point(
         tripod_elevation_m: (tripod_z * 10.0).round() / 10.0,
         tripod_elevation_ft: (tripod_z * 3.28084).round(),
         target_name: target_3d.name,
-        target_lat: target_3d.summit_lat,
-        target_lon: target_3d.summit_lon,
-        target_elevation_m: target_3d.summit_elevation_m,
-        target_elevation_ft: target_3d.summit_elevation_ft,
+        target_lat: (best_aim.0 * 100_000.0).round() / 100_000.0,
+        target_lon: (best_aim.1 * 100_000.0).round() / 100_000.0,
+        target_elevation_m: (best_aim.2 * 10.0).round() / 10.0,
+        target_elevation_ft: (best_aim.2 * 3.28084).round(),
         sightline: los,
         max_obstruction_above_ray_ft: (max_obstruction_m * 3.28084).round(),
         obstruction_distance_miles: obstruction_dist_mi,

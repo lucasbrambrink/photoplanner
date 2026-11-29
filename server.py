@@ -900,35 +900,87 @@ def build_sf_peninsula_tripod_los(
     tripod_m = sample_geotiff_bilinear(raster, tripod_lat, tripod_lon, is_coastal=is_coastal)
     target_m = sample_geotiff_bilinear(raster, target_lat, target_lon, is_coastal=is_coastal)
 
-    num_samples = 64
-    profile = []
-    max_obs_ft = 0.0
-    obs_dist_mi = None
-    start_z = tripod_m + 1.8
-    end_z = max(target_m, 15.0)
+    # Evaluate the landmark as a 3D crown (summit + 8 directional rim points at ~160m)
+    # so photographing from any 360° angle aims at the visible side rather than through the peak.
+    crown_candidates = [(target_lat, target_lon, max(target_m, 15.0), True)]
+    for oct_idx in range(8):
+        ang = oct_idx * (math.pi / 4.0)
+        best_r_pt = None
+        best_r_z = -1e9
+        for r_m in (120.0, 220.0):
+            rlat = target_lat + (r_m * math.cos(ang)) / m_per_lat
+            rlon = target_lon + (r_m * math.sin(ang)) / m_per_lon
+            rz = sample_geotiff_bilinear(raster, rlat, rlon, is_coastal=is_coastal)
+            if rz > best_r_z:
+                best_r_z = rz
+                best_r_pt = (rlat, rlon, max(rz, 15.0), False)
+        if best_r_pt is not None:
+            crown_candidates.append(best_r_pt)
 
-    for i in range(num_samples):
-        t = i / (num_samples - 1)
-        la = tripod_lat + (target_lat - tripod_lat) * t
-        lo = tripod_lon + (target_lon - tripod_lon) * t
-        tz = sample_geotiff_bilinear(raster, la, lo, is_coastal=is_coastal)
-        d_step = dist_m * t
-        curv_drop = (d_step * (dist_m - d_step)) / (2.0 * 7_349_000.0)
-        rz = start_z + (end_z - start_z) * t - curv_drop
-        tft = tz * 3.28084
-        rft = rz * 3.28084
-        if 2 < i < num_samples - 2:
-            ex = tft - rft
-            if ex > max_obs_ft:
-                max_obs_ft = ex
-                obs_dist_mi = round(dist_mi * t, 2)
-        profile.append(
-            {
-                "distance_miles": round(dist_mi * t, 3),
-                "terrain_elevation_ft": round(tft, 1),
-                "sightline_elevation_ft": round(rft, 1),
-            }
+    num_samples = 64
+    start_z = tripod_m + 1.8
+    best_aim = (target_lat, target_lon, max(target_m, 15.0))
+    best_profile = []
+    best_max_obs_ft = float("inf")
+    best_obs_dist_mi = None
+    best_rank = -1e18
+
+    for clat, clon, cz, is_summit in crown_candidates:
+        c_dy = (clat - tripod_lat) * m_per_lat
+        c_dx = (clon - tripod_lon) * m_per_lon
+        c_dist_m = max(50.0, math.hypot(c_dx, c_dy))
+        c_dist_mi = c_dist_m / 1609.344
+        start_clear_m = min(90.0, max(20.0, c_dist_m * 0.06))
+        self_clear_m = (
+            min(220.0, max(55.0, c_dist_m * 0.18))
+            if is_summit
+            else min(140.0, max(35.0, c_dist_m * 0.12))
         )
+
+        cand_profile = []
+        cand_max_obs_ft = 0.0
+        cand_obs_dist_mi = None
+
+        for i in range(num_samples):
+            t = i / (num_samples - 1)
+            la = tripod_lat + (clat - tripod_lat) * t
+            lo = tripod_lon + (clon - tripod_lon) * t
+            tz = sample_geotiff_bilinear(raster, la, lo, is_coastal=is_coastal)
+            d_step = c_dist_m * t
+            curv_drop = (d_step * (c_dist_m - d_step)) / (2.0 * 7_349_000.0)
+            rz = start_z + (cz - start_z) * t - curv_drop
+            tft = tz * 3.28084
+            rft = rz * 3.28084
+            if 1 < i < num_samples - 2 and start_clear_m <= d_step <= (c_dist_m - self_clear_m):
+                ex = tft - rft
+                if ex > cand_max_obs_ft:
+                    cand_max_obs_ft = ex
+                    cand_obs_dist_mi = round(c_dist_mi * t, 2)
+            cand_profile.append(
+                {
+                    "distance_miles": round(c_dist_mi * t, 3),
+                    "terrain_elevation_ft": round(tft, 1),
+                    "sightline_elevation_ft": round(rft, 1),
+                }
+            )
+
+        is_c_clear = cand_max_obs_ft <= 15.0
+        rank = (
+            100_000.0 + cz + (35.0 if is_summit else 0.0) - c_dist_m * 0.01
+            if is_c_clear
+            else -cand_max_obs_ft * 3.0 + cz * 0.05
+        )
+        if rank > best_rank:
+            best_rank = rank
+            best_aim = (clat, clon, cz)
+            best_profile = cand_profile
+            best_max_obs_ft = cand_max_obs_ft
+            best_obs_dist_mi = cand_obs_dist_mi
+
+    target_lat, target_lon, target_m = best_aim
+    profile = best_profile
+    max_obs_ft = best_max_obs_ft if math.isfinite(best_max_obs_ft) else 0.0
+    obs_dist_mi = best_obs_dist_mi
 
     is_clear = max_obs_ft <= 15.0
     base_key = "Pedro Point Headlands" if "Pedro" in target_name else "Montara Mountain"

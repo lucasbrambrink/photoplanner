@@ -1116,7 +1116,7 @@ pub fn cast_camera_line_of_sight(
     let dx_m = (target.summit_lon - vp_lon) * m_per_lon;
     let total_dist_m = (dx_m * dx_m + dy_m * dy_m).sqrt();
 
-    if total_dist_m < 450.0 || total_dist_m > 18_000.0 {
+    if total_dist_m < 160.0 || total_dist_m > 22_000.0 {
         return LineOfSightResult {
             is_visible: false,
             distance_to_landmark_m: total_dist_m,
@@ -1138,16 +1138,23 @@ pub fn cast_camera_line_of_sight(
 
     let z_eye = vp_z_m + 1.65;
 
-    // Evaluate visibility across the landmark's crown rim points (summit + directional cliff rims)
+    // Evaluate visibility across the landmark's full 3D crown (summit + 8 directional rim crests + primary upper face)
     // and pick the rim crest with the greatest unobstructed vertical relief from this viewpoint!
     let mut visible_relief_m = 0.0_f64;
     let mut summit_slope = 0.0_f64;
 
-    for &(t_lat, t_lon, t_z) in &target.crown_rim_points {
+    let mut candidates: Vec<(f64, f64, f64)> = target.crown_rim_points.clone();
+    candidates.push((
+        target.upper_face_lat,
+        target.upper_face_lon,
+        target.upper_face_z_m,
+    ));
+
+    for &(t_lat, t_lon, t_z) in &candidates {
         let c_dy = (t_lat - vp_lat) * m_per_lat;
         let c_dx = (t_lon - vp_lon) * m_per_lon;
         let c_dist = (c_dx * c_dx + c_dy * c_dy).sqrt();
-        if c_dist < 400.0 {
+        if c_dist < 120.0 {
             continue;
         }
         let c_dir_east = c_dx / c_dist;
@@ -1157,11 +1164,12 @@ pub fn cast_camera_line_of_sight(
         let eff_tz = t_z - drop_target;
         let t_slope = (eff_tz - z_eye) / c_dist;
 
-        // March from 280m out (past the viewpoint's own immediate dome/ledge shoulder)
-        // to (c_dist - 400m) to check true intervening ridges across the valley
-        let stop_d = (c_dist - 400.0).max(300.0);
+        // March from past the tripod's immediate foreground shoulder to just before the monolith's own flank
+        let start_d = (c_dist * 0.08).clamp(25.0, 140.0);
+        let self_clear_d = (c_dist * 0.16).clamp(55.0, 260.0);
+        let stop_d = (c_dist - self_clear_d).max(start_d + 10.0);
         let mut max_int_slope = f64::NEG_INFINITY;
-        let mut d = 280.0_f64;
+        let mut d = start_d;
         while d < stop_d {
             let lat = vp_lat + (d * c_dir_north) / m_per_lat;
             let lon = vp_lon + (d * c_dir_east) / m_per_lon;
@@ -1210,8 +1218,10 @@ fn finalize_line_of_sight_result(
     let visible_fraction =
         (visible_relief_m / target.vertical_relief_m.max(1.0)).clamp(0.0, 1.0);
 
-    // Require at least 25% of the landmark's vertical relief (and at least 80m) to be unobstructed
-    let is_visible = visible_fraction >= 0.25 && visible_relief_m >= 80.0;
+    // Visible if a meaningful portion of the landmark's crown rises clear above intervening terrain
+    // (don't falsely reject high-elevation viewpoints where >=110m / 360ft of crown towers above a ridge)
+    let is_visible =
+        visible_relief_m >= 50.0 && (visible_fraction >= 0.14 || visible_relief_m >= 110.0);
 
     // Evaluate how well this viewpoint looks at the landmark's sheer primary cliff face
     let cam_dot_face = (-dir_east * target.primary_face_normal[0]

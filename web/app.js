@@ -2387,67 +2387,197 @@ function buildTrailsAndSightlines() {
 // ============================================================================
 // Instant Client-Side Sightline & Cross-Section Profiler (< 1 ms on Click)
 // ============================================================================
+// ============================================================================
+// Multi-Aspect 3D Landmark Crown Geometry (summit + 8 compass rim crests)
+// Treats monoliths/peaks as 3D volumes photographable from all 360° angles.
+// ============================================================================
+function getLandmark3DCrownCandidates(lm) {
+  const patch = state.terrainPatch;
+  if (!lm || !patch) return null;
+
+  const summitLat = lm.summit_lat ?? lm.upper_face_lat;
+  const summitLon = lm.summit_lon ?? lm.upper_face_lon;
+  const summitZ = lm.summit_elevation_m ?? lm.upper_face_z_m ?? 0;
+  const summitWorld = latLonElevToWorld(summitLat, summitLon, summitZ);
+
+  const candidates = [];
+  const rimWorlds = [];
+
+  if (Array.isArray(lm.crown_rim_points) && lm.crown_rim_points.length > 0) {
+    lm.crown_rim_points.forEach((pt, idx) => {
+      const clat = pt[0];
+      const clon = pt[1];
+      const cz = pt[2];
+      const w = latLonElevToWorld(clat, clon, cz);
+      const isSummit = idx === 0;
+      candidates.push({ lat: clat, lon: clon, elevM: cz, world: w, isSummit });
+      if (!isSummit && rimWorlds.length < 8) {
+        rimWorlds.push(w);
+      }
+    });
+  } else {
+    candidates.push({
+      lat: summitLat,
+      lon: summitLon,
+      elevM: summitZ,
+      world: summitWorld.clone(),
+      isSummit: true,
+    });
+    const mPerLat = 111132.92;
+    const mPerLon = Math.max(10000, 111412.84 * Math.cos((summitLat * Math.PI) / 180));
+    const minZ = patch.min_elevation_m ?? 0;
+    for (let oct = 0; oct < 8; oct++) {
+      const ang = (oct * Math.PI) / 4;
+      let bestW = summitWorld.clone();
+      let bestLat = summitLat;
+      let bestLon = summitLon;
+      let bestElev = summitZ;
+      let bestY = -Infinity;
+      for (const rM of [140, 240]) {
+        const rlat = summitLat + (rM * Math.cos(ang)) / mPerLat;
+        const rlon = summitLon + (rM * Math.sin(ang)) / mPerLon;
+        const w = latLonElevToWorld(rlat, rlon, summitZ);
+        const ty = sampleLocalTerrainY(w.x, -w.z);
+        if (ty > bestY) {
+          bestY = ty;
+          w.y = ty;
+          bestW = w;
+          bestLat = rlat;
+          bestLon = rlon;
+          bestElev = minZ + ty;
+        }
+      }
+      candidates.push({ lat: bestLat, lon: bestLon, elevM: bestElev, world: bestW, isSummit: false });
+      rimWorlds.push(bestW);
+    }
+  }
+
+  // Also include the primary cliff face as an extra candidate for front-aspect shots
+  if (
+    Number.isFinite(lm.upper_face_lat) &&
+    Number.isFinite(lm.upper_face_lon) &&
+    Number.isFinite(lm.upper_face_z_m)
+  ) {
+    candidates.push({
+      lat: lm.upper_face_lat,
+      lon: lm.upper_face_lon,
+      elevM: lm.upper_face_z_m,
+      world: latLonElevToWorld(lm.upper_face_lat, lm.upper_face_lon, lm.upper_face_z_m),
+      isSummit: false,
+    });
+  }
+
+  while (rimWorlds.length < 8) {
+    rimWorlds.push(summitWorld.clone());
+  }
+
+  return {
+    summit: { lat: summitLat, lon: summitLon, elevM: summitZ, world: summitWorld },
+    rimWorlds,
+    candidates,
+  };
+}
+
 function buildInstantClientTripodReport(lat, lon, elevM) {
   const lm = state.shootReport?.target_landmark;
   const patch = state.terrainPatch;
   if (!lm || !patch) return null;
 
+  const crown = getLandmark3DCrownCandidates(lm);
+  if (!crown) return null;
+
   const tripodWorld = latLonElevToWorld(lat, lon, elevM);
-  const targetWorld = latLonElevToWorld(lm.upper_face_lat, lm.upper_face_lon, lm.upper_face_z_m);
+  const startElevM = elevM + 1.8; // 1.8m tripod height
+  const numSamples = 64;
 
-  const dx = targetWorld.x - tripodWorld.x;
-  const dz = targetWorld.z - tripodWorld.z; // Note: North is -z
-  const dNorth = -dz;
-  const distM = Math.hypot(dx, dNorth);
-  const distMiles = Number((distM / 1609.344).toFixed(2));
-  const bearingDeg = Number(((((Math.atan2(dx, dNorth) * 180) / Math.PI) + 360) % 360).toFixed(1));
-  const compassDir = compassLabel(bearingDeg);
+  let bestCand = crown.candidates[0];
+  let bestProfile = [];
+  let bestMaxObstructionFt = Infinity;
+  let bestObstructionDistMi = null;
+  let bestDistM = 0;
+  let bestBearingDeg = 0;
+  let bestRankScore = -Infinity;
 
+  for (const cand of crown.candidates) {
+    const targetWorld = cand.world;
+    const dx = targetWorld.x - tripodWorld.x;
+    const dz = targetWorld.z - tripodWorld.z; // Note: North is -z
+    const dNorth = -dz;
+    const distM = Math.max(10, Math.hypot(dx, dNorth));
+    const distMiles = distM / 1609.344;
+    const bearingDeg = Number(((((Math.atan2(dx, dNorth) * 180) / Math.PI) + 360) % 360).toFixed(1));
+
+    const startClearM = Math.max(20, Math.min(90, distM * 0.06));
+    const selfClearM = cand.isSummit
+      ? Math.max(55, Math.min(220, distM * 0.18))
+      : Math.max(35, Math.min(140, distM * 0.12));
+
+    const endElevM = cand.elevM;
+    const dropTargetM = (distM * distM) / 14698000.0;
+    const effEndElevM = endElevM - dropTargetM;
+
+    const profile = [];
+    let maxObsFt = 0;
+    let obsDistMi = null;
+
+    for (let i = 0; i < numSamples; i++) {
+      const t = i / (numSamples - 1);
+      const dM = distM * t;
+      const sx = tripodWorld.x + dx * t;
+      const sz = tripodWorld.z + dz * t;
+      const terrainLocalY =
+        i === 0
+          ? tripodWorld.y
+          : i === numSamples - 1
+            ? targetWorld.y
+            : sampleLocalTerrainY(sx, -sz);
+
+      const curvDropM = (dM * dM) / 14698000.0;
+      const terrainElevM = (patch.min_elevation_m ?? 0) + terrainLocalY - curvDropM;
+      const rayElevM = startElevM + (effEndElevM - startElevM) * t;
+      const terrainFt = terrainElevM * 3.28084;
+      const rayFt = rayElevM * 3.28084;
+
+      if (i > 1 && i < numSamples - 2 && dM >= startClearM && dM <= distM - selfClearM) {
+        const excessFt = terrainFt - rayFt;
+        if (excessFt > maxObsFt) {
+          maxObsFt = excessFt;
+          obsDistMi = Number((distMiles * t).toFixed(2));
+        }
+      }
+
+      profile.push({
+        distance_miles: Number((distMiles * t).toFixed(3)),
+        terrain_elevation_ft: Number(terrainFt.toFixed(1)),
+        sightline_elevation_ft: Number(rayFt.toFixed(1)),
+      });
+    }
+
+    const isClearCand = maxObsFt <= 15.0;
+    const rankScore = isClearCand
+      ? 100000 + cand.elevM + (cand.isSummit ? 35 : 0) - distM * 0.01
+      : -maxObsFt * 3.0 + cand.elevM * 0.05;
+
+    if (rankScore > bestRankScore) {
+      bestRankScore = rankScore;
+      bestCand = cand;
+      bestProfile = profile;
+      bestMaxObstructionFt = maxObsFt;
+      bestObstructionDistMi = obsDistMi;
+      bestDistM = distM;
+      bestBearingDeg = bearingDeg;
+    }
+  }
+
+  const distMiles = Number((bestDistM / 1609.344).toFixed(2));
+  const compassDir = compassLabel(bestBearingDeg);
   let focalMm = "24–70mm";
   if (distMiles < 1.1) focalMm = "16–35mm";
   else if (distMiles < 2.6) focalMm = "24–70mm";
   else if (distMiles < 5.0) focalMm = "70–200mm";
   else focalMm = "100–400mm";
 
-  const numSamples = 64;
-  const profile = [];
-  let maxObstructionFt = 0;
-  let obstructionDistMi = null;
-  const startElevM = elevM + 1.8; // 1.8m tripod height
-  const endElevM = lm.upper_face_z_m;
-
-  for (let i = 0; i < numSamples; i++) {
-    const t = i / (numSamples - 1);
-    const sx = tripodWorld.x + dx * t;
-    const sz = tripodWorld.z + dz * t;
-    const rayLocalY = tripodWorld.y + 1.8 + (targetWorld.y - (tripodWorld.y + 1.8)) * t;
-    const terrainLocalY =
-      i === 0
-        ? tripodWorld.y
-        : i === numSamples - 1
-          ? targetWorld.y
-          : sampleLocalTerrainY(sx, -sz);
-
-    const terrainElevM = (patch.min_elevation_m ?? 0) + terrainLocalY;
-    const rayElevM = startElevM + (endElevM - startElevM) * t;
-    const terrainFt = terrainElevM * 3.28084;
-    const rayFt = rayElevM * 3.28084;
-
-    if (i > 1 && i < numSamples - 2) {
-      const excessFt = terrainFt - rayFt;
-      if (excessFt > maxObstructionFt) {
-        maxObstructionFt = excessFt;
-        obstructionDistMi = Number((distMiles * t).toFixed(2));
-      }
-    }
-
-    profile.push({
-      distance_miles: Number((distMiles * t).toFixed(3)),
-      terrain_elevation_ft: Number(terrainFt.toFixed(1)),
-      sightline_elevation_ft: Number(rayFt.toFixed(1)),
-    });
-  }
-
+  const maxObstructionFt = Number.isFinite(bestMaxObstructionFt) ? bestMaxObstructionFt : 0;
   const isClear = maxObstructionFt <= 15.0;
   return {
     tripod_lat: lat,
@@ -2455,20 +2585,20 @@ function buildInstantClientTripodReport(lat, lon, elevM) {
     tripod_elevation_m: elevM,
     tripod_elevation_ft: elevM * 3.28084,
     target_name: lm.name,
-    target_lat: lm.upper_face_lat,
-    target_lon: lm.upper_face_lon,
-    target_elevation_m: lm.upper_face_z_m,
+    target_lat: bestCand.lat,
+    target_lon: bestCand.lon,
+    target_elevation_m: bestCand.elevM,
     max_obstruction_above_ray_ft: Number(maxObstructionFt.toFixed(1)),
-    obstruction_distance_miles: obstructionDistMi,
+    obstruction_distance_miles: bestObstructionDistMi,
     sightline: {
       is_visible: isClear,
       visible_relief_fraction: isClear ? 0.92 : 0.0,
       distance_to_landmark_miles: distMiles,
-      bearing_to_landmark_deg: bearingDeg,
+      bearing_to_landmark_deg: bestBearingDeg,
       compass_direction: compassDir,
       recommended_focal_length_mm: focalMm,
     },
-    sightline_profile: profile,
+    sightline_profile: bestProfile,
     nearest_trail_option: null,
     light_notches: [],
     _isComputingBackend: true,
@@ -7948,14 +8078,11 @@ renderer.domElement.addEventListener("pointerup", async (e) => {
 
   // Sub-millisecond (<0.3 ms) Rust WASM curved-Earth sightline & 360° DEM horizon refinement
   const lmTarget = state.shootReport.target_landmark;
+  const wasmAimLat = instantReport?.target_lat ?? lmTarget.summit_lat ?? lmTarget.upper_face_lat;
+  const wasmAimLon = instantReport?.target_lon ?? lmTarget.summit_lon ?? lmTarget.upper_face_lon;
+  const wasmAimZ = instantReport?.target_elevation_m ?? lmTarget.summit_elevation_m ?? lmTarget.upper_face_z_m;
   volumetricEngine
-    .raycastTripodWasm(
-      lat,
-      lon,
-      lmTarget.upper_face_lat,
-      lmTarget.upper_face_lon,
-      lmTarget.upper_face_z_m
-    )
+    .raycastTripodWasm(lat, lon, wasmAimLat, wasmAimLon, wasmAimZ)
     .then((wasmHit) => {
       if (!wasmHit || reqId !== tripodRequestSeq || !state.customTripodReport?._isComputingBackend) {
         return;
@@ -7974,9 +8101,10 @@ renderer.domElement.addEventListener("pointerup", async (e) => {
         const cur = state.customTripodReport;
         cur.tripod_elevation_m = Math.round(d[0] * 10) / 10;
         cur.tripod_elevation_ft = Math.round(d[0] * 3.28084);
-        cur.sightline.is_visible = d[6] > 0.5;
-        cur.sightline.max_obstruction_m = Math.round(d[4] * 10) / 10;
-        cur.sightline.obstruction_distance_m = Math.round(d[5]);
+        // Preserve multi-aspect crown visibility if already clear on a facing rim/summit
+        if (d[6] > 0.5) {
+          cur.sightline.is_visible = true;
+        }
         cur.sightline.composition_score = Math.round(d[7] * 10) / 10;
         cur.sightline_profile_m = wasmProfile;
         renderCustomTripodPinAndCrossSection(cur);
@@ -10062,6 +10190,7 @@ const TRAIL_PHOTO_SCORE_VERTEX_SHADER = /* glsl */ `
   uniform float uSpanM;
   uniform float uMinZ;
   uniform vec3 uTargetWorld;
+  uniform vec3 uCrownRim[8];
   uniform vec3 uSunDirWorld;
   uniform float uSunElDeg;
   uniform float uFogTopM;
@@ -10084,6 +10213,25 @@ const TRAIL_PHOTO_SCORE_VERTEX_SHADER = /* glsl */ `
     return texture2D(uHeightTex, tcUv).r - uMinZ;
   }
 
+  float evalTrailLosToPoint(vec3 eyePos, vec3 aimPt, float selfClearFrac) {
+    float dM = length(aimPt.xz - eyePos.xz);
+    if (dM < 120.0 || dM > 22000.0) return 0.0;
+    float maxObs = -999.0;
+    float tStart = 0.06;
+    float tEnd = max(tStart + 0.05, 1.0 - selfClearFrac);
+    for (int i = 0; i < 18; i++) {
+      float t = mix(tStart, tEnd, float(i) / 17.0);
+      vec3 sp = mix(eyePos, aimPt, t);
+      bool inside = false;
+      float ty = sampleTrailDemY(sp.xz, inside);
+      if (inside) {
+        float curv = (dM * t * dM * (1.0 - t)) / 14698000.0;
+        maxObs = max(maxObs, ty - (sp.y - curv));
+      }
+    }
+    return 1.0 - smoothstep(3.0, 16.0, maxObs);
+  }
+
   void main() {
     if (uTrailColorMode > 0.5) {
       // Classic Difficulty Mode (Easy / Moderate / Hard)
@@ -10099,37 +10247,46 @@ const TRAIL_PHOTO_SCORE_VERTEX_SHADER = /* glsl */ `
       return;
     }
 
-    // 1. Curved-Earth DEM Line-of-Sight raycast from trail point -> active photographic subject
+    // 1. Multi-Aspect 3D Crown Line-of-Sight: test BOTH the summit AND the camera-facing rim crest
+    //    so monoliths like Half Dome can be photographed from all 360° without self-occlusion!
     vec3 eyePos = aCenter + vec3(0.0, 2.4, 0.0);
-    vec3 targetPt = uTargetWorld + vec3(0.0, 8.0, 0.0);
-    vec2 deltaXZ = targetPt.xz - eyePos.xz;
+    vec3 summitPt = uTargetWorld + vec3(0.0, 8.0, 0.0);
+    vec2 deltaXZ = summitPt.xz - eyePos.xz;
     float distM = length(deltaXZ);
 
-    float losClear = 0.0;
-    if (distM >= 180.0 && distM <= 22000.0) {
-      float maxObs = -999.0;
-      for (int i = 1; i <= 22; i++) {
-        float t = float(i) / 23.0;
-        vec3 sp = mix(eyePos, targetPt, t);
-        bool inside = false;
-        float ty = sampleTrailDemY(sp.xz, inside);
-        if (inside) {
-          float curv = (distM * t * distM * (1.0 - t)) / 14698000.0;
-          maxObs = max(maxObs, ty - (sp.y - curv));
-        }
+    vec2 dirToCam = normalize(eyePos.xz - uTargetWorld.xz + vec2(1e-5, 0.0));
+    vec3 facingRim = uCrownRim[0];
+    float bestFacingDot = -2.0;
+    for (int k = 0; k < 8; k++) {
+      vec2 rimOff = uCrownRim[k].xz - uTargetWorld.xz;
+      float rimLen = length(rimOff);
+      float dFace = rimLen > 1.0 ? dot(rimOff / rimLen, dirToCam) : -1.0;
+      if (dFace > bestFacingDot) {
+        bestFacingDot = dFace;
+        facingRim = uCrownRim[k];
       }
-      losClear = 1.0 - smoothstep(2.0, 14.0, maxObs);
+    }
+    vec3 rimPt = facingRim + vec3(0.0, 8.0, 0.0);
+
+    float losClear = 0.0;
+    if (distM >= 160.0 && distM <= 22000.0) {
+      float summitSelfClear = clamp(200.0 / max(distM, 1.0), 0.06, 0.20);
+      float rimSelfClear = clamp(120.0 / max(distM, 1.0), 0.05, 0.14);
+      float losSummit = evalTrailLosToPoint(eyePos, summitPt, summitSelfClear);
+      float losRim = evalTrailLosToPoint(eyePos, rimPt, rimSelfClear);
+      losClear = max(losSummit, losRim);
     }
 
-    // 2. Check if direct sunlight reaches the subject itself at this scrubbed time of day
+    // 2. Check if direct sunlight reaches the landmark crown at this scrubbed time of day
     float targetSunLit = 0.0;
     if (uSunElDeg > -1.2 && losClear > 0.05) {
       vec3 sDir = normalize(uSunDirWorld);
       float maxSunMarch = min(uSpanM * 0.42, 9600.0);
       float sunObs = -999.0;
+      vec3 sunProbe = summitPt + vec3(0.0, 6.0, 0.0);
       for (int j = 1; j <= 14; j++) {
         float md = (float(j) / 14.0) * maxSunMarch;
-        vec3 mp = targetPt + sDir * md;
+        vec3 mp = sunProbe + sDir * md;
         bool inS = false;
         float gy = sampleTrailDemY(mp.xz, inS);
         if (!inS) break;
@@ -10139,14 +10296,15 @@ const TRAIL_PHOTO_SCORE_VERTEX_SHADER = /* glsl */ `
       targetSunLit = (1.0 - smoothstep(2.0, 18.0, sunObs)) * smoothstep(-1.2, 0.4, uSunElDeg);
     }
 
-    // 3. Camera-to-Sun Lighting Geometry + Time-of-Day Quality + Framing Sweet Spot
-    vec2 camFromSubj = normalize(eyePos.xz - targetPt.xz + vec2(1e-5, 0.0));
+    // 3. Camera-to-Sun Lighting Geometry (Front/Side Alpenglow + Golden Rim/Backlit Silhouette)
+    vec2 camFromSubj = normalize(eyePos.xz - summitPt.xz + vec2(1e-5, 0.0));
     vec2 sunHoriz = normalize(uSunDirWorld.xz + vec2(1e-5, 0.0));
     float cosLight = dot(camFromSubj, sunHoriz);
-    // Peak lighting: 3/4 side-relief & warm front alpenglow (angle ~20..105 deg, cos in -0.25..+0.94)
     float sideFrontScore = smoothstep(-0.42, 0.15, cosLight) * (1.0 - 0.18 * smoothstep(0.92, 1.0, cosLight));
-    float distFit = smoothstep(180.0, 620.0, distM) * (1.0 - smoothstep(9500.0, 20000.0, distM));
     float goldenWindow = smoothstep(-1.8, 0.8, uSunElDeg) * (1.0 - smoothstep(10.5, 22.0, uSunElDeg));
+    float rimBacklightScore = smoothstep(-0.45, -0.82, cosLight) * goldenWindow * 0.78;
+    float lightingQuality = max(sideFrontScore, rimBacklightScore);
+    float distFit = smoothstep(160.0, 560.0, distM) * (1.0 - smoothstep(9500.0, 20000.0, distM));
     float blueHourWindow = smoothstep(-6.5, -2.5, uSunElDeg) * (1.0 - smoothstep(-1.5, 1.2, uSunElDeg));
 
     // 4. Fog-Lid Immersion vs. Above-Fog Sea Bonus
@@ -10158,7 +10316,7 @@ const TRAIL_PHOTO_SCORE_VERTEX_SHADER = /* glsl */ `
     float primeLight = clamp(
       losClear * (1.0 - inFog) * distFit *
       (
-        targetSunLit * goldenWindow * (0.38 + 0.62 * sideFrontScore)
+        targetSunLit * goldenWindow * (0.38 + 0.62 * lightingQuality)
         + targetSunLit * (1.0 - goldenWindow) * smoothstep(10.0, 25.0, uSunElDeg) * sideFrontScore * 0.32
         + aboveFog * goldenWindow * 0.24
       ),
@@ -10208,16 +10366,38 @@ function getActiveTrailPhotoTargetWorld() {
     const t = state.trailPhotoTarget;
     const p = latLonElevToWorld(t.lat, t.lon, t.elevM || 0);
     p.y = sampleLocalTerrainY(p.x, -p.z);
-    return { pos: p, name: t.name || "Selected Subject" };
+    const pseudoLm = {
+      summit_lat: t.lat,
+      summit_lon: t.lon,
+      summit_elevation_m: (state.terrainPatch.min_elevation_m ?? 0) + p.y,
+    };
+    const crown = getLandmark3DCrownCandidates(pseudoLm);
+    return {
+      pos: p,
+      rimWorlds: crown ? crown.rimWorlds : Array.from({ length: 8 }, () => p.clone()),
+      name: t.name || "Selected Subject",
+    };
   }
   const lm = state.shootReport?.target_landmark;
   if (lm && state.terrainPatch) {
+    const crown = getLandmark3DCrownCandidates(lm);
+    if (crown) {
+      return {
+        pos: crown.summit.world,
+        rimWorlds: crown.rimWorlds,
+        name: lm.name || state.landmark,
+      };
+    }
     const p = latLonElevToWorld(
-      lm.upper_face_lat ?? lm.summit_lat,
-      lm.upper_face_lon ?? lm.summit_lon,
-      lm.upper_face_z_m ?? lm.summit_elevation_m
+      lm.summit_lat ?? lm.upper_face_lat,
+      lm.summit_lon ?? lm.upper_face_lon,
+      lm.summit_elevation_m ?? lm.upper_face_z_m
     );
-    return { pos: p, name: lm.name || state.landmark };
+    return {
+      pos: p,
+      rimWorlds: Array.from({ length: 8 }, () => p.clone()),
+      name: lm.name || state.landmark,
+    };
   }
   return null;
 }
@@ -10230,6 +10410,7 @@ function ensureParkTrailMaterials() {
     uSpanM: { value: state.terrainPatch?.span_m || 28000 },
     uMinZ: { value: state.terrainPatch?.min_elevation_m || 0 },
     uTargetWorld: { value: new THREE.Vector3(0, 400, 0) },
+    uCrownRim: { value: Array.from({ length: 8 }, () => new THREE.Vector3(0, 400, 0)) },
     uSunDirWorld: { value: new THREE.Vector3(-0.85, 0.15, 0.2).normalize() },
     uSunElDeg: { value: 5.0 },
     uFogTopM: { value: 0.0 },
@@ -10287,7 +10468,14 @@ function updateParkTrailShaderUniforms(sunDirWorld = null, elevationDeg = null) 
     u.uGridSize.value = state.terrainPatch.grid_size || 700;
     u.uSpanM.value = state.terrainPatch.span_m || 28000;
     u.uMinZ.value = state.terrainPatch.min_elevation_m || 0;
-    if (targetInfo) u.uTargetWorld.value.copy(targetInfo.pos);
+    if (targetInfo) {
+      u.uTargetWorld.value.copy(targetInfo.pos);
+      if (u.uCrownRim?.value && targetInfo.rimWorlds) {
+        for (let k = 0; k < 8; k++) {
+          u.uCrownRim.value[k].copy(targetInfo.rimWorlds[k] || targetInfo.pos);
+        }
+      }
+    }
     if (sunDirWorld) u.uSunDirWorld.value.copy(sunDirWorld);
     if (elevationDeg !== null && Number.isFinite(elevationDeg)) u.uSunElDeg.value = elevationDeg;
     u.uFogTopM.value = tu?.uFogTopM?.value ?? 0.0;
@@ -10301,32 +10489,62 @@ function evaluateTrailPointPhotoScore(wx, wy, wz) {
   if (!targetInfo || !state.terrainPatch || !parkTrailCoreMat) return null;
   const u = parkTrailCoreMat.uniforms;
   const tx = targetInfo.pos.x;
-  const ty = targetInfo.pos.y + 8.0;
   const tz = targetInfo.pos.z;
   const eyeY = wy + 2.4;
   const dx = tx - wx;
   const dz = tz - wz;
   const distM = Math.hypot(dx, dz);
   const distMi = (distM / 1609.344).toFixed(1);
-  if (distM < 180) {
+  if (distM < 160) {
     return { badge: "● At Subject", subjectName: targetInfo.name, detail: `${Math.round(distM)} m away` };
   }
 
-  // Curved-Earth DEM LOS check
-  let maxObs = -999;
-  for (let i = 1; i <= 20; i++) {
-    const t = i / 21;
-    const sx = wx + dx * t;
-    const sz = wz + dz * t;
-    const sy = eyeY + (ty - eyeY) * t - (distM * t * distM * (1 - t)) / 14698000.0;
-    const gy = sampleLocalTerrainY(sx, -sz);
-    maxObs = Math.max(maxObs, gy - sy);
+  // Multi-aspect 3D crown LOS check (summit + facing rim crest) matching the GPU trail shader
+  const evalLos = (aimPt, selfClearM) => {
+    const adx = aimPt.x - wx;
+    const adz = aimPt.z - wz;
+    const adM = Math.max(10, Math.hypot(adx, adz));
+    const aty = aimPt.y + 8.0;
+    const tStart = 0.06;
+    const tEnd = Math.max(tStart + 0.05, 1.0 - Math.min(0.22, selfClearM / adM));
+    let mObs = -999;
+    for (let i = 0; i < 18; i++) {
+      const t = tStart + (tEnd - tStart) * (i / 17);
+      const sx = wx + adx * t;
+      const sz = wz + adz * t;
+      const sy = eyeY + (aty - eyeY) * t - (adM * t * adM * (1 - t)) / 14698000.0;
+      const gy = sampleLocalTerrainY(sx, -sz);
+      mObs = Math.max(mObs, gy - sy);
+    }
+    return mObs;
+  };
+
+  let bestObs = evalLos(targetInfo.pos, 200);
+  if (targetInfo.rimWorlds) {
+    const cLen0 = Math.max(1e-5, distM);
+    const toCamX = (wx - tx) / cLen0;
+    const toCamZ = (wz - tz) / cLen0;
+    let facingRim = targetInfo.rimWorlds[0];
+    let bestDot = -2;
+    for (const rim of targetInfo.rimWorlds) {
+      const rx = rim.x - tx;
+      const rz = rim.z - tz;
+      const rl = Math.hypot(rx, rz);
+      const d = rl > 1 ? (rx / rl) * toCamX + (rz / rl) * toCamZ : -1;
+      if (d > bestDot) {
+        bestDot = d;
+        facingRim = rim;
+      }
+    }
+    if (facingRim) {
+      bestObs = Math.min(bestObs, evalLos(facingRim, 120));
+    }
   }
-  if (maxObs > 8.0) {
+  if (bestObs > 8.0) {
     return {
       badge: "○ Blocked View",
       subjectName: targetInfo.name,
-      detail: `ridge blocks LOS by ${Math.round(maxObs * 3.28084)} ft · ${distMi} mi`,
+      detail: `ridge blocks LOS by ${Math.round(bestObs * 3.28084)} ft · ${distMi} mi`,
     };
   }
 
@@ -10352,7 +10570,7 @@ function evaluateTrailPointPhotoScore(wx, wy, wz) {
         ? "3/4 Side-Relief Light"
         : "Backlit Rim / Silhouette";
 
-  if (elDeg >= -1.2 && elDeg <= 14.5 && angleDeg <= 110) {
+  if (elDeg >= -1.2 && elDeg <= 14.5 && (angleDeg <= 110 || angleDeg >= 130)) {
     return {
       badge: "★ PRIME GOLDEN LIGHT",
       subjectName: targetInfo.name,
