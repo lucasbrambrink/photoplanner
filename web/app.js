@@ -762,12 +762,13 @@ renderer.setSize(container.clientWidth, container.clientHeight);
 container.appendChild(renderer.domElement);
 
 const controls = new OrbitControls(camera, renderer.domElement);
-controls.enableDamping = true;
-controls.dampingFactor = 0.06;
+controls.enableDamping = false;
 controls.maxDistance = 95000;
 controls.minDistance = 2.5;
 controls.screenSpacePanning = false;
 controls.panSpeed = 1.25;
+controls.rotateSpeed = 0.9;
+controls.zoomSpeed = 1.15;
 controls.mouseButtons = {
   LEFT: THREE.MOUSE.PAN,
   MIDDLE: THREE.MOUSE.DOLLY,
@@ -7549,6 +7550,7 @@ renderer.domElement.addEventListener(
 renderer.domElement.addEventListener(
   "pointermove",
   (e) => {
+    if (groundPanState) return;
     if (!terrainMeshRef || !state.terrainPatch) return;
     latestPointerClientX = e.clientX;
     latestPointerClientY = e.clientY;
@@ -7651,6 +7653,111 @@ renderer.domElement.addEventListener(
 );
 
 let tripodRequestSeq = 0;
+let groundPanState = null;
+const _groundPanHit = new THREE.Vector3();
+
+function endGroundPanDrag() {
+  if (!groundPanState) return;
+  try {
+    if (renderer.domElement.hasPointerCapture?.(groundPanState.pointerId)) {
+      renderer.domElement.releasePointerCapture(groundPanState.pointerId);
+    }
+  } catch (_) {}
+  groundPanState = null;
+  controls.enabled = true;
+  renderer.domElement.style.cursor = "grab";
+}
+
+// Capture-phase 1:1 ground-locked drag pan (zero damping lag — cursor stays glued to grabbed terrain point)
+renderer.domElement.addEventListener(
+  "pointerdown",
+  (e) => {
+    const inMapView = state.cameraMode === "orbit" || state.cameraMode === "map2d";
+    if (
+      !inMapView ||
+      e.button !== 0 ||
+      e.metaKey ||
+      e.ctrlKey ||
+      e.shiftKey ||
+      !terrainMeshRef ||
+      !state.terrainPatch
+    ) {
+      endGroundPanDrag();
+      return;
+    }
+
+    updatePointerNDCFromCoords(e.clientX, e.clientY);
+    raycaster.setFromCamera(pointerNDC, camera);
+    const terrHit = intersectTerrainHeightfield(raycaster.ray);
+    let anchor = null;
+    if (terrHit) {
+      anchor = terrHit.point.clone();
+    } else {
+      const fallbackPlane = new THREE.Plane(new THREE.Vector3(0, 1, 0), -controls.target.y);
+      const pt = new THREE.Vector3();
+      if (raycaster.ray.intersectPlane(fallbackPlane, pt)) {
+        anchor = pt;
+      }
+    }
+    if (!anchor) return;
+
+    const startRayCam = camera.clone();
+    startRayCam.updateMatrixWorld(true);
+    startRayCam.updateProjectionMatrix();
+
+    groundPanState = {
+      pointerId: e.pointerId,
+      anchor,
+      plane: new THREE.Plane(new THREE.Vector3(0, 1, 0), -anchor.y),
+      startCamPos: camera.position.clone(),
+      startTarget: controls.target.clone(),
+      startRayCam,
+    };
+    controls.enabled = false;
+    renderer.domElement.style.cursor = "grabbing";
+    try {
+      renderer.domElement.setPointerCapture?.(e.pointerId);
+    } catch (_) {}
+  },
+  { capture: true }
+);
+
+renderer.domElement.addEventListener(
+  "pointermove",
+  (e) => {
+    if (!groundPanState || e.pointerId !== groundPanState.pointerId) return;
+    updatePointerNDCFromCoords(e.clientX, e.clientY);
+    raycaster.setFromCamera(pointerNDC, groundPanState.startRayCam);
+    if (!raycaster.ray.intersectPlane(groundPanState.plane, _groundPanHit)) return;
+
+    // Guard against near-horizon grazing rays projecting far away
+    const rawDx = groundPanState.anchor.x - _groundPanHit.x;
+    const rawDz = groundPanState.anchor.z - _groundPanHit.z;
+    const maxStep = (state.terrainPatch?.span_m || 28000) * 1.15;
+    if (!Number.isFinite(rawDx) || !Number.isFinite(rawDz) || Math.hypot(rawDx, rawDz) > maxStep) {
+      return;
+    }
+
+    const bound = (state.terrainPatch?.span_m || 28000) * 0.62;
+    const nextTx = Math.max(-bound, Math.min(bound, groundPanState.startTarget.x + rawDx));
+    const nextTz = Math.max(-bound, Math.min(bound, groundPanState.startTarget.z + rawDz));
+    const appliedDx = nextTx - groundPanState.startTarget.x;
+    const appliedDz = nextTz - groundPanState.startTarget.z;
+
+    controls.target.set(nextTx, groundPanState.startTarget.y, nextTz);
+    camera.position.set(
+      groundPanState.startCamPos.x + appliedDx,
+      groundPanState.startCamPos.y,
+      groundPanState.startCamPos.z + appliedDz
+    );
+    camera.updateMatrixWorld();
+    wakeRenderLoop(true);
+  },
+  { capture: true }
+);
+
+window.addEventListener("pointercancel", endGroundPanDrag);
+window.addEventListener("blur", endGroundPanDrag);
 
 renderer.domElement.addEventListener("selectstart", (e) => e.preventDefault());
 
@@ -7662,6 +7769,7 @@ renderer.domElement.addEventListener("pointerdown", (e) => {
 });
 
 renderer.domElement.addEventListener("pointerup", async (e) => {
+  endGroundPanDrag();
   if (e.button !== 0 || (state.cameraMode !== "orbit" && state.cameraMode !== "map2d")) return;
   const moveDist = Math.hypot(e.clientX - pointerDownPos.x, e.clientY - pointerDownPos.y);
   if (moveDist > 14 || !terrainMeshRef || !state.terrainPatch || !state.shootReport) return;
