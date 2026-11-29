@@ -46,16 +46,27 @@ def build_pack(park_id: str, *, skip_network: bool = False) -> int:
     trails = []
     if not skip_network:
         min_lat, min_lon, max_lat, max_lon = meta["bbox"]
-        # For large coastal spans, center on the primary photo corridor around center_lat/lon
+        # Fetch rich hiking trail coverage around the primary scenic corridors
         if park_id == "sf_coast":
-            min_lat, min_lon, max_lat, max_lon = 37.50, -122.54, 37.65, -122.42
-        try:
-            trails = fetch_osm_trails_overpass(
-                min_lat, min_lon, max_lat, max_lon, timeout_s=18.0, max_trails=300
-            )
-            print(f"[park-pack] {park_id}: fetched {len(trails)} live OSM trails")
-        except Exception as exc:
-            print(f"[park-pack] {park_id}: Overpass fetch failed ({exc})")
+            bboxes = [
+                (37.48, -122.55, 37.67, -122.40),  # Montara, Pacifica, Pedro Point, Sweeney Ridge, Half Moon Bay
+                (37.81, -122.66, 37.96, -122.46),  # Marin Headlands & Mt. Tamalpais
+            ]
+        else:
+            bboxes = [(min_lat, min_lon, max_lat, max_lon)]
+        seen_ids: set[str] = set()
+        for b in bboxes:
+            try:
+                chunk = fetch_osm_trails_overpass(
+                    b[0], b[1], b[2], b[3], timeout_s=22.0, max_trails=320
+                )
+                for t in chunk:
+                    if t["id"] not in seen_ids:
+                        seen_ids.add(t["id"])
+                        trails.append(t)
+                print(f"[park-pack] {park_id}: fetched {len(chunk)} live OSM trails for bbox {b}")
+            except Exception as exc:
+                print(f"[park-pack] {park_id}: Overpass fetch failed for {b} ({exc})")
 
     if park_id == "sf_coast":
         # Merge verified named SF Coast trails so Montara / Pedro Point / Sweeney Ridge are always present

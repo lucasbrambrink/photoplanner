@@ -770,24 +770,25 @@ controls.target.set(0, 900, 0);
 const atmosphereGroup = new THREE.Group();
 const terrainGroup = new THREE.Group();
 const trailsGroup = new THREE.Group();
+const parkTrailsGroup = new THREE.Group();
 worldScene.add(atmosphereGroup);
 worldScene.add(terrainGroup);
 worldScene.add(trailsGroup);
+worldScene.add(parkTrailsGroup);
 
 // Crisp 3D HUD & analytical vector overlays (rendered AFTER depth-aware volumetric composite)
 const lightFieldGroup = new THREE.Group();
 const sunBeamsGroup = new THREE.Group();
 const customPinGroup = new THREE.Group();
-const parkTrailsGroup = new THREE.Group();
 const quietPinsGroup = new THREE.Group();
 overlayScene.add(lightFieldGroup);
 overlayScene.add(sunBeamsGroup);
 overlayScene.add(customPinGroup);
-overlayScene.add(parkTrailsGroup);
 overlayScene.add(quietPinsGroup);
 
 let quietPinMeshes = [];
 let quietPinEntries = [];
+let renderedTrailIndex = [];
 
 // Initialize GPU WebGL2 Volumetric Atmosphere (enabled & evolving by default)
 const volumetricEngine = new VolumetricAtmosphereEngine(renderer, camera);
@@ -7530,7 +7531,18 @@ renderer.domElement.addEventListener(
       updatePointerNDCFromCoords(latestPointerClientX, latestPointerClientY);
       raycaster.setFromCamera(pointerNDC, camera);
 
-      // Check if hovering a 3D Viewpoint marker first
+      // Check if hovering a Glowing Quiet Light Pin first
+      if (state.showQuietPins && quietPinMeshes.length > 0) {
+        const qHits = raycaster.intersectObjects(quietPinMeshes, false);
+        if (qHits.length > 0 && qHits[0].object.userData?.quietVp) {
+          const qvp = qHits[0].object.userData.quietVp;
+          hideCloudHoverTooltip(true);
+          cursorCoordsBar.textContent = `${qvp.name} • Score ${Math.round(qvp.quiet_light_score)} • ${qvp.access_badge} • Click for Ideal Light`;
+          return;
+        }
+      }
+
+      // Check if hovering a 3D Viewpoint marker
       const vpHits = raycaster.intersectObjects(vpMarkerMeshes, false);
       if (vpHits.length > 0 && vpHits[0].object.userData?.vpIndex !== undefined) {
         const vpIdx = vpHits[0].object.userData.vpIndex;
@@ -7546,9 +7558,14 @@ renderer.domElement.addEventListener(
       if (terrHit) {
         const { lat, lon, elevM } = worldToLatLonElev(terrHit.point);
         const elevFt = Math.round(elevM * 3.28084);
-        const actionLabel =
-          state.clickMode === "tripod" ? "Click to inspect sightline" : "Click to set Target";
-        cursorCoordsBar.textContent = `${lat.toFixed(4)}, ${lon.toFixed(4)} • ${elevFt.toLocaleString()} ft • ${actionLabel}`;
+        const nearTrail = state.showParkTrails
+          ? findNearestRenderedTrail(terrHit.point.x, terrHit.point.z, 120)
+          : null;
+        if (nearTrail) {
+          cursorCoordsBar.textContent = `Trail: ${nearTrail.name} (${nearTrail.distance_miles} mi · ${nearTrail.difficulty}) • ${elevFt.toLocaleString()} ft • Click for Ideal Light`;
+        } else {
+          cursorCoordsBar.textContent = `${lat.toFixed(4)}, ${lon.toFixed(4)} • ${elevFt.toLocaleString()} ft • Click anywhere for Ideal Light`;
+        }
       } else {
         const d = raycaster.ray.direction;
         // Local scene coordinates: +X = East, -Z = North, +Y = Up
@@ -9658,43 +9675,223 @@ function updateQuietPinGlowForTime(minutesLocal) {
   }
 }
 
+function findNearestRenderedTrail(wx, wz, maxDistM = 120) {
+  let best = null;
+  let bestD2 = maxDistM * maxDistM;
+  for (const item of renderedTrailIndex) {
+    if (
+      wx < item.minX - maxDistM ||
+      wx > item.maxX + maxDistM ||
+      wz < item.minZ - maxDistM ||
+      wz > item.maxZ + maxDistM
+    ) {
+      continue;
+    }
+    const pts = item.pts;
+    for (let i = 1; i < pts.length; i++) {
+      const ax = pts[i - 1].x;
+      const az = pts[i - 1].z;
+      const bx = pts[i].x - ax;
+      const bz = pts[i].z - az;
+      const len2 = bx * bx + bz * bz;
+      let t = 0;
+      if (len2 > 1e-4) {
+        t = Math.max(0, Math.min(1, ((wx - ax) * bx + (wz - az) * bz) / len2));
+      }
+      const dx = wx - (ax + t * bx);
+      const dz = wz - (az + t * bz);
+      const d2 = dx * dx + dz * dz;
+      if (d2 < bestD2) {
+        bestD2 = d2;
+        best = item.trail;
+      }
+    }
+  }
+  return best;
+}
+
+function appendTerrainRibbon(outPositions, pts, halfWidth, yOffset) {
+  if (pts.length < 2) return;
+  let prevLx = 0, prevLz = 0, prevRx = 0, prevRz = 0, prevY = 0;
+  for (let i = 0; i < pts.length; i++) {
+    const p = pts[i];
+    let tx = 0;
+    let tz = 0;
+    if (i === 0) {
+      tx = pts[1].x - p.x;
+      tz = pts[1].z - p.z;
+    } else if (i === pts.length - 1) {
+      tx = p.x - pts[i - 1].x;
+      tz = p.z - pts[i - 1].z;
+    } else {
+      tx = pts[i + 1].x - pts[i - 1].x;
+      tz = pts[i + 1].z - pts[i - 1].z;
+    }
+    const len = Math.hypot(tx, tz);
+    if (len < 1e-3) continue;
+    // Perpendicular right vector in XZ plane
+    const nx = (-tz / len) * halfWidth;
+    const nz = (tx / len) * halfWidth;
+    const lx = p.x - nx;
+    const lz = p.z - nz;
+    const rx = p.x + nx;
+    const rz = p.z + nz;
+    const y = p.y + yOffset;
+    if (i > 0) {
+      outPositions.push(
+        prevLx, prevY, prevLz,
+        prevRx, prevY, prevRz,
+        rx, y, rz,
+        prevLx, prevY, prevLz,
+        rx, y, rz,
+        lx, y, lz
+      );
+    }
+    prevLx = lx;
+    prevLz = lz;
+    prevRx = rx;
+    prevRz = rz;
+    prevY = y;
+  }
+}
+
 function buildParkTrailsAndQuietPins() {
   disposeObjectTree(parkTrailsGroup);
   disposeObjectTree(quietPinsGroup);
   quietPinMeshes = [];
   quietPinEntries = [];
+  renderedTrailIndex = [];
 
   const data = state.parkExplorerData;
   const patch = state.terrainPatch;
   if (!data || !patch) return;
 
-  // 1. Drape real OSM / recreation.db trail polylines directly onto the 3D terrain mesh
+  // 1. Drape real OSM / recreation.db trails as crisp terrain-hugging 3D ribbons (merged into 4 draw calls!)
   const trails = data.trails || [];
-  const halfSpan = (patch.span_m || 28000) * 0.495;
+  const spanM = patch.span_m || 28000;
+  const halfSpan = spanM * 0.492;
+  const casingHalfW = Math.max(11, Math.min(24, spanM * 0.00062));
+  const coreHalfW = Math.max(6.5, Math.min(14, spanM * 0.00036));
+  const maxStepM = Math.max(36, Math.min(75, spanM * 0.0018));
+
+  const casingVerts = [];
+  const easyVerts = [];
+  const modVerts = [];
+  const hardVerts = [];
+  const labelCandidates = [];
+
   for (const trail of trails) {
     const coords = trail.coords || [];
     if (coords.length < 2) continue;
-    const pts = [];
+
+    // Convert to world XZ & subdivide segments so every trail hugs ridges/valleys without tunneling
+    const rawPts = [];
     for (const c of coords) {
       const wPos = latLonElevToWorld(c[0], c[1], 0);
       if (Math.abs(wPos.x) > halfSpan || Math.abs(wPos.z) > halfSpan) continue;
-      const groundY = sampleLocalTerrainY(wPos.x, -wPos.z);
-      pts.push(new THREE.Vector3(wPos.x, groundY + 11.0, wPos.z));
+      rawPts.push(wPos);
     }
-    if (pts.length < 2) continue;
+    if (rawPts.length < 2) continue;
+
+    const densePts = [];
+    let minX = Infinity, maxX = -Infinity, minZ = Infinity, maxZ = -Infinity;
+    for (let i = 0; i < rawPts.length; i++) {
+      const cur = rawPts[i];
+      if (i > 0) {
+        const prev = rawPts[i - 1];
+        const segLen = Math.hypot(cur.x - prev.x, cur.z - prev.z);
+        const steps = Math.min(24, Math.max(1, Math.ceil(segLen / maxStepM)));
+        for (let s = 1; s < steps; s++) {
+          const t = s / steps;
+          const ix = prev.x + (cur.x - prev.x) * t;
+          const iz = prev.z + (cur.z - prev.z) * t;
+          const iy = sampleLocalTerrainY(ix, -iz);
+          densePts.push({ x: ix, y: iy, z: iz });
+        }
+      }
+      const cy = sampleLocalTerrainY(cur.x, -cur.z);
+      densePts.push({ x: cur.x, y: cy, z: cur.z });
+      if (cur.x < minX) minX = cur.x;
+      if (cur.x > maxX) maxX = cur.x;
+      if (cur.z < minZ) minZ = cur.z;
+      if (cur.z > maxZ) maxZ = cur.z;
+    }
+    if (densePts.length < 2) continue;
+
+    renderedTrailIndex.push({ trail, pts: densePts, minX, maxX, minZ, maxZ });
+
     const diff = String(trail.difficulty || "Moderate").toLowerCase();
-    const color = diff.includes("easy") ? 0x34d399 : diff.includes("hard") ? 0xf59e0b : 0x38bdf8;
-    const geo = new THREE.BufferGeometry().setFromPoints(pts);
-    const mat = new THREE.LineBasicMaterial({
-      color,
-      transparent: true,
-      opacity: 0.62,
-      depthTest: true,
-    });
-    const line = new THREE.Line(geo, mat);
-    line.userData = { trail };
-    parkTrailsGroup.add(line);
+    const targetArr = diff.includes("easy") ? easyVerts : diff.includes("hard") ? hardVerts : modVerts;
+    appendTerrainRibbon(casingVerts, densePts, casingHalfW, 8.5);
+    appendTerrainRibbon(targetArr, densePts, coreHalfW, 12.0);
+
+    const nm = String(trail.name || "").trim();
+    if (
+      nm &&
+      !nm.toLowerCase().includes("connector") &&
+      !nm.startsWith("Mapped ") &&
+      (trail.distance_miles || 0) >= 0.35
+    ) {
+      const mid = densePts[Math.floor(densePts.length / 2)];
+      labelCandidates.push({
+        trail,
+        name: nm,
+        mid,
+        distFromCenter: Math.hypot(mid.x, mid.z),
+        miles: Number(trail.distance_miles || 0),
+        diff,
+      });
+    }
   }
+
+  const addRibbonMesh = (verts, hexColor, opacity, renderOrder) => {
+    if (verts.length < 9) return;
+    const geo = new THREE.BufferGeometry();
+    geo.setAttribute("position", new THREE.Float32BufferAttribute(verts, 3));
+    const mat = new THREE.MeshBasicMaterial({
+      color: hexColor,
+      transparent: opacity < 0.99,
+      opacity,
+      side: THREE.DoubleSide,
+      depthTest: true,
+      depthWrite: false,
+      polygonOffset: true,
+      polygonOffsetFactor: -2,
+      polygonOffsetUnits: -2,
+    });
+    const mesh = new THREE.Mesh(geo, mat);
+    mesh.renderOrder = renderOrder;
+    parkTrailsGroup.add(mesh);
+  };
+
+  addRibbonMesh(casingVerts, 0x090f1d, 0.84, 1);
+  addRibbonMesh(easyVerts, 0x34d399, 0.95, 2);
+  addRibbonMesh(modVerts, 0x38bdf8, 0.95, 2);
+  addRibbonMesh(hardVerts, 0xfb923c, 0.95, 2);
+
+  // Place clean, non-overlapping trail name badges for the most prominent named trails in view
+  labelCandidates.sort((a, b) => (a.distFromCenter * 0.0004 - a.miles) - (b.distFromCenter * 0.0004 - b.miles));
+  const placedLabels = [];
+  const minLabelDist = Math.max(1150, spanM * 0.055);
+  for (const cand of labelCandidates) {
+    if (placedLabels.length >= 14) break;
+    const tooClose = placedLabels.some(
+      (p) => Math.hypot(p.x - cand.mid.x, p.z - cand.mid.z) < minLabelDist || p.name === cand.name
+    );
+    if (tooClose) continue;
+    placedLabels.push({ x: cand.mid.x, z: cand.mid.z, name: cand.name });
+    const borderCol = cand.diff.includes("easy")
+      ? "#34d399"
+      : cand.diff.includes("hard")
+        ? "#fb923c"
+        : "#38bdf8";
+    const shortLabel = cand.name.length > 28 ? `${cand.name.slice(0, 26)}…` : cand.name;
+    const sprite = makeTextSprite(shortLabel, "rgba(10, 17, 32, 0.88)", borderCol, "#f1f5f9");
+    sprite.scale.multiplyScalar(0.68);
+    sprite.position.set(cand.mid.x, cand.mid.y + 88, cand.mid.z);
+    parkTrailsGroup.add(sprite);
+  }
+
   parkTrailsGroup.visible = state.showParkTrails && (state.cameraMode === "orbit" || state.cameraMode === "map2d");
 
   // 2. Render dynamic Glowing Ideal-Light Pins for safe, reachable viewpoints

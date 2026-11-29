@@ -475,18 +475,24 @@ def export_yosemite_pack_from_recreation_db(
     return trails
 
 
+OVERPASS_ENDPOINTS = (
+    "https://maps.mail.ru/osm/tools/overpass/api/interpreter",
+    "https://overpass-api.de/api/interpreter",
+)
+
+
 def fetch_osm_trails_overpass(
     min_lat: float,
     min_lon: float,
     max_lat: float,
     max_lon: float,
     *,
-    timeout_s: float = 8.0,
-    max_trails: int = 240,
+    timeout_s: float = 16.0,
+    max_trails: int = 360,
 ) -> list[dict[str, Any]]:
-    """Fetches real mapped hiking trails & paths from OpenStreetMap Overpass API."""
+    """Fetches real mapped hiking trails & paths from OpenStreetMap Overpass API with mirror fallback."""
     query = (
-        f"[out:json][timeout:{int(max(5, timeout_s))}];"
+        f"[out:json][timeout:{int(max(8, timeout_s))}];"
         "("
         f'way["highway"~"^(path|footway|track|bridleway)$"]["access"!~"^(private|no)$"]'
         f"({min_lat:.4f},{min_lon:.4f},{max_lat:.4f},{max_lon:.4f});"
@@ -494,13 +500,22 @@ def fetch_osm_trails_overpass(
         "out body geom qt;"
     )
     data = urllib.parse.urlencode({"data": query}).encode("utf-8")
-    req = urllib.request.Request(
-        "https://overpass-api.de/api/interpreter",
-        data=data,
-        headers={"User-Agent": "LightFinder/1.0 (https://lightfinder.app)"},
-    )
-    with urllib.request.urlopen(req, timeout=timeout_s + 2.0) as resp:
-        payload = json.loads(resp.read().decode("utf-8"))
+    payload: dict[str, Any] | None = None
+    last_err: Exception | None = None
+    for endpoint in OVERPASS_ENDPOINTS:
+        try:
+            req = urllib.request.Request(
+                endpoint,
+                data=data,
+                headers={"User-Agent": "LightFinder/1.0 (https://lightfinder.app)"},
+            )
+            with urllib.request.urlopen(req, timeout=timeout_s + 3.0) as resp:
+                payload = json.loads(resp.read().decode("utf-8"))
+                break
+        except Exception as exc:
+            last_err = exc
+    if payload is None:
+        raise RuntimeError(f"All Overpass endpoints failed: {last_err}")
 
     trails: list[dict[str, Any]] = []
     for elem in payload.get("elements", []):

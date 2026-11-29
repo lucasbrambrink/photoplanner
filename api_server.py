@@ -359,7 +359,7 @@ def api_park_explorer(
         c_lon = float(pmeta["center_lon"])
 
     raster = legacy_server.fetch_or_load_full_3dep_raster(c_lat, c_lon, span_m)
-    trails, trail_source = get_trails_in_bbox(c_lat, c_lon, span_m=span_m, allow_overpass=True, max_trails=110)
+    trails, trail_source = get_trails_in_bbox(c_lat, c_lon, span_m=span_m, allow_overpass=True, max_trails=220)
 
     weather_hint: dict[str, Any] | None = None
     if any(v is not None for v in (fog_lid_ft, fog_pct, low_pct, high_pct, light_odds_pct, archetype_label)):
@@ -408,7 +408,7 @@ def api_park_explorer(
             "difficulty": t.get("difficulty", "Moderate"),
             "coords": t["coords"],
         }
-        for t in trails[:85]
+        for t in trails[:180]
     ]
     return {
         "park_id": park_id,
