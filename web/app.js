@@ -2491,6 +2491,296 @@ function getLandmark3DCrownCandidates(lm) {
   };
 }
 
+let _cachedSubjectMassifKey = "";
+let _cachedSubjectMassif = null;
+
+function compassFaceLabel(aspectDeg) {
+  const dirs = [
+    "Northern face",
+    "Northeastern face",
+    "Eastern face",
+    "Southeastern face",
+    "Southern face",
+    "Southwestern face",
+    "Western face",
+    "Northwestern face",
+  ];
+  const idx = Math.floor((((aspectDeg % 360) + 360) % 360 + 22.5) / 45) % 8;
+  return dirs[idx];
+}
+
+// Auto-extract the full 3D topographic massif (perimeter + interior facets + 3D surface normals)
+// of ANY selected mountain, monolith, or rock directly from the loaded DEM heightfield.
+function extractSubjectMassifFromDem(lm) {
+  const patch = state.terrainPatch;
+  if (!lm || !patch) return null;
+
+  const summitLat = lm.summit_lat ?? lm.upper_face_lat;
+  const summitLon = lm.summit_lon ?? lm.upper_face_lon;
+  const summitZ = lm.summit_elevation_m ?? lm.upper_face_z_m ?? 0;
+  const cacheKey = `${summitLat.toFixed(5)}_${summitLon.toFixed(5)}_${patch.span_m}_${patch.grid_size}`;
+  if (cacheKey === _cachedSubjectMassifKey && _cachedSubjectMassif) {
+    return _cachedSubjectMassif;
+  }
+
+  const summitWorld = latLonElevToWorld(summitLat, summitLon, summitZ);
+  const demSummitY = sampleLocalTerrainY(summitWorld.x, -summitWorld.z);
+  if (Number.isFinite(demSummitY) && demSummitY > summitWorld.y - 30) {
+    summitWorld.y = Math.max(summitWorld.y, demSummitY);
+  }
+
+  const halfSpan = patch.span_m * 0.485;
+  const minZ = patch.min_elevation_m ?? 0;
+
+  // Estimate local topographic prominence around the summit (handles peaks of any scale)
+  let localBaseY = summitWorld.y;
+  for (let oct = 0; oct < 12; oct++) {
+    const ang = (oct * Math.PI) / 6;
+    for (const r of [420, 760]) {
+      const px = summitWorld.x + Math.sin(ang) * r;
+      const pz = summitWorld.z - Math.cos(ang) * r;
+      if (Math.abs(px) > halfSpan || Math.abs(pz) > halfSpan) continue;
+      localBaseY = Math.min(localBaseY, sampleLocalTerrainY(px, -pz));
+    }
+  }
+  const reliefM = Math.max(
+    110,
+    Math.min(1100, lm.vertical_relief_m || Math.max(120, summitWorld.y - localBaseY))
+  );
+  const maxRadiusM = Math.max(210, Math.min(540, reliefM * 0.56));
+  const lowerCutoffY = summitWorld.y - Math.max(115, reliefM * 0.52);
+
+  const eps = 20;
+  const makeFacet = (px, pz, isSummit, isPerimeter, spokeIdx) => {
+    const py = sampleLocalTerrainY(px, -pz);
+    const hL = sampleLocalTerrainY(px - eps, -pz);
+    const hR = sampleLocalTerrainY(px + eps, -pz);
+    const hD = sampleLocalTerrainY(px, -(pz + eps));
+    const hU = sampleLocalTerrainY(px, -(pz - eps));
+    let nx = hL - hR;
+    let ny = 2 * eps;
+    let nz = hU - hD;
+    const nLen = Math.max(1e-5, Math.hypot(nx, ny, nz));
+    nx /= nLen;
+    ny /= nLen;
+    nz /= nLen;
+    return {
+      world: new THREE.Vector3(px, py, pz),
+      elevM: minZ + py,
+      normal: new THREE.Vector3(nx, ny, nz),
+      isSummit,
+      isPerimeter,
+      spokeIdx,
+    };
+  };
+
+  const facets = [makeFacet(summitWorld.x, summitWorld.z, true, false, -1)];
+  const perimeterPts = [];
+  const numSpokes = 24;
+
+  for (let s = 0; s < numSpokes; s++) {
+    const ang = (s * Math.PI * 2) / numSpokes;
+    const dirX = Math.sin(ang);
+    const dirZ = -Math.cos(ang);
+
+    let minSeenY = summitWorld.y;
+    let spokeEndR = 140;
+
+    for (let r = 40; r <= maxRadiusM; r += 25) {
+      const px = summitWorld.x + dirX * r;
+      const pz = summitWorld.z + dirZ * r;
+      if (Math.abs(px) > halfSpan || Math.abs(pz) > halfSpan) break;
+      const y = sampleLocalTerrainY(px, -pz);
+
+      // Stop cleanly at natural saddles/cols separating this peak from neighboring ridges
+      if (r >= 95 && minSeenY < summitWorld.y - 32 && y > minSeenY + 18) {
+        break;
+      }
+      spokeEndR = r;
+      if (y < minSeenY) minSeenY = y;
+      // Stop once we descend below the upper massif body
+      if (r >= 115 && y < lowerCutoffY) {
+        break;
+      }
+    }
+
+    const r1 = spokeEndR * 0.38;
+    const r2 = spokeEndR * 0.72;
+    const r3 = spokeEndR;
+    facets.push(makeFacet(summitWorld.x + dirX * r1, summitWorld.z + dirZ * r1, false, false, s));
+    facets.push(makeFacet(summitWorld.x + dirX * r2, summitWorld.z + dirZ * r2, false, false, s));
+    const perimFacet = makeFacet(
+      summitWorld.x + dirX * r3,
+      summitWorld.z + dirZ * r3,
+      false,
+      true,
+      s
+    );
+    facets.push(perimFacet);
+    perimeterPts.push(perimFacet.world);
+  }
+
+  _cachedSubjectMassifKey = cacheKey;
+  _cachedSubjectMassif = {
+    summitWorld,
+    reliefM,
+    maxRadiusM,
+    facets,
+    perimeterPts,
+  };
+  return _cachedSubjectMassif;
+}
+
+// 2D Andrew's Monotone Chain convex hull on projected angular coordinates (u, v)
+// Returns the ordered closed silhouette outline of the visible rock points as seen from the tripod.
+function computeAngularSilhouetteHull(projectedPts) {
+  if (projectedPts.length <= 3) return projectedPts;
+  const pts = projectedPts.slice().sort((a, b) => (a.u === b.u ? a.v - b.v : a.u - b.u));
+  const cross = (o, a, b) => (a.u - o.u) * (b.v - o.v) - (a.v - o.v) * (b.u - o.u);
+
+  const lower = [];
+  for (const p of pts) {
+    while (lower.length >= 2 && cross(lower[lower.length - 2], lower[lower.length - 1], p) <= 0) {
+      lower.pop();
+    }
+    lower.push(p);
+  }
+  const upper = [];
+  for (let i = pts.length - 1; i >= 0; i--) {
+    const p = pts[i];
+    while (upper.length >= 2 && cross(upper[upper.length - 2], upper[upper.length - 1], p) <= 0) {
+      upper.pop();
+    }
+    upper.push(p);
+  }
+  lower.pop();
+  upper.pop();
+  return lower.concat(upper);
+}
+
+// Cast curved-Earth DEM rays from `tripodWorld` across the ENTIRE front-facing 3D massif of `lm`.
+// Returns exact visible surface %, facing compass side ("Northern face", etc.), visible facets,
+// and the ordered 3D silhouette outline loop for painting optical rays to the rock's whole area.
+function analyzeWholeSubjectVisibility(tripodWorld, lm) {
+  const massif = extractSubjectMassifFromDem(lm);
+  if (!massif || !state.terrainPatch) return null;
+
+  const summit = massif.summitWorld;
+  const vx = tripodWorld.x - summit.x;
+  const vz = tripodWorld.z - summit.z;
+  const horizDistM = Math.max(10, Math.hypot(vx, vz));
+  const aspectFromSummitDeg = ((((Math.atan2(vx, -vz) * 180) / Math.PI) + 360) % 360);
+  const faceLabel = compassFaceLabel(aspectFromSummitDeg);
+
+  const toCamX = vx / horizDistM;
+  const toCamZ = vz / horizDistM;
+  const eyeY = tripodWorld.y + 1.8;
+
+  // Orthonormal view basis for projecting visible rock points onto the camera's angular silhouette plane
+  const fwd = new THREE.Vector3(summit.x - tripodWorld.x, summit.y - eyeY, summit.z - tripodWorld.z);
+  if (fwd.lengthSq() < 1e-4) fwd.set(0, 0, -1);
+  fwd.normalize();
+  const worldUp = new THREE.Vector3(0, 1, 0);
+  const right = new THREE.Vector3().crossVectors(fwd, worldUp);
+  if (right.lengthSq() < 1e-4) right.set(1, 0, 0);
+  right.normalize();
+  const camUp = new THREE.Vector3().crossVectors(right, fwd).normalize();
+
+  const frontFacets = [];
+  const visibleFacets = [];
+  const projectedVisible = [];
+  let minObstructionM = Infinity;
+
+  for (const facet of massif.facets) {
+    const p = facet.world;
+    const dxToCam = tripodWorld.x - p.x;
+    const dyToCam = eyeY - p.y;
+    const dzToCam = tripodWorld.z - p.z;
+    const dist3D = Math.max(10, Math.hypot(dxToCam, dyToCam, dzToCam));
+    const camDotNormal =
+      (facet.normal.x * dxToCam + facet.normal.y * dyToCam + facet.normal.z * dzToCam) / dist3D;
+    const offX = p.x - summit.x;
+    const offZ = p.z - summit.z;
+    const onNearHemisphere = offX * toCamX + offZ * toCamZ >= -massif.maxRadiusM * 0.12;
+
+    if (!facet.isSummit && camDotNormal <= 0.03 && !onNearHemisphere) {
+      continue;
+    }
+    frontFacets.push(facet);
+
+    // Curved-Earth DEM raycast from tripod eye to this specific point on the mountain surface
+    const rdx = p.x - tripodWorld.x;
+    const rdz = p.z - tripodWorld.z;
+    const rDist = Math.max(10, Math.hypot(rdx, rdz));
+    const targetY = p.y + 3.5;
+    const startClearM = Math.max(18, Math.min(70, rDist * 0.05));
+    const endClearM = facet.isSummit
+      ? Math.max(45, Math.min(130, rDist * 0.11))
+      : Math.max(28, Math.min(85, rDist * 0.07));
+
+    let maxObsM = 0;
+    const steps = 20;
+    for (let i = 1; i < steps; i++) {
+      const t = i / steps;
+      const dM = rDist * t;
+      if (dM < startClearM || dM > rDist - endClearM) continue;
+      const sx = tripodWorld.x + rdx * t;
+      const sz = tripodWorld.z + rdz * t;
+      const curvDrop = (dM * (rDist - dM)) / 14698000.0;
+      const rayY = eyeY + (targetY - eyeY) * t - curvDrop;
+      const gy = sampleLocalTerrainY(sx, -sz);
+      const excess = gy - rayY;
+      if (excess > maxObsM) maxObsM = excess;
+    }
+
+    if (maxObsM < minObstructionM) minObstructionM = maxObsM;
+    if (maxObsM <= 7.0) {
+      visibleFacets.push(facet);
+      const relX = p.x - tripodWorld.x;
+      const relY = p.y - eyeY;
+      const relZ = p.z - tripodWorld.z;
+      const zProj = Math.max(1, relX * fwd.x + relY * fwd.y + relZ * fwd.z);
+      const xProj = relX * right.x + relY * right.y + relZ * right.z;
+      const yProj = relX * camUp.x + relY * camUp.y + relZ * camUp.z;
+      projectedVisible.push({
+        u: Math.atan2(xProj, zProj),
+        v: Math.atan2(yProj, zProj),
+        facet,
+      });
+    }
+  }
+
+  const visibleFraction =
+    frontFacets.length > 0 ? visibleFacets.length / frontFacets.length : 0;
+  const visiblePct = Math.round(visibleFraction * 100);
+  const hull = computeAngularSilhouetteHull(projectedVisible);
+  const outlineWorldPts = hull.map((h) => h.facet.world);
+
+  // Pick a clean representative aim point (highest visible point, or summit fallback)
+  let bestVisibleFacet = visibleFacets[0] || null;
+  for (const vf of visibleFacets) {
+    if (!bestVisibleFacet || vf.world.y > bestVisibleFacet.world.y) {
+      bestVisibleFacet = vf;
+    }
+  }
+
+  return {
+    massif,
+    faceLabel,
+    aspectFromSummitDeg,
+    frontCount: frontFacets.length,
+    visibleCount: visibleFacets.length,
+    visibleFraction,
+    visiblePct,
+    isVisible: visibleFacets.length >= 2 && visiblePct >= 5,
+    visibleFacets,
+    outlineWorldPts,
+    perimeterPts: massif.perimeterPts,
+    bestVisibleFacet,
+    minObstructionM: Number.isFinite(minObstructionM) ? minObstructionM : 0,
+  };
+}
+
 function buildInstantClientTripodReport(lat, lon, elevM) {
   const lm = state.shootReport?.target_landmark;
   const patch = state.terrainPatch;
@@ -2500,6 +2790,7 @@ function buildInstantClientTripodReport(lat, lon, elevM) {
   if (!crown) return null;
 
   const tripodWorld = latLonElevToWorld(lat, lon, elevM);
+  const wholeVis = analyzeWholeSubjectVisibility(tripodWorld, lm);
   const startElevM = elevM + 1.8; // 1.8m tripod height
   const numSamples = 64;
 
@@ -2584,14 +2875,10 @@ function buildInstantClientTripodReport(lat, lon, elevM) {
 
   const distMiles = Number((bestDistM / 1609.344).toFixed(2));
   const compassDir = compassLabel(bestBearingDeg);
-  let focalMm = "24–70mm";
-  if (distMiles < 1.1) focalMm = "16–35mm";
-  else if (distMiles < 2.6) focalMm = "24–70mm";
-  else if (distMiles < 5.0) focalMm = "70–200mm";
-  else focalMm = "100–400mm";
-
   const maxObstructionFt = Number.isFinite(bestMaxObstructionFt) ? bestMaxObstructionFt : 0;
-  const isClear = maxObstructionFt <= 15.0;
+  const isClear = wholeVis ? wholeVis.isVisible : maxObstructionFt <= 15.0;
+  const realVisibleFrac = wholeVis ? wholeVis.visibleFraction : isClear ? 0.5 : 0.0;
+
   return {
     tripod_lat: lat,
     tripod_lon: lon,
@@ -2601,16 +2888,16 @@ function buildInstantClientTripodReport(lat, lon, elevM) {
     target_lat: bestCand.lat,
     target_lon: bestCand.lon,
     target_elevation_m: bestCand.elevM,
-    max_obstruction_above_ray_ft: Number(maxObstructionFt.toFixed(1)),
+    max_obstruction_above_ray_ft: isClear ? 0.0 : Number(maxObstructionFt.toFixed(1)),
     obstruction_distance_miles: bestObstructionDistMi,
     sightline: {
       is_visible: isClear,
-      visible_relief_fraction: isClear ? 0.92 : 0.0,
+      visible_relief_fraction: Number(realVisibleFrac.toFixed(3)),
       distance_to_landmark_miles: distMiles,
       bearing_to_landmark_deg: bestBearingDeg,
       compass_direction: compassDir,
-      recommended_focal_length_mm: focalMm,
     },
+    whole_subject_vis: wholeVis,
     sightline_profile: bestProfile,
     nearest_trail_option: null,
     light_notches: [],
@@ -2619,15 +2906,11 @@ function buildInstantClientTripodReport(lat, lon, elevM) {
 }
 
 // ============================================================================
-// Render Clicked Custom Tripod Pin, Sightline & Cross-Section Chart
+// Render Clicked Custom Tripod Pin, Whole-Subject Outline Rays & Cross-Section
 // ============================================================================
 function renderCustomTripodPinAndCrossSection(report) {
   disposeObjectTree(customPinGroup);
   if (!report || !state.terrainPatch) return;
-
-  const isClear = report.sightline.is_visible && report.max_obstruction_above_ray_ft <= 15;
-  const pinColorInt = isClear ? 0x10b981 : 0xf43f5e;
-  const pinColorHex = isClear ? "#10b981" : "#f43f5e";
 
   const tripodWorld = latLonElevToWorld(
     report.tripod_lat,
@@ -2640,6 +2923,19 @@ function renderCustomTripodPinAndCrossSection(report) {
     report.target_elevation_m
   );
 
+  // Compute exact whole-subject 3D massif visibility (survives async backend enrichment too!)
+  const lm = state.shootReport?.target_landmark;
+  const wholeVis = report.whole_subject_vis || (lm ? analyzeWholeSubjectVisibility(tripodWorld, lm) : null);
+  if (wholeVis) {
+    report.whole_subject_vis = wholeVis;
+  }
+
+  const isClear = wholeVis
+    ? wholeVis.isVisible
+    : report.sightline.is_visible && report.max_obstruction_above_ray_ft <= 15;
+  const pinColorInt = isClear ? 0x10b981 : 0xf43f5e;
+  const pinColorHex = isClear ? "#10b981" : "#f43f5e";
+
   // Pin Beacon
   const pinGeo = new THREE.CylinderGeometry(22, 5, 135, 18);
   const pinMat = new THREE.MeshBasicMaterial({ color: pinColorInt });
@@ -2647,9 +2943,12 @@ function renderCustomTripodPinAndCrossSection(report) {
   pinMesh.position.copy(tripodWorld).add(new THREE.Vector3(0, 68, 0));
   customPinGroup.add(pinMesh);
 
-  const statusTag = isClear ? "CLEAR LOS" : "BLOCKED";
+  const faceShort = wholeVis?.faceLabel ? wholeVis.faceLabel.replace(" face", "") : "";
+  const statusTag = isClear
+    ? `${faceShort ? faceShort.toUpperCase() + " FACE" : "CLEAR LOS"} • ${wholeVis ? wholeVis.visiblePct + "% VISIBLE" : ""}`
+    : "BLOCKED";
   const pinSprite = makeTextSprite(
-    `📍 TRIPOD (${statusTag} • ${report.sightline.distance_to_landmark_miles} mi)`,
+    `📍 ${statusTag} • ${report.sightline.distance_to_landmark_miles} mi`,
     "#0f172a",
     pinColorHex,
     "#ffffff"
@@ -2657,17 +2956,91 @@ function renderCustomTripodPinAndCrossSection(report) {
   pinSprite.position.copy(tripodWorld).add(new THREE.Vector3(0, 195, 0));
   customPinGroup.add(pinSprite);
 
-  // Sightline beam from Custom Tripod -> Target
-  const startPt = tripodWorld.clone().add(new THREE.Vector3(0, 26, 0));
-  const endPt = targetWorld.clone().add(new THREE.Vector3(0, 20, 0));
-  const lineCurve = new THREE.LineCurve3(startPt, endPt);
-  const tubeGeo = new THREE.TubeGeometry(lineCurve, 24, 9, 8, false);
-  const tubeMat = new THREE.MeshBasicMaterial({
-    color: pinColorInt,
-    transparent: true,
-    opacity: 0.85,
-  });
-  customPinGroup.add(new THREE.Mesh(tubeGeo, tubeMat));
+  const startPt = tripodWorld.clone().add(new THREE.Vector3(0, 22, 0));
+
+  if (isClear && wholeVis && wholeVis.outlineWorldPts.length >= 3) {
+    // 1. Paint glowing 3D Silhouette Outline directly around the visible area of the rock/mountain
+    const liftedOutline = wholeVis.outlineWorldPts.map(
+      (pt) => new THREE.Vector3(pt.x, pt.y + 9, pt.z)
+    );
+    const outlineGeo = new THREE.BufferGeometry().setFromPoints(liftedOutline);
+    const outlineMat = new THREE.LineBasicMaterial({
+      color: 0x34d399,
+      transparent: true,
+      opacity: 0.96,
+      depthWrite: false,
+    });
+    customPinGroup.add(new THREE.LineLoop(outlineGeo, outlineMat));
+
+    // 2. Paint translucent volumetric optical visibility cone from Tripod -> Whole Visible Outline
+    const nOut = liftedOutline.length;
+    const fanPositions = new Float32Array(nOut * 3 * 3);
+    let fi = 0;
+    for (let i = 0; i < nOut; i++) {
+      const a = liftedOutline[i];
+      const b = liftedOutline[(i + 1) % nOut];
+      fanPositions[fi++] = startPt.x;
+      fanPositions[fi++] = startPt.y;
+      fanPositions[fi++] = startPt.z;
+      fanPositions[fi++] = a.x;
+      fanPositions[fi++] = a.y;
+      fanPositions[fi++] = a.z;
+      fanPositions[fi++] = b.x;
+      fanPositions[fi++] = b.y;
+      fanPositions[fi++] = b.z;
+    }
+    const fanGeo = new THREE.BufferGeometry();
+    fanGeo.setAttribute("position", new THREE.BufferAttribute(fanPositions, 3));
+    const fanMat = new THREE.MeshBasicMaterial({
+      color: 0x10b981,
+      transparent: true,
+      opacity: 0.11,
+      side: THREE.DoubleSide,
+      depthWrite: false,
+      blending: THREE.AdditiveBlending,
+    });
+    customPinGroup.add(new THREE.Mesh(fanGeo, fanMat));
+
+    // 3. Paint crisp slender ray-cast spokes from Tripod -> Outline vertices around the whole rock
+    const rayStep = Math.max(1, Math.floor(nOut / 14));
+    const spokeVerts = [];
+    for (let i = 0; i < nOut; i += rayStep) {
+      spokeVerts.push(startPt, liftedOutline[i]);
+    }
+    const spokeGeo = new THREE.BufferGeometry().setFromPoints(spokeVerts);
+    const spokeMat = new THREE.LineBasicMaterial({
+      color: 0x6ee7b7,
+      transparent: true,
+      opacity: 0.62,
+      depthWrite: false,
+    });
+    customPinGroup.add(new THREE.LineSegments(spokeGeo, spokeMat));
+  } else {
+    // Fallback / Occluded: single crisp ray to summit + faint red massif perimeter outline
+    const endPt = targetWorld.clone().add(new THREE.Vector3(0, 20, 0));
+    const lineCurve = new THREE.LineCurve3(startPt, endPt);
+    const tubeGeo = new THREE.TubeGeometry(lineCurve, 24, 8, 8, false);
+    const tubeMat = new THREE.MeshBasicMaterial({
+      color: pinColorInt,
+      transparent: true,
+      opacity: 0.78,
+    });
+    customPinGroup.add(new THREE.Mesh(tubeGeo, tubeMat));
+
+    if (wholeVis?.perimeterPts?.length >= 3) {
+      const hiddenOutline = wholeVis.perimeterPts.map(
+        (pt) => new THREE.Vector3(pt.x, pt.y + 8, pt.z)
+      );
+      const hiddenGeo = new THREE.BufferGeometry().setFromPoints(hiddenOutline);
+      const hiddenMat = new THREE.LineBasicMaterial({
+        color: 0xf43f5e,
+        transparent: true,
+        opacity: 0.55,
+        depthWrite: false,
+      });
+      customPinGroup.add(new THREE.LineLoop(hiddenGeo, hiddenMat));
+    }
+  }
 
   // Snapped nearest trail path
   const trailOpt = report.nearest_trail_option;
@@ -2701,16 +3074,18 @@ function renderCustomTripodPinAndCrossSection(report) {
     `Clicked Vantage (${report.tripod_lat.toFixed(4)}, ${report.tripod_lon.toFixed(4)} • ${Math.round(report.tripod_elevation_ft).toLocaleString()} ft)`;
 
   const statusRow = document.getElementById("inspector-status-row");
+  const faceText = wholeVis?.faceLabel || "Face";
+  const visPct = wholeVis ? wholeVis.visiblePct : Math.round((report.sightline.visible_relief_fraction || 0) * 100);
   if (isClear) {
     statusRow.innerHTML = `
-      <span class="los-pill-clear">✓ Unobstructed Sightline to ${report.target_name}</span>
-      <span><strong>${Math.round(report.sightline.visible_relief_fraction * 100)}%</strong> face visible • <strong>${report.sightline.recommended_focal_length_mm}</strong></span>
+      <span class="los-pill-clear">✓ ${escapeHtml(faceText)} visible</span>
+      <span><strong>${visPct}%</strong> of ${escapeHtml(report.target_name)} in view</span>
     `;
   } else {
     const obMi = report.obstruction_distance_miles ?? (report.sightline.distance_to_landmark_miles * 0.5).toFixed(2);
     statusRow.innerHTML = `
       <span class="los-pill-blocked">✕ Occluded by Ridge (+${Math.max(20, Math.round(report.max_obstruction_above_ray_ft))} ft at ${obMi} mi)</span>
-      <span>Bearing ${report.sightline.bearing_to_landmark_deg}° (${report.sightline.compass_direction})</span>
+      <span>${escapeHtml(faceText)} · ${report.sightline.distance_to_landmark_miles} mi</span>
     `;
   }
 
@@ -3478,6 +3853,8 @@ function syncGpuLightOverlaysDem(heightTex, gridSize, spanM, minZ) {
   _lastSunBeamsExtrasKey = "";
   _lastCorridorGatesStaticKey = "";
   _lastNightAstroStaticKey = "";
+  _cachedSubjectMassifKey = "";
+  _cachedSubjectMassif = null;
 }
 
 function updateValleyLightField(sunDirWorld, elevationDeg) {
@@ -10536,14 +10913,16 @@ function updateParkTrailShaderUniforms(sunDirWorld = null, elevationDeg = null) 
 
   // Keep the active Spot Inspector's rock-light phase badge synced live while scrubbing time
   if (state.customTripodReport && inspectorCard && !inspectorCard.hidden) {
-    const isClear =
-      Boolean(state.customTripodReport.sightline?.is_visible) &&
-      (state.customTripodReport.max_obstruction_above_ray_ft ?? 999) <= 15;
+    const wv = state.customTripodReport.whole_subject_vis;
+    const isClear = wv
+      ? Boolean(wv.isVisible)
+      : Boolean(state.customTripodReport.sightline?.is_visible) &&
+        (state.customTripodReport.max_obstruction_above_ray_ft ?? 999) <= 15;
     updateInspectorRockLightBadge(state.customTripodReport, isClear);
   }
 }
 
-function computeSubjectRockLightFromPoint(wx, wy, wz) {
+function computeSubjectRockLightFromPoint(wx, wy, wz, visibleFacets = null) {
   const targetInfo = getActiveTrailPhotoTargetWorld();
   if (!targetInfo || !state.terrainPatch || !parkTrailCoreMat) return null;
   const u = parkTrailCoreMat.uniforms;
@@ -10659,13 +11038,20 @@ function computeSubjectRockLightFromPoint(wx, wy, wz) {
     }
   };
 
-  probeFacet(tx, tz, 1.4);
-  for (let oct = 0; oct < 8; oct++) {
-    const ang = (oct * Math.PI) / 4;
-    const ca = Math.cos(ang);
-    const sa = Math.sin(ang);
-    probeFacet(tx + sa * 110, tz - ca * 110, 1.0);
-    probeFacet(tx + sa * 240, tz - ca * 240, 0.85);
+  if (Array.isArray(visibleFacets) && visibleFacets.length > 0) {
+    // Evaluate lighting strictly on the rock facets that are actually visible from the tripod!
+    for (const f of visibleFacets) {
+      probeFacet(f.world.x, f.world.z, f.isSummit ? 1.4 : 1.0);
+    }
+  } else {
+    probeFacet(tx, tz, 1.4);
+    for (let oct = 0; oct < 8; oct++) {
+      const ang = (oct * Math.PI) / 4;
+      const ca = Math.cos(ang);
+      const sa = Math.sin(ang);
+      probeFacet(tx + sa * 110, tz - ca * 110, 1.0);
+      probeFacet(tx + sa * 240, tz - ca * 240, 0.85);
+    }
   }
 
   // Blend DEM facet lighting with analytic spherical rock lighting so gentle DEM ridges never read degenerate
@@ -10757,7 +11143,12 @@ function updateInspectorRockLightBadge(report, isClear) {
     report.tripod_lon,
     report.tripod_elevation_m || 0
   );
-  const rockLight = computeSubjectRockLightFromPoint(tpWorld.x, tpWorld.y, tpWorld.z);
+  const rockLight = computeSubjectRockLightFromPoint(
+    tpWorld.x,
+    tpWorld.y,
+    tpWorld.z,
+    report.whole_subject_vis?.visibleFacets || null
+  );
   if (!rockLight) {
     row.hidden = true;
     return;
