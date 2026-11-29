@@ -18,7 +18,7 @@
   <title>LightFinder — 3D Light &amp; Lens Viewfinder</title>
   <meta name="description" content="LightFinder — 3D topographic terrain, 7-archetype probabilistic light engine, and 16–200mm lens viewfinder." />
   <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%23f59e0b' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Ccircle cx='12' cy='8' r='3.5'/%3E%3Cpath d='M3 20l6-8 4 5 3-4 5 7H3z'/%3E%3C/svg%3E" />
-  <link rel="stylesheet" href="/styles.css?v=20261129g" />
+  <link rel="stylesheet" href="/styles.css?v=20261129h" />
   <script type="importmap">
     {
       "imports": {
@@ -491,6 +491,7 @@
           <div class="spot-light-loading">Computing 360° terrain horizon, ideal light &amp; trail safety…</div>
         </div>
         <div class="inspector-status-row" id="inspector-status-row"></div>
+        <div class="inspector-rock-light" id="inspector-rock-light" hidden></div>
         <div class="cross-section-box">
           <div class="cross-section-label-row">
             <span id="cross-section-title-label">Elevation Profile</span>
@@ -542,13 +543,19 @@
       <p class="muted-note" id="webcam-snap-note">Matches Three.js horizontal FOV &amp; azimuth against scientific sky imagery.</p>
     </aside>
 
-    <!-- Compact Floating Live Trail Photo-Score Legend (2D/3D Map) -->
+    <!-- Compact Floating Live Trail Photo-Score Legend & Lighting Filter (2D/3D Map) -->
     <div class="trail-score-legend" id="trail-score-legend" aria-label="Live Trail Photo Light Legend">
       <span class="tsl-subject" id="tsl-subject-label">Trails → Subject</span>
-      <span class="tsl-item"><i class="tsl-dot tsl-dot-prime"></i>Prime Light</span>
-      <span class="tsl-item"><i class="tsl-dot tsl-dot-good"></i>Clear View</span>
-      <span class="tsl-item"><i class="tsl-dot tsl-dot-blocked"></i>Blocked / Fog</span>
-      <span class="tsl-nav-hint">Drag: Pan · ⌘+Drag: Rotate</span>
+      <div class="tsl-filter-bar" id="trail-light-filter-bar" role="toolbar" focusgroup="toolbar wrap" aria-label="Filter trails by rock lighting">
+        <div class="tsl-filter-group" role="group" aria-label="Lighting style">
+          <button type="button" class="tsl-filter-btn" data-light-filter="all" aria-pressed="true" title="Show all visible lighting styles">All</button>
+          <button type="button" class="tsl-filter-btn" data-light-filter="alpenglow" aria-pressed="false" title="Front-lit warm alpenglow on rock"><i class="tsl-dot tsl-dot-alpenglow" aria-hidden="true"></i>Alpenglow</button>
+          <button type="button" class="tsl-filter-btn" data-light-filter="split" aria-pressed="false" title="Half alpenglow, half deep shadow (side relief)"><i class="tsl-dot tsl-dot-split" aria-hidden="true"></i>Split</button>
+          <button type="button" class="tsl-filter-btn" data-light-filter="backlit" aria-pressed="false" title="Backlit rim &amp; sun setting behind rock"><i class="tsl-dot tsl-dot-backlit" aria-hidden="true"></i>Backlit</button>
+        </div>
+        <span class="tsl-sep" role="separator" aria-orientation="vertical"></span>
+        <span class="tsl-item tsl-item-muted" title="Trail sections with no line of sight to subject"><i class="tsl-dot tsl-dot-blocked" aria-hidden="true"></i>No LOS</span>
+      </div>
       <span class="tsl-hover" id="trail-hover-badge" hidden></span>
     </div>
 
@@ -1030,6 +1037,6 @@
     </div>
   </main>
 
-  <script type="module" src="/app.js?v=20261129n"></script>
+  <script type="module" src="/app.js?v=20261129o"></script>
 </body>
 </html>

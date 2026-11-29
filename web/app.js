@@ -109,6 +109,7 @@ const state = {
   showParkTrails: true,
   showQuietPins: true,
   trailColorMode: "photo", // "photo" (Live LOS + Golden Light Score) | "difficulty"
+  trailLightFilter: "all", // "all" | "alpenglow" | "split" | "backlit"
   trailPhotoTarget: null, // optional { lat, lon, elevM, name } override when pivoting to clicked subject
   parkExplorerData: null,
   selectedQuietPinId: null,
@@ -1794,19 +1795,31 @@ const TERRAIN_FRAGMENT_SHADER = /* glsl */ `
       clamp(grazingRayAreaBand * 0.62 + terminatorKnifeEdge * 0.78, 0.0, 0.90)
     );
 
-    // Highlight Golden-Hour Sun Landing Zone on the target landmark's lit face (suppressed in shadowless Softbox/Blue Hour)
-    if (uHighlightZone > 0.5 && topoLit > 0.02 && isOcean < 0.5 && uArchDirectWeight > 0.35) {
-      float cliffLanding = targetMask * smoothstep(0.32, 0.76, relZ) * (0.35 + 0.65 * ndotl) * (0.28 + 0.72 * cloudTransmittance);
-      vec3 alpenglowCopper = vec3(1.0, 0.46, 0.11);
-      vec3 alpenglowGold   = vec3(1.0, 0.78, 0.26);
-      vec3 landingGlow = mix(alpenglowGold, alpenglowCopper, goldenFactor);
-      sunlitColor = mix(sunlitColor, landingGlow, clamp(cliffLanding * 0.68 * (0.45 + 0.55 * goldenFactor), 0.0, 0.84));
+    // Highlight Golden-Hour Alpenglow vs. Deep Shadow Terminator directly on the target rock massif
+    if (uHighlightZone > 0.5 && isOcean < 0.5 && uArchDirectWeight > 0.35 && targetMask > 0.01) {
+      float rockMask = targetMask * smoothstep(0.28, 0.72, relZ);
+      if (topoLit > 0.02) {
+        float cliffLanding = rockMask * (0.35 + 0.65 * ndotl) * (0.28 + 0.72 * cloudTransmittance);
+        vec3 alpenglowCoral = vec3(1.00, 0.40, 0.16);
+        vec3 alpenglowGold  = vec3(1.00, 0.78, 0.28);
+        vec3 landingGlow = mix(alpenglowGold, alpenglowCoral, goldenFactor);
+        sunlitColor = mix(sunlitColor, landingGlow, clamp(cliffLanding * 0.76 * (0.48 + 0.52 * goldenFactor), 0.0, 0.88));
 
-      float rimRing = smoothstep(570.0, 610.0, distToTarget) * (1.0 - smoothstep(610.0, 650.0, distToTarget));
-      sunlitColor += vec3(1.0, 0.74, 0.22) * rimRing * 0.42 * (0.4 + 0.6 * goldenFactor);
+        float rimRing = smoothstep(570.0, 610.0, distToTarget) * (1.0 - smoothstep(610.0, 650.0, distToTarget));
+        sunlitColor += vec3(1.0, 0.74, 0.22) * rimRing * 0.42 * (0.4 + 0.6 * goldenFactor);
+      }
+      // Deepen cool indigo-slate contrast on the shadowed half of the target rock so lit vs. shadow split reads clearly
+      shadowColor = mix(shadowColor, shadowColor * vec3(0.56, 0.62, 0.86), rockMask * (0.50 + 0.36 * goldenFactor));
     }
 
     vec3 finalColor = mix(shadowColor, sunlitColor, litEffective);
+
+    // Subtle glowing golden terminator edge right along the target monolith's light-to-shadow divide
+    if (uHighlightZone > 0.5 && isOcean < 0.5 && uArchDirectWeight > 0.35 && targetMask > 0.02) {
+      float termBand = targetMask * smoothstep(0.32, 0.76, relZ) * (1.0 - abs(litEffective * 2.0 - 1.0));
+      float termLine = pow(clamp(termBand, 0.0, 1.0), 2.2) * smoothstep(-1.0, 12.0, sunElDeg);
+      finalColor += mix(vec3(1.0, 0.78, 0.32), vec3(1.0, 0.44, 0.18), goldenFactor) * termLine * 0.28;
+    }
 
     // Subtle twilight cobalt rim-glow on high ridges during Blue Hour
     if (uArchWarmth < -0.1) {
@@ -2703,6 +2716,8 @@ function renderCustomTripodPinAndCrossSection(report) {
 
   document.getElementById("cross-section-dist-label").textContent =
     `${report.sightline.distance_to_landmark_miles} mi (${report.sightline.compass_direction})`;
+
+  updateInspectorRockLightBadge(report, isClear);
 
   // Render 64-point SVG Sightline vs. Terrain Elevation Cross-Section Chart
   const svg = document.getElementById("cross-section-svg");
@@ -10196,8 +10211,9 @@ const TRAIL_PHOTO_SCORE_VERTEX_SHADER = /* glsl */ `
   uniform float uSunElDeg;
   uniform float uFogTopM;
   uniform float uFogStrength;
-  uniform float uTrailColorMode; // 0.0 = Live Photo Light & LOS Score, 1.0 = Difficulty
-  uniform float uIsCasing;       // 0.0 = colored core stripe, 1.0 = dark contrast casing
+  uniform float uTrailColorMode;  // 0.0 = Live Photo Light & LOS Score, 1.0 = Difficulty
+  uniform float uTrailLightFilter; // 0.0 = All, 1.0 = Alpenglow (Front), 2.0 = Split (Side), 3.0 = Backlit/Sunstar
+  uniform float uIsCasing;        // 0.0 = colored core stripe, 1.0 = dark contrast casing
 
   varying vec4 vColor;
 
@@ -10297,53 +10313,79 @@ const TRAIL_PHOTO_SCORE_VERTEX_SHADER = /* glsl */ `
       targetSunLit = (1.0 - smoothstep(2.0, 18.0, sunObs)) * smoothstep(-1.2, 0.4, uSunElDeg);
     }
 
-    // 3. Camera-to-Sun Lighting Geometry (Front/Side Alpenglow + Golden Rim/Backlit Silhouette)
+    // 3. Camera-to-Sun Lighting Style (Front Alpenglow vs. Split Chiaroscuro vs. Backlit Sun-Behind-Rock)
     vec2 camFromSubj = normalize(eyePos.xz - summitPt.xz + vec2(1e-5, 0.0));
     vec2 sunHoriz = normalize(uSunDirWorld.xz + vec2(1e-5, 0.0));
     float cosLight = dot(camFromSubj, sunHoriz);
-    float sideFrontScore = smoothstep(-0.42, 0.15, cosLight) * (1.0 - 0.18 * smoothstep(0.92, 1.0, cosLight));
-    float goldenWindow = smoothstep(-1.8, 0.8, uSunElDeg) * (1.0 - smoothstep(10.5, 22.0, uSunElDeg));
-    float rimBacklightScore = smoothstep(-0.45, -0.82, cosLight) * goldenWindow * 0.78;
-    float lightingQuality = max(sideFrontScore, rimBacklightScore);
-    float distFit = smoothstep(160.0, 560.0, distM) * (1.0 - smoothstep(9500.0, 20000.0, distM));
-    float blueHourWindow = smoothstep(-6.5, -2.5, uSunElDeg) * (1.0 - smoothstep(-1.5, 1.2, uSunElDeg));
+
+    // Three distinct lighting geometries around the monolith:
+    // - Front Alpenglow (0..44 deg off sun): rock face bathed in warm direct light
+    // - Split / Chiaroscuro (44..125 deg): half alpenglow, half deep shadow
+    // - Backlit Rim & Sun-Behind-Summit Corridor (125..180 deg): silhouette & grazing sunstar
+    float wFront = smoothstep(0.42, 0.72, cosLight);
+    float wBack  = smoothstep(-0.32, -0.60, cosLight);
+    float wSplit = clamp(1.0 - wFront - wBack, 0.0, 1.0);
+
+    // Exact 3D angular alignment with the sun behind the rock crest (narrow shadow-cone corridor!)
+    vec3 camToSummit = normalize(summitPt - eyePos + vec3(0.0, 1e-4, 0.0));
+    vec3 sunDirN = normalize(uSunDirWorld + vec3(0.0, 1e-4, 0.0));
+    float align3D = dot(camToSummit, sunDirN);
+    float sunCone = smoothstep(0.955, 0.992, align3D);
+
+    float goldenWindow = smoothstep(-2.0, 0.6, uSunElDeg) * (1.0 - smoothstep(11.5, 24.0, uSunElDeg));
+    float daySunWindow = smoothstep(0.0, 4.0, uSunElDeg);
+    float blueHourWindow = smoothstep(-6.5, -2.5, uSunElDeg) * (1.0 - smoothstep(-1.6, 1.0, uSunElDeg));
+    float distFit = smoothstep(160.0, 480.0, distM) * (1.0 - smoothstep(10500.0, 21000.0, distM));
 
     // 4. Fog-Lid Immersion vs. Above-Fog Sea Bonus
     float zAsl = aCenter.y + uMinZ;
     float fogActive = smoothstep(0.16, 0.35, uFogStrength);
     float inFog = fogActive * smoothstep(uFogTopM + 20.0, uFogTopM - 35.0, zAsl);
-    float aboveFog = fogActive * smoothstep(uFogTopM + 20.0, uFogTopM + 110.0, zAsl);
 
-    float primeLight = clamp(
-      losClear * (1.0 - inFog) * distFit *
-      (
-        targetSunLit * goldenWindow * (0.38 + 0.62 * lightingQuality)
-        + targetSunLit * (1.0 - goldenWindow) * smoothstep(10.0, 25.0, uSunElDeg) * sideFrontScore * 0.32
-        + aboveFog * goldenWindow * 0.24
-      ),
+    // Strict LOS gate: no-LOS trail sections are ALWAYS rendered dull matte grey (never highlighted)
+    float hasLos = smoothstep(0.18, 0.48, losClear) * (1.0 - inFog) * distFit;
+
+    // Optional lighting-style filter (0 = All, 1 = Alpenglow, 2 = Split, 3 = Backlit/Sunstar)
+    float filterMatch = 1.0;
+    if (uTrailLightFilter > 0.5 && uTrailLightFilter < 1.5) {
+      filterMatch = smoothstep(0.25, 0.65, wFront);
+    } else if (uTrailLightFilter >= 1.5 && uTrailLightFilter < 2.5) {
+      filterMatch = smoothstep(0.25, 0.65, wSplit);
+    } else if (uTrailLightFilter >= 2.5) {
+      filterMatch = smoothstep(0.20, 0.60, max(wBack, sunCone));
+    }
+
+    // Distinct photographers' color encoding for visible trail segments
+    vec3 frontCol = vec3(1.00, 0.42, 0.22); // Alpenglow Coral-Orange (full lit face)
+    vec3 splitCol = vec3(0.99, 0.79, 0.20); // Chiaroscuro Amber-Gold (half light / half shadow)
+    vec3 backCol  = mix(vec3(0.84, 0.40, 0.99), vec3(1.00, 0.54, 0.84), sunCone); // Backlit Violet -> Rose-Gold Sunstar
+    vec3 styleCol = frontCol * wFront + splitCol * wSplit + backCol * wBack;
+
+    // Blend intensity by time-of-day sunlight on the rock (peak vibrancy in golden hour; softer in midday; cool blue in twilight)
+    float warmSunStrength = clamp(
+      max(goldenWindow * (0.55 + 0.45 * targetSunLit), daySunWindow * (0.38 + 0.32 * targetSunLit)),
       0.0,
       1.0
     );
-    float goodView = clamp(
-      losClear * (1.0 - inFog) * distFit * (0.58 + 0.42 * max(blueHourWindow, targetSunLit * 0.65)),
-      0.0,
-      1.0
-    );
+    vec3 neutralClearCol = mix(vec3(0.24, 0.78, 0.62), vec3(0.24, 0.74, 0.98), blueHourWindow);
+    vec3 activeStyleCol = mix(neutralClearCol, styleCol, warmSunStrength);
+
+    // Highlight strength: 0 = dull unhighlighted grey (blocked / filtered out), 1 = highlighted visible trail
+    float highlight = hasLos * filterMatch;
 
     if (uIsCasing > 0.5) {
-      float casingAlpha = mix(0.34, 0.90, max(goodView, primeLight));
-      vec3 casingCol = mix(vec3(0.035, 0.055, 0.105), vec3(0.14, 0.06, 0.01), primeLight * 0.55);
+      // Blocked / filtered-out segments get almost no casing so they stay dull and quiet
+      float casingAlpha = mix(0.14, 0.88, highlight);
+      vec3 casingCol = mix(vec3(0.08, 0.09, 0.11), vec3(0.05, 0.04, 0.07), highlight);
       vColor = vec4(casingCol, casingAlpha);
     } else {
-      vec3 blockedCol = vec3(0.28, 0.35, 0.45);
-      vec3 fogCol     = vec3(0.42, 0.48, 0.58);
-      vec3 goodCol    = mix(vec3(0.20, 0.83, 0.60), vec3(0.22, 0.74, 0.97), blueHourWindow);
-      vec3 primeCol   = mix(vec3(0.99, 0.78, 0.16), vec3(1.00, 0.46, 0.10), smoothstep(0.55, 0.95, primeLight));
-
-      vec3 col = mix(blockedCol, fogCol, inFog * losClear);
-      col = mix(col, goodCol, smoothstep(0.15, 0.65, goodView));
-      col = mix(col, primeCol, smoothstep(0.32, 0.78, primeLight));
-      float alpha = mix(0.44, 0.98, max(goodView * 0.82, primeLight));
+      vec3 dullGrey = vec3(0.42, 0.44, 0.48);
+      vec3 fogGrey  = vec3(0.46, 0.50, 0.56);
+      vec3 baseOff  = mix(dullGrey, fogGrey, inFog * losClear);
+      vec3 col      = mix(baseOff, activeStyleCol, highlight);
+      // Extra pop inside the exact Sun-Behind-Summit shadow cone during golden hour
+      col = mix(col, vec3(1.00, 0.72, 0.90), highlight * sunCone * goldenWindow * 0.35);
+      float alpha   = mix(0.32, 0.98, highlight);
       vColor = vec4(col, alpha);
     }
 
@@ -10417,6 +10459,7 @@ function ensureParkTrailMaterials() {
     uFogTopM: { value: 0.0 },
     uFogStrength: { value: 0.0 },
     uTrailColorMode: { value: state.trailColorMode === "difficulty" ? 1.0 : 0.0 },
+    uTrailLightFilter: { value: 0.0 },
     uIsCasing: { value: isCasing ? 1.0 : 0.0 },
   });
 
@@ -10482,7 +10525,253 @@ function updateParkTrailShaderUniforms(sunDirWorld = null, elevationDeg = null) 
     u.uFogTopM.value = tu?.uFogTopM?.value ?? 0.0;
     u.uFogStrength.value = tu?.uFogStrength?.value ?? 0.0;
     u.uTrailColorMode.value = state.trailColorMode === "difficulty" ? 1.0 : 0.0;
+    u.uTrailLightFilter.value =
+      state.trailLightFilter === "alpenglow"
+        ? 1.0
+        : state.trailLightFilter === "split"
+          ? 2.0
+          : state.trailLightFilter === "backlit"
+            ? 3.0
+            : 0.0;
   }
+
+  // Keep the active Spot Inspector's rock-light phase badge synced live while scrubbing time
+  if (state.customTripodReport && inspectorCard && !inspectorCard.hidden) {
+    const isClear =
+      Boolean(state.customTripodReport.sightline?.is_visible) &&
+      (state.customTripodReport.max_obstruction_above_ray_ft ?? 999) <= 15;
+    updateInspectorRockLightBadge(state.customTripodReport, isClear);
+  }
+}
+
+function computeSubjectRockLightFromPoint(wx, wy, wz) {
+  const targetInfo = getActiveTrailPhotoTargetWorld();
+  if (!targetInfo || !state.terrainPatch || !parkTrailCoreMat) return null;
+  const u = parkTrailCoreMat.uniforms;
+  const sunDir = u.uSunDirWorld.value;
+  const elDeg = u.uSunElDeg.value;
+  const tx = targetInfo.pos.x;
+  const ty = targetInfo.pos.y;
+  const tz = targetInfo.pos.z;
+  const eyeY = wy + 2.4;
+
+  const dx = tx - wx;
+  const dz = tz - wz;
+  const distM = Math.max(10, Math.hypot(dx, dz));
+  const sHorizLen = Math.max(1e-5, Math.hypot(sunDir.x, sunDir.z));
+  const camFromSubjX = (wx - tx) / distM;
+  const camFromSubjZ = (wz - tz) / distM;
+  const sunHX = sunDir.x / sHorizLen;
+  const sunHZ = sunDir.z / sHorizLen;
+  const cosAngle = Math.max(-1, Math.min(1, camFromSubjX * sunHX + camFromSubjZ * sunHZ));
+  const angleDeg = Math.round((Math.acos(cosAngle) * 180) / Math.PI);
+
+  // Exact angular alignment of the sun behind the target crest (backlit shadow-cone / sunstar geometry)
+  const toSubjX = dx / distM;
+  const toSubjZ = dz / distM;
+  const cosBehind = Math.max(-1, Math.min(1, toSubjX * sunHX + toSubjZ * sunHZ));
+  const azBehindDeg = (Math.acos(cosBehind) * 180) / Math.PI;
+  const crestElDeg = (Math.atan2(ty + 6 - eyeY, distM) * 180) / Math.PI;
+  const elAboveCrestDeg = elDeg - crestElDeg;
+  const isSunBehindCorridor =
+    azBehindDeg <= 15 && elAboveCrestDeg >= -3.5 && elAboveCrestDeg <= 12.0 && elDeg >= -1.8 && elDeg <= 18.0;
+
+  if (elDeg < -6.5) {
+    return {
+      kind: "night",
+      litPct: 0,
+      shadowPct: 100,
+      angleDeg,
+      azBehindDeg,
+      elAboveCrestDeg,
+      isSunBehindCorridor: false,
+      label: "Night / Astro Silhouette",
+      detail: "Sun below twilight horizon — starlight & lunar relief",
+    };
+  }
+  if (elDeg < -1.5) {
+    return {
+      kind: "bluehour",
+      litPct: 0,
+      shadowPct: 100,
+      angleDeg,
+      azBehindDeg,
+      elAboveCrestDeg,
+      isSunBehindCorridor: false,
+      label: "Blue Hour Twilight",
+      detail: "Soft cool ambient light across granite",
+    };
+  }
+
+  // Sample 17 3D DEM facets on the target massif (summit + 2 concentric rings) to measure
+  // true visible lit% vs. shadow% on the rock facets facing the photographer's tripod.
+  const sunLen = Math.max(1e-5, Math.hypot(sunDir.x, sunDir.y, sunDir.z));
+  const sxDir = sunDir.x / sunLen;
+  const syDir = sunDir.y / sunLen;
+  const szDir = sunDir.z / sunLen;
+  const eps = 24;
+  const maxMarch = Math.min((state.terrainPatch.span_m || 28000) * 0.35, 6500);
+
+  let facingWeight = 0;
+  let litWeight = 0;
+
+  const probeFacet = (fx, fz, weight) => {
+    const fy = sampleLocalTerrainY(fx, -fz);
+    const hL = sampleLocalTerrainY(fx - eps, -fz);
+    const hR = sampleLocalTerrainY(fx + eps, -fz);
+    const hD = sampleLocalTerrainY(fx, -(fz + eps));
+    const hU = sampleLocalTerrainY(fx, -(fz - eps));
+    let nx = hL - hR;
+    let ny = 2 * eps;
+    let nz = hU - hD;
+    const nLen = Math.max(1e-5, Math.hypot(nx, ny, nz));
+    nx /= nLen;
+    ny /= nLen;
+    nz /= nLen;
+
+    const vx = wx - fx;
+    const vy = eyeY - fy;
+    const vz = wz - fz;
+    const vLen = Math.max(1e-5, Math.hypot(vx, vy, vz));
+    const camDot = (nx * vx + ny * vy + nz * vz) / vLen;
+    if (camDot <= 0.03) return;
+
+    const w = weight * (0.35 + 0.65 * camDot);
+    facingWeight += w;
+
+    const ndotl = nx * sxDir + ny * syDir + nz * szDir;
+    if (ndotl <= 0.04) return;
+
+    // Quick 8-step DEM shadow test from this rock facet toward the sun
+    let blocked = false;
+    for (let step = 1; step <= 8; step++) {
+      const md = (step / 8) * maxMarch;
+      const mx = fx + sxDir * md;
+      const mz = fz + szDir * md;
+      const my = fy + 4 + syDir * md - (md * md) / 14698000.0;
+      const gy = sampleLocalTerrainY(mx, -mz);
+      if (gy > my + 6.0) {
+        blocked = true;
+        break;
+      }
+    }
+    if (!blocked) {
+      litWeight += w * Math.min(1.0, ndotl * 2.2);
+    }
+  };
+
+  probeFacet(tx, tz, 1.4);
+  for (let oct = 0; oct < 8; oct++) {
+    const ang = (oct * Math.PI) / 4;
+    const ca = Math.cos(ang);
+    const sa = Math.sin(ang);
+    probeFacet(tx + sa * 110, tz - ca * 110, 1.0);
+    probeFacet(tx + sa * 240, tz - ca * 240, 0.85);
+  }
+
+  // Blend DEM facet lighting with analytic spherical rock lighting so gentle DEM ridges never read degenerate
+  const analyticLit = Math.max(0, Math.min(1, (cosAngle + 1) * 0.5));
+  const rawLitRatio = facingWeight > 0.05 ? litWeight / facingWeight : analyticLit;
+  const blendedLit = Math.max(0, Math.min(1, rawLitRatio * 0.68 + analyticLit * 0.32));
+  const litPct = Math.round(blendedLit * 100);
+  const shadowPct = 100 - litPct;
+  const isGolden = elDeg >= -1.5 && elDeg <= 14.5;
+
+  if (angleDeg >= 125 || isSunBehindCorridor || litPct <= 22) {
+    const sign = elAboveCrestDeg >= 0 ? "+" : "";
+    const detail = isSunBehindCorridor
+      ? `Sun ${sign}${elAboveCrestDeg.toFixed(1)}° off crest · Sun sets right behind rock (${litPct}% lit / ${shadowPct}% shadow)`
+      : `${litPct}% lit / ${shadowPct}% shadow · Backlit rim & dramatic dark silhouette`;
+    return {
+      kind: "backlit",
+      litPct,
+      shadowPct,
+      angleDeg,
+      azBehindDeg,
+      elAboveCrestDeg,
+      isSunBehindCorridor,
+      label: isSunBehindCorridor ? "Backlit Sunstar / Rim" : "Backlit Silhouette",
+      detail,
+    };
+  }
+  if (angleDeg <= 44 || litPct >= 72) {
+    return {
+      kind: "alpenglow",
+      litPct,
+      shadowPct,
+      angleDeg,
+      azBehindDeg,
+      elAboveCrestDeg,
+      isSunBehindCorridor: false,
+      label: isGolden ? "Full Alpenglow" : "Front-Lit Rock",
+      detail: `${litPct}% lit / ${shadowPct}% shadow · Direct warm light across the visible face`,
+    };
+  }
+  return {
+    kind: "split",
+    litPct,
+    shadowPct,
+    angleDeg,
+    azBehindDeg,
+    elAboveCrestDeg,
+    isSunBehindCorridor: false,
+    label: isGolden ? "Split Chiaroscuro" : "Side-Relief Split",
+    detail: `${litPct}% lit / ${shadowPct}% shadow · Half glowing granite, half deep shadow`,
+  };
+}
+
+function renderRockLightPhaseSvg(rockLight) {
+  if (!rockLight) return "";
+  if (rockLight.kind === "alpenglow") {
+    return `<svg class="rock-phase-svg" viewBox="0 0 24 24" aria-hidden="true">
+      <circle cx="12" cy="12" r="9" fill="#ff6b35" stroke="#fde68a" stroke-width="1.5"/>
+      <circle cx="9.5" cy="9.5" r="3.2" fill="#fed7aa" opacity="0.55"/>
+    </svg>`;
+  }
+  if (rockLight.kind === "split") {
+    return `<svg class="rock-phase-svg" viewBox="0 0 24 24" aria-hidden="true">
+      <circle cx="12" cy="12" r="9" fill="#1e293b" stroke="#fbbf24" stroke-width="1.4"/>
+      <path d="M12 3 A9 9 0 0 0 12 21 Z" fill="#fbbf24"/>
+      <line x1="12" y1="3.5" x2="12" y2="20.5" stroke="#fef3c7" stroke-width="1"/>
+    </svg>`;
+  }
+  if (rockLight.kind === "backlit") {
+    return `<svg class="rock-phase-svg" viewBox="0 0 24 24" aria-hidden="true">
+      <circle cx="12" cy="12" r="9" fill="#0f172a" stroke="#e879f9" stroke-width="2"/>
+      ${rockLight.isSunBehindCorridor ? '<circle cx="12" cy="3.5" r="2.6" fill="#fde047"/>' : ""}
+    </svg>`;
+  }
+  return `<svg class="rock-phase-svg" viewBox="0 0 24 24" aria-hidden="true">
+    <circle cx="12" cy="12" r="9" fill="#1e3a5f" stroke="#38bdf8" stroke-width="1.5"/>
+  </svg>`;
+}
+
+function updateInspectorRockLightBadge(report, isClear) {
+  const row = document.getElementById("inspector-rock-light");
+  if (!row) return;
+  if (!report || !isClear || !state.terrainPatch) {
+    row.hidden = true;
+    return;
+  }
+  const tpWorld = latLonElevToWorld(
+    report.tripod_lat,
+    report.tripod_lon,
+    report.tripod_elevation_m || 0
+  );
+  const rockLight = computeSubjectRockLightFromPoint(tpWorld.x, tpWorld.y, tpWorld.z);
+  if (!rockLight) {
+    row.hidden = true;
+    return;
+  }
+  row.hidden = false;
+  row.dataset.lightKind = rockLight.kind;
+  row.innerHTML = `
+    ${renderRockLightPhaseSvg(rockLight)}
+    <div class="rock-light-copy">
+      <strong>${escapeHtml(rockLight.label)} · ${rockLight.litPct}% lit / ${rockLight.shadowPct}% shadow</strong>
+      <span>${escapeHtml(rockLight.detail)}</span>
+    </div>
+  `;
 }
 
 function evaluateTrailPointPhotoScore(wx, wy, wz) {
@@ -10543,9 +10832,9 @@ function evaluateTrailPointPhotoScore(wx, wy, wz) {
   }
   if (bestObs > 8.0) {
     return {
-      badge: "○ Blocked View",
+      badge: "○ No Line of Sight",
       subjectName: targetInfo.name,
-      detail: `ridge blocks LOS by ${Math.round(bestObs * 3.28084)} ft · ${distMi} mi`,
+      detail: `blocked by ridge (+${Math.round(bestObs * 3.28084)} ft) · ${distMi} mi`,
     };
   }
 
@@ -10558,37 +10847,36 @@ function evaluateTrailPointPhotoScore(wx, wy, wz) {
     };
   }
 
-  const sunDir = u.uSunDirWorld.value;
-  const elDeg = u.uSunElDeg.value;
-  const cLen = Math.max(1e-5, Math.hypot(wx - tx, wz - tz));
-  const sLen = Math.max(1e-5, Math.hypot(sunDir.x, sunDir.z));
-  const cosAngle = ((wx - tx) / cLen) * (sunDir.x / sLen) + ((wz - tz) / cLen) * (sunDir.z / sLen);
-  const angleDeg = Math.round((Math.acos(Math.max(-1, Math.min(1, cosAngle))) * 180) / Math.PI);
-  const style =
-    angleDeg <= 38
-      ? "Warm Front Alpenglow"
-      : angleDeg <= 108
-        ? "3/4 Side-Relief Light"
-        : "Backlit Rim / Silhouette";
-
-  if (elDeg >= -1.2 && elDeg <= 14.5 && (angleDeg <= 110 || angleDeg >= 130)) {
+  const rockLight = computeSubjectRockLightFromPoint(wx, wy, wz);
+  if (!rockLight) {
+    return { badge: "● Clear Photo View", subjectName: targetInfo.name, detail: `${distMi} mi` };
+  }
+  if (rockLight.kind === "backlit") {
+    const badge = rockLight.isSunBehindCorridor ? "✦ BACKLIT SUNSTAR" : "◐ BACKLIT RIM";
     return {
-      badge: "★ PRIME GOLDEN LIGHT",
+      badge,
       subjectName: targetInfo.name,
-      detail: `${style} · Clear LOS · ${distMi} mi`,
+      detail: `${rockLight.detail} · ${distMi} mi`,
     };
   }
-  if (elDeg >= -6.5 && elDeg < -1.2) {
+  if (rockLight.kind === "alpenglow") {
     return {
-      badge: "● Blue Hour View",
+      badge: "☀ FULL ALPENGLOW",
       subjectName: targetInfo.name,
-      detail: `Twilight clear LOS · ${distMi} mi`,
+      detail: `${rockLight.litPct}% lit / ${rockLight.shadowPct}% shadow · ${distMi} mi`,
+    };
+  }
+  if (rockLight.kind === "split") {
+    return {
+      badge: "◑ SPLIT LIGHT",
+      subjectName: targetInfo.name,
+      detail: `${rockLight.litPct}% lit / ${rockLight.shadowPct}% shadow · ${distMi} mi`,
     };
   }
   return {
-    badge: "● Clear Photo View",
+    badge: `● ${rockLight.label}`,
     subjectName: targetInfo.name,
-    detail: `${style} · Clear LOS · ${distMi} mi`,
+    detail: `${rockLight.detail} · ${distMi} mi`,
   };
 }
 
@@ -11112,6 +11400,51 @@ document.querySelectorAll("#layers-trail-color-group [data-trail-color]").forEac
     wakeRenderLoop(true);
   });
 });
+
+// Accessible Trail Rock-Lighting Filter Toolbar (All | Alpenglow | Split | Backlit)
+const trailLightFilterBar = document.getElementById("trail-light-filter-bar");
+if (trailLightFilterBar) {
+  const filterBtns = Array.from(trailLightFilterBar.querySelectorAll("[data-light-filter]"));
+  filterBtns.forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const next = btn.dataset.lightFilter || "all";
+      state.trailLightFilter = next;
+      filterBtns.forEach((b) => {
+        b.setAttribute("aria-pressed", String((b.dataset.lightFilter || "all") === state.trailLightFilter));
+      });
+      updateParkTrailShaderUniforms();
+      wakeRenderLoop(true);
+    });
+  });
+
+  // Roving-tabindex keyboard navigation fallback only when native focusgroup is unsupported
+  if (!("focusGroup" in HTMLElement.prototype) && filterBtns.length > 0) {
+    filterBtns.forEach((b, i) => {
+      b.tabIndex = i === 0 ? 0 : -1;
+    });
+    trailLightFilterBar.addEventListener("focusin", ({ target }) => {
+      if (filterBtns.includes(target)) {
+        filterBtns.forEach((b) => {
+          b.tabIndex = b === target ? 0 : -1;
+        });
+      }
+    });
+    trailLightFilterBar.addEventListener("keydown", (e) => {
+      const idx = filterBtns.indexOf(document.activeElement);
+      if (idx < 0) return;
+      const rtl = getComputedStyle(trailLightFilterBar).direction === "rtl";
+      let nextIdx = -1;
+      if (e.key === "ArrowRight") nextIdx = (idx + (rtl ? -1 : 1) + filterBtns.length) % filterBtns.length;
+      else if (e.key === "ArrowLeft") nextIdx = (idx + (rtl ? 1 : -1) + filterBtns.length) % filterBtns.length;
+      else if (e.key === "Home") nextIdx = 0;
+      else if (e.key === "End") nextIdx = filterBtns.length - 1;
+      if (nextIdx >= 0) {
+        e.preventDefault();
+        filterBtns[nextIdx].focus();
+      }
+    });
+  }
+}
 
 document.getElementById("toggle-quiet-pins")?.addEventListener("change", (e) => {
   state.showQuietPins = Boolean(e.target.checked);
