@@ -18,7 +18,7 @@
   <title>LightFinder — 3D Light &amp; Lens Viewfinder</title>
   <meta name="description" content="LightFinder — 3D topographic terrain, 7-archetype probabilistic light engine, and 16–200mm lens viewfinder." />
   <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%23f59e0b' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Ccircle cx='12' cy='8' r='3.5'/%3E%3Cpath d='M3 20l6-8 4 5 3-4 5 7H3z'/%3E%3C/svg%3E" />
-  <link rel="stylesheet" href="/styles.css?v=20261129e" />
+  <link rel="stylesheet" href="/styles.css?v=20261129g" />
   <script type="importmap">
     {
       "imports": {
@@ -542,6 +542,15 @@
       <p class="muted-note" id="webcam-snap-note">Matches Three.js horizontal FOV &amp; azimuth against scientific sky imagery.</p>
     </aside>
 
+    <!-- Compact Floating Live Trail Photo-Score Legend (2D/3D Map) -->
+    <div class="trail-score-legend" id="trail-score-legend" aria-label="Live Trail Photo Light Legend">
+      <span class="tsl-subject" id="tsl-subject-label">Trails → Subject</span>
+      <span class="tsl-item"><i class="tsl-dot tsl-dot-prime"></i>Prime Light</span>
+      <span class="tsl-item"><i class="tsl-dot tsl-dot-good"></i>Clear View</span>
+      <span class="tsl-item"><i class="tsl-dot tsl-dot-blocked"></i>Blocked / Fog</span>
+      <span class="tsl-hover" id="trail-hover-badge" hidden></span>
+    </div>
+
     <!-- Floating >= 20% Light Archetype Scenario Pills (Always Accessible in 3D Map & Tripod View) -->
     <div class="viewport-scenario-pills" id="viewport-scenario-pills" role="group" aria-label="3D Light Archetype Scenarios"></div>
 
@@ -898,6 +907,14 @@
       </div>
 
       <div class="popover-block">
+        <div class="block-caption">Trail Colors</div>
+        <div class="segmented" id="layers-trail-color-group" role="group" aria-label="Trail Coloring Mode">
+          <button type="button" class="seg-btn is-active" data-trail-color="photo" aria-pressed="true">Photo Light</button>
+          <button type="button" class="seg-btn" data-trail-color="difficulty" aria-pressed="false">Difficulty</button>
+        </div>
+      </div>
+
+      <div class="popover-block">
         <div class="block-caption">3D Layers</div>
         <div class="check-list">
           <label class="check-row"><input type="checkbox" id="toggle-park-trails" checked /><span>Mapped Trail Network</span></label>
@@ -1012,6 +1029,6 @@
     </div>
   </main>
 
-  <script type="module" src="/app.js?v=20261129f"></script>
+  <script type="module" src="/app.js?v=20261129g"></script>
 </body>
 </html>

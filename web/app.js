@@ -108,6 +108,8 @@ const state = {
   quietMaxMiles: 6.0,
   showParkTrails: true,
   showQuietPins: true,
+  trailColorMode: "photo", // "photo" (Live LOS + Golden Light Score) | "difficulty"
+  trailPhotoTarget: null, // optional { lat, lon, elevM, name } override when pivoting to clicked subject
   parkExplorerData: null,
   selectedQuietPinId: null,
   lastClickedSpot: null,
@@ -4712,6 +4714,7 @@ function updateSunRaysAndShader() {
     timeOutput.title = `${hhmm} · ${phaseLabel}`;
   }
   updateQuietPinGlowForTime(state.currentMinutes);
+  updateParkTrailShaderUniforms(sunDirWorld, elevationDeg);
   wakeRenderLoop(false);
 }
 
@@ -7096,6 +7099,7 @@ async function loadLandmarkScenario(customCoord = undefined) {
   state.cachedTruthReport = null;
   state.cachedTruthKey = "";
   state.weatherReport = null;
+  state.trailPhotoTarget = null;
   state.pinnedArchetypeId =
     pendingBootArchetype && ARCHETYPE_VISUAL_PROFILES[pendingBootArchetype]
       ? pendingBootArchetype
@@ -7555,6 +7559,7 @@ renderer.domElement.addEventListener(
       }
 
       const terrHit = intersectTerrainHeightfield(raycaster.ray);
+      const hoverBadgeEl = document.getElementById("trail-hover-badge");
       if (terrHit) {
         const { lat, lon, elevM } = worldToLatLonElev(terrHit.point);
         const elevFt = Math.round(elevM * 3.28084);
@@ -7562,11 +7567,24 @@ renderer.domElement.addEventListener(
           ? findNearestRenderedTrail(terrHit.point.x, terrHit.point.z, 120)
           : null;
         if (nearTrail) {
-          cursorCoordsBar.textContent = `Trail: ${nearTrail.name} (${nearTrail.distance_miles} mi · ${nearTrail.difficulty}) • ${elevFt.toLocaleString()} ft • Click for Ideal Light`;
+          const photoEval = evaluateTrailPointPhotoScore(terrHit.point.x, terrHit.point.y, terrHit.point.z);
+          if (photoEval) {
+            const msg = `${photoEval.badge} · ${nearTrail.name} (${nearTrail.distance_miles} mi) → ${photoEval.subjectName} (${photoEval.detail})`;
+            cursorCoordsBar.textContent = msg;
+            if (hoverBadgeEl) {
+              hoverBadgeEl.textContent = msg;
+              hoverBadgeEl.hidden = false;
+            }
+          } else {
+            cursorCoordsBar.textContent = `Trail: ${nearTrail.name} (${nearTrail.distance_miles} mi · ${nearTrail.difficulty}) • ${elevFt.toLocaleString()} ft • Click for Ideal Light`;
+            if (hoverBadgeEl) hoverBadgeEl.hidden = true;
+          }
         } else {
           cursorCoordsBar.textContent = `${lat.toFixed(4)}, ${lon.toFixed(4)} • ${elevFt.toLocaleString()} ft • Click anywhere for Ideal Light`;
+          if (hoverBadgeEl) hoverBadgeEl.hidden = true;
         }
       } else {
+        if (hoverBadgeEl) hoverBadgeEl.hidden = true;
         const d = raycaster.ray.direction;
         // Local scene coordinates: +X = East, -Z = North, +Y = Up
         const azDeg = ((Math.atan2(d.x, -d.z) * 180) / Math.PI + 360) % 360;
@@ -9710,9 +9728,10 @@ function findNearestRenderedTrail(wx, wz, maxDistM = 120) {
   return best;
 }
 
-function appendTerrainRibbon(outPositions, pts, halfWidth, yOffset) {
+function appendTerrainRibbon(outPositions, outCenters, outDiffs, pts, halfWidth, yOffset, diffCode) {
   if (pts.length < 2) return;
   let prevLx = 0, prevLz = 0, prevRx = 0, prevRz = 0, prevY = 0;
+  let prevCx = 0, prevCy = 0, prevCz = 0;
   for (let i = 0; i < pts.length; i++) {
     const p = pts[i];
     let tx = 0;
@@ -9746,13 +9765,345 @@ function appendTerrainRibbon(outPositions, pts, halfWidth, yOffset) {
         rx, y, rz,
         lx, y, lz
       );
+      outCenters.push(
+        prevCx, prevCy, prevCz,
+        prevCx, prevCy, prevCz,
+        p.x, p.y, p.z,
+        prevCx, prevCy, prevCz,
+        p.x, p.y, p.z,
+        p.x, p.y, p.z
+      );
+      outDiffs.push(diffCode, diffCode, diffCode, diffCode, diffCode, diffCode);
     }
     prevLx = lx;
     prevLz = lz;
     prevRx = rx;
     prevRz = rz;
     prevY = y;
+    prevCx = p.x;
+    prevCy = p.y;
+    prevCz = p.z;
   }
+}
+
+const TRAIL_PHOTO_SCORE_VERTEX_SHADER = /* glsl */ `
+  attribute vec3 aCenter;
+  attribute float aDiffCode;
+
+  uniform sampler2D uHeightTex;
+  uniform float uGridSize;
+  uniform float uSpanM;
+  uniform float uMinZ;
+  uniform vec3 uTargetWorld;
+  uniform vec3 uSunDirWorld;
+  uniform float uSunElDeg;
+  uniform float uFogTopM;
+  uniform float uFogStrength;
+  uniform float uTrailColorMode; // 0.0 = Live Photo Light & LOS Score, 1.0 = Difficulty
+  uniform float uIsCasing;       // 0.0 = colored core stripe, 1.0 = dark contrast casing
+
+  varying vec4 vColor;
+
+  float sampleTrailDemY(vec2 xz, out bool inside) {
+    float halfSpan = uSpanM * 0.5;
+    vec2 uv = vec2((xz.x + halfSpan) / uSpanM, (-xz.y + halfSpan) / uSpanM);
+    if (uv.x < 0.0 || uv.x > 1.0 || uv.y < 0.0 || uv.y > 1.0) {
+      inside = false;
+      return 0.0;
+    }
+    inside = true;
+    float n = max(uGridSize, 240.0);
+    vec2 tcUv = uv * ((n - 1.0) / n) + vec2(0.5 / n);
+    return texture2D(uHeightTex, tcUv).r - uMinZ;
+  }
+
+  void main() {
+    if (uTrailColorMode > 0.5) {
+      // Classic Difficulty Mode (Easy / Moderate / Hard)
+      if (uIsCasing > 0.5) {
+        vColor = vec4(0.035, 0.058, 0.114, 0.84);
+      } else {
+        vec3 dCol = aDiffCode < 0.5
+          ? vec3(0.204, 0.827, 0.600)
+          : (aDiffCode > 1.5 ? vec3(0.984, 0.573, 0.235) : vec3(0.220, 0.741, 0.973));
+        vColor = vec4(dCol, 0.94);
+      }
+      gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+      return;
+    }
+
+    // 1. Curved-Earth DEM Line-of-Sight raycast from trail point -> active photographic subject
+    vec3 eyePos = aCenter + vec3(0.0, 2.4, 0.0);
+    vec3 targetPt = uTargetWorld + vec3(0.0, 8.0, 0.0);
+    vec2 deltaXZ = targetPt.xz - eyePos.xz;
+    float distM = length(deltaXZ);
+
+    float losClear = 0.0;
+    if (distM >= 180.0 && distM <= 22000.0) {
+      float maxObs = -999.0;
+      for (int i = 1; i <= 22; i++) {
+        float t = float(i) / 23.0;
+        vec3 sp = mix(eyePos, targetPt, t);
+        bool inside = false;
+        float ty = sampleTrailDemY(sp.xz, inside);
+        if (inside) {
+          float curv = (distM * t * distM * (1.0 - t)) / 14698000.0;
+          maxObs = max(maxObs, ty - (sp.y - curv));
+        }
+      }
+      losClear = 1.0 - smoothstep(2.0, 14.0, maxObs);
+    }
+
+    // 2. Check if direct sunlight reaches the subject itself at this scrubbed time of day
+    float targetSunLit = 0.0;
+    if (uSunElDeg > -1.2 && losClear > 0.05) {
+      vec3 sDir = normalize(uSunDirWorld);
+      float maxSunMarch = min(uSpanM * 0.42, 9600.0);
+      float sunObs = -999.0;
+      for (int j = 1; j <= 14; j++) {
+        float md = (float(j) / 14.0) * maxSunMarch;
+        vec3 mp = targetPt + sDir * md;
+        bool inS = false;
+        float gy = sampleTrailDemY(mp.xz, inS);
+        if (!inS) break;
+        float curvS = (md * md) / 14698000.0;
+        sunObs = max(sunObs, gy - (mp.y - curvS));
+      }
+      targetSunLit = (1.0 - smoothstep(2.0, 18.0, sunObs)) * smoothstep(-1.2, 0.4, uSunElDeg);
+    }
+
+    // 3. Camera-to-Sun Lighting Geometry + Time-of-Day Quality + Framing Sweet Spot
+    vec2 camFromSubj = normalize(eyePos.xz - targetPt.xz + vec2(1e-5, 0.0));
+    vec2 sunHoriz = normalize(uSunDirWorld.xz + vec2(1e-5, 0.0));
+    float cosLight = dot(camFromSubj, sunHoriz);
+    // Peak lighting: 3/4 side-relief & warm front alpenglow (angle ~20..105 deg, cos in -0.25..+0.94)
+    float sideFrontScore = smoothstep(-0.42, 0.15, cosLight) * (1.0 - 0.18 * smoothstep(0.92, 1.0, cosLight));
+    float distFit = smoothstep(180.0, 620.0, distM) * (1.0 - smoothstep(9500.0, 20000.0, distM));
+    float goldenWindow = smoothstep(-1.8, 0.8, uSunElDeg) * (1.0 - smoothstep(10.5, 22.0, uSunElDeg));
+    float blueHourWindow = smoothstep(-6.5, -2.5, uSunElDeg) * (1.0 - smoothstep(-1.5, 1.2, uSunElDeg));
+
+    // 4. Fog-Lid Immersion vs. Above-Fog Sea Bonus
+    float zAsl = aCenter.y + uMinZ;
+    float fogActive = smoothstep(0.16, 0.35, uFogStrength);
+    float inFog = fogActive * smoothstep(uFogTopM + 20.0, uFogTopM - 35.0, zAsl);
+    float aboveFog = fogActive * smoothstep(uFogTopM + 20.0, uFogTopM + 110.0, zAsl);
+
+    float primeLight = clamp(
+      losClear * (1.0 - inFog) * distFit *
+      (
+        targetSunLit * goldenWindow * (0.38 + 0.62 * sideFrontScore)
+        + targetSunLit * (1.0 - goldenWindow) * smoothstep(10.0, 25.0, uSunElDeg) * sideFrontScore * 0.32
+        + aboveFog * goldenWindow * 0.24
+      ),
+      0.0,
+      1.0
+    );
+    float goodView = clamp(
+      losClear * (1.0 - inFog) * distFit * (0.58 + 0.42 * max(blueHourWindow, targetSunLit * 0.65)),
+      0.0,
+      1.0
+    );
+
+    if (uIsCasing > 0.5) {
+      float casingAlpha = mix(0.34, 0.90, max(goodView, primeLight));
+      vec3 casingCol = mix(vec3(0.035, 0.055, 0.105), vec3(0.14, 0.06, 0.01), primeLight * 0.55);
+      vColor = vec4(casingCol, casingAlpha);
+    } else {
+      vec3 blockedCol = vec3(0.28, 0.35, 0.45);
+      vec3 fogCol     = vec3(0.42, 0.48, 0.58);
+      vec3 goodCol    = mix(vec3(0.20, 0.83, 0.60), vec3(0.22, 0.74, 0.97), blueHourWindow);
+      vec3 primeCol   = mix(vec3(0.99, 0.78, 0.16), vec3(1.00, 0.46, 0.10), smoothstep(0.55, 0.95, primeLight));
+
+      vec3 col = mix(blockedCol, fogCol, inFog * losClear);
+      col = mix(col, goodCol, smoothstep(0.15, 0.65, goodView));
+      col = mix(col, primeCol, smoothstep(0.32, 0.78, primeLight));
+      float alpha = mix(0.44, 0.98, max(goodView * 0.82, primeLight));
+      vColor = vec4(col, alpha);
+    }
+
+    gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+  }
+`;
+
+const TRAIL_PHOTO_SCORE_FRAGMENT_SHADER = /* glsl */ `
+  varying vec4 vColor;
+  void main() {
+    if (vColor.a < 0.05) discard;
+    gl_FragColor = vColor;
+  }
+`;
+
+let parkTrailCoreMat = null;
+let parkTrailCasingMat = null;
+
+function getActiveTrailPhotoTargetWorld() {
+  if (state.trailPhotoTarget && state.terrainPatch) {
+    const t = state.trailPhotoTarget;
+    const p = latLonElevToWorld(t.lat, t.lon, t.elevM || 0);
+    p.y = sampleLocalTerrainY(p.x, -p.z);
+    return { pos: p, name: t.name || "Selected Subject" };
+  }
+  const lm = state.shootReport?.target_landmark;
+  if (lm && state.terrainPatch) {
+    const p = latLonElevToWorld(
+      lm.upper_face_lat ?? lm.summit_lat,
+      lm.upper_face_lon ?? lm.summit_lon,
+      lm.upper_face_z_m ?? lm.summit_elevation_m
+    );
+    return { pos: p, name: lm.name || state.landmark };
+  }
+  return null;
+}
+
+function ensureParkTrailMaterials() {
+  if (parkTrailCoreMat && parkTrailCasingMat) return;
+  const makeUniforms = (isCasing) => ({
+    uHeightTex: { value: terrainShaderMaterial?.uniforms?.uHeightTex?.value || dummyWhiteTex },
+    uGridSize: { value: state.terrainPatch?.grid_size || 700 },
+    uSpanM: { value: state.terrainPatch?.span_m || 28000 },
+    uMinZ: { value: state.terrainPatch?.min_elevation_m || 0 },
+    uTargetWorld: { value: new THREE.Vector3(0, 400, 0) },
+    uSunDirWorld: { value: new THREE.Vector3(-0.85, 0.15, 0.2).normalize() },
+    uSunElDeg: { value: 5.0 },
+    uFogTopM: { value: 0.0 },
+    uFogStrength: { value: 0.0 },
+    uTrailColorMode: { value: state.trailColorMode === "difficulty" ? 1.0 : 0.0 },
+    uIsCasing: { value: isCasing ? 1.0 : 0.0 },
+  });
+
+  parkTrailCasingMat = new THREE.ShaderMaterial({
+    vertexShader: TRAIL_PHOTO_SCORE_VERTEX_SHADER,
+    fragmentShader: TRAIL_PHOTO_SCORE_FRAGMENT_SHADER,
+    uniforms: makeUniforms(true),
+    transparent: true,
+    side: THREE.DoubleSide,
+    depthTest: true,
+    depthWrite: false,
+    polygonOffset: true,
+    polygonOffsetFactor: -1,
+    polygonOffsetUnits: -1,
+  });
+
+  parkTrailCoreMat = new THREE.ShaderMaterial({
+    vertexShader: TRAIL_PHOTO_SCORE_VERTEX_SHADER,
+    fragmentShader: TRAIL_PHOTO_SCORE_FRAGMENT_SHADER,
+    uniforms: makeUniforms(false),
+    transparent: true,
+    side: THREE.DoubleSide,
+    depthTest: true,
+    depthWrite: false,
+    polygonOffset: true,
+    polygonOffsetFactor: -3,
+    polygonOffsetUnits: -3,
+  });
+}
+
+function updateParkTrailShaderUniforms(sunDirWorld = null, elevationDeg = null) {
+  const legendEl = document.getElementById("trail-score-legend");
+  const subjEl = document.getElementById("tsl-subject-label");
+  const inMapView = state.cameraMode === "orbit" || state.cameraMode === "map2d";
+  const targetInfo = getActiveTrailPhotoTargetWorld();
+
+  if (legendEl) {
+    legendEl.hidden = !(state.showParkTrails && state.trailColorMode === "photo" && inMapView && targetInfo);
+  }
+  if (subjEl && targetInfo) {
+    subjEl.textContent = `Trails → ${targetInfo.name}`;
+  }
+  if (!parkTrailCoreMat || !parkTrailCasingMat || !state.terrainPatch) return;
+
+  const tu = terrainShaderMaterial?.uniforms;
+  const mats = [parkTrailCasingMat, parkTrailCoreMat];
+  for (const m of mats) {
+    const u = m.uniforms;
+    if (tu?.uHeightTex?.value) u.uHeightTex.value = tu.uHeightTex.value;
+    u.uGridSize.value = state.terrainPatch.grid_size || 700;
+    u.uSpanM.value = state.terrainPatch.span_m || 28000;
+    u.uMinZ.value = state.terrainPatch.min_elevation_m || 0;
+    if (targetInfo) u.uTargetWorld.value.copy(targetInfo.pos);
+    if (sunDirWorld) u.uSunDirWorld.value.copy(sunDirWorld);
+    if (elevationDeg !== null && Number.isFinite(elevationDeg)) u.uSunElDeg.value = elevationDeg;
+    u.uFogTopM.value = tu?.uFogTopM?.value ?? 0.0;
+    u.uFogStrength.value = tu?.uFogStrength?.value ?? 0.0;
+    u.uTrailColorMode.value = state.trailColorMode === "difficulty" ? 1.0 : 0.0;
+  }
+}
+
+function evaluateTrailPointPhotoScore(wx, wy, wz) {
+  const targetInfo = getActiveTrailPhotoTargetWorld();
+  if (!targetInfo || !state.terrainPatch || !parkTrailCoreMat) return null;
+  const u = parkTrailCoreMat.uniforms;
+  const tx = targetInfo.pos.x;
+  const ty = targetInfo.pos.y + 8.0;
+  const tz = targetInfo.pos.z;
+  const eyeY = wy + 2.4;
+  const dx = tx - wx;
+  const dz = tz - wz;
+  const distM = Math.hypot(dx, dz);
+  const distMi = (distM / 1609.344).toFixed(1);
+  if (distM < 180) {
+    return { badge: "● At Subject", subjectName: targetInfo.name, detail: `${Math.round(distM)} m away` };
+  }
+
+  // Curved-Earth DEM LOS check
+  let maxObs = -999;
+  for (let i = 1; i <= 20; i++) {
+    const t = i / 21;
+    const sx = wx + dx * t;
+    const sz = wz + dz * t;
+    const sy = eyeY + (ty - eyeY) * t - (distM * t * distM * (1 - t)) / 14698000.0;
+    const gy = sampleLocalTerrainY(sx, -sz);
+    maxObs = Math.max(maxObs, gy - sy);
+  }
+  if (maxObs > 8.0) {
+    return {
+      badge: "○ Blocked View",
+      subjectName: targetInfo.name,
+      detail: `ridge blocks LOS by ${Math.round(maxObs * 3.28084)} ft · ${distMi} mi`,
+    };
+  }
+
+  const zAsl = wy + (state.terrainPatch.min_elevation_m || 0);
+  if (u.uFogStrength.value > 0.2 && zAsl < u.uFogTopM.value - 20.0) {
+    return {
+      badge: "☁ In Fog Lid",
+      subjectName: targetInfo.name,
+      detail: `below ${Math.round(u.uFogTopM.value * 3.28084).toLocaleString()} ft fog deck · ${distMi} mi`,
+    };
+  }
+
+  const sunDir = u.uSunDirWorld.value;
+  const elDeg = u.uSunElDeg.value;
+  const cLen = Math.max(1e-5, Math.hypot(wx - tx, wz - tz));
+  const sLen = Math.max(1e-5, Math.hypot(sunDir.x, sunDir.z));
+  const cosAngle = ((wx - tx) / cLen) * (sunDir.x / sLen) + ((wz - tz) / cLen) * (sunDir.z / sLen);
+  const angleDeg = Math.round((Math.acos(Math.max(-1, Math.min(1, cosAngle))) * 180) / Math.PI);
+  const style =
+    angleDeg <= 38
+      ? "Warm Front Alpenglow"
+      : angleDeg <= 108
+        ? "3/4 Side-Relief Light"
+        : "Backlit Rim / Silhouette";
+
+  if (elDeg >= -1.2 && elDeg <= 14.5 && angleDeg <= 110) {
+    return {
+      badge: "★ PRIME GOLDEN LIGHT",
+      subjectName: targetInfo.name,
+      detail: `${style} · Clear LOS · ${distMi} mi`,
+    };
+  }
+  if (elDeg >= -6.5 && elDeg < -1.2) {
+    return {
+      badge: "● Blue Hour View",
+      subjectName: targetInfo.name,
+      detail: `Twilight clear LOS · ${distMi} mi`,
+    };
+  }
+  return {
+    badge: "● Clear Photo View",
+    subjectName: targetInfo.name,
+    detail: `${style} · Clear LOS · ${distMi} mi`,
+  };
 }
 
 function buildParkTrailsAndQuietPins() {
@@ -9766,18 +10117,22 @@ function buildParkTrailsAndQuietPins() {
   const patch = state.terrainPatch;
   if (!data || !patch) return;
 
-  // 1. Drape real OSM / recreation.db trails as crisp terrain-hugging 3D ribbons (merged into 4 draw calls!)
+  ensureParkTrailMaterials();
+
+  // 1. Drape real OSM / recreation.db trails as GPU-shaded live Photo-Light & LOS ribbons (2 draw calls!)
   const trails = data.trails || [];
   const spanM = patch.span_m || 28000;
   const halfSpan = spanM * 0.492;
-  const casingHalfW = Math.max(11, Math.min(24, spanM * 0.00062));
-  const coreHalfW = Math.max(6.5, Math.min(14, spanM * 0.00036));
-  const maxStepM = Math.max(36, Math.min(75, spanM * 0.0018));
+  const casingHalfW = Math.max(12, Math.min(26, spanM * 0.00066));
+  const coreHalfW = Math.max(7.5, Math.min(15.5, spanM * 0.00040));
+  const maxStepM = Math.max(36, Math.min(72, spanM * 0.0017));
 
-  const casingVerts = [];
-  const easyVerts = [];
-  const modVerts = [];
-  const hardVerts = [];
+  const casingPos = [];
+  const casingCtr = [];
+  const casingDiff = [];
+  const corePos = [];
+  const coreCtr = [];
+  const coreDiff = [];
   const labelCandidates = [];
 
   for (const trail of trails) {
@@ -9821,9 +10176,9 @@ function buildParkTrailsAndQuietPins() {
     renderedTrailIndex.push({ trail, pts: densePts, minX, maxX, minZ, maxZ });
 
     const diff = String(trail.difficulty || "Moderate").toLowerCase();
-    const targetArr = diff.includes("easy") ? easyVerts : diff.includes("hard") ? hardVerts : modVerts;
-    appendTerrainRibbon(casingVerts, densePts, casingHalfW, 8.5);
-    appendTerrainRibbon(targetArr, densePts, coreHalfW, 12.0);
+    const diffCode = diff.includes("easy") ? 0.0 : diff.includes("hard") ? 2.0 : 1.0;
+    appendTerrainRibbon(casingPos, casingCtr, casingDiff, densePts, casingHalfW, 8.5, diffCode);
+    appendTerrainRibbon(corePos, coreCtr, coreDiff, densePts, coreHalfW, 12.5, diffCode);
 
     const nm = String(trail.name || "").trim();
     if (
@@ -9844,30 +10199,20 @@ function buildParkTrailsAndQuietPins() {
     }
   }
 
-  const addRibbonMesh = (verts, hexColor, opacity, renderOrder) => {
-    if (verts.length < 9) return;
+  const addScoredRibbon = (posArr, ctrArr, diffArr, mat, renderOrder) => {
+    if (posArr.length < 9) return;
     const geo = new THREE.BufferGeometry();
-    geo.setAttribute("position", new THREE.Float32BufferAttribute(verts, 3));
-    const mat = new THREE.MeshBasicMaterial({
-      color: hexColor,
-      transparent: opacity < 0.99,
-      opacity,
-      side: THREE.DoubleSide,
-      depthTest: true,
-      depthWrite: false,
-      polygonOffset: true,
-      polygonOffsetFactor: -2,
-      polygonOffsetUnits: -2,
-    });
+    geo.setAttribute("position", new THREE.Float32BufferAttribute(posArr, 3));
+    geo.setAttribute("aCenter", new THREE.Float32BufferAttribute(ctrArr, 3));
+    geo.setAttribute("aDiffCode", new THREE.Float32BufferAttribute(diffArr, 1));
     const mesh = new THREE.Mesh(geo, mat);
+    mesh.frustumCulled = false;
     mesh.renderOrder = renderOrder;
     parkTrailsGroup.add(mesh);
   };
 
-  addRibbonMesh(casingVerts, 0x090f1d, 0.84, 1);
-  addRibbonMesh(easyVerts, 0x34d399, 0.95, 2);
-  addRibbonMesh(modVerts, 0x38bdf8, 0.95, 2);
-  addRibbonMesh(hardVerts, 0xfb923c, 0.95, 2);
+  addScoredRibbon(casingPos, casingCtr, casingDiff, parkTrailCasingMat, 1);
+  addScoredRibbon(corePos, coreCtr, coreDiff, parkTrailCoreMat, 2);
 
   // Place clean, non-overlapping trail name badges for the most prominent named trails in view
   labelCandidates.sort((a, b) => (a.distFromCenter * 0.0004 - a.miles) - (b.distFromCenter * 0.0004 - b.miles));
@@ -9893,6 +10238,7 @@ function buildParkTrailsAndQuietPins() {
   }
 
   parkTrailsGroup.visible = state.showParkTrails && (state.cameraMode === "orbit" || state.cameraMode === "map2d");
+  updateParkTrailShaderUniforms();
 
   // 2. Render dynamic Glowing Ideal-Light Pins for safe, reachable viewpoints
   const viewpoints = data.viewpoints || [];
@@ -10264,7 +10610,21 @@ document.getElementById("quiet-max-miles")?.addEventListener("change", (e) => {
 document.getElementById("toggle-park-trails")?.addEventListener("change", (e) => {
   state.showParkTrails = Boolean(e.target.checked);
   parkTrailsGroup.visible = state.showParkTrails && (state.cameraMode === "orbit" || state.cameraMode === "map2d");
+  updateParkTrailShaderUniforms();
   wakeRenderLoop(true);
+});
+
+document.querySelectorAll("#layers-trail-color-group [data-trail-color]").forEach((btn) => {
+  btn.addEventListener("click", () => {
+    state.trailColorMode = btn.dataset.trailColor === "difficulty" ? "difficulty" : "photo";
+    document.querySelectorAll("#layers-trail-color-group [data-trail-color]").forEach((b) => {
+      const active = b.dataset.trailColor === state.trailColorMode;
+      b.classList.toggle("is-active", active);
+      b.setAttribute("aria-pressed", String(active));
+    });
+    updateParkTrailShaderUniforms();
+    wakeRenderLoop(true);
+  });
 });
 
 document.getElementById("toggle-quiet-pins")?.addEventListener("change", (e) => {
@@ -10277,12 +10637,18 @@ document.getElementById("btn-spot-find-vps")?.addEventListener("click", () => {
   const spot = state.lastClickedSpot;
   if (!spot) return;
   const label = spot.label || `Subject (${spot.lat.toFixed(4)}, ${spot.lon.toFixed(4)})`;
+  state.trailPhotoTarget = { lat: spot.lat, lon: spot.lon, elevM: spot.elevM || 0, name: label };
   state.showQuietPins = true;
+  state.showParkTrails = true;
   const qpToggle = document.getElementById("toggle-quiet-pins");
   if (qpToggle) qpToggle.checked = true;
+  const ptToggle = document.getElementById("toggle-park-trails");
+  if (ptToggle) ptToggle.checked = true;
+  updateParkTrailShaderUniforms();
   loadParkExplorer({ lat: spot.lat, lon: spot.lon, name: label });
   const statusEl = document.getElementById("quiet-status-line");
-  if (statusEl) statusEl.textContent = `Finding cliff-safe quiet viewpoints framing ${label}…`;
+  if (statusEl) statusEl.textContent = `Highlighting trail sections & quiet viewpoints framing ${label}…`;
+  wakeRenderLoop(true);
 });
 
 if (Number.isFinite(paramMm) && paramMm >= 14 && paramMm <= 300) {
