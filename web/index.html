@@ -7,7 +7,7 @@
   <title>LightFinder — 3D Light &amp; Lens Viewfinder</title>
   <meta name="description" content="LightFinder — 3D topographic terrain, 7-archetype probabilistic light engine, and 16–200mm lens viewfinder." />
   <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%23f59e0b' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Ccircle cx='12' cy='8' r='3.5'/%3E%3Cpath d='M3 20l6-8 4 5 3-4 5 7H3z'/%3E%3C/svg%3E" />
-  <link rel="stylesheet" href="/styles.css?v=20261129a" />
+  <link rel="stylesheet" href="/styles.css?v=20261129c" />
   <script type="importmap">
     {
       "imports": {
@@ -97,51 +97,52 @@
         </div>
 
         <form id="query-form" class="sheet-controls" aria-label="Subject and Date">
-          <search class="spot-search-wrap" id="spot-search-wrap">
-            <svg class="spot-search-icon" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-              <circle cx="11" cy="11" r="8" />
-              <line x1="21" y1="21" x2="16.65" y2="16.65" />
-            </svg>
+          <div class="spot-select-wrap">
+            <label for="landmark-select" class="sr-only">Choose Park or Photography Subject</label>
+            <select id="landmark-select" name="landmark" class="input-select spot-dropdown-select" aria-label="Choose Park or Photography Subject">
+              <optgroup label="SF Coast &amp; Marin">
+                <option value="Montara Mountain" selected>Montara Mountain (SF Coast)</option>
+                <option value="Pedro Point Headlands">Pedro Point Headlands (SF Coast)</option>
+                <option value="Sweeney Ridge" data-lat="37.6062" data-lon="-122.4567">Sweeney Ridge (SF Coast)</option>
+                <option value="Mt. Tamalpais East Peak" data-lat="37.9235" data-lon="-122.5965">Mt. Tamalpais East Peak (Marin)</option>
+              </optgroup>
+              <optgroup label="Yosemite National Park">
+                <option value="Half Dome">Half Dome (Yosemite)</option>
+                <option value="Clouds Rest">Clouds Rest (Yosemite)</option>
+                <option value="Upper Yosemite Fall">Upper Yosemite Fall (Yosemite)</option>
+                <option value="Sentinel Dome">Sentinel Dome (Yosemite)</option>
+                <option value="Bridalveil Fall">Bridalveil Fall (Yosemite)</option>
+                <option value="North Dome">North Dome (Yosemite)</option>
+                <option value="Cathedral Peak">Cathedral Peak (Yosemite)</option>
+                <option value="Tenaya Lake">Tenaya Lake (Yosemite)</option>
+              </optgroup>
+              <optgroup label="Zion National Park">
+                <option value="The Watchman" data-lat="37.1846" data-lon="-112.9571">The Watchman (Zion)</option>
+                <option value="Angels Landing" data-lat="37.2692" data-lon="-112.9479">Angels Landing (Zion)</option>
+              </optgroup>
+              <optgroup label="Grand Teton National Park">
+                <option value="Grand Teton" data-lat="43.7412" data-lon="-110.8024">Grand Teton (Tetons)</option>
+                <option value="Mount Moran" data-lat="43.8351" data-lon="-110.7764">Mount Moran (Tetons)</option>
+              </optgroup>
+              <optgroup label="Olympic National Park">
+                <option value="Hurricane Ridge" data-lat="47.9693" data-lon="-123.4986">Hurricane Ridge (Olympic)</option>
+              </optgroup>
+            </select>
+          </div>
+
+          <!-- Hidden search hooks kept for compatibility -->
+          <search class="spot-search-wrap" id="spot-search-wrap" hidden>
             <input
               type="search"
               id="spot-search-input"
               name="spot"
               class="input-search"
               value="Montara Mountain"
-              placeholder="Search any US peak, lake, or GPS…"
               autocomplete="off"
-              autocorrect="off"
-              autocapitalize="none"
-              spellcheck="false"
-              enterkeyhint="search"
-              aria-label="Search any US photography peak, lake, or GPS coordinates"
-              aria-autocomplete="list"
-              aria-controls="spot-search-results"
+              aria-label="Search photography spot"
             />
             <div class="spot-search-dropdown" id="spot-search-results" role="listbox" hidden></div>
           </search>
-
-          <!-- Hidden legacy preset select kept in sync for quick benchmarks -->
-          <select id="landmark-select" name="landmark" hidden>
-            <option value="Montara Mountain" selected>Montara Mountain</option>
-            <option value="Pedro Point Headlands">Pedro Point Headlands</option>
-            <option value="Half Dome">Half Dome</option>
-            <option value="Clouds Rest">Clouds Rest</option>
-            <option value="Upper Yosemite Fall">Upper Yosemite Fall</option>
-            <option value="Sentinel Dome">Sentinel Dome</option>
-            <option value="Bridalveil Fall">Bridalveil Fall</option>
-            <option value="North Dome">North Dome</option>
-            <option value="Cathedral Peak">Cathedral Peak</option>
-            <option value="Tenaya Lake">Tenaya Lake</option>
-          </select>
-
-          <div class="park-pills-row" id="park-pills-row" role="group" aria-label="Flagship Parks">
-            <button type="button" class="park-pill" data-park-id="yosemite" data-park-landmark="Half Dome">Yosemite</button>
-            <button type="button" class="park-pill is-active" data-park-id="sf_coast" data-park-landmark="Montara Mountain">SF Coast</button>
-            <button type="button" class="park-pill" data-park-id="zion" data-park-landmark="The Watchman" data-park-lat="37.1846" data-park-lon="-112.9571">Zion</button>
-            <button type="button" class="park-pill" data-park-id="grand_teton" data-park-landmark="Grand Teton" data-park-lat="43.7412" data-park-lon="-110.8024">Tetons</button>
-            <button type="button" class="park-pill" data-park-id="olympic" data-park-landmark="Hurricane Ridge" data-park-lat="47.9693" data-park-lon="-123.4986">Olympic</button>
-          </div>
 
           <div class="sheet-date-phase-row">
             <input type="date" id="shoot-date" class="input-date" name="date" value="2025-06-05" aria-label="Shoot Date" />
@@ -972,6 +973,6 @@
     </div>
   </main>
 
-  <script type="module" src="/app.js?v=20261129b"></script>
+  <script type="module" src="/app.js?v=20261129c"></script>
 </body>
 </html>

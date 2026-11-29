@@ -7094,7 +7094,11 @@ async function loadLandmarkScenario(customCoord = undefined) {
   const lmSel = document.getElementById("landmark-select");
   const dtInp = document.getElementById("shoot-date");
   const spotInp = document.getElementById("spot-search-input");
-  if (lmSel && !activeCoord) lmSel.value = state.landmark;
+  if (lmSel) {
+    const hasOpt = Array.from(lmSel.options).some((o) => o.value === label);
+    if (hasOpt) lmSel.value = label;
+    else if (!activeCoord) lmSel.value = state.landmark;
+  }
   if (spotInp) spotInp.value = label;
   if (dtInp) dtInp.value = state.date;
   try {
@@ -7772,8 +7776,16 @@ document.getElementById("query-form").addEventListener("submit", async (e) => {
 });
 
 document.getElementById("landmark-select").addEventListener("change", (e) => {
-  state.landmark = e.target.value;
-  loadLandmarkScenario(null);
+  const sel = e.target;
+  const opt = sel.selectedOptions?.[0];
+  state.landmark = sel.value;
+  const lat = parseFloat(opt?.dataset?.lat || "");
+  const lon = parseFloat(opt?.dataset?.lon || "");
+  if (Number.isFinite(lat) && Number.isFinite(lon)) {
+    loadLandmarkScenario({ lat, lon, name: sel.value });
+  } else {
+    loadLandmarkScenario(null);
+  }
 });
 
 document.getElementById("shoot-date").addEventListener("change", (e) => {
@@ -9530,11 +9542,6 @@ function getActiveWeatherQueryParams() {
 
 function syncActiveParkPill(parkId) {
   state.parkId = parkId || null;
-  document.querySelectorAll("#park-pills-row .park-pill").forEach((btn) => {
-    const active = Boolean(parkId && btn.dataset.parkId === parkId);
-    btn.classList.toggle("is-active", active);
-    btn.setAttribute("aria-pressed", String(active));
-  });
 }
 
 function updateQuietPinGlowForTime(minutesLocal) {
@@ -9949,24 +9956,8 @@ async function inspectSpotLightAt(lat, lon, reqId, customTitle = null) {
   }
 }
 
-// Wire Map-First Explorer Controls (2D Map, Flagship Park Pills, Quiet Tier Filter, Trail Toggles, Subject Pivot)
+// Wire Map-First Explorer Controls (2D Map, Quiet Tier Filter, Trail Toggles, Subject Pivot)
 btnMap2dMode?.addEventListener("click", () => setCameraMode("map2d"));
-
-document.querySelectorAll("#park-pills-row .park-pill").forEach((btn) => {
-  btn.addEventListener("click", () => {
-    const landmark = btn.dataset.parkLandmark || "Half Dome";
-    const pLat = parseFloat(btn.dataset.parkLat || "");
-    const pLon = parseFloat(btn.dataset.parkLon || "");
-    syncActiveParkPill(btn.dataset.parkId);
-    if (Number.isFinite(pLat) && Number.isFinite(pLon)) {
-      state.landmark = landmark;
-      loadLandmarkScenario({ lat: pLat, lon: pLon, name: landmark });
-    } else {
-      state.landmark = landmark;
-      loadLandmarkScenario(null);
-    }
-  });
-});
 
 document.querySelectorAll("#quiet-tier-group [data-crowd-filter]").forEach((btn) => {
   btn.addEventListener("click", () => {
