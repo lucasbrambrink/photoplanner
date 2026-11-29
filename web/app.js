@@ -85,13 +85,13 @@ const state = {
   })(),
   showViewshed: false,
   isPlayingSun: false,
-  showSunBeams: false,
-  showLightField: false,
+  showSunBeams: true,
+  showLightField: true,
   showAtmosphere: true, // Real 3D HRRR/GOES volumetric clouds + DEM terrain-edge & cloud-gap light shafts ON by default
   fogSliceBand: "p50", // "p10" | "p50" | "p90" | "off" (lightweight 3D fog-sea elevation slice)
   focalLengthMm: 35, // 16 | 24 | 35 | 50 | 70 | 200 (full-frame 35mm camera lens viewfinder)
   showSightlines: true,
-  highlightLandingZone: false,
+  highlightLandingZone: true,
   webcamReport: null,
   selectedWebcamIdx: 0,
   selectedWebcamFrameIdx: -1,
@@ -2829,14 +2829,15 @@ const GPU_VALLEY_LIGHT_VERTEX_SHADER = /* glsl */ `
   }
 
   void main() {
-    // position.x = latOff (-4080..+4080), position.y = dFrac (-0.92..+0.92), position.z = role (0..5)
-    float latOff = position.x;
+    // position.x = latFrac (-0.92..+0.92), position.y = dFrac (-0.92..+0.92), position.z = role (0..6)
+    float latFrac = position.x;
     float dFrac = position.y;
     float role = position.z;
 
     vec3 propDir = normalize(-uSunDirWorld);
     vec3 rightVec = normalize(vec3(-uSunDirWorld.z, 0.0, uSunDirWorld.x) + vec3(1e-5, 0.0, 0.0));
     float halfSpan = uSpanM * 0.475;
+    float latOff = latFrac * halfSpan;
     float stepD = (halfSpan * 1.88) / 36.0;
     float d = dFrac * halfSpan;
 
@@ -2894,10 +2895,12 @@ const GPU_VALLEY_LIGHT_VERTEX_SHADER = /* glsl */ `
     }
 
     vec3 crestOrigin = vec3(pC.x, yC + 5.0, pC.z);
-    vec3 endPos = crestOrigin + propDir * 3200.0;
-    float endDist = 3200.0;
+    float maxRayDist = clamp(uSpanM * 0.28, 3200.0, 9600.0);
+    float marchStep = maxRayDist / 16.0;
+    vec3 endPos = crestOrigin + propDir * maxRayDist;
+    float endDist = maxRayDist;
     for (int m = 1; m <= 16; m++) {
-      float md = float(m) * 200.0;
+      float md = float(m) * marchStep;
       vec3 mp = crestOrigin + propDir * md;
       bool inM = false;
       float gy = sampleLocalY(mp.xz, inM);
@@ -2913,14 +2916,14 @@ const GPU_VALLEY_LIGHT_VERTEX_SHADER = /* glsl */ `
       }
     }
 
-    float ribbonH = 68.0;
+    float ribbonH = clamp(uSpanM * 0.005, 68.0, 145.0);
     vec3 worldPt = crestOrigin;
     vec3 col = uGrazeColor;
     float alpha = 0.0;
 
     if (role < 0.5) {
       // 0: Sunward feeder start
-      worldPt = crestOrigin - propDir * 850.0;
+      worldPt = crestOrigin - propDir * (maxRayDist * 0.26);
       col = uBaseColor;
       alpha = 0.05 * cloudTrans;
     } else if (role < 1.5) {
@@ -2932,7 +2935,7 @@ const GPU_VALLEY_LIGHT_VERTEX_SHADER = /* glsl */ `
       // 2: Leeward end (line)
       worldPt = endPos;
       col = uGrazeColor;
-      alpha = 0.30 * (1.0 - endDist / 4200.0) * cloudTrans;
+      alpha = 0.30 * (1.0 - endDist / (maxRayDist * 1.3)) * cloudTrans;
     } else if (role < 3.5) {
       // 3: Quad bottom-crest
       worldPt = crestOrigin;
@@ -3163,20 +3166,21 @@ function ensureGpuValleyLightField() {
 
   const lineVerts = [];
   const quadVerts = [];
-  for (let latOff = -4080; latOff <= 4080; latOff += 240) {
+  for (let lane = -17; lane <= 17; lane++) {
+    const latFrac = (lane / 17.0) * 0.92;
     for (let s = 2; s <= 34; s++) {
       const dFrac = -0.94 + (s / 36.0) * 1.88;
       // Feeder line (0 -> 1) + Leeward ray line (1 -> 2)
-      lineVerts.push(latOff, dFrac, 0, latOff, dFrac, 1);
-      lineVerts.push(latOff, dFrac, 1, latOff, dFrac, 2);
+      lineVerts.push(latFrac, dFrac, 0, latFrac, dFrac, 1);
+      lineVerts.push(latFrac, dFrac, 1, latFrac, dFrac, 2);
       // Vertical sunlit area quad (3, 4, 5) + (3, 5, 6)
       quadVerts.push(
-        latOff, dFrac, 3,
-        latOff, dFrac, 4,
-        latOff, dFrac, 5,
-        latOff, dFrac, 3,
-        latOff, dFrac, 5,
-        latOff, dFrac, 6
+        latFrac, dFrac, 3,
+        latFrac, dFrac, 4,
+        latFrac, dFrac, 5,
+        latFrac, dFrac, 3,
+        latFrac, dFrac, 5,
+        latFrac, dFrac, 6
       );
     }
   }
@@ -3308,7 +3312,8 @@ function syncGpuLightOverlaysDem(heightTex, gridSize, spanM, minZ) {
 }
 
 function updateValleyLightField(sunDirWorld, elevationDeg) {
-  if (!state.terrainPatch || !state.showLightField || elevationDeg <= -2.5) {
+  const inMapView = state.cameraMode === "orbit" || state.cameraMode === "map2d";
+  if (!state.terrainPatch || !state.showLightField || !inMapView || elevationDeg <= -2.5) {
     lightFieldGroup.visible = false;
     return;
   }
@@ -4337,9 +4342,11 @@ function updateSunRaysAndShader() {
     document.getElementById("lab-drawer") && !document.getElementById("lab-drawer").hidden
   );
   const astroDisclosureEl = document.getElementById("astro-disclosure");
+  const inMapView = state.cameraMode === "orbit" || state.cameraMode === "map2d";
   const shouldBuildSunBeams =
-    state.showSunBeams ||
-    (labDrawerVisible && (Boolean(weatherDisclosure?.open) || Boolean(astroDisclosureEl?.open)));
+    inMapView &&
+    (state.showSunBeams ||
+      (labDrawerVisible && (Boolean(weatherDisclosure?.open) || Boolean(astroDisclosureEl?.open))));
 
   const hasDaySunBeams = Boolean(
     shouldBuildSunBeams && state.shootReport && state.terrainPatch && elevationDeg > -1.0
@@ -4955,6 +4962,7 @@ function setCameraMode(mode) {
   parkTrailsGroup.visible = false;
   quietPinsGroup.visible = false;
   customPinGroup.visible = false;
+  lightFieldGroup.visible = false;
   sunBeamsGroup.visible = false;
 
   const lm = state.shootReport?.target_landmark;
@@ -9733,6 +9741,8 @@ function previewQuietViewpointInTripod(vp) {
   parkTrailsGroup.visible = false;
   quietPinsGroup.visible = false;
   customPinGroup.visible = false;
+  lightFieldGroup.visible = false;
+  sunBeamsGroup.visible = false;
   vfOverlay.hidden = false;
 
   if (lm) {
