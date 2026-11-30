@@ -1,8 +1,9 @@
 //! High-resolution in-process DEM heightmap, LiDAR normal/curvature/AO builder,
 //! and satellite-guided 3D conifer forest scatterer for `pp-render`.
 
-use crate::imagery::{fetch_nested_imagery, NestedImageryAtlases};
+use crate::imagery::{fetch_nested_imagery, NestedImageryAtlases, ATLAS_RES, NEAR_IMAGERY_SPAN_M};
 use crate::mesh::{TrailVertex, TreeInstance};
+use crate::tiles::{choose_elevation_zoom, choose_imagery_zooms, TilePyramidCache};
 use glam::Vec3;
 use pp_terrain::{
     meters_per_deg_lon, ElevationSurface, HybridTerrain, MaxMipmapGrid1m, SrtmCache,
@@ -240,6 +241,93 @@ fn hash_u32(mut x: u32) -> f32 {
     (x as f32) / (u32::MAX as f32)
 }
 
+/// Builds a seamless `1024×1024` terrain heightmap, LiDAR-grade normal/cavity-AO map, nested
+/// satellite imagery, and GPU-instanced 3D conifers directly from the **XYZ Tile Pyramid**
+/// (`AWS Terrarium 10m` + `USGS NAIP / ESRI` — or custom Cloudflare R2 URL!).
+///
+/// Optionally blends a 1 m USGS 3DEP LiDAR core over the central massif when zoomed in (`span_m <= 36 km`).
+pub fn build_streamed_terrain_scene_data(
+    origin_lat: f64,
+    origin_lon: f64,
+    span_m: f64,
+    tile_cache: &TilePyramidCache,
+    fallback_terrain: Option<&HybridTerrain>,
+) -> TerrainSceneData {
+    let res = HEIGHTMAP_RES as usize;
+    let elev_zoom = choose_elevation_zoom(span_m);
+    let (near_zoom, wide_zoom) = choose_imagery_zooms(span_m);
+    let near_span = (span_m * 0.16).clamp(NEAR_IMAGERY_SPAN_M, 14_000.0);
+
+    let ((mut heights_m, elev_ok), ((near_rgba, near_ok), (wide_rgba, wide_ok))) = rayon::join(
+        || tile_cache.sample_heightmap_grid(origin_lat, origin_lon, span_m, res, elev_zoom),
+        || {
+            rayon::join(
+                || tile_cache.stitch_imagery_atlas(origin_lat, origin_lon, near_span, ATLAS_RES, near_zoom),
+                || tile_cache.stitch_imagery_atlas(origin_lat, origin_lon, span_m, ATLAS_RES, wide_zoom),
+            )
+        },
+    );
+
+    // If completely offline and tile pyramid has no cached tiles for this patch, fall back to HybridTerrain
+    if !elev_ok {
+        if let Some(terr) = fallback_terrain {
+            let half = span_m * 0.5;
+            let m_per_lon = meters_per_deg_lon(origin_lat).max(100.0);
+            heights_m.par_chunks_mut(res).enumerate().for_each(|(row, row_slice)| {
+                let v = (row as f64 + 0.5) / res as f64;
+                let north_m = -half + v * span_m;
+                let lat = origin_lat + north_m / METERS_PER_DEG_LAT;
+                for (col, cell) in row_slice.iter_mut().enumerate().take(res) {
+                    let u = (col as f64 + 0.5) / res as f64;
+                    let east_m = -half + u * span_m;
+                    let lon = origin_lon + east_m / m_per_lon;
+                    let z = terr.elevation_m(lat, lon);
+                    *cell = if z.is_finite() { z as f32 } else { 0.0 };
+                }
+            });
+        }
+    } else if span_m <= 36_000.0 {
+        // Blend high-res 1 m 3DEP LiDAR core seamlessly over the central 2 km when available!
+        if let Some(terr) = fallback_terrain {
+            if terr.near_1m.is_some() {
+                let half = span_m * 0.5;
+                let m_per_lon = meters_per_deg_lon(origin_lat).max(100.0);
+                heights_m.par_chunks_mut(res).enumerate().for_each(|(row, row_slice)| {
+                    let north_m = -half + ((row as f64 + 0.5) / res as f64) * span_m;
+                    if north_m.abs() > 1100.0 {
+                        return;
+                    }
+                    let lat = origin_lat + north_m / METERS_PER_DEG_LAT;
+                    for (col, cell) in row_slice.iter_mut().enumerate().take(res) {
+                        let east_m = -half + ((col as f64 + 0.5) / res as f64) * span_m;
+                        if east_m.abs() > 1100.0 {
+                            continue;
+                        }
+                        let lon = origin_lon + east_m / m_per_lon;
+                        let z = terr.elevation_m(lat, lon) as f32;
+                        if z.is_finite() && (z - *cell).abs() < 250.0 {
+                            let edge = ((east_m.abs().max(north_m.abs()) - 850.0) / 250.0).clamp(0.0, 1.0) as f32;
+                            *cell = z * (1.0 - edge) + *cell * edge;
+                        }
+                    }
+                });
+            }
+        }
+    }
+
+    let imagery = NestedImageryAtlases {
+        near_rgba,
+        near_res: ATLAS_RES,
+        near_span_m: near_span,
+        wide_rgba,
+        wide_res: ATLAS_RES,
+        wide_span_m: span_m,
+        has_live_imagery: near_ok || wide_ok,
+    };
+
+    finalize_terrain_scene_data(origin_lat, origin_lon, span_m, heights_m, imagery)
+}
+
 /// Builds the complete `1024x1024` terrain heightmap, LiDAR-grade normal/curvature/AO detail map,
 /// nested multi-resolution satellite imagery atlases, and ~42,000 GPU-instanced 3D conifer trees.
 pub fn build_terrain_scene_data(
@@ -273,6 +361,19 @@ pub fn build_terrain_scene_data(
         },
         || fetch_nested_imagery(origin_lat, origin_lon, span_m, imagery_cache_dir),
     );
+
+    finalize_terrain_scene_data(origin_lat, origin_lon, span_m, heights_m, imagery)
+}
+
+fn finalize_terrain_scene_data(
+    origin_lat: f64,
+    origin_lon: f64,
+    span_m: f64,
+    heights_m: Vec<f32>,
+    imagery: NestedImageryAtlases,
+) -> TerrainSceneData {
+    let res = HEIGHTMAP_RES as usize;
+    let half = span_m * 0.5;
 
     let mut min_elev = f32::INFINITY;
     let mut max_elev = f32::NEG_INFINITY;

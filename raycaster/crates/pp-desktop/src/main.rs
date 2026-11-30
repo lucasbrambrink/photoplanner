@@ -1,8 +1,9 @@
 //! PhotoPlanner Native Desktop App (`wgpu` + `egui` + `pp-render` + `pp-weather` + `pp-trails` + `pp-atmosphere`).
 //!
-//! - Runs natively on **macOS (Metal)**, **Linux (Vulkan)**, and **Windows (DX12)**.
-//! - Supports headless visual QA (`--screenshot <path>`) AND live Tier-1/Tier-2 weather + GPU
-//!   shadow-cache & volumetric cloud benchmarking (`--bench`).
+//! - Seamless US-Wide Tiled 3D Terrain Streaming (`AWS 10m Terrarium` + `USGS NAIP` + `1m 3DEP LiDAR` core)
+//!   with zero-jump floating-origin panning, adaptive `28 / 52 / 88 km` LOD, and Offline Backcountry Packs.
+//! - Optional Thin Rust Edge API backend (`PHOTOPLANNER_API_URL`) with instant `<50 ms` forecasts and
+//!   seamless client-direct fallback.
 
 mod hud;
 mod landmarks;
@@ -16,9 +17,10 @@ use hud::{draw_hud, ClickInspectMode, HudContext, HudState, WeatherOverride};
 use landmarks::{find_preset, LandmarkPreset, PRESET_LANDMARKS};
 use pp_atmosphere::{AtmosphereTelemetry, FluidAtmosphere, GRID_NX, GRID_NY, GRID_NZ};
 use pp_render::{
-    build_fluid_cloud_volume, build_terrain_scene_data, default_imagery_cache_dir,
-    default_srtm_cache_dir, open_terrain_for_location, render_headless_png, CameraMode,
-    FrameParams, PhotoRenderer, SceneCamera, SurfaceStyle, TerrainHit, TerrainSceneData,
+    build_fluid_cloud_volume, build_streamed_terrain_scene_data, default_srtm_cache_dir,
+    download_offline_region_pack, list_offline_region_packs, open_terrain_for_location,
+    render_headless_png, CameraMode, FrameParams, OfflineRegionPackManifest, PhotoRenderer,
+    SceneCamera, SurfaceStyle, TerrainHit, TerrainSceneData, TilePyramidCache,
     DEFAULT_TERRAIN_SPAN_M,
 };
 use pp_solar::solar_position;
@@ -27,6 +29,11 @@ use pp_trails::{
     analyze_custom_tripod_point, open_default_recreation_db, CustomTripodAnalysisReport,
 };
 use pp_weather::{
+    api_client::{
+        configured_api_base_url, fetch_field_report_summary_from_api, fetch_forecast_from_api,
+        fetch_geocode_from_api, fetch_hunt_from_api, fetch_webcams_from_api,
+        submit_field_report_to_api, FieldReportPayload,
+    },
     cache::default_cache_dir,
     calendar::{compute_astro_and_annual_calendar, AstroCalendarReport},
     field_card::{
@@ -51,7 +58,7 @@ use trails::{
 #[derive(Parser, Debug)]
 #[command(
     name = "photoplanner-desktop",
-    about = "PhotoPlanner Native 3D Photorealistic Light, Volumetric Cloud & Weather Desktop App"
+    about = "PhotoPlanner Native 3D Seamless US Terrain, Volumetric Cloud & Weather Desktop App"
 )]
 struct Cli {
     /// Headless screenshot mode: render one frame to this PNG path and exit
@@ -60,6 +67,15 @@ struct Cli {
     /// Starting landmark preset slug (half-dome, el-capitan, mt-tam, grand-teton, mt-rainier, moab)
     #[arg(long, default_value = "half-dome")]
     landmark: String,
+    /// Optional custom latitude (overrides --landmark for any US/global coordinate!)
+    #[arg(long, allow_hyphen_values = true)]
+    lat: Option<f64>,
+    /// Optional custom longitude (overrides --landmark for any US/global coordinate!)
+    #[arg(long, allow_hyphen_values = true)]
+    lon: Option<f64>,
+    /// Terrain streaming viewport span in kilometers (default 28 km; try 52 or 80 for wide ranges)
+    #[arg(long)]
+    span_km: Option<f64>,
     /// Local hour of day (5.0..21.0)
     #[arg(long)]
     hour: Option<f32>,
@@ -69,7 +85,7 @@ struct Cli {
     /// Surface style (photoreal, topo, relief)
     #[arg(long, default_value = "photoreal")]
     surface: String,
-    /// Render from ground viewfinder (Glacier Point / classic vantage) with 50mm lens
+    /// Render from ground viewfinder (classic vantage) with 50mm lens
     #[arg(long)]
     viewfinder: bool,
     /// Draw 3D color-coded trail ribbons in screenshot
@@ -84,7 +100,7 @@ struct Cli {
     /// Light-ray vector field intensity multiplier (0.0..2.0)
     #[arg(long, default_value_t = 1.0)]
     ray_opacity: f32,
-    /// Run live Tier-1 + Tier-2 HRRR S3 weather + GPU compute shadow benchmark and exit
+    /// Run live Tiled Terrain + Tier-1/Tier-2 HRRR S3 + GPU compute shadow benchmark and exit
     #[arg(long)]
     bench: bool,
     /// Screenshot width
@@ -111,6 +127,22 @@ fn parse_surface_style(s: &str) -> SurfaceStyle {
         "relief" => SurfaceStyle::Relief,
         _ => SurfaceStyle::Photoreal,
     }
+}
+
+fn desired_span_for_camera(distance_m: f32) -> f64 {
+    if distance_m < 14_500.0 {
+        DEFAULT_TERRAIN_SPAN_M // 28 km ultra-detailed close-up
+    } else if distance_m < 34_000.0 {
+        52_000.0 // 52 km regional mountain range
+    } else {
+        88_000.0 // 88 km wide continental range panorama
+    }
+}
+
+fn approx_distance_km(lat1: f64, lon1: f64, lat2: f64, lon2: f64) -> f64 {
+    let dn = (lat2 - lat1) * METERS_PER_DEG_LAT;
+    let de = (lon2 - lon1) * meters_per_deg_lon(0.5 * (lat1 + lat2));
+    dn.hypot(de) / 1000.0
 }
 
 fn compute_sun(
@@ -178,7 +210,8 @@ fn stand_camera_at_latlon(
 
 fn snap_camera_to_webcam(camera: &mut SceneCamera, scene: &TerrainSceneData, cam: &WebcamCandidate) {
     let m_per_lon = meters_per_deg_lon(scene.origin_lat).max(100.0);
-    let east = ((cam.lon - scene.origin_lon) * m_per_lon).clamp(-scene.span_m * 0.45, scene.span_m * 0.45);
+    let east = ((cam.lon - scene.origin_lon) * m_per_lon)
+        .clamp(-scene.span_m * 0.45, scene.span_m * 0.45);
     let north = ((cam.lat - scene.origin_lat) * METERS_PER_DEG_LAT)
         .clamp(-scene.span_m * 0.45, scene.span_m * 0.45);
     let ground_z = scene.sample_elev_m(east, north);
@@ -207,44 +240,55 @@ fn snap_camera_to_webcam(camera: &mut SceneCamera, scene: &TerrainSceneData, cam
 
 fn run_live_benchmark(cli: &Cli) -> Result<()> {
     let preset = find_preset(&cli.landmark);
+    let lat = cli.lat.unwrap_or(preset.lat);
+    let lon = cli.lon.unwrap_or(preset.lon);
+    let span_m = cli
+        .span_km
+        .map(|k| k.clamp(10.0, 120.0) * 1000.0)
+        .unwrap_or(DEFAULT_TERRAIN_SPAN_M);
     let date_str = Utc::now().format("%Y-%m-%d").to_string();
     let local_hour = cli.hour.unwrap_or(preset.default_sunset_hour).round() as usize;
 
-    let t_terr = Instant::now();
-    let srtm_dir = default_srtm_cache_dir();
-    let img_dir = default_imagery_cache_dir();
-    let terrain = open_terrain_for_location(preset.lat, preset.lon, DEFAULT_TERRAIN_SPAN_M, &srtm_dir);
-    let scene = build_terrain_scene_data(preset.lat, preset.lon, DEFAULT_TERRAIN_SPAN_M, &terrain, &img_dir);
+    let tile_cache = TilePyramidCache::default();
+    let t_stream = Instant::now();
+    let scene = build_streamed_terrain_scene_data(lat, lon, span_m, &tile_cache, None);
+    let (ec, ic) = tile_cache.ram_tile_counts();
     println!(
-        "[BENCH] Terrain + 1m 3DEP + z15 Imagery + {} trees loaded in {:.2}s",
+        "[BENCH] Seamless XYZ Tile Stream ({:.0}km, {} | RAM {}/{} tiles, {} trees) in {:.2}s",
+        span_m / 1000.0,
+        tile_cache.config.source_label,
+        ec,
+        ic,
         scene.trees.len(),
-        t_terr.elapsed().as_secs_f64()
+        t_stream.elapsed().as_secs_f64()
     );
+
+    let srtm_dir = default_srtm_cache_dir();
+    let terrain = open_terrain_for_location(lat, lon, DEFAULT_TERRAIN_SPAN_M, &srtm_dir);
 
     let engine = WeatherEngine::default();
     let t1 = Instant::now();
     let rep1 = engine.fetch_tier1_fast(
-        preset.lat,
-        preset.lon,
+        lat,
+        lon,
         scene.center_elev_m as f64,
         &date_str,
         local_hour,
         Some(&terrain),
     )?;
     println!(
-        "[BENCH] Tier-1 Weather (NWS + Open-Meteo 13-gate + in-process raycast): {} ms | Verdict='{} {}' | Conf={:?} | Conditions='{}' | Hazards={}",
+        "[BENCH] Tier-1 Weather: {} ms | Verdict='{} {}' | Conf={:?} | Conditions='{}'",
         t1.elapsed().as_millis(),
         rep1.verdict.icon,
         rep1.verdict.headline,
         rep1.verdict.confidence,
         rep1.verdict.conditions_pill,
-        rep1.verdict.hazards.len()
     );
 
     let t2 = Instant::now();
     let rep2 = engine.upgrade_to_tier2_hrrr(rep1, &terrain);
     println!(
-        "[BENCH] Tier-2 HRRR 3km S3 (wrfsfc+wrfprs 3h bracket + Nested 2D Grid + LUT): {} ms | nested={} | bracket_hrs={} | cycle={:?} | lut={}",
+        "[BENCH] Tier-2 HRRR 3km S3: {} ms | nested={} | bracket_hrs={} | cycle={:?} | lut={}",
         t2.elapsed().as_millis(),
         rep2.used_nested_grid,
         rep2.hrrr_bracket_count,
@@ -252,7 +296,6 @@ fn run_live_benchmark(cli: &Cli) -> Result<()> {
         rep2.corridor_lut.is_some()
     );
 
-    // Benchmark FluidAtmosphere 3D cloud spinup
     let tc = Instant::now();
     let (solver, tel) = build_fluid_cloud_volume(&scene, &rep2.verdict.visual_state, 240.0, 6.5);
     println!(
@@ -265,18 +308,6 @@ fn run_live_benchmark(cli: &Cli) -> Result<()> {
         tel.high_cirrus_coverage
     );
 
-    // Benchmark instant zero-network hourly scrub
-    let t_scrub = Instant::now();
-    for h in 6..=20 {
-        let _ = rep2.verdict_for_hour(h);
-    }
-    println!(
-        "[BENCH] 15-hour instant timeline scrub: {:.2} ms total ({:.3} ms/hr)",
-        t_scrub.elapsed().as_secs_f64() * 1000.0,
-        (t_scrub.elapsed().as_secs_f64() * 1000.0) / 15.0
-    );
-
-    // Benchmark GPU compute shadow map caching + half-res 3D volumetric clouds
     let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
     let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
         power_preference: wgpu::PowerPreference::HighPerformance,
@@ -352,32 +383,38 @@ fn run_live_benchmark(cli: &Cli) -> Result<()> {
 
 fn run_headless_screenshot(cli: &Cli, out_path: &std::path::Path) -> Result<()> {
     let preset = find_preset(&cli.landmark);
+    let custom_coords = cli.lat.is_some() && cli.lon.is_some();
+    let lat = cli.lat.unwrap_or(preset.lat);
+    let lon = cli.lon.unwrap_or(preset.lon);
+    let span_m = cli
+        .span_km
+        .map(|k| k.clamp(10.0, 120.0) * 1000.0)
+        .unwrap_or(DEFAULT_TERRAIN_SPAN_M);
     let local_hour = cli.hour.unwrap_or(preset.default_sunset_hour);
     let date_str = Utc::now().format("%Y-%m-%d").to_string();
-    let (sun_az, sun_el) = compute_sun(preset.lat, preset.lon, &date_str, local_hour, None);
+    let (sun_az, sun_el) = compute_sun(lat, lon, &date_str, local_hour, None);
 
+    let tile_cache = TilePyramidCache::default();
     let srtm_dir = default_srtm_cache_dir();
-    let img_dir = default_imagery_cache_dir();
-    let terrain = open_terrain_for_location(preset.lat, preset.lon, DEFAULT_TERRAIN_SPAN_M, &srtm_dir);
-    let scene_data = build_terrain_scene_data(
-        preset.lat,
-        preset.lon,
-        DEFAULT_TERRAIN_SPAN_M,
-        &terrain,
-        &img_dir,
-    );
+    let terrain_opt = if span_m <= 34_000.0 && !custom_coords {
+        Some(open_terrain_for_location(lat, lon, DEFAULT_TERRAIN_SPAN_M, &srtm_dir))
+    } else {
+        None
+    };
+    let scene_data =
+        build_streamed_terrain_scene_data(lat, lon, span_m, &tile_cache, terrain_opt.as_ref());
 
     let ov = parse_weather_override(&cli.weather);
     let mut corridor_lut = None;
     let base_visual = if ov == WeatherOverride::Live {
         let engine = WeatherEngine::default();
         if let Ok(rep1) = engine.fetch_tier1_fast(
-            preset.lat,
-            preset.lon,
+            lat,
+            lon,
             scene_data.center_elev_m as f64,
             &date_str,
             local_hour.round() as usize,
-            Some(&terrain),
+            terrain_opt.as_ref(),
         ) {
             corridor_lut = rep1.corridor_lut.clone();
             rep1.verdict.visual_state
@@ -390,13 +427,25 @@ fn run_headless_screenshot(cli: &Cli, out_path: &std::path::Path) -> Result<()> 
 
     let visual = ov.visual_state_override(base_visual, scene_data.center_elev_m);
     let mut camera = preset.default_camera(scene_data.center_elev_m);
-    let eval_el = if sun_el < 1.5 { 6.5 } else { sun_el };
+    if custom_coords {
+        camera.yaw_deg = 210.0;
+        camera.pitch_deg = 22.0;
+        camera.distance_m = (span_m as f32 * 0.25).clamp(5_500.0, 26_000.0);
+    } else if span_m > 36_000.0 {
+        camera.distance_m = (span_m as f32 * 0.34).clamp(12_000.0, 34_000.0);
+        camera.pitch_deg = 28.0;
+    }
 
-    let mut preset_trails = trails_for_landmark(preset.slug);
+    let eval_el = if sun_el < 1.5 { 6.5 } else { sun_el };
+    let mut preset_trails = if custom_coords {
+        Vec::new()
+    } else {
+        trails_for_landmark(preset.slug)
+    };
     refresh_trail_light_categories(
         &mut preset_trails,
-        preset.lat,
-        preset.lon,
+        lat,
+        lon,
         sun_az as f64,
         eval_el as f64,
     );
@@ -407,8 +456,8 @@ fn run_headless_screenshot(cli: &Cli, out_path: &std::path::Path) -> Result<()> 
                 &scene_data,
                 first_t.vantage_lat,
                 first_t.vantage_lon,
-                preset.lat,
-                preset.lon,
+                lat,
+                lon,
                 50.0,
             );
         }
@@ -445,16 +494,21 @@ fn run_headless_screenshot(cli: &Cli, out_path: &std::path::Path) -> Result<()> 
         cli.height,
         out_path,
     )?;
+    let label = if custom_coords {
+        format!("{:.4}, {:.4}", lat, lon)
+    } else {
+        preset.name.to_string()
+    };
     println!(
-        "Rendered {} ({}x{}, {} trees, trails={}, rays={}, clouds={}, vf={}, sun={:.1}°/{:.1}°) -> {}",
-        preset.name,
+        "Rendered {} ({}x{}, span={:.0}km, {} trees, trails={}, rays={}, clouds={}, sun={:.1}°/{:.1}°) -> {}",
+        label,
         cli.width,
         cli.height,
+        span_m / 1000.0,
         scene_data.trees.len(),
         trail_verts.len() / 6,
         !cli.no_light_rays,
         !cli.no_clouds,
-        cli.viewfinder,
         sun_az,
         eval_el,
         out_path.display()
@@ -463,9 +517,20 @@ fn run_headless_screenshot(cli: &Cli, out_path: &std::path::Path) -> Result<()> 
 }
 
 enum BgMessage {
+    FastTileSceneReady {
+        req_id: u64,
+        scene: Arc<TerrainSceneData>,
+    },
     TerrainReady {
         req_id: u64,
         terrain: Arc<HybridTerrain>,
+        scene: Arc<TerrainSceneData>,
+    },
+    StreamedPatchReady {
+        req_id: u64,
+        new_lat: f64,
+        new_lon: f64,
+        new_span_m: f64,
         scene: Arc<TerrainSceneData>,
     },
     WeatherReady {
@@ -521,6 +586,9 @@ enum BgMessage {
         req_id: u64,
         frame: Result<LoadedWebcamFrame, String>,
     },
+    OfflinePackSaved {
+        result: Result<OfflineRegionPackManifest, String>,
+    },
 }
 
 struct PhotoPlannerApp {
@@ -528,12 +596,17 @@ struct PhotoPlannerApp {
     tex_id: Option<egui::TextureId>,
     device: wgpu::Device,
     queue: wgpu::Queue,
+    tile_cache: Arc<TilePyramidCache>,
+    api_base_url: Option<String>,
 
     active_slug: String,
     active_name: String,
     active_region: String,
     lat: f64,
     lon: f64,
+    weather_origin_lat: f64,
+    weather_origin_lon: f64,
+    scene_span_m: f64,
     date_str: String,
     local_hour: f32,
     last_trail_recolor_hour: f32,
@@ -554,6 +627,7 @@ struct PhotoPlannerApp {
 
     start_instant: Instant,
     req_seq: u64,
+    stream_req_seq: u64,
     weather_req_seq: u64,
     cloud_req_seq: u64,
     sightline_req_seq: u64,
@@ -563,6 +637,7 @@ struct PhotoPlannerApp {
     webcam_req_seq: u64,
 
     terrain_loading: bool,
+    stream_in_flight: bool,
     weather_loading: bool,
     trails_loading: bool,
     clouds_loading: bool,
@@ -573,6 +648,9 @@ struct PhotoPlannerApp {
     hunt_loading: bool,
     astro_loading: bool,
     webcams_loading: bool,
+    offline_pack_saving: bool,
+    offline_pack_status: Option<String>,
+    offline_packs: Vec<OfflineRegionPackManifest>,
 
     center_elev_m: f32,
     tree_count: usize,
@@ -624,18 +702,29 @@ impl PhotoPlannerApp {
             ))
         };
         let (bg_tx, bg_rx) = mpsc::channel();
-        let summary = summarize_local_field_reports(&default_cache_dir(), start_preset.name).ok();
+        let tile_cache = Arc::new(TilePyramidCache::default());
+        let api_base_url = configured_api_base_url();
+        let offline_packs = list_offline_region_packs(&tile_cache.config.cache_dir);
+        let summary = api_base_url
+            .as_deref()
+            .and_then(|u| fetch_field_report_summary_from_api(u, start_preset.name).ok())
+            .or_else(|| summarize_local_field_reports(&default_cache_dir(), start_preset.name).ok());
 
         let mut app = Self {
             renderer,
             tex_id,
             device,
             queue,
+            tile_cache,
+            api_base_url,
             active_slug: start_preset.slug.to_string(),
             active_name: start_preset.name.to_string(),
             active_region: start_preset.region.to_string(),
             lat: start_preset.lat,
             lon: start_preset.lon,
+            weather_origin_lat: start_preset.lat,
+            weather_origin_lon: start_preset.lon,
+            scene_span_m: DEFAULT_TERRAIN_SPAN_M,
             date_str: Local::now().format("%Y-%m-%d").to_string(),
             local_hour: start_preset.default_sunset_hour,
             last_trail_recolor_hour: start_preset.default_sunset_hour,
@@ -654,6 +743,7 @@ impl PhotoPlannerApp {
             hud: HudState::default(),
             start_instant: Instant::now(),
             req_seq: 0,
+            stream_req_seq: 0,
             weather_req_seq: 0,
             cloud_req_seq: 0,
             sightline_req_seq: 0,
@@ -662,6 +752,7 @@ impl PhotoPlannerApp {
             astro_req_seq: 0,
             webcam_req_seq: 0,
             terrain_loading: false,
+            stream_in_flight: false,
             weather_loading: false,
             trails_loading: false,
             clouds_loading: false,
@@ -672,6 +763,9 @@ impl PhotoPlannerApp {
             hunt_loading: false,
             astro_loading: false,
             webcams_loading: false,
+            offline_pack_saving: false,
+            offline_pack_status: None,
+            offline_packs,
             center_elev_m: start_preset.elev_m as f32,
             tree_count: 0,
             terrain_arc: None,
@@ -717,11 +811,16 @@ impl PhotoPlannerApp {
         custom_region: Option<String>,
     ) {
         self.req_seq += 1;
+        self.stream_req_seq += 1;
         self.weather_req_seq += 1;
         let req_id = self.req_seq;
         let w_req_id = self.weather_req_seq;
         self.lat = lat;
         self.lon = lon;
+        self.weather_origin_lat = lat;
+        self.weather_origin_lon = lon;
+        self.scene_span_m = DEFAULT_TERRAIN_SPAN_M;
+        self.stream_in_flight = false;
         self.clicked_hit = None;
         self.custom_target = None;
         self.sightline_report = None;
@@ -745,7 +844,7 @@ impl PhotoPlannerApp {
         } else {
             self.active_slug = "custom".to_string();
             self.active_name = custom_name.unwrap_or_else(|| format!("{:.3}, {:.3}", lat, lon));
-            self.active_region = custom_region.unwrap_or_else(|| "Custom Location".to_string());
+            self.active_region = custom_region.unwrap_or_else(|| "US Tiled Terrain".to_string());
             self.trails = Vec::new();
         }
 
@@ -758,16 +857,44 @@ impl PhotoPlannerApp {
         self.weather_error = None;
 
         let tx = self.bg_tx.clone();
+        let tile_cache = Arc::clone(&self.tile_cache);
+        let api_url = self.api_base_url.clone();
         let date_str = self.date_str.clone();
         let local_hour = self.local_hour.round() as usize;
         let approx_elev = self.center_elev_m as f64;
         let slug = self.active_slug.clone();
         let (sun_az, sun_el) = compute_sun(lat, lon, &date_str, self.local_hour, None);
 
-        // Thread 1: Fast Tier-1 Weather (<400ms) immediately
+        // Thread 0: Instant XYZ Tile Pyramid Stream (~250-600ms anywhere in the US!)
+        let tx_fast = self.bg_tx.clone();
+        let tc_fast = Arc::clone(&tile_cache);
+        std::thread::spawn(move || {
+            let scene = Arc::new(build_streamed_terrain_scene_data(
+                lat,
+                lon,
+                DEFAULT_TERRAIN_SPAN_M,
+                &tc_fast,
+                None,
+            ));
+            let _ = tx_fast.send(BgMessage::FastTileSceneReady { req_id, scene });
+        });
+
+        // Thread 1: Fast Weather (Edge API server if configured, else Tier-1 direct)
         let tx_w = self.bg_tx.clone();
         let date_w = date_str.clone();
+        let api_w = api_url.clone();
         std::thread::spawn(move || {
+            if let Some(ref base) = api_w {
+                if let Ok(rep) =
+                    fetch_forecast_from_api(base, lat, lon, approx_elev, &date_w, local_hour)
+                {
+                    let _ = tx_w.send(BgMessage::WeatherReady {
+                        req_id: w_req_id,
+                        report: Box::new(rep),
+                    });
+                    return;
+                }
+            }
             let engine = WeatherEngine::default();
             match engine.fetch_tier1_fast(lat, lon, approx_elev, &date_w, local_hour, None) {
                 Ok(rep1) => {
@@ -785,22 +912,21 @@ impl PhotoPlannerApp {
             }
         });
 
-        // Thread 2: 1m 3DEP LiDAR + SRTM + z15 Imagery + 35k Trees -> Trails + Tier-2 HRRR 3h Bracket + LUT
+        // Thread 2: 1m USGS 3DEP LiDAR core + HybridTerrain -> Trails + Tier-2 HRRR 3h Bracket + LUT
         std::thread::spawn(move || {
             let srtm_dir = default_srtm_cache_dir();
-            let img_dir = default_imagery_cache_dir();
             let terrain = Arc::new(open_terrain_for_location(
                 lat,
                 lon,
                 DEFAULT_TERRAIN_SPAN_M,
                 &srtm_dir,
             ));
-            let scene = Arc::new(build_terrain_scene_data(
+            let scene = Arc::new(build_streamed_terrain_scene_data(
                 lat,
                 lon,
                 DEFAULT_TERRAIN_SPAN_M,
-                &terrain,
-                &img_dir,
+                &tile_cache,
+                Some(&terrain),
             ));
             let elev = scene.center_elev_m as f64;
             let _ = tx.send(BgMessage::TerrainReady {
@@ -828,6 +954,18 @@ impl PhotoPlannerApp {
                 });
             });
 
+            // If API server already served a full Tier-2 report, no redundant client HRRR parse needed
+            if let Some(ref base) = api_url {
+                if let Ok(rep) = fetch_forecast_from_api(base, lat, lon, elev, &date_str, local_hour)
+                {
+                    let _ = tx.send(BgMessage::WeatherReady {
+                        req_id: w_req_id,
+                        report: Box::new(rep),
+                    });
+                    return;
+                }
+            }
+
             let engine = WeatherEngine::default();
             match engine.fetch_tier1_fast(lat, lon, elev, &date_str, local_hour, Some(&terrain)) {
                 Ok(rep1) => {
@@ -851,13 +989,42 @@ impl PhotoPlannerApp {
         });
     }
 
+    /// Triggers a zero-jump floating-origin background tile stream centered at `(new_lat, new_lon)`
+    /// with adaptive `new_span_m` (`28 / 52 / 88 km`) for seamless US-wide roaming!
+    fn start_floating_origin_stream(&mut self, new_lat: f64, new_lon: f64, new_span_m: f64) {
+        self.stream_req_seq += 1;
+        let s_id = self.stream_req_seq;
+        self.stream_in_flight = true;
+        let tile_cache = Arc::clone(&self.tile_cache);
+        let tx = self.bg_tx.clone();
+        std::thread::spawn(move || {
+            let scene = Arc::new(build_streamed_terrain_scene_data(
+                new_lat,
+                new_lon,
+                new_span_m,
+                &tile_cache,
+                None,
+            ));
+            let _ = tx.send(BgMessage::StreamedPatchReady {
+                req_id: s_id,
+                new_lat,
+                new_lon,
+                new_span_m,
+                scene,
+            });
+        });
+    }
+
     fn start_weather_only_load(&mut self) {
         self.weather_req_seq += 1;
         let w_req_id = self.weather_req_seq;
         self.weather_loading = true;
         self.weather_error = None;
+        self.weather_origin_lat = self.lat;
+        self.weather_origin_lon = self.lon;
 
         let tx = self.bg_tx.clone();
+        let api_url = self.api_base_url.clone();
         let lat = self.lat;
         let lon = self.lon;
         let elev = self.center_elev_m as f64;
@@ -866,6 +1033,16 @@ impl PhotoPlannerApp {
         let terrain_opt = self.terrain_arc.clone();
 
         std::thread::spawn(move || {
+            if let Some(ref base) = api_url {
+                if let Ok(rep) = fetch_forecast_from_api(base, lat, lon, elev, &date_str, local_hour)
+                {
+                    let _ = tx.send(BgMessage::WeatherReady {
+                        req_id: w_req_id,
+                        report: Box::new(rep),
+                    });
+                    return;
+                }
+            }
             let engine = WeatherEngine::default();
             match engine.fetch_tier1_fast(
                 lat,
@@ -997,9 +1174,14 @@ impl PhotoPlannerApp {
         let pid = self.place_req_seq;
         self.place_loading = true;
         self.place_error = None;
+        let api_url = self.api_base_url.clone();
         let tx = self.bg_tx.clone();
         std::thread::spawn(move || {
-            let res = search_places(&query, &default_cache_dir()).map_err(|e| e.to_string());
+            let res = api_url
+                .as_deref()
+                .and_then(|u| fetch_geocode_from_api(u, &query).ok())
+                .map(Ok)
+                .unwrap_or_else(|| search_places(&query, &default_cache_dir()).map_err(|e| e.to_string()));
             let _ = tx.send(BgMessage::PlaceSearchReady {
                 req_id: pid,
                 results: res,
@@ -1012,6 +1194,7 @@ impl PhotoPlannerApp {
         let hid = self.hunt_req_seq;
         self.hunt_loading = true;
         self.hunt_error = None;
+        let api_url = self.api_base_url.clone();
         let lat = self.lat;
         let lon = self.lon;
         let scope = self.hud.hunt_scope;
@@ -1019,15 +1202,21 @@ impl PhotoPlannerApp {
         let date_str = self.date_str.clone();
         let tx = self.bg_tx.clone();
         std::thread::spawn(move || {
-            let res = run_regional_light_hunt(
-                lat,
-                lon,
-                scope,
-                &date_str,
-                phase,
-                &default_cache_dir(),
-            )
-            .map_err(|e| e.to_string());
+            let res = api_url
+                .as_deref()
+                .and_then(|u| fetch_hunt_from_api(u, lat, lon, scope, &date_str, phase).ok())
+                .map(Ok)
+                .unwrap_or_else(|| {
+                    run_regional_light_hunt(
+                        lat,
+                        lon,
+                        scope,
+                        &date_str,
+                        phase,
+                        &default_cache_dir(),
+                    )
+                    .map_err(|e| e.to_string())
+                });
             let _ = tx.send(BgMessage::HuntReady {
                 req_id: hid,
                 report: res,
@@ -1061,11 +1250,15 @@ impl PhotoPlannerApp {
         let wid = self.webcam_req_seq;
         self.webcams_loading = true;
         self.webcam_error = None;
+        let api_url = self.api_base_url.clone();
         let lat = self.lat;
         let lon = self.lon;
         let tx = self.bg_tx.clone();
         std::thread::spawn(move || {
-            let cams = find_nearest_webcams(lat, lon, 90.0, 6, &default_cache_dir());
+            let cams = api_url
+                .as_deref()
+                .and_then(|u| fetch_webcams_from_api(u, lat, lon).ok())
+                .unwrap_or_else(|| find_nearest_webcams(lat, lon, 90.0, 6, &default_cache_dir()));
             let first = cams.first().cloned();
             let _ = tx.send(BgMessage::WebcamsListReady {
                 req_id: wid,
@@ -1100,7 +1293,28 @@ impl PhotoPlannerApp {
         });
     }
 
-    fn poll_background(&mut self, ctx: &egui::Context, active_visual: WeatherVisualState, sun_az: f32, sun_el: f32) {
+    fn start_offline_pack_download(&mut self) {
+        self.offline_pack_saving = true;
+        self.offline_pack_status = Some("Downloading 25 km pyramid…".to_string());
+        let tile_cache = Arc::clone(&self.tile_cache);
+        let name = self.active_name.clone();
+        let lat = self.lat;
+        let lon = self.lon;
+        let tx = self.bg_tx.clone();
+        std::thread::spawn(move || {
+            let res = download_offline_region_pack(&tile_cache, &name, lat, lon, 25.0)
+                .map_err(|e| e.to_string());
+            let _ = tx.send(BgMessage::OfflinePackSaved { result: res });
+        });
+    }
+
+    fn poll_background(
+        &mut self,
+        ctx: &egui::Context,
+        active_visual: WeatherVisualState,
+        sun_az: f32,
+        sun_el: f32,
+    ) {
         let mut msgs = Vec::new();
         while let Ok(m) = self.bg_rx.try_recv() {
             msgs.push(m);
@@ -1108,11 +1322,7 @@ impl PhotoPlannerApp {
         let mut need_cloud_build = false;
         for msg in msgs {
             match msg {
-                BgMessage::TerrainReady {
-                    req_id,
-                    terrain,
-                    scene,
-                } if req_id == self.req_seq => {
+                BgMessage::FastTileSceneReady { req_id, scene } if req_id == self.req_seq => {
                     self.center_elev_m = scene.center_elev_m;
                     self.tree_count = scene.trees.len();
                     self.camera.target.y = scene.center_elev_m - 120.0;
@@ -1120,10 +1330,65 @@ impl PhotoPlannerApp {
                         .upload_terrain_scene(&self.device, &self.queue, &scene);
                     let trail_verts = build_trails_geometry(&scene, &self.trails);
                     self.renderer.upload_trails(&self.device, &trail_verts);
-                    self.terrain_arc = Some(terrain);
                     self.scene_arc = Some(scene);
                     self.terrain_loading = false;
                     need_cloud_build = true;
+                }
+                BgMessage::TerrainReady {
+                    req_id,
+                    terrain,
+                    scene,
+                } if req_id == self.req_seq => {
+                    // Only overwrite GPU scene if the user hasn't already panned far away via streaming!
+                    let drifted = approx_distance_km(
+                        self.lat,
+                        self.lon,
+                        scene.origin_lat,
+                        scene.origin_lon,
+                    );
+                    if drifted < 2.5 {
+                        self.center_elev_m = scene.center_elev_m;
+                        self.tree_count = scene.trees.len();
+                        self.renderer
+                            .upload_terrain_scene(&self.device, &self.queue, &scene);
+                        let trail_verts = build_trails_geometry(&scene, &self.trails);
+                        self.renderer.upload_trails(&self.device, &trail_verts);
+                        self.scene_arc = Some(scene);
+                    }
+                    self.terrain_arc = Some(terrain);
+                    self.terrain_loading = false;
+                    need_cloud_build = true;
+                }
+                BgMessage::StreamedPatchReady {
+                    req_id,
+                    new_lat,
+                    new_lon,
+                    new_span_m,
+                    scene,
+                } if req_id == self.stream_req_seq => {
+                    let old_lat = self.lat;
+                    let old_lon = self.lon;
+                    let m_per_lon = meters_per_deg_lon(old_lat).max(100.0);
+                    let delta_east = ((new_lon - old_lon) * m_per_lon) as f32;
+                    let delta_north = ((new_lat - old_lat) * METERS_PER_DEG_LAT) as f32;
+
+                    // Atomically rebase camera, grab anchor, and GPU terrain in the EXACT same frame -> ZERO jump!
+                    self.camera.shift_origin(delta_east, delta_north);
+                    if let Some(ref mut anchor) = self.grab_anchor {
+                        anchor.x -= delta_east;
+                        anchor.z += delta_north;
+                    }
+                    self.lat = new_lat;
+                    self.lon = new_lon;
+                    self.scene_span_m = new_span_m;
+                    self.center_elev_m = scene.center_elev_m;
+                    self.tree_count = scene.trees.len();
+                    self.renderer
+                        .upload_terrain_scene(&self.device, &self.queue, &scene);
+                    let trail_verts = build_trails_geometry(&scene, &self.trails);
+                    self.renderer.upload_trails(&self.device, &trail_verts);
+                    self.scene_arc = Some(scene);
+                    self.stream_in_flight = false;
                 }
                 BgMessage::TrailsReady { req_id, trails } if req_id == self.req_seq => {
                     self.trails_loading = false;
@@ -1275,6 +1540,21 @@ impl PhotoPlannerApp {
                         }
                     }
                 }
+                BgMessage::OfflinePackSaved { result } => {
+                    self.offline_pack_saving = false;
+                    match result {
+                        Ok(m) => {
+                            let mb = m.bytes_on_disk as f64 / (1024.0 * 1024.0);
+                            self.offline_pack_status =
+                                Some(format!("Saved {} tiles ({:.1} MB)", m.tile_count, mb));
+                            self.offline_packs =
+                                list_offline_region_packs(&self.tile_cache.config.cache_dir);
+                        }
+                        Err(e) => {
+                            self.offline_pack_status = Some(format!("Pack err: {}", e));
+                        }
+                    }
+                }
                 _ => {}
             }
         }
@@ -1305,6 +1585,27 @@ impl eframe::App for PhotoPlannerApp {
             .visual_state_override(base_visual, self.center_elev_m);
 
         self.poll_background(&ctx, active_visual, sun_az, sun_el);
+
+        // Seamless Floating-Origin US-Wide Tile Streaming trigger (infinite pan + adaptive zoom LOD!)
+        if !self.terrain_loading
+            && !self.stream_in_flight
+            && self.scene_arc.is_some()
+            && matches!(self.camera.mode, CameraMode::Orbit | CameraMode::Map2D)
+        {
+            let pan_offset_m = self.camera.target.x.hypot(self.camera.target.z);
+            let target_span = desired_span_for_camera(self.camera.distance_m);
+            let pan_threshold = (self.scene_span_m as f32 * 0.24).max(4_500.0);
+            let span_changed = (target_span - self.scene_span_m).abs() > 14_000.0;
+
+            if pan_offset_m > pan_threshold || span_changed {
+                let focus_lat = (self.lat + (-self.camera.target.z as f64) / METERS_PER_DEG_LAT)
+                    .clamp(-80.0, 80.0);
+                let focus_lon = (self.lon
+                    + (self.camera.target.x as f64) / meters_per_deg_lon(self.lat).max(100.0))
+                    .clamp(-179.9, 179.9);
+                self.start_floating_origin_stream(focus_lat, focus_lon, target_span);
+            }
+        }
 
         // Live 3D Fluid Wind Advection stepping (~1.5 Hz on worker thread when toggled on)
         if self.show_volumetric_clouds
@@ -1549,6 +1850,18 @@ impl eframe::App for PhotoPlannerApp {
 
         // Floating Translucent Icon-Driven HUD + Unified Right-Hand Inspector Drawer
         let custom_tgt_name = self.custom_target.as_ref().map(|t| t.2.as_str());
+        let drifted_km = approx_distance_km(
+            self.lat,
+            self.lon,
+            self.weather_origin_lat,
+            self.weather_origin_lon,
+        ) as f32;
+        let cached_tiles = self.tile_cache.ram_tile_counts();
+        let api_label = self
+            .api_base_url
+            .as_deref()
+            .unwrap_or("Direct Client (set PHOTOPLANNER_API_URL for Edge Server)");
+
         let mut hc = HudContext {
             active_name: &self.active_name,
             active_region: &self.active_region,
@@ -1598,6 +1911,15 @@ impl eframe::App for PhotoPlannerApp {
             webcams_loading: self.webcams_loading,
             webcam_error: self.webcam_error.as_deref(),
             field_report_summary: self.field_report_summary.as_ref(),
+            scene_span_km: (self.scene_span_m / 1000.0) as f32,
+            stream_in_flight: self.stream_in_flight,
+            weather_drifted_km: drifted_km,
+            tile_source_label: &self.tile_cache.config.source_label,
+            cached_tiles,
+            api_backend_label: api_label,
+            offline_packs: &self.offline_packs,
+            offline_pack_saving: self.offline_pack_saving,
+            offline_pack_status: self.offline_pack_status.as_deref(),
         };
         let actions = draw_hud(&ctx, &mut self.hud, &mut hc);
 
@@ -1609,6 +1931,8 @@ impl eframe::App for PhotoPlannerApp {
         } else if let Some((name, region, la, lo, target_h)) = actions.jump_to_hunt_spot {
             self.local_hour = target_h as f32;
             self.start_location_load(la, lo, None, Some(name), Some(region));
+        } else if actions.sync_weather_here {
+            self.start_location_load(self.lat, self.lon, None, None, Some("Panned Area".to_string()));
         } else if let Some(new_date) = actions.switch_date {
             if new_date != self.date_str {
                 self.date_str = new_date;
@@ -1687,6 +2011,9 @@ impl eframe::App for PhotoPlannerApp {
                 .visual_state_override(base_visual, self.center_elev_m);
             self.start_cloud_volume_build(next_vis, sun_az, sun_el);
         }
+        if actions.save_offline_pack {
+            self.start_offline_pack_download();
+        }
         if actions.export_field_card {
             let rows: Vec<FieldCardTrailRow> = self
                 .trails
@@ -1731,15 +2058,31 @@ impl eframe::App for PhotoPlannerApp {
             }
         }
         if let Some((outcome, crowd)) = actions.submit_field_report {
-            if let Ok(sum) = submit_local_field_report(
-                &default_cache_dir(),
-                &self.active_name,
-                self.lat,
-                self.lon,
-                &self.date_str,
-                outcome,
-                crowd,
-            ) {
+            let payload = FieldReportPayload {
+                spot_name: self.active_name.clone(),
+                lat: self.lat,
+                lon: self.lon,
+                date_str: self.date_str.clone(),
+                outcome: outcome.to_string(),
+                crowd: crowd.to_string(),
+            };
+            let res = self
+                .api_base_url
+                .as_deref()
+                .and_then(|u| submit_field_report_to_api(u, &payload).ok())
+                .or_else(|| {
+                    submit_local_field_report(
+                        &default_cache_dir(),
+                        &self.active_name,
+                        self.lat,
+                        self.lon,
+                        &self.date_str,
+                        outcome,
+                        crowd,
+                    )
+                    .ok()
+                });
+            if let Some(sum) = res {
                 self.field_report_summary = Some(sum);
             }
         }
@@ -1749,6 +2092,7 @@ impl eframe::App for PhotoPlannerApp {
             || active_visual.fog_density > 0.02
             || self.live_wind_evolution
             || self.terrain_loading
+            || self.stream_in_flight
             || self.weather_loading
             || self.trails_loading
             || self.clouds_loading
@@ -1757,6 +2101,7 @@ impl eframe::App for PhotoPlannerApp {
             || self.hunt_loading
             || self.astro_loading
             || self.webcams_loading
+            || self.offline_pack_saving
         {
             ctx.request_repaint();
         }
@@ -1776,7 +2121,7 @@ fn main() -> Result<()> {
     let _ = PRESET_LANDMARKS;
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_title("LightFinder Desktop — Native 3D Topographic & Atmospheric Engine")
+            .with_title("LightFinder Desktop — Seamless US 3D Terrain & Atmospheric Engine")
             .with_inner_size([1440.0, 900.0])
             .with_min_inner_size([960.0, 620.0]),
         renderer: eframe::Renderer::Wgpu,

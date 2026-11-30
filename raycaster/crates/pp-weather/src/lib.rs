@@ -8,6 +8,7 @@
 //!   in-process via `pp-raycast::corridor` (`evaluate_corridor_ray`, `evaluate_sky_dome_fire`,
 //!   and `compute_corridor_radiative_lut`).
 
+pub mod api_client;
 pub mod cache;
 pub mod calendar;
 pub mod field_card;

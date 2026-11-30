@@ -202,9 +202,18 @@ impl SceneCamera {
             let forward_horiz = Vec3::new(-yaw.sin(), 0.0, -yaw.cos());
             let scale = self.distance_m * 0.0014;
             self.target += right * (-dx * scale) + forward_horiz * (dy * scale);
-            self.target.x = self.target.x.clamp(-11_500.0, 11_500.0);
-            self.target.z = self.target.z.clamp(-11_500.0, 11_500.0);
+            self.target.x = self.target.x.clamp(-45_000.0, 45_000.0);
+            self.target.z = self.target.z.clamp(-45_000.0, 45_000.0);
         }
+    }
+
+    /// Atomically rebases camera world-space coordinates when the floating-origin terrain stream
+    /// recenters by `(delta_east_m, delta_north_m)` so there is zero visual jump during panning!
+    pub fn shift_origin(&mut self, delta_east_m: f32, delta_north_m: f32) {
+        self.target.x -= delta_east_m;
+        self.target.z += delta_north_m;
+        self.eye_pos.x -= delta_east_m;
+        self.eye_pos.z += delta_north_m;
     }
 
     /// Intersects a world-space ray with horizontal plane `y = plane_y` (returns `None` near/above horizon).
@@ -213,7 +222,7 @@ impl SceneCamera {
             return None;
         }
         let t = (plane_y - orig.y) / dir.y;
-        if !(10.0..=65_000.0).contains(&t) {
+        if !(10.0..=140_000.0).contains(&t) {
             return None;
         }
         Some(orig + dir * t)
@@ -230,9 +239,9 @@ impl SceneCamera {
         if let Some(cur) = Self::intersect_horizontal_plane(orig, dir, anchor.y) {
             let dx = anchor.x - cur.x;
             let dz = anchor.z - cur.z;
-            if (dx * dx + dz * dz).sqrt() < 4_500.0 {
-                self.target.x = (self.target.x + dx).clamp(-11_500.0, 11_500.0);
-                self.target.z = (self.target.z + dz).clamp(-11_500.0, 11_500.0);
+            if (dx * dx + dz * dz).sqrt() < 12_000.0 {
+                self.target.x = (self.target.x + dx).clamp(-45_000.0, 45_000.0);
+                self.target.z = (self.target.z + dz).clamp(-45_000.0, 45_000.0);
                 return true;
             }
         }
@@ -243,7 +252,7 @@ impl SceneCamera {
         match self.mode {
             CameraMode::Orbit | CameraMode::Map2D => {
                 let factor = (1.0 - delta * 0.0015).clamp(0.75, 1.35);
-                self.distance_m = (self.distance_m * factor).clamp(450.0, 32_000.0);
+                self.distance_m = (self.distance_m * factor).clamp(450.0, 82_000.0);
             }
             CameraMode::Viewfinder => {
                 let factor = (1.0 + delta * 0.0012).clamp(0.85, 1.18);
@@ -306,5 +315,17 @@ mod tests {
         cam.set_mode(CameraMode::Orbit);
         assert!((cam.yaw_deg - 142.0).abs() < 1e-3);
         assert!((cam.pitch_deg - 27.0).abs() < 1e-3);
+    }
+
+    #[test]
+    fn test_floating_origin_shift_preserves_eye_relative_offset() {
+        let mut cam = SceneCamera::default();
+        cam.target = Vec3::new(4500.0, 2100.0, -3200.0);
+        let rel_before = cam.eye_position() - cam.target;
+        cam.shift_origin(4500.0, 3200.0);
+        assert!(cam.target.x.abs() < 1e-3);
+        assert!(cam.target.z.abs() < 1e-3);
+        let rel_after = cam.eye_position() - cam.target;
+        assert!((rel_before - rel_after).length() < 1e-3);
     }
 }

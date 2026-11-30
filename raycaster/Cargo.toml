@@ -9,6 +9,7 @@ members = [
     "crates/pp-weather",
     "crates/pp-render",
     "crates/pp-desktop",
+    "crates/pp-api",
     "crates/pp-wasm",
     "crates/pp-cli",
 ]

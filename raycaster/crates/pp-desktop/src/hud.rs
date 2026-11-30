@@ -14,7 +14,7 @@ use crate::trails::PhotoTrail;
 use egui::{Align2, Color32, CornerRadius, Frame, Margin, Pos2, Rect, Stroke, Vec2};
 use pp_atmosphere::AtmosphereTelemetry;
 use pp_raycast::{CorridorCrossSectionSample, SkyDomeFireReport};
-use pp_render::{CameraMode, SceneCamera, SurfaceStyle, TerrainHit};
+use pp_render::{CameraMode, OfflineRegionPackManifest, SceneCamera, SurfaceStyle, TerrainHit};
 use pp_trails::{CrowdTier, CustomTripodAnalysisReport, LightCategory};
 use pp_weather::{
     calendar::AstroCalendarReport,
@@ -230,6 +230,8 @@ pub struct HudActions {
     pub export_field_card: bool,
     pub submit_field_report: Option<(&'static str, &'static str)>,
     pub rebuild_clouds: bool,
+    pub save_offline_pack: bool,
+    pub sync_weather_here: bool,
 }
 
 pub struct HudContext<'a> {
@@ -281,6 +283,15 @@ pub struct HudContext<'a> {
     pub webcams_loading: bool,
     pub webcam_error: Option<&'a str>,
     pub field_report_summary: Option<&'a FieldReportSummary>,
+    pub scene_span_km: f32,
+    pub stream_in_flight: bool,
+    pub weather_drifted_km: f32,
+    pub tile_source_label: &'a str,
+    pub cached_tiles: (usize, usize),
+    pub api_backend_label: &'a str,
+    pub offline_packs: &'a [OfflineRegionPackManifest],
+    pub offline_pack_saving: bool,
+    pub offline_pack_status: Option<&'a str>,
 }
 
 fn glass_frame() -> Frame {
@@ -658,7 +669,7 @@ pub fn draw_hud(ctx: &egui::Context, hud: &mut HudState, hc: &mut HudContext<'_>
             });
         });
 
-    // 1B. CLICKABLE FLOATING COMPASS ROSE PILL (Top-Right below top bar)
+    // 1B. CLICKABLE FLOATING COMPASS ROSE + STREAMING STATUS PILL (Top-Right below top bar)
     egui::Area::new(egui::Id::unique("pp_compass_pill"))
         .anchor(Align2::RIGHT_TOP, Vec2::new(-14.0, 62.0))
         .show(ctx, |ui| {
@@ -666,6 +677,22 @@ pub fn draw_hud(ctx: &egui::Context, hud: &mut HudState, hc: &mut HudContext<'_>
             let lbl = format!("🧭 {} {:.0}°", compass_cardinal(hdg), hdg);
             glass_frame().inner_margin(Margin::symmetric(8, 5)).show(ui, |ui| {
                 ui.horizontal(|ui| {
+                    if hc.weather_drifted_km >= 10.0
+                        && pill_button(
+                            ui,
+                            &format!("📡 Forecast Here ({:.0}km)", hc.weather_drifted_km),
+                            true,
+                        )
+                        .on_hover_text(
+                            "Fetch live NOAA NWS, HRRR 3 km & OSM trails for this panned location",
+                        )
+                        .clicked()
+                    {
+                        actions.sync_weather_here = true;
+                    }
+                    if hc.stream_in_flight {
+                        ui.spinner();
+                    }
                     if pill_button(ui, &lbl, hdg < 2.0 || hdg > 358.0)
                         .on_hover_text("Click to reset camera North-Up")
                         .clicked()
@@ -1980,10 +2007,70 @@ fn draw_scene_tab(ui: &mut egui::Ui, hc: &mut HudContext<'_>, actions: &mut HudA
     ui.checkbox(hc.show_trees, "🌲 3D Instanced Conifer Forests");
     ui.checkbox(hc.show_trails, "🥾 3D Color-Coded Trail Ribbons");
     ui.checkbox(hc.show_precip, "🌧 3D Rain & Snow Precipitation");
+
+    ui.add_space(6.0);
+    ui.separator();
+    ui.label(
+        egui::RichText::new("🗺 US-WIDE TILE STREAMING & OFFLINE PACKS")
+            .strong()
+            .size(10.0)
+            .color(Color32::from_rgb(148, 163, 184)),
+    );
+    ui.label(
+        egui::RichText::new(format!(
+            "Tiles: {} · Span {:.0} km · RAM {}/{} tiles",
+            hc.tile_source_label, hc.scene_span_km, hc.cached_tiles.0, hc.cached_tiles.1
+        ))
+        .size(10.5)
+        .color(Color32::from_rgb(186, 230, 253)),
+    );
+    ui.label(
+        egui::RichText::new(format!("API: {}", hc.api_backend_label))
+            .size(10.0)
+            .color(Color32::from_rgb(148, 163, 184)),
+    );
+    ui.horizontal(|ui| {
+        if pill_button(ui, "⬇ Save Offline Pack (25 km)", !hc.offline_pack_saving).clicked()
+            && !hc.offline_pack_saving
+        {
+            actions.save_offline_pack = true;
+        }
+        if hc.offline_pack_saving {
+            ui.spinner();
+        }
+        if let Some(st) = hc.offline_pack_status {
+            ui.label(
+                egui::RichText::new(st)
+                    .size(10.0)
+                    .color(Color32::from_rgb(52, 211, 153)),
+            );
+        }
+    });
+    if !hc.offline_packs.is_empty() {
+        ui.add_space(3.0);
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = Vec2::new(4.0, 3.0);
+            for pk in hc.offline_packs.iter().take(6) {
+                let mb = pk.bytes_on_disk as f64 / (1024.0 * 1024.0);
+                let lbl = format!("📦 {} ({:.1}MB)", pk.name, mb);
+                if pill_button(ui, &lbl, false)
+                    .on_hover_text(format!(
+                        "{} tiles cached offline ({:.0} km radius)",
+                        pk.tile_count, pk.radius_km
+                    ))
+                    .clicked()
+                {
+                    actions.switch_custom =
+                        Some((pk.center_lat, pk.center_lon, Some(pk.name.clone())));
+                }
+            }
+        });
+    }
+
     ui.add_space(4.0);
     ui.label(
         egui::RichText::new(
-            "Grab & Drag: Pan · Right/Shift-Drag: Orbit · Scroll/Pinch: Zoom · WASD/QE/R · Click: Inspect LOS",
+            "Grab & Drag: Infinite Pan · Right/Shift-Drag: Orbit · Scroll/Pinch: Zoom · Click: Inspect LOS",
         )
         .size(10.0)
         .color(Color32::from_rgb(148, 163, 184)),
