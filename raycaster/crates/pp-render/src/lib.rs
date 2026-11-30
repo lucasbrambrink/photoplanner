@@ -15,7 +15,8 @@ pub use mesh::{
     TreeVertex,
 };
 pub use renderer::{
-    build_fluid_cloud_volume, render_headless_png, FrameParams, PhotoRenderer, SurfaceStyle,
+    build_fluid_cloud_volume, build_fluid_cloud_volume_with_sounding, render_headless_png,
+    FrameParams, PhotoRenderer, SurfaceStyle,
 };
 pub use terrain_data::{
     build_streamed_terrain_scene_data, build_terrain_scene_data, default_3dep_cache_dir,

@@ -16,7 +16,8 @@ struct SceneUniforms {
     fog_params: vec4<f32>,
     wind_storm: vec4<f32>,      // x=wind_e, y=wind_n, z=storm_darkening, w=sky_fire
     render_flags: vec4<f32>,    // x=style, y=shadow_depth, z=has_imagery, w=has_corridor_lut
-    ray_params: vec4<f32>,      // x=ray_opacity, y=unused, z=unused, w=unused
+    ray_params: vec4<f32>,      // x=ray_opacity, y=cloud_domain_m, z=cloud_z_base_m, w=cloud_z_top_m
+    cloud_params: vec4<f32>,    // x=cloud_base_m, y=cloud_top_m, z=has_corridor_slab, w=slab_max_dist_km
 };
 
 @group(0) @binding(0) var<uniform> u: SceneUniforms;
@@ -24,6 +25,7 @@ struct SceneUniforms {
 @group(0) @binding(5) var s_linear: sampler;
 @group(0) @binding(6) var t_shadow: texture_2d<f32>;
 @group(0) @binding(7) var t_corridor_lut: texture_2d<f32>;
+@group(0) @binding(8) var t_corridor_slab: texture_2d<f32>;
 
 struct VsIn {
     @location(0) a: f32,
@@ -194,15 +196,23 @@ fn vs_main(in: VsIn) -> VsOut {
     let right_xz = vec2<f32>(-prop_horiz.y, prop_horiz.x);
     let tan_el = clamp(sun_dir.y / horiz_len, 0.008, 2.2);
 
-    // Physical beam palette coupled to solar elevation + CorridorRadiativeLut + weather transmittance
+    // Physical beam palette coupled to solar elevation + 1..100 km tropospheric corridor gates!
     let golden = smoothstep(24.0, 3.0, sun_el_deg);
     let blue_hr = smoothstep(3.5, 0.4, sun_el_deg);
     let storm = u.wind_storm.z;
-    let beam_trans = u.sun_beam_rgb.w;
+    var beam_trans = u.sun_beam_rgb.w;
+    var gate_warm = 0.35;
+    if (u.cloud_params.z > 0.5) {
+        let peak_v = clamp(u.terrain_params.w / 13000.0, 0.02, 0.98);
+        // Sample 1 km gate (u ≈ 0.085) which already integrates cumulative survival from 100 km horizon!
+        let slab_s = textureSampleLevel(t_corridor_slab, s_linear, vec2<f32>(0.085, peak_v), 0.0);
+        beam_trans = mix(beam_trans, slab_s.b, 0.65);
+        gate_warm = slab_s.a;
+    }
     // Keep rays legible even on overcast/stormy days (cool slate-silver) while blazing gold in clear golden hour
-    let weather_vis = mix(0.32, 1.0, clamp(beam_trans * (1.0 - storm * 0.65), 0.0, 1.0));
+    let weather_vis = mix(0.26, 1.0, clamp(beam_trans * (1.0 - storm * 0.65), 0.0, 1.0));
 
-    let clear_gold = mix(vec3<f32>(1.0, 0.90, 0.56), vec3<f32>(1.0, 0.68, 0.20), golden);
+    let clear_gold = mix(vec3<f32>(1.0, 0.90, 0.56), vec3<f32>(1.0, 0.66, 0.18), clamp(golden * (0.7 + 0.5 * gate_warm), 0.0, 1.0));
     let alpenglow = mix(clear_gold, vec3<f32>(1.0, 0.44, 0.24), blue_hr * 0.72);
     let beam_tint = mix(vec3<f32>(1.0), clamp(u.sun_beam_rgb.rgb * 1.35, vec3<f32>(0.55), vec3<f32>(1.25)), 0.45);
     let storm_col = vec3<f32>(0.68, 0.78, 0.92);

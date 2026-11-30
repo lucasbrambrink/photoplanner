@@ -279,6 +279,7 @@ pub extern "C" fn wasm_set_params(params_ptr: *const f32, len: usize, reseed: u3
             solar_elevation_deg: s[20],
             solar_azimuth_deg: s[21],
             seed: if len >= 23 { s[22] as u32 } else { eng.atmosphere.params.seed },
+            ..AtmosphericParams::default()
         };
         eng.atmosphere.update_params(p, reseed != 0);
         eng.refresh_telemetry();

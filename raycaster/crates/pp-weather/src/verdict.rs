@@ -82,6 +82,11 @@ pub struct WeatherVisualState {
     pub cloud_low: f32,
     pub cloud_mid: f32,
     pub cloud_high: f32,
+    /// Physical primary cloud deck base & top altitudes in meters ASL (LCL / nimbostratus ceiling)
+    #[serde(default = "default_cloud_base_m")]
+    pub cloud_base_m: f32,
+    #[serde(default = "default_cloud_top_m")]
+    pub cloud_top_m: f32,
     /// Valley/marine fog deck parameters (meters ASL)
     pub fog_base_m: f32,
     pub fog_top_m: f32,
@@ -101,6 +106,14 @@ pub struct WeatherVisualState {
     pub sky_fire_intensity: f32,
 }
 
+fn default_cloud_base_m() -> f32 {
+    2400.0
+}
+
+fn default_cloud_top_m() -> f32 {
+    5800.0
+}
+
 impl Default for WeatherVisualState {
     fn default() -> Self {
         Self {
@@ -113,6 +126,8 @@ impl Default for WeatherVisualState {
             cloud_low: 0.15,
             cloud_mid: 0.20,
             cloud_high: 0.30,
+            cloud_base_m: 2800.0,
+            cloud_top_m: 6200.0,
             fog_base_m: 100.0,
             fog_top_m: 450.0,
             fog_density: 0.0,
@@ -540,6 +555,30 @@ pub fn synthesize_verdict(
         + if matches!(precip_kind, PrecipKind::Thunderstorm) { 0.3 } else { 0.0 })
         .clamp(0.0, 0.85);
 
+    // Physical Espy LCL cloud base (`z_base = sfc + 125 * (T - Td)`), anchored cleanly above
+    // valley floors & summit shoulders during rain/snow nimbostratus so clouds crown the skyline!
+    let spread_c = (surface.temp_c - surface.dewpoint_c).max(0.35);
+    let precip_active = rain_intensity > 0.08 || snow_intensity > 0.08;
+    let raw_lcl_m = target_elev_m + 125.0 * spread_c;
+    let cloud_base_m = if precip_active {
+        let low_ceiling = (target_elev_m + 850.0 + (95.0 * spread_c).min(450.0))
+            .clamp(1200.0, 4800.0);
+        low_ceiling as f32
+    } else if fog_density > 0.25 {
+        (target_elev_m - 600.0).max(40.0) as f32
+    } else if surface.cloud_low_pct >= 25.0 {
+        raw_lcl_m.clamp(target_elev_m + 450.0, target_elev_m + 2100.0) as f32
+    } else {
+        (target_elev_m + 1650.0).clamp(2800.0, 4800.0) as f32
+    };
+    let cloud_top_m = if precip_active {
+        (cloud_base_m + 2800.0 + (rain_intensity.max(snow_intensity)) * 1100.0).clamp(5000.0, 8600.0)
+    } else if surface.cloud_mid_pct >= 20.0 {
+        (cloud_base_m + 2400.0).clamp(4400.0, 7400.0)
+    } else {
+        (cloud_base_m + 1350.0).clamp(3600.0, 6200.0)
+    };
+
     let visual_state = WeatherVisualState {
         precip_kind,
         rain_intensity,
@@ -550,6 +589,8 @@ pub fn synthesize_verdict(
         cloud_low: (surface.cloud_low_pct / 100.0).clamp(0.0, 1.0) as f32,
         cloud_mid: (surface.cloud_mid_pct / 100.0).clamp(0.0, 1.0) as f32,
         cloud_high: (surface.cloud_high_pct / 100.0).clamp(0.0, 1.0) as f32,
+        cloud_base_m,
+        cloud_top_m,
         fog_base_m: (target_elev_m - 600.0).max(20.0) as f32,
         fog_top_m: (target_elev_m.min(950.0) + 220.0) as f32,
         fog_density,

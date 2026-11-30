@@ -12,6 +12,8 @@ struct SceneUniforms {
     fog_params: vec4<f32>,
     wind_storm: vec4<f32>,
     render_flags: vec4<f32>,
+    ray_params: vec4<f32>,
+    cloud_params: vec4<f32>,    // x = cloud_base_m, y = cloud_top_m, z = has_slab, w = max_dist_km
 };
 
 @group(0) @binding(0) var<uniform> u: SceneUniforms;
@@ -67,6 +69,21 @@ fn vs_main(@builtin(vertex_index) vid: u32, @builtin(instance_index) iid: u32) -
     let rel_z = fract((base_z - u.camera_pos.z) / box_xz) * box_xz - box_xz * 0.5;
     let center = u.camera_pos.xyz + vec3<f32>(rel_x, rel_y, rel_z);
 
+    // Physical cloud-base ceiling: rain & snow ONLY exist inside/below the nimbostratus cloud base!
+    // If the camera orbits above the cloud deck, particles vanish cleanly instead of falling from clear sky.
+    let cloud_ceiling_m = u.cloud_params.x + 260.0;
+    let below_cloud = select(
+        1.0,
+        1.0 - smoothstep(cloud_ceiling_m - 180.0, cloud_ceiling_m + 140.0, center.y),
+        u.cloud_params.x > 100.0,
+    );
+    if (below_cloud < 0.02) {
+        out.clip_pos = vec4<f32>(2.0, 2.0, 2.0, 1.0);
+        out.quad_uv = vec2<f32>(0.0);
+        out.kind_alpha = vec2<f32>(0.0);
+        return out;
+    }
+
     var corners = array<vec2<f32>, 6>(
         vec2<f32>(-1.0, -1.0),
         vec2<f32>( 1.0, -1.0),
@@ -93,7 +110,7 @@ fn vs_main(@builtin(vertex_index) vid: u32, @builtin(instance_index) iid: u32) -
 
     out.clip_pos = u.view_proj * vec4<f32>(world_p, 1.0);
     out.quad_uv = c;
-    out.kind_alpha = vec2<f32>(is_snow, dist_fade * total_int);
+    out.kind_alpha = vec2<f32>(is_snow, dist_fade * total_int * below_cloud);
     return out;
 }
 

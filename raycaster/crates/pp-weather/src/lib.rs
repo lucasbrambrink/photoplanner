@@ -17,6 +17,7 @@ pub mod hrrr_grib2;
 pub mod hunt;
 pub mod nws;
 pub mod open_meteo;
+pub mod troposphere;
 pub mod verdict;
 pub mod webcams;
 
@@ -24,8 +25,8 @@ use anyhow::Result;
 use chrono::{DateTime, NaiveDate, TimeZone, Utc};
 use pp_raycast::{
     compute_corridor_radiative_lut, evaluate_corridor_ray, evaluate_sky_dome_fire,
-    AtmosphericCorridorState, CorridorRadiativeLut, CorridorRayResult, SkyDomeFireReport,
-    DEFAULT_MAX_CORRIDOR_KM,
+    AtmosphericCorridorState, CorridorRadiativeLut, CorridorRayResult, CorridorStationProfile,
+    SkyDomeFireReport, DEFAULT_MAX_CORRIDOR_KM,
 };
 use pp_solar::solar_position;
 use pp_terrain::HybridTerrain;
@@ -40,7 +41,11 @@ pub use hrrr_grib2::{
 pub use nws::{fetch_nws_summary, NwsAlert, NwsForecastSummary, NwsHourlyPeriod, NwsPeriod};
 pub use open_meteo::{
     fetch_open_meteo_corridor, DailyForecastDay, HourlySurfacePoint, ModelConsensus,
-    OpenMeteoCorridorBundle, CORRIDOR_BACKOFF_KM,
+    OpenMeteoCorridorBundle, TroposphericLevel, CORRIDOR_BACKOFF_KM, TROPOSPHERIC_PRESSURE_HPA,
+};
+pub use troposphere::{
+    CorridorGateSummary, TroposphericCorridorSlab, CANONICAL_LIGHT_GATES_KM, SLAB_ALT_BINS,
+    SLAB_DIST_BINS, SLAB_MAX_ALT_M, SLAB_MAX_DIST_KM,
 };
 pub use verdict::{
     synthesize_verdict, ActionableVerdict, ConfidenceTier, HazardBadge, HazardSeverity, PrecipKind,
@@ -72,6 +77,15 @@ pub struct WeatherReport {
     pub corridor_ray: Option<CorridorRayResult>,
     pub sky_dome_fire: Option<SkyDomeFireReport>,
     pub corridor_lut: Option<CorridorRadiativeLut>,
+    /// 16-station (`0, 1, 2, 5, 10 .. 100 .. 365 km`) tropospheric corridor profiles
+    #[serde(default)]
+    pub corridor_stations: Vec<CorridorStationProfile>,
+    /// 8-level tropospheric pressure soundings (`925..250 hPa`) per local hour (`0..23`)
+    #[serde(default)]
+    pub tropospheric_hourly: Vec<Vec<TroposphericLevel>>,
+    /// Pre-integrated `64 × 32` tropospheric cloud & `1..100 km` horizon light-casting slab
+    #[serde(default)]
+    pub corridor_slab: Option<TroposphericCorridorSlab>,
     pub verdict: ActionableVerdict,
 }
 
@@ -99,6 +113,15 @@ impl WeatherReport {
             None,
         );
         (pt, v)
+    }
+
+    /// Returns the real 8-level tropospheric isobaric sounding (`925..250 hPa`) for `local_hour`.
+    pub fn tropospheric_levels_for_hour(&self, local_hour: usize) -> &[TroposphericLevel] {
+        if self.tropospheric_hourly.is_empty() {
+            return &[];
+        }
+        let idx = local_hour.min(self.tropospheric_hourly.len().saturating_sub(1));
+        &self.tropospheric_hourly[idx]
     }
 }
 
@@ -220,6 +243,7 @@ impl WeatherEngine {
                         utc_offset_seconds: (approx_offset_h * 3600) as i32,
                         target_hourly: hourly_pts,
                         corridor_stations: Vec::new(),
+                        tropospheric_hourly: Vec::new(),
                         consensus: ModelConsensus {
                             model_names: vec![format!("NOAA NWS ({})", nws.office)],
                             cloud_total_pcts: vec![cloud_pct],
@@ -254,7 +278,7 @@ impl WeatherEngine {
             nested_grid: None,
         };
 
-        let (corridor_ray, sky_dome_fire) = if let Some(terr) = terrain {
+        let (corridor_ray, sky_dome_fire, corridor_lut) = if let Some(terr) = terrain {
             let eval_el = sp_exact.apparent_elevation_deg.max(0.2);
             let cr = evaluate_corridor_ray(
                 terr,
@@ -273,9 +297,20 @@ impl WeatherEngine {
                 sp_exact.azimuth_deg,
                 eval_el,
             );
-            (Some(cr), Some(sdf))
+            // Always build Tier-1 station-backed 360° radiative LUT so days 3-7 & fast startup
+            // still receive curved-Earth horizon & corridor beam transmittance!
+            let lut = compute_corridor_radiative_lut(
+                terr,
+                &corridor_state,
+                lat,
+                lon,
+                eval_el,
+                72,
+                24,
+            );
+            (Some(cr), Some(sdf), Some(lut))
         } else {
-            (None, None)
+            (None, None, None)
         };
 
         let verdict = synthesize_verdict(
@@ -290,6 +325,19 @@ impl WeatherEngine {
             None,
             None,
         );
+
+        let tropo_now: &[TroposphericLevel] = om
+            .tropospheric_hourly
+            .get(h_idx)
+            .map(|v| v.as_slice())
+            .unwrap_or(&[]);
+        let corridor_slab = Some(TroposphericCorridorSlab::from_forecast(
+            &om.corridor_stations,
+            tropo_now,
+            &verdict.visual_state,
+            target_elev_m as f32,
+            sp_exact.apparent_elevation_deg as f32,
+        ));
 
         Ok(WeatherReport {
             lat,
@@ -312,7 +360,10 @@ impl WeatherEngine {
             nws: nws_res,
             corridor_ray,
             sky_dome_fire,
-            corridor_lut: None,
+            corridor_lut,
+            corridor_stations: om.corridor_stations,
+            tropospheric_hourly: om.tropospheric_hourly,
+            corridor_slab,
             verdict,
         })
     }
@@ -341,21 +392,23 @@ impl WeatherEngine {
 
         let hrrr = bracket.center;
         let eval_el = report.sun_elevation_deg.max(0.2);
-        let mut stations = Vec::new();
-        if let Ok(om) = fetch_open_meteo_corridor(
-            report.lat,
-            report.lon,
-            report.sun_azimuth_deg,
-            &report.date_str,
-            report.local_hour,
-            &self.cache_dir,
-        ) {
-            stations = om.corridor_stations;
+        let mut stations = report.corridor_stations.clone();
+        if stations.is_empty() {
+            if let Ok(om) = fetch_open_meteo_corridor(
+                report.lat,
+                report.lon,
+                report.sun_azimuth_deg,
+                &report.date_str,
+                report.local_hour,
+                &self.cache_dir,
+            ) {
+                stations = om.corridor_stations;
+            }
         }
         let corridor_state = AtmosphericCorridorState {
             azimuth_center_deg: report.sun_azimuth_deg,
             max_corridor_km: DEFAULT_MAX_CORRIDOR_KM,
-            stations,
+            stations: stations.clone(),
             nested_grid: Some(hrrr.nested_grid),
         };
 
@@ -399,6 +452,15 @@ impl WeatherEngine {
             Some(hs.wind_gust_kmh),
             Some(hs.aod_550),
         );
+        let tropo_now = report.tropospheric_levels_for_hour(report.local_hour);
+        report.corridor_slab = Some(TroposphericCorridorSlab::from_forecast(
+            &stations,
+            tropo_now,
+            &report.verdict.visual_state,
+            report.target_elev_m as f32,
+            eval_el as f32,
+        ));
+        report.corridor_stations = stations;
         report.used_nested_grid = cr.used_nested_grid;
         report.corridor_ray = Some(cr);
         report.sky_dome_fire = Some(sdf);

@@ -18,11 +18,11 @@ use hud::{draw_hud, ClickInspectMode, HudContext, HudState, WeatherOverride};
 use landmarks::{find_preset, LandmarkPreset, PRESET_LANDMARKS};
 use pp_atmosphere::{AtmosphereTelemetry, FluidAtmosphere, GRID_NX, GRID_NY, GRID_NZ};
 use pp_render::{
-    build_fluid_cloud_volume, build_streamed_terrain_scene_data, default_srtm_cache_dir,
-    download_offline_region_pack, list_offline_region_packs, open_terrain_for_location,
-    render_headless_png, CameraMode, FrameParams, OfflineRegionPackManifest, PhotoRenderer,
-    SceneCamera, SurfaceStyle, TerrainHit, TerrainSceneData, TerrariumElevationSurface,
-    TilePyramidCache, DEFAULT_TERRAIN_SPAN_M,
+    build_fluid_cloud_volume, build_fluid_cloud_volume_with_sounding,
+    build_streamed_terrain_scene_data, default_srtm_cache_dir, download_offline_region_pack, list_offline_region_packs,
+    open_terrain_for_location, render_headless_png, CameraMode, FrameParams,
+    OfflineRegionPackManifest, PhotoRenderer, SceneCamera, SurfaceStyle, TerrainHit,
+    TerrainSceneData, TerrariumElevationSurface, TilePyramidCache, DEFAULT_TERRAIN_SPAN_M,
 };
 use pp_solar::solar_position;
 use pp_terrain::{meters_per_deg_lon, HybridTerrain, METERS_PER_DEG_LAT};
@@ -46,7 +46,7 @@ use pp_weather::{
     webcams::{
         fetch_live_webcam_frame, find_nearest_webcams, LoadedWebcamFrame, WebcamCandidate,
     },
-    WeatherEngine, WeatherReport, WeatherVisualState,
+    TroposphericCorridorSlab, WeatherEngine, WeatherReport, WeatherVisualState,
 };
 use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver};
@@ -671,6 +671,8 @@ enum BgMessage {
 }
 
 type CachedGoldenHours = (i64, i64, String, Option<i32>, (f32, f32));
+type CloudSig = (u64, u8, u8, u8, u8, u8, u8);
+type SlabSig = (u64, u8, u8, u8, u8, u8, i16);
 
 struct PhotoPlannerApp {
     egui_ctx: egui::Context,
@@ -714,7 +716,8 @@ struct PhotoPlannerApp {
     frozen_anim_time_sec: f32,
     render_gen: u64,
     last_render_fingerprint: Option<u64>,
-    last_cloud_sig: Option<(u64, u8, u8, u8)>,
+    last_cloud_sig: Option<CloudSig>,
+    last_slab_sig: Option<SlabSig>,
     req_seq: u64,
     stream_req_seq: u64,
     weather_req_seq: u64,
@@ -747,6 +750,7 @@ struct PhotoPlannerApp {
     scene_arc: Option<Arc<TerrainSceneData>>,
     cloud_solver: Option<Arc<Mutex<FluidAtmosphere>>>,
     cloud_telemetry: Option<AtmosphereTelemetry>,
+    active_corridor_slab: Option<TroposphericCorridorSlab>,
 
     trails: Vec<PhotoTrail>,
     clicked_hit: Option<TerrainHit>,
@@ -851,6 +855,7 @@ impl PhotoPlannerApp {
             render_gen: 1,
             last_render_fingerprint: None,
             last_cloud_sig: None,
+            last_slab_sig: None,
             req_seq: 0,
             stream_req_seq: 0,
             weather_req_seq: 0,
@@ -881,6 +886,7 @@ impl PhotoPlannerApp {
             scene_arc: None,
             cloud_solver: None,
             cloud_telemetry: None,
+            active_corridor_slab: None,
             trails: Vec::new(),
             clicked_hit: None,
             custom_target: None,
@@ -1041,7 +1047,9 @@ impl PhotoPlannerApp {
         self.webcam_error = None;
         self.cloud_solver = None;
         self.cloud_telemetry = None;
+        self.active_corridor_slab = None;
         self.last_cloud_sig = None;
+        self.last_slab_sig = None;
         self.cached_golden_hours = None;
         self.hud.field_card_status = None;
         self.last_interaction = Instant::now();
@@ -1311,6 +1319,79 @@ impl PhotoPlannerApp {
         });
     }
 
+    /// Instantly (<0.3ms) rebuilds and uploads the `64 × 32` curved-Earth `TroposphericCorridorSlab`
+    /// (`1, 2, 5, 10, 25, 50, 100 km -> horizon` cloud layers & radiative light gates) whenever live
+    /// weather, weather override preset (`Snowstorm`/`Rainstorm`/`CoastalFog`/`GoldenClear`),
+    /// scrubbed hour, or solar elevation changes — and triggers a fresh 3D fluid cloud core in the background!
+    fn sync_tropospheric_atmosphere(
+        &mut self,
+        weather: WeatherVisualState,
+        sun_az: f32,
+        sun_el: f32,
+    ) {
+        let ov_id = match self.weather_override {
+            WeatherOverride::Live => 0u8,
+            WeatherOverride::GoldenClear => 1u8,
+            WeatherOverride::Rainstorm => 2u8,
+            WeatherOverride::Snowstorm => 3u8,
+            WeatherOverride::CoastalFog => 4u8,
+        };
+        let precip_q = (weather.rain_intensity.max(weather.snow_intensity) * 10.0).round() as u8;
+        let fog_q = (weather.fog_density * 10.0).round() as u8;
+        let cl_q = (weather.cloud_low * 10.0).round() as u8;
+        let cm_q = (weather.cloud_mid * 10.0).round() as u8;
+        let ch_q = (weather.cloud_high * 10.0).round() as u8;
+        let el_q = (sun_el * 2.0).round() as i16;
+        let slab_sig: SlabSig = (
+            self.weather_req_seq
+                .wrapping_mul(31)
+                .wrapping_add(self.req_seq),
+            ov_id,
+            cl_q,
+            cm_q,
+            precip_q,
+            fog_q,
+            el_q,
+        );
+
+        if self.last_slab_sig != Some(slab_sig) {
+            self.last_slab_sig = Some(slab_sig);
+            let h_idx = (self.local_hour.round() as usize).min(23);
+            let slab = if self.weather_override == WeatherOverride::Live {
+                if let Some(ref rep) = self.weather_report {
+                    let tropo = rep.tropospheric_levels_for_hour(h_idx);
+                    TroposphericCorridorSlab::from_forecast(
+                        &rep.corridor_stations,
+                        tropo,
+                        &weather,
+                        self.center_elev_m,
+                        sun_el,
+                    )
+                } else {
+                    TroposphericCorridorSlab::from_visual_state(
+                        &weather,
+                        self.center_elev_m,
+                        sun_el,
+                    )
+                }
+            } else {
+                TroposphericCorridorSlab::from_visual_state(&weather, self.center_elev_m, sun_el)
+            };
+            self.renderer
+                .upload_corridor_slab(&self.device, &self.queue, &slab);
+            self.active_corridor_slab = Some(slab);
+            self.render_gen = self.render_gen.wrapping_add(1);
+        }
+
+        // Automatically trigger a background 3D FluidAtmosphere rebuild whenever clouds/precip/override change!
+        if self.show_volumetric_clouds && self.scene_arc.is_some() {
+            let cloud_sig: CloudSig = (self.req_seq, ov_id, cl_q, cm_q, ch_q, precip_q, fog_q);
+            if self.last_cloud_sig != Some(cloud_sig) {
+                self.start_cloud_volume_build(weather, sun_az, sun_el, false);
+            }
+        }
+    }
+
     fn start_cloud_volume_build(
         &mut self,
         weather: WeatherVisualState,
@@ -1321,11 +1402,21 @@ impl PhotoPlannerApp {
         let Some(scene) = self.scene_arc.clone() else {
             return;
         };
-        let sig = (
+        let ov_id = match self.weather_override {
+            WeatherOverride::Live => 0u8,
+            WeatherOverride::GoldenClear => 1u8,
+            WeatherOverride::Rainstorm => 2u8,
+            WeatherOverride::Snowstorm => 3u8,
+            WeatherOverride::CoastalFog => 4u8,
+        };
+        let sig: CloudSig = (
             self.req_seq,
+            ov_id,
             (weather.cloud_low * 10.0).round() as u8,
             (weather.cloud_mid * 10.0).round() as u8,
             (weather.cloud_high * 10.0).round() as u8,
+            (weather.rain_intensity.max(weather.snow_intensity) * 10.0).round() as u8,
+            (weather.fog_density * 10.0).round() as u8,
         );
         if !force && self.last_cloud_sig == Some(sig) {
             return;
@@ -1334,11 +1425,25 @@ impl PhotoPlannerApp {
         self.cloud_req_seq += 1;
         let cid = self.cloud_req_seq;
         self.clouds_loading = true;
+        let h_idx = (self.local_hour.round() as usize).min(23);
+        let sounding = if self.weather_override == WeatherOverride::Live {
+            self.weather_report
+                .as_ref()
+                .map(|r| r.tropospheric_levels_for_hour(h_idx).to_vec())
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
         let tx = self.bg_tx.clone();
         let ctx_c = self.egui_ctx.clone();
         std::thread::spawn(move || {
-            let (solver, telemetry) =
-                build_fluid_cloud_volume(&scene, &weather, sun_az, sun_el.max(1.5));
+            let (solver, telemetry) = build_fluid_cloud_volume_with_sounding(
+                &scene,
+                &weather,
+                &sounding,
+                sun_az,
+                sun_el.max(1.5),
+            );
             let rgba = solver.rgba_volume.clone();
             let domain_xy_m = solver.params.domain_xy_m;
             let z_base_m = solver.params.z_base_m;
@@ -1695,6 +1800,7 @@ impl PhotoPlannerApp {
                     }
                     self.weather_error = None;
                     self.weather_report = Some(*report);
+                    self.last_slab_sig = None;
                     self.render_gen = self.render_gen.wrapping_add(1);
                     if !self.trails.is_empty() {
                         self.rebuild_shaded_trails(false);
@@ -1904,6 +2010,24 @@ impl eframe::App for PhotoPlannerApp {
             .visual_state_override(base_visual, self.center_elev_m);
 
         self.poll_background(&ctx, active_visual, sun_az, sun_el);
+
+        // Re-evaluate active visual state after poll_background in case live weather just arrived,
+        // then sync the curved-Earth 1..100 km tropospheric slab & 3D fluid cloud volume!
+        let utc_off = self.weather_report.as_ref().map(|r| r.utc_offset_seconds);
+        let (sun_az, sun_el) =
+            compute_sun(self.lat, self.lon, &self.date_str, self.local_hour, utc_off);
+        let scrubbed_verdict = self
+            .weather_report
+            .as_ref()
+            .map(|r| r.verdict_for_hour(self.local_hour.round() as usize).1);
+        let base_visual = scrubbed_verdict
+            .as_ref()
+            .map(|v| v.visual_state)
+            .unwrap_or_default();
+        let active_visual = self
+            .weather_override
+            .visual_state_override(base_visual, self.center_elev_m);
+        self.sync_tropospheric_atmosphere(active_visual, sun_az, sun_el);
 
         // Seamless Floating-Origin US-Wide Tile Streaming trigger (infinite pan + adaptive zoom LOD!)
         if !self.terrain_loading
@@ -2329,6 +2453,8 @@ impl eframe::App for PhotoPlannerApp {
             weather: self.weather_report.as_ref(),
             weather_error: self.weather_error.as_deref(),
             scrubbed_verdict: scrubbed_verdict.as_ref(),
+            active_visual,
+            corridor_slab: self.active_corridor_slab.as_ref(),
             trails: &self.trails,
             trails_loading: self.trails_loading,
             clicked_hit: self.clicked_hit,
@@ -2688,6 +2814,8 @@ fn compute_scene_fingerprint(
     w.cloud_low.to_bits().hash(&mut h);
     w.cloud_mid.to_bits().hash(&mut h);
     w.cloud_high.to_bits().hash(&mut h);
+    w.cloud_base_m.to_bits().hash(&mut h);
+    w.cloud_top_m.to_bits().hash(&mut h);
     w.fog_density.to_bits().hash(&mut h);
     w.storm_darkening.to_bits().hash(&mut h);
     w.direct_transmittance.to_bits().hash(&mut h);

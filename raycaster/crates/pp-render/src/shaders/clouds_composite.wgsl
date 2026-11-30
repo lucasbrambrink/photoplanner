@@ -24,5 +24,6 @@ fn fs_composite(in: VsOut) -> @location(0) vec4<f32> {
     if (c.a < 0.004) {
         discard;
     }
-    return c;
+    // Unpremultiply after bilinear filter -> exact alpha-weighted interpolation with ZERO dark fringe!
+    return vec4<f32>(c.rgb / max(c.a, 0.004), c.a);
 }

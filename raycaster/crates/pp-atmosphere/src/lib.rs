@@ -88,6 +88,15 @@ pub struct AtmosphericParams {
     pub vorticity_confinement: f32,
     /// Upper-tropospheric (`7.2..11.8 km`) ice supersaturation boost (`0.0..2.0`) for 3D cirrus uncinus.
     pub cirrus_ice_boost: f32,
+    /// Active rain/storm precipitation intensity `[0.0..1.0]` driving thick low-mid nimbostratus decks.
+    #[serde(default)]
+    pub precip_intensity: f32,
+    /// Active snowfall intensity `[0.0..1.0]` driving cold mixed-phase snow-bearing nimbostratus.
+    #[serde(default)]
+    pub snow_intensity: f32,
+    /// Optional explicit physical cloud base altitude (meters ASL, `0.0` = derive from Espy LCL).
+    #[serde(default)]
+    pub cloud_base_m: f32,
     /// Current solar geometry (drives sunlit anabatic slope thermals vs. nocturnal katabatic valley mist).
     pub solar_elevation_deg: f32,
     pub solar_azimuth_deg: f32,
@@ -121,6 +130,9 @@ impl Default for AtmosphericParams {
             orographic_wave_gain: 1.15,
             vorticity_confinement: 1.15,
             cirrus_ice_boost: 1.0,
+            precip_intensity: 0.0,
+            snow_intensity: 0.0,
+            cloud_base_m: 0.0,
             solar_elevation_deg: 11.0,
             solar_azimuth_deg: 256.0,
             seed: 1337,
@@ -721,13 +733,19 @@ impl FluidAtmosphere {
             let sfc_rh = (self.params.surface_rh_pct * 0.01).clamp(0.15, 0.99);
             let low_cov = (self.params.low_cloud_pct * 0.01).clamp(0.0, 1.0);
             let mid_cov = (self.params.mid_cloud_pct * 0.01).clamp(0.0, 1.0);
+            let precip_int = self.params.precip_intensity.max(self.params.snow_intensity).clamp(0.0, 1.0);
 
             // Estimate physical Lifting Condensation Level `z_LCL` so cumulus & stratocumulus decks
             // form crisp, flat horizontal condensation bases with towering billowing crowns above!
             let tc_sfc = self.params.surface_temp_c;
             let gamma_lcl = sfc_rh.ln() + (17.67 * tc_sfc) / (243.5 + tc_sfc);
             let td_sfc = (243.5 * gamma_lcl) / (17.67 - gamma_lcl);
-            let lcl_est = z_base + (125.0 * (tc_sfc - td_sfc)).clamp(80.0, 2600.0);
+            let lcl_espy = z_base + (125.0 * (tc_sfc - td_sfc)).clamp(80.0, 2600.0);
+            let lcl_est = if self.params.cloud_base_m > 50.0 {
+                self.params.cloud_base_m.max(z_base + 70.0)
+            } else {
+                lcl_espy
+            };
 
             // 1. Sub-inversion marine / valley boundary layer traps dense stratus right beneath `inv_base`
             let mbl_cap = 1.0 - smoothstep01((z - (inv_base + 0.55 * inv_thick)) / (inv_thick * 0.95));
@@ -744,34 +762,56 @@ impl FluidAtmosphere {
             // 2. Asymmetric Flat-Base LCL -> Towering Cumulus / Congestus Crown Layer!
             // Sharp unsaturated-to-saturated transition across `cu_base`, sustained buoyant tower body,
             // and clean convective detrainment lid so clouds have real 3D architectural silhouettes!
-            let cu_base = lcl_est
-                .max(inv_base + 0.35 * inv_thick)
-                .min(z_base + self.peak_relief_m * 0.68 + 420.0);
+            let cu_base = if self.params.cloud_base_m > 50.0 {
+                lcl_est
+            } else {
+                lcl_est
+                    .max(inv_base + 0.35 * inv_thick)
+                    .min(z_base + self.peak_relief_m * 0.68 + 420.0)
+            };
             let cape_norm = (self.params.convective_cape / 1000.0).clamp(0.0, 1.35);
-            let cu_depth = (850.0 + 920.0 * cape_norm).clamp(800.0, 2200.0);
-            let above_cu_base = smoothstep01((z - (cu_base - 45.0)) / 115.0);
+            let cu_depth = (850.0 + 920.0 * cape_norm + precip_int * 1400.0).clamp(800.0, 3400.0);
+            let above_cu_base = smoothstep01((z - (cu_base - 65.0)) / 135.0);
             let below_cu_top = 1.0 - smoothstep01((z - (cu_base + cu_depth * 0.68)) / (cu_depth * 0.52));
             let crown_boost = (-(z - (cu_base + cu_depth * 0.28)).powi(2)
                 / (2.0 * (cu_depth * 0.42).powi(2)))
             .exp();
             let cu_profile = above_cu_base * below_cu_top * (0.84 + 0.16 * crown_boost);
-            let rh_cu = if low_cov > 0.05 || cape_norm > 0.12 {
-                (0.79 + 0.22 * low_cov + 0.06 * cape_norm).clamp(0.0, 1.02) * cu_profile
+            let rh_cu = if low_cov > 0.05 || cape_norm > 0.12 || precip_int > 0.05 {
+                (0.79 + 0.22 * low_cov + 0.06 * cape_norm + 0.14 * precip_int).clamp(0.0, 1.14) * cu_profile
             } else {
                 0.38 * cu_profile
+            };
+
+            // 2b. Precipitating Nimbostratus / Snowstorm Deck: continuous thick saturated column
+            // from physical cloud base (`lcl_est`) up through mid-troposphere (~5.8-7.2 km ASL)
+            // so snow and rain genuinely fall OUT of dense brooding 3D storm clouds!
+            let rh_ns = if precip_int > 0.05 {
+                let ns_base = lcl_est;
+                let ns_top = (ns_base + 3400.0 + precip_int * 1100.0).clamp(4800.0, 7600.0);
+                let in_ns = smoothstep01((z - (ns_base - 90.0)) / 180.0)
+                    * (1.0 - smoothstep01((z - (ns_top - 450.0)) / 550.0));
+                (0.96 + 0.18 * precip_int) * in_ns
+            } else {
+                0.0
             };
 
             // 3. Mid-level altocumulus / standing mountain-wave lenticular band (~3.5..5.5 km ASL)
             let mid_center = (z_base + self.peak_relief_m + 920.0).clamp(3500.0, 5400.0);
             let mid_bell = (-(z - mid_center).powi(2) / (2.0 * 740.0 * 740.0)).exp();
             let rh_mid = if mid_cov > 0.05 {
-                (0.82 + 0.20 * mid_cov).clamp(0.0, 1.00) * mid_bell
+                (0.84 + 0.22 * mid_cov).clamp(0.0, 1.06) * mid_bell
             } else {
                 0.30 * mid_bell
             };
 
             let baseline_rh = (0.28 * (-agl_ref / 5500.0).exp()).max(0.12);
-            let eff_rh = rh_low.max(rh_cu).max(rh_mid).max(baseline_rh).clamp(0.10, 1.05);
+            let eff_rh = rh_low
+                .max(rh_cu)
+                .max(rh_ns)
+                .max(rh_mid)
+                .max(baseline_rh)
+                .clamp(0.10, 1.14);
             self.qv_env[k] = eff_rh * qvs_liq;
         }
 
@@ -1886,11 +1926,22 @@ impl FluidAtmosphere {
                             self.qc[c] = 0.0;
                         }
 
-                        // 2. Upper-Tropospheric 3D Cirrus Heterogeneous Growth & Sublimation (`z >= 6.0 km`)
-                        // Crucial physics: vapour deposition (`1.01 < RHi < 1.38`) grows ONLY inside narrow
-                        // jet-streak filaments (`lane_cube`) or strong mountain-wave crests while dry lanes
-                        // actively sublimate ice so distinct 3D cirrus plumes float in open sky (`~25-58%`)!
-                        if z >= 6000.0 && temp_c <= -18.0 {
+                        // 2. Upper-Tropospheric 3D Cirrus & Winter Snow-Bearing Nimbostratus Ice Growth
+                        // Crucial physics: upper cirrus (`z >= 6.0 km`) forms narrow jet-streak filaments,
+                        // while active snowstorms (`snow_intensity > 0.05`) also grow mixed-phase snow-bearing
+                        // ice clouds from `cloud_base_m` upward whenever `temp_c <= -1°C`!
+                        let snow_int = self.params.snow_intensity.clamp(0.0, 1.0);
+                        let ns_ice_floor = if self.params.cloud_base_m > 50.0 {
+                            self.params.cloud_base_m
+                        } else {
+                            self.params.z_base_m + 350.0
+                        };
+                        if snow_int > 0.05 && z >= ns_ice_floor && z < 6500.0 && temp_c <= -1.0 {
+                            let target_qi = (self.qc[c] * (0.45 + 0.40 * snow_int)
+                                + (qvs_liq * 0.08 * snow_int))
+                                .min(0.42e-3);
+                            self.qi[c] = (self.qi[c] * 0.65 + target_qi * 0.35).min(0.45e-3);
+                        } else if z >= 6000.0 && temp_c <= -18.0 {
                             let ci_lane = self.scratch_b[c];
                             let lane_cube = ci_lane * ci_lane * (0.45 + 0.55 * ci_lane);
                             let rhi_env = if z >= 7900.0 {
@@ -1927,13 +1978,17 @@ impl FluidAtmosphere {
                         let dst = c * 4;
                         let qc_here = self.qc[c];
                         let qi_here = self.qi[c];
+                        // Scale liquid cloud normalization by local Clausius-Clapeyron `qvs_liq0`
+                        // so cold alpine winter clouds (-6°C..+2°C) pack full optical density instead
+                        // of vanishing when compared against a warm-tropics 1.5 g/kg ceiling!
+                        let qc_ref = (0.34 * qvs_liq0).clamp(0.22e-3, 1.45e-3);
                         let qc_norm = if qc_here > 0.0 {
-                            (qc_here * (1.0 / 1.50e-3)).min(1.0).sqrt()
+                            (qc_here / qc_ref).min(1.0).sqrt()
                         } else {
                             0.0
                         };
                         let qi_norm = if qi_here > 0.0 {
-                            (qi_here * (1.0 / 0.34e-3)).min(1.0).sqrt()
+                            (qi_here * (1.0 / 0.30e-3)).min(1.0).sqrt()
                         } else {
                             0.0
                         };

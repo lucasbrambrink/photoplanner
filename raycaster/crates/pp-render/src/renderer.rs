@@ -17,7 +17,7 @@ use anyhow::{anyhow, Result};
 use bytemuck::{Pod, Zeroable};
 use glam::{Mat4, Vec3};
 use pp_raycast::CorridorRadiativeLut;
-use pp_weather::WeatherVisualState;
+use pp_weather::{TroposphericCorridorSlab, TroposphericLevel, WeatherVisualState};
 use std::path::Path;
 use wgpu::util::DeviceExt;
 
@@ -85,6 +85,7 @@ struct SceneUniforms {
     wind_storm: [f32; 4],
     render_flags: [f32; 4],
     ray_params: [f32; 4],
+    cloud_params: [f32; 4],
 }
 
 #[repr(C)]
@@ -148,6 +149,9 @@ pub struct PhotoRenderer {
     shadow_view: Option<wgpu::TextureView>,
     corridor_lut_view: wgpu::TextureView,
     has_corridor_lut: f32,
+    corridor_slab_view: wgpu::TextureView,
+    has_corridor_slab: f32,
+    corridor_slab_max_dist_km: f32,
 
     cloud_vol_view: wgpu::TextureView,
     detail_noise_3d_view: wgpu::TextureView,
@@ -356,6 +360,7 @@ impl PhotoRenderer {
             wind_storm: [3.0, 1.0, 0.0, 0.4],
             render_flags: [0.0, 1.24, 1.0, 0.0],
             ray_params: [1.0, 0.0, 0.0, 0.0],
+            cloud_params: [2400.0, 5800.0, 0.0, pp_weather::SLAB_MAX_DIST_KM],
         };
         let uniform_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("pp_scene_uniforms"),
@@ -417,12 +422,21 @@ impl PhotoRenderer {
             1,
         );
 
-        // 1x1 dummy corridor LUT until live Tier-2 HRRR LUT arrives
+        // 1x1 dummy corridor LUT until live Tier-1/2 LUT arrives
         let corridor_lut_view = create_rgba8_texture_view(
             device,
             queue,
             "pp_dummy_lut",
             &[255, 220, 180, 255],
+            1,
+            1,
+        );
+        // 1x1 dummy tropospheric corridor slab until live or preset slab uploads
+        let corridor_slab_view = create_rgba8_texture_view(
+            device,
+            queue,
+            "pp_dummy_corridor_slab",
+            &[0, 0, 210, 90],
             1,
             1,
         );
@@ -487,7 +501,7 @@ impl PhotoRenderer {
             ],
         });
 
-        // 3. Terrain bind group layout (with O(1) t_shadow + t_corridor_lut!)
+        // 3. Terrain bind group layout (with O(1) t_shadow + t_corridor_lut + t_corridor_slab!)
         let terrain_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("pp_terrain_bgl"),
             entries: &[
@@ -559,6 +573,16 @@ impl PhotoRenderer {
                 },
                 wgpu::BindGroupLayoutEntry {
                     binding: 7,
+                    visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 8,
                     visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
                     ty: wgpu::BindingType::Texture {
                         sample_type: wgpu::TextureSampleType::Float { filterable: true },
@@ -1031,6 +1055,16 @@ impl PhotoRenderer {
                     ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
                     count: None,
                 },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 7,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
             ],
         });
 
@@ -1144,6 +1178,7 @@ impl PhotoRenderer {
                 wgpu::BindGroupEntry { binding: 4, resource: wgpu::BindingResource::TextureView(&corridor_lut_view) },
                 wgpu::BindGroupEntry { binding: 5, resource: wgpu::BindingResource::Sampler(&sampler_linear) },
                 wgpu::BindGroupEntry { binding: 6, resource: wgpu::BindingResource::Sampler(&sampler_repeat) },
+                wgpu::BindGroupEntry { binding: 7, resource: wgpu::BindingResource::TextureView(&corridor_slab_view) },
             ],
         });
         let cloud_comp_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -1199,6 +1234,9 @@ impl PhotoRenderer {
             shadow_view: None,
             corridor_lut_view,
             has_corridor_lut: 0.0,
+            corridor_slab_view,
+            has_corridor_slab: 0.0,
+            corridor_slab_max_dist_km: pp_weather::SLAB_MAX_DIST_KM,
             cloud_vol_view,
             detail_noise_3d_view,
             cloud_domain_m: 0.0,
@@ -1235,6 +1273,7 @@ impl PhotoRenderer {
                 wgpu::BindGroupEntry { binding: 4, resource: wgpu::BindingResource::TextureView(&self.corridor_lut_view) },
                 wgpu::BindGroupEntry { binding: 5, resource: wgpu::BindingResource::Sampler(&self.sampler_linear) },
                 wgpu::BindGroupEntry { binding: 6, resource: wgpu::BindingResource::Sampler(&self.sampler_repeat) },
+                wgpu::BindGroupEntry { binding: 7, resource: wgpu::BindingResource::TextureView(&self.corridor_slab_view) },
             ],
         });
         self.cloud_comp_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -1317,6 +1356,7 @@ impl PhotoRenderer {
                     wgpu::BindGroupEntry { binding: 5, resource: wgpu::BindingResource::Sampler(&self.sampler_linear) },
                     wgpu::BindGroupEntry { binding: 6, resource: wgpu::BindingResource::TextureView(sv) },
                     wgpu::BindGroupEntry { binding: 7, resource: wgpu::BindingResource::TextureView(&self.corridor_lut_view) },
+                    wgpu::BindGroupEntry { binding: 8, resource: wgpu::BindingResource::TextureView(&self.corridor_slab_view) },
                 ],
             }));
         }
@@ -1341,6 +1381,31 @@ impl PhotoRenderer {
                 lut.alt_bins as u32,
             );
             self.has_corridor_lut = 1.0;
+            self.rebuild_terrain_bind_group(device);
+            self.rebuild_cloud_bind_groups(device);
+        }
+    }
+
+    /// Uploads the `64 x 32` `TroposphericCorridorSlab` (`0..140 km` curved-Earth cloud layers +
+    /// `1, 2, 5, 10 .. 100 km` radiative beam survival gates) to drive `clouds.wgsl`, `terrain.wgsl`, and `light_rays.wgsl`!
+    pub fn upload_corridor_slab(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        slab: &TroposphericCorridorSlab,
+    ) {
+        let expected = slab.dist_bins * slab.alt_bins * 4;
+        if slab.rgba8.len() == expected && slab.dist_bins > 0 && slab.alt_bins > 0 {
+            self.corridor_slab_view = create_rgba8_texture_view(
+                device,
+                queue,
+                "pp_corridor_slab",
+                &slab.rgba8,
+                slab.dist_bins as u32,
+                slab.alt_bins as u32,
+            );
+            self.has_corridor_slab = 1.0;
+            self.corridor_slab_max_dist_km = slab.max_dist_km;
             self.rebuild_terrain_bind_group(device);
             self.rebuild_cloud_bind_groups(device);
         }
@@ -1529,6 +1594,12 @@ impl PhotoRenderer {
                 self.cloud_z_base_m,
                 self.cloud_z_top_m,
             ],
+            cloud_params: [
+                w.cloud_base_m,
+                w.cloud_top_m,
+                if params.show_volumetric_clouds { self.has_corridor_slab } else { 0.0 },
+                self.corridor_slab_max_dist_km,
+            ],
         };
         queue.write_buffer(&self.uniform_buf, 0, bytemuck::bytes_of(&uniforms));
 
@@ -1591,12 +1662,12 @@ impl PhotoRenderer {
                 multiview_mask: None,
             });
 
-            // 1. Atmospheric Sky & Distant Cloud Deck
+            // 1. Atmospheric Sky Dome (pure Rayleigh/Mie/Ozone; all 3D clouds render in Pass 2)
             rpass.set_pipeline(&self.sky_pipeline);
             rpass.set_bind_group(0, &self.sky_bg, &[]);
             rpass.draw(0..3, 0..1);
 
-            // 2. Photorealistic Mountain Terrain (O(1) shadows + LUT + triplanar PBR)
+            // 2. Photorealistic Mountain Terrain (O(1) shadows + LUT + Corridor Slab + triplanar PBR)
             if let Some(ref t_bg) = self.terrain_bg {
                 rpass.set_pipeline(&self.terrain_pipeline);
                 rpass.set_bind_group(0, t_bg, &[]);
@@ -1628,8 +1699,9 @@ impl PhotoRenderer {
             }
         }
 
-        // Pass 2: Half-Resolution Depth-Aware 3D Volumetric Fluid Cloud Raymarch
-        let render_clouds = params.show_volumetric_clouds && self.cloud_domain_m > 500.0;
+        // Pass 2: Half-Resolution Depth-Aware Two-Scale Curved-Earth 3D Tropospheric Cloud Raymarch
+        let render_clouds =
+            params.show_volumetric_clouds && (self.cloud_domain_m > 500.0 || self.has_corridor_slab > 0.5);
         if render_clouds {
             let mut cpass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("pp_clouds_half_pass"),
@@ -1784,28 +1856,50 @@ impl PhotoRenderer {
 }
 
 /// Initializes and spins up a terrain-aware 3D `pp_atmosphere::FluidAtmosphere` (`64×64×48`)
-/// matched to the active mountain DEM and live `WeatherVisualState` (HRRR/Open-Meteo layers,
-/// coastal marine inversion, and wind shear).
+/// matched to the active mountain DEM, live `WeatherVisualState`, and optional 8-level
+/// tropospheric pressure sounding (`925..250 hPa`).
 pub fn build_fluid_cloud_volume(
     terrain_data: &TerrainSceneData,
     weather: &WeatherVisualState,
     sun_az_deg: f32,
     sun_el_deg: f32,
 ) -> (pp_atmosphere::FluidAtmosphere, pp_atmosphere::AtmosphereTelemetry) {
+    build_fluid_cloud_volume_with_sounding(terrain_data, weather, &[], sun_az_deg, sun_el_deg)
+}
+
+pub fn build_fluid_cloud_volume_with_sounding(
+    terrain_data: &TerrainSceneData,
+    weather: &WeatherVisualState,
+    sounding: &[TroposphericLevel],
+    sun_az_deg: f32,
+    sun_el_deg: f32,
+) -> (pp_atmosphere::FluidAtmosphere, pp_atmosphere::AtmosphereTelemetry) {
     let z_base_m = (terrain_data.min_elev_m - 120.0).max(0.0);
     let z_top_m = (terrain_data.max_elev_m + 9_400.0).max(pp_atmosphere::DEFAULT_Z_TOP_M);
+    // Match 3D fluid core cleanly to the mountain patch span so clouds never cut off mid-valley!
+    let domain_xy_m = (terrain_data.span_m as f32).clamp(24_000.0, 38_000.0);
 
+    let precip = weather.rain_intensity.max(weather.snow_intensity);
     let has_fog = weather.fog_density > 0.12;
-    let low_pct = (weather.cloud_low * 100.0 + if has_fog { weather.fog_density * 55.0 } else { 0.0 }).clamp(0.0, 100.0);
-    let mid_pct = (weather.cloud_mid * 100.0).clamp(0.0, 100.0);
+    let low_pct = (weather.cloud_low * 100.0
+        + if has_fog { weather.fog_density * 55.0 } else { 0.0 }
+        + precip * 30.0)
+        .clamp(0.0, 100.0);
+    let mid_pct = (weather.cloud_mid * 100.0 + precip * 25.0).clamp(0.0, 100.0);
     let high_pct = (weather.cloud_high * 100.0).clamp(0.0, 100.0);
 
-    let surface_temp_c = ((weather.snow_line_m - z_base_m) * 0.0065).clamp(-6.0, 26.0);
-    let surface_rh_pct = (44.0 + weather.cloud_low * 38.0 + weather.fog_density * 30.0 + weather.rain_intensity * 24.0)
-        .clamp(28.0, 97.0);
+    let surface_temp_c = ((weather.snow_line_m - z_base_m) * 0.0065).clamp(-8.0, 26.0);
+    let surface_rh_pct = (44.0
+        + weather.cloud_low * 36.0
+        + weather.fog_density * 30.0
+        + weather.rain_intensity * 26.0
+        + weather.snow_intensity * 28.0)
+        .clamp(28.0, 98.0);
 
     let inversion_base_m = if has_fog {
         weather.fog_top_m.max(z_base_m + 180.0)
+    } else if precip > 0.15 {
+        weather.cloud_base_m.max(z_base_m + 220.0)
     } else {
         (z_base_m + 650.0).min(terrain_data.max_elev_m + 300.0)
     };
@@ -1813,11 +1907,21 @@ pub fn build_fluid_cloud_volume(
 
     let wu = weather.wind_east_ms.clamp(-25.0, 25.0);
     let wv = weather.wind_north_ms.clamp(-25.0, 25.0);
+    let wind_at_hpa = |target_hpa: u16, fallback: (f32, f32)| -> (f32, f32) {
+        sounding
+            .iter()
+            .find(|l| l.pressure_hpa == target_hpa)
+            .map(|l| (l.wind_east_ms.clamp(-55.0, 55.0), l.wind_north_ms.clamp(-55.0, 55.0)))
+            .unwrap_or(fallback)
+    };
+    let (w850_u, w850_v) = wind_at_hpa(850, (wu * 1.45 + 2.0, wv * 1.35));
+    let (w500_u, w500_v) = wind_at_hpa(500, (wu * 2.4 + 6.5, wv * 1.8 + 1.5));
+    let (w250_u, w250_v) = wind_at_hpa(250, (wu * 3.4 + 14.0, wv * 2.2 + 4.0));
 
     let params = pp_atmosphere::AtmosphericParams {
         z_base_m,
         z_top_m,
-        domain_xy_m: pp_atmosphere::DEFAULT_DOMAIN_XY_M,
+        domain_xy_m,
         surface_temp_c,
         surface_rh_pct,
         low_cloud_pct: low_pct,
@@ -1828,16 +1932,19 @@ pub fn build_fluid_cloud_volume(
         inversion_strength_k,
         wind_sfc_u: wu,
         wind_sfc_v: wv,
-        wind_850_u: wu * 1.45 + 2.0,
-        wind_850_v: wv * 1.35,
-        wind_500_u: wu * 2.4 + 6.5,
-        wind_500_v: wv * 1.8 + 1.5,
-        wind_250_u: wu * 3.4 + 14.0,
-        wind_250_v: wv * 2.2 + 4.0,
+        wind_850_u: w850_u,
+        wind_850_v: w850_v,
+        wind_500_u: w500_u,
+        wind_500_v: w500_v,
+        wind_250_u: w250_u,
+        wind_250_v: w250_v,
         convective_cape: if weather.storm_darkening > 0.2 { 780.0 } else { 220.0 },
         orographic_wave_gain: 1.15,
         vorticity_confinement: 1.1,
         cirrus_ice_boost: (0.75 + weather.cloud_high * 0.95).clamp(0.5, 1.8),
+        precip_intensity: precip,
+        snow_intensity: weather.snow_intensity,
+        cloud_base_m: weather.cloud_base_m,
         solar_elevation_deg: sun_el_deg,
         solar_azimuth_deg: sun_az_deg,
         seed: ((terrain_data.origin_lat.abs() * 1000.0) as u32)
@@ -1900,6 +2007,12 @@ pub fn render_headless_png(
         renderer.upload_corridor_lut(&device, &queue, lut);
     }
     if params.show_volumetric_clouds {
+        let slab = TroposphericCorridorSlab::from_visual_state(
+            &params.weather,
+            terrain_data.center_elev_m,
+            params.sun_elevation_deg,
+        );
+        renderer.upload_corridor_slab(&device, &queue, &slab);
         let (solver, _) = build_fluid_cloud_volume(
             terrain_data,
             &params.weather,

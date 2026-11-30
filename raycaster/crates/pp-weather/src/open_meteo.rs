@@ -11,10 +11,27 @@ use serde::{Deserialize, Serialize};
 use std::path::Path;
 use std::time::Duration;
 
-/// 13-station nonlinear backoff spacing along the solar azimuth (`0..365 km`).
-pub const CORRIDOR_BACKOFF_KM: [f64; 13] = [
-    0.0, 10.0, 22.0, 38.0, 58.0, 82.0, 110.0, 142.0, 178.0, 218.0, 262.0, 310.0, 365.0,
+/// 16-station nonlinear backoff spacing along the solar azimuth (`0..365 km`),
+/// explicitly sampling the critical near-field (`1, 2, 5, 10 km`) through horizon (`100+ km`) light gates!
+pub const CORRIDOR_BACKOFF_KM: [f64; 16] = [
+    0.0, 1.0, 2.0, 5.0, 10.0, 18.0, 30.0, 46.0, 66.0, 90.0, 100.0, 125.0, 160.0, 205.0, 265.0,
+    365.0,
 ];
+
+/// Standard tropospheric isobaric pressure levels (`925..250 hPa`, ~0.8 km .. 10.5 km ASL).
+pub const TROPOSPHERIC_PRESSURE_HPA: [u16; 8] = [925, 850, 700, 600, 500, 400, 300, 250];
+
+/// Real NWP isobaric tropospheric sounding slice at a single pressure level.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+pub struct TroposphericLevel {
+    pub pressure_hpa: u16,
+    pub altitude_asl_m: f32,
+    pub temp_c: f32,
+    pub rh_pct: f32,
+    pub cloud_cover_pct: f32,
+    pub wind_east_ms: f32,
+    pub wind_north_ms: f32,
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct HourlySurfacePoint {
@@ -71,8 +88,11 @@ pub struct OpenMeteoCorridorBundle {
     pub sun_azimuth_deg: f64,
     pub utc_offset_seconds: i32,
     pub target_hourly: Vec<HourlySurfacePoint>,
-    /// 13 corridor stations evaluated at `selected_hour_idx`
+    /// 16 corridor stations (`0, 1, 2, 5, 10 .. 100 .. 365 km`) evaluated at `selected_hour_idx`
     pub corridor_stations: Vec<CorridorStationProfile>,
+    /// Real 8-level tropospheric pressure sounding (`925..250 hPa`) for each local hour (`0..23`)
+    #[serde(default)]
+    pub tropospheric_hourly: Vec<Vec<TroposphericLevel>>,
     pub consensus: ModelConsensus,
     #[serde(default)]
     pub daily_outlook: Vec<DailyForecastDay>,
@@ -144,11 +164,23 @@ fn build_station_profile(
     let high_cf = (arr_f64(hourly, "cloud_cover_high", h_idx, 0.0) / 100.0).clamp(0.0, 1.0);
     let pbl_agl_m = arr_f64(hourly, "boundary_layer_height", h_idx, 1100.0).clamp(180.0, 4000.0);
     let precip_mm = arr_f64(hourly, "precipitation", h_idx, 0.0).max(0.0);
+    let snowfall_cm = arr_f64(hourly, "snowfall", h_idx, 0.0).max(0.0);
     let vis_m = arr_f64(hourly, "visibility", h_idx, 24000.0).clamp(100.0, 50000.0);
+    let freezing_m = arr_f64(
+        hourly,
+        "freezing_level_height",
+        h_idx,
+        (sfc_elev_m + temp_c / 0.0065).clamp(0.0, 5500.0),
+    );
+    let is_precip = precip_mm >= 0.15 || snowfall_cm >= 0.08;
 
-    // Espy LCL approximation for cloud base
-    let spread_c = (temp_c - dew_c).max(0.4);
-    let lcl_asl_m = (sfc_elev_m + 125.0 * spread_c).clamp(sfc_elev_m + 60.0, sfc_elev_m + 2800.0);
+    // Espy LCL approximation for cloud base (tightened during active rain/snow nimbostratus)
+    let spread_c = (temp_c - dew_c).max(if is_precip { 0.3 } else { 0.5 });
+    let lcl_asl_m = if is_precip {
+        (sfc_elev_m + (110.0 * spread_c).min(680.0)).clamp(sfc_elev_m + 50.0, sfc_elev_m + 950.0)
+    } else {
+        (sfc_elev_m + 125.0 * spread_c).clamp(sfc_elev_m + 60.0, sfc_elev_m + 2800.0)
+    };
     let pbl_top_asl_m = (sfc_elev_m + pbl_agl_m).max(lcl_asl_m + 180.0);
 
     // Estimate marine/valley inversion when surface elevation is low and RH is high
@@ -156,45 +188,61 @@ fn build_station_profile(
     let inv_strength_k = if is_fog_regime { 4.2 } else { 0.8 };
 
     let mut bands = Vec::new();
-    if low_cf > 0.03 {
+    let eff_low_cf = if is_precip { low_cf.max(0.65) } else { low_cf };
+    if eff_low_cf > 0.03 {
         let base = if is_fog_regime {
             (sfc_elev_m + 45.0).max(40.0)
         } else {
             lcl_asl_m
         };
         let top = if is_fog_regime {
-            (base + 320.0 + low_cf * 240.0).min(sfc_elev_m + 1350.0)
+            (base + 320.0 + eff_low_cf * 240.0).min(sfc_elev_m + 1350.0)
+        } else if is_precip {
+            (base + 1800.0 + precip_mm.min(6.0) * 260.0).max(sfc_elev_m + 2200.0)
         } else {
-            (base + 650.0 + precip_mm.min(6.0) * 140.0).min(3000.0)
+            (base + 750.0 + eff_low_cf * 450.0).min((sfc_elev_m + 2600.0).max(3400.0))
         };
-        let tau = (low_cf * (5.5 + precip_mm * 2.8)).clamp(0.15, 28.0);
+        let tau = (eff_low_cf * (6.2 + precip_mm * 3.2 + snowfall_cm * 2.5)).clamp(0.18, 32.0);
+        let mid_z = 0.5 * (base + top);
+        let ice_frac = if mid_z > freezing_m + 400.0 || snowfall_cm >= 0.1 {
+            0.45
+        } else {
+            0.0
+        };
         bands.push(CloudLayerBand {
             label: if is_fog_regime {
                 "fog".to_string()
+            } else if is_precip {
+                "nimbostratus".to_string()
             } else {
                 "low".to_string()
             },
             base_asl_m: base,
-            top_asl_m: top.max(base + 120.0),
-            cloud_fraction: low_cf,
+            top_asl_m: top.max(base + 140.0),
+            cloud_fraction: eff_low_cf,
             optical_depth_vertical: tau,
             aspect_ratio_h_over_d: if is_fog_regime { 0.06 } else { 0.30 },
-            characteristic_cell_km: if is_fog_regime { 10.0 } else { 4.0 },
-            ice_fraction: 0.0,
+            characteristic_cell_km: if is_fog_regime { 10.0 } else { 4.5 },
+            ice_fraction: ice_frac,
         });
     }
-    if mid_cf > 0.03 {
-        let base = (sfc_elev_m + 2200.0).max(2800.0);
-        let top = (base + 1800.0 + precip_mm.min(5.0) * 200.0).min(6400.0);
+    let eff_mid_cf = if is_precip { mid_cf.max(0.70) } else { mid_cf };
+    if eff_mid_cf > 0.03 {
+        let base = if is_precip {
+            (lcl_asl_m + 950.0).max(2400.0)
+        } else {
+            (sfc_elev_m + 1850.0).max(2900.0)
+        };
+        let top = (base + 2100.0 + precip_mm.min(5.0) * 240.0).min(6900.0);
         bands.push(CloudLayerBand {
             label: "mid".to_string(),
             base_asl_m: base,
             top_asl_m: top,
-            cloud_fraction: mid_cf,
-            optical_depth_vertical: (mid_cf * (3.2 + precip_mm * 1.4)).clamp(0.12, 18.0),
+            cloud_fraction: eff_mid_cf,
+            optical_depth_vertical: (eff_mid_cf * (3.8 + precip_mm * 1.6)).clamp(0.14, 22.0),
             aspect_ratio_h_over_d: 0.18,
             characteristic_cell_km: 7.5,
-            ice_fraction: 0.35,
+            ice_fraction: if base > freezing_m { 0.55 } else { 0.32 },
         });
     }
     if high_cf > 0.03 {
@@ -203,7 +251,7 @@ fn build_station_profile(
             base_asl_m: 7400.0,
             top_asl_m: 11200.0,
             cloud_fraction: high_cf,
-            optical_depth_vertical: (high_cf * 1.15).clamp(0.06, 4.5),
+            optical_depth_vertical: (high_cf * 1.25).clamp(0.06, 4.8),
             aspect_ratio_h_over_d: 0.08,
             characteristic_cell_km: 13.5,
             ice_fraction: 0.95,
@@ -234,8 +282,90 @@ fn build_station_profile(
     }
 }
 
-/// Fetches the 13-station corridor + full surface precip/snow/wind/WMO-code hourly series
-/// and multi-model consensus spread in parallel (~250–450 ms live, <2 ms cached).
+fn std_alt_for_hpa(p: u16) -> f32 {
+    match p {
+        925 => 760.0,
+        850 => 1460.0,
+        700 => 3010.0,
+        600 => 4200.0,
+        500 => 5570.0,
+        400 => 7180.0,
+        300 => 9160.0,
+        250 => 10360.0,
+        _ => 3000.0,
+    }
+}
+
+fn parse_tropospheric_hourly(
+    plevel_json: Option<&serde_json::Value>,
+    target_hourly: &[HourlySurfacePoint],
+) -> Vec<Vec<TroposphericLevel>> {
+    let n_hours = target_hourly.len();
+    let mut out = Vec::with_capacity(n_hours);
+    let p_hourly = plevel_json.and_then(|j| j.get("hourly"));
+
+    for (h, sfc) in target_hourly.iter().enumerate() {
+        let mut levels = Vec::with_capacity(TROPOSPHERIC_PRESSURE_HPA.len());
+        let to_rad_sfc = (sfc.wind_dir_deg + 180.0).to_radians();
+        let sfc_u = ((sfc.wind_speed_kmh / 3.6) * to_rad_sfc.sin()) as f32;
+        let sfc_v = ((sfc.wind_speed_kmh / 3.6) * to_rad_sfc.cos()) as f32;
+
+        for &p in &TROPOSPHERIC_PRESSURE_HPA {
+            let default_alt = std_alt_for_hpa(p);
+            let default_temp = (sfc.temp_c as f32 - 0.0063 * (default_alt - 1000.0)).clamp(-62.0, 32.0);
+            let default_cc = if p >= 800 {
+                sfc.cloud_low_pct as f32
+            } else if p >= 500 {
+                sfc.cloud_mid_pct as f32
+            } else {
+                sfc.cloud_high_pct as f32
+            };
+            let shear = (default_alt / 3500.0).clamp(0.8, 3.2);
+
+            if let Some(ph) = p_hourly {
+                let k_alt = format!("geopotential_height_{}hPa", p);
+                let k_tmp = format!("temperature_{}hPa", p);
+                let k_rh = format!("relative_humidity_{}hPa", p);
+                let k_cc = format!("cloud_cover_{}hPa", p);
+                let k_ws = format!("wind_speed_{}hPa", p);
+                let k_wd = format!("wind_direction_{}hPa", p);
+
+                let alt = arr_f64(ph, &k_alt, h, default_alt as f64) as f32;
+                let tmp = arr_f64(ph, &k_tmp, h, default_temp as f64) as f32;
+                let rh = arr_f64(ph, &k_rh, h, sfc.rh_pct) as f32;
+                let cc = arr_f64(ph, &k_cc, h, default_cc as f64) as f32;
+                let ws_ms = (arr_f64(ph, &k_ws, h, sfc.wind_speed_kmh * shear as f64) / 3.6) as f32;
+                let wd_deg = arr_f64(ph, &k_wd, h, sfc.wind_dir_deg);
+                let to_rad = (wd_deg + 180.0).to_radians();
+                levels.push(TroposphericLevel {
+                    pressure_hpa: p,
+                    altitude_asl_m: alt.clamp(200.0, 12800.0),
+                    temp_c: tmp.clamp(-70.0, 40.0),
+                    rh_pct: rh.clamp(0.0, 100.0),
+                    cloud_cover_pct: cc.clamp(0.0, 100.0),
+                    wind_east_ms: ws_ms * to_rad.sin() as f32,
+                    wind_north_ms: ws_ms * to_rad.cos() as f32,
+                });
+            } else {
+                levels.push(TroposphericLevel {
+                    pressure_hpa: p,
+                    altitude_asl_m: default_alt,
+                    temp_c: default_temp,
+                    rh_pct: (sfc.rh_pct as f32 * if p >= 700 { 0.95 } else { 0.7 }).clamp(10.0, 100.0),
+                    cloud_cover_pct: default_cc.clamp(0.0, 100.0),
+                    wind_east_ms: sfc_u * shear,
+                    wind_north_ms: sfc_v * shear,
+                });
+            }
+        }
+        out.push(levels);
+    }
+    out
+}
+
+/// Fetches the 16-station corridor (`0, 1, 2, 5, 10 .. 100 .. 365 km`), 8-level tropospheric
+/// isobaric soundings (`925..250 hPa`), full surface precip/snow/wind/WMO-code hourly series,
+/// and multi-model consensus spread in parallel (~280–480 ms live, <2 ms cached).
 pub fn fetch_open_meteo_corridor(
     lat: f64,
     lon: f64,
@@ -245,7 +375,7 @@ pub fn fetch_open_meteo_corridor(
     cache_dir: &Path,
 ) -> Result<OpenMeteoCorridorBundle> {
     let key = format!(
-        "om_v2_{:.2}_{:.2}_{:.0}_{}_{}",
+        "om_v3_{:.2}_{:.2}_{:.0}_{}_{}",
         lat, lon, sun_az_deg, date_str, target_hour_local
     );
     if let Some(cached) = cache::get_json::<OpenMeteoCorridorBundle>(cache_dir, &key, 1200) {
@@ -300,6 +430,27 @@ pub fn fetch_open_meteo_corridor(
         base, lat, lon, hourly_vars, date_str, date_str, key_q
     );
 
+    // Parallel real 8-level tropospheric pressure sounding at origin (925..250 hPa!)
+    let mut plevel_vars = Vec::with_capacity(TROPOSPHERIC_PRESSURE_HPA.len() * 6);
+    for &p in &TROPOSPHERIC_PRESSURE_HPA {
+        plevel_vars.push(format!("temperature_{}hPa", p));
+        plevel_vars.push(format!("relative_humidity_{}hPa", p));
+        plevel_vars.push(format!("cloud_cover_{}hPa", p));
+        plevel_vars.push(format!("geopotential_height_{}hPa", p));
+        plevel_vars.push(format!("wind_speed_{}hPa", p));
+        plevel_vars.push(format!("wind_direction_{}hPa", p));
+    }
+    let plevel_url = format!(
+        "{}?latitude={:.4}&longitude={:.4}&hourly={}&models=gfs_seamless&start_date={}&end_date={}&timezone=auto{}",
+        base,
+        lat,
+        lon,
+        plevel_vars.join(","),
+        date_str,
+        date_str,
+        key_q
+    );
+
     // Parallel multi-model spread query at target point (best_match vs ecmwf_ifs025 vs gfs_seamless)
     let spread_url = format!(
         "{}?latitude={:.4}&longitude={:.4}&hourly=cloud_cover,precipitation&models=best_match,ecmwf_ifs025,gfs_seamless&start_date={}&end_date={}&timezone=auto{}",
@@ -313,26 +464,53 @@ pub fn fetch_open_meteo_corridor(
     );
 
     let agent = http_agent();
-    let (corr_res, (spread_res, daily_res)) = rayon::join(
+    let ((corr_res, plevel_res), (spread_res, daily_res)) = rayon::join(
         || {
-            agent
-                .get(&corridor_url)
-                .call()
-                .map_err(|e| e.to_string())
-                .and_then(|r| r.into_json::<serde_json::Value>().map_err(|e| e.to_string()))
-                .or_else(|_| {
-                    // Fallback to lightweight single-point query if 13-coord batch hits 429 or times out
+            rayon::join(
+                || {
                     agent
-                        .get(&single_url)
+                        .get(&corridor_url)
                         .call()
                         .map_err(|e| e.to_string())
-                        .and_then(|r| r.into_json::<serde_json::Value>().map_err(|e| e.to_string()))
-                })
+                        .and_then(|r| {
+                            r.into_json::<serde_json::Value>().map_err(|e| e.to_string())
+                        })
+                        .or_else(|_| {
+                            // Fallback to lightweight single-point query if 16-coord batch hits 429 or times out
+                            agent
+                                .get(&single_url)
+                                .call()
+                                .map_err(|e| e.to_string())
+                                .and_then(|r| {
+                                    r.into_json::<serde_json::Value>().map_err(|e| e.to_string())
+                                })
+                        })
+                },
+                || {
+                    agent
+                        .get(&plevel_url)
+                        .call()
+                        .ok()
+                        .and_then(|r| r.into_json::<serde_json::Value>().ok())
+                },
+            )
         },
         || {
             rayon::join(
-                || agent.get(&spread_url).call().ok().and_then(|r| r.into_json::<serde_json::Value>().ok()),
-                || agent.get(&daily_url).call().ok().and_then(|r| r.into_json::<serde_json::Value>().ok()),
+                || {
+                    agent
+                        .get(&spread_url)
+                        .call()
+                        .ok()
+                        .and_then(|r| r.into_json::<serde_json::Value>().ok())
+                },
+                || {
+                    agent
+                        .get(&daily_url)
+                        .call()
+                        .ok()
+                        .and_then(|r| r.into_json::<serde_json::Value>().ok())
+                },
             )
         },
     );
@@ -369,7 +547,10 @@ pub fn fetch_open_meteo_corridor(
         let temp_c = arr_f64(origin_hourly, "temperature_2m", i, 10.0);
         let dewpoint_c = arr_f64(origin_hourly, "dewpoint_2m", i, 3.0);
         let rh_pct = arr_f64(origin_hourly, "relative_humidity_2m", i, 55.0);
-        let freezing_est = (origin_item.get("elevation").and_then(|v| v.as_f64()).unwrap_or(1000.0)
+        let freezing_est = (origin_item
+            .get("elevation")
+            .and_then(|v| v.as_f64())
+            .unwrap_or(1000.0)
             + (temp_c / 0.0065))
             .clamp(0.0, 5500.0);
         target_hourly.push(HourlySurfacePoint {
@@ -395,6 +576,8 @@ pub fn fetch_open_meteo_corridor(
             pbl_height_m: arr_f64(origin_hourly, "boundary_layer_height", i, 1200.0),
         });
     }
+
+    let tropospheric_hourly = parse_tropospheric_hourly(plevel_res.as_ref(), &target_hourly);
 
     let mut corridor_stations = Vec::with_capacity(items.len());
     for (idx, item) in items.iter().enumerate() {
@@ -439,14 +622,26 @@ pub fn fetch_open_meteo_corridor(
         }
     }
     if cloud_total_pcts.is_empty() {
-        let c0 = target_hourly.get(h_idx).map(|p| p.cloud_total_pct).unwrap_or(0.0);
-        let p0 = target_hourly.get(h_idx).map(|p| p.precip_mm_hr).unwrap_or(0.0);
+        let c0 = target_hourly
+            .get(h_idx)
+            .map(|p| p.cloud_total_pct)
+            .unwrap_or(0.0);
+        let p0 = target_hourly
+            .get(h_idx)
+            .map(|p| p.precip_mm_hr)
+            .unwrap_or(0.0);
         model_names.push("Open-Meteo".to_string());
         cloud_total_pcts.push(c0);
         precip_mm_vals.push(p0);
     }
-    let min_c = cloud_total_pcts.iter().copied().fold(f64::INFINITY, f64::min);
-    let max_c = cloud_total_pcts.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+    let min_c = cloud_total_pcts
+        .iter()
+        .copied()
+        .fold(f64::INFINITY, f64::min);
+    let max_c = cloud_total_pcts
+        .iter()
+        .copied()
+        .fold(f64::NEG_INFINITY, f64::max);
     let spread_cloud_pct = (max_c - min_c).max(0.0);
 
     let mut daily_outlook = Vec::new();
@@ -474,7 +669,12 @@ pub fn fetch_open_meteo_corridor(
                         weather_code: arr_i32(d_obj, "weather_code", i, 0),
                         temp_max_c: arr_f64(d_obj, "temperature_2m_max", i, 12.0),
                         temp_min_c: arr_f64(d_obj, "temperature_2m_min", i, 2.0),
-                        precip_prob_max_pct: arr_f64(d_obj, "precipitation_probability_max", i, 0.0),
+                        precip_prob_max_pct: arr_f64(
+                            d_obj,
+                            "precipitation_probability_max",
+                            i,
+                            0.0,
+                        ),
                         precip_sum_mm: arr_f64(d_obj, "precipitation_sum", i, 0.0),
                         snowfall_sum_cm: arr_f64(d_obj, "snowfall_sum", i, 0.0),
                         wind_gust_max_kmh: arr_f64(d_obj, "wind_gusts_10m_max", i, 15.0),
@@ -494,6 +694,7 @@ pub fn fetch_open_meteo_corridor(
         utc_offset_seconds,
         target_hourly,
         corridor_stations,
+        tropospheric_hourly,
         consensus: ModelConsensus {
             model_names,
             cloud_total_pcts,

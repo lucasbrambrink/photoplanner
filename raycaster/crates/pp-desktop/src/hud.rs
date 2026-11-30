@@ -26,8 +26,8 @@ use pp_weather::{
     geocode::PlaceSearchResult,
     hunt::{HuntPhase, HuntRegion, HuntScope, RegionalHuntReport},
     webcams::{LoadedWebcamFrame, WebcamCandidate},
-    ActionableVerdict, ConfidenceTier, HazardSeverity, PrecipKind, WeatherReport,
-    WeatherVisualState,
+    ActionableVerdict, ConfidenceTier, HazardSeverity, PrecipKind, TroposphericCorridorSlab,
+    WeatherReport, WeatherVisualState,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -64,14 +64,16 @@ impl WeatherOverride {
                 surface_wetness: 0.0,
                 snow_line_m: (target_elev_m + 650.0).max(3100.0),
                 snow_cover_factor: 0.20,
-                cloud_low: 0.06,
-                cloud_mid: 0.14,
-                cloud_high: 0.34,
+                cloud_low: 0.22,
+                cloud_mid: 0.34,
+                cloud_high: 0.44,
+                cloud_base_m: (target_elev_m + 1500.0).clamp(3400.0, 4800.0),
+                cloud_top_m: (target_elev_m + 3400.0).clamp(5400.0, 7200.0),
                 fog_density: 0.0,
                 direct_transmittance: 0.90,
                 storm_darkening: 0.0,
                 sun_beam_rgb: [1.0, 0.64, 0.24],
-                sky_fire_intensity: 0.78,
+                sky_fire_intensity: 0.85,
                 ..base
             },
             Self::Rainstorm => WeatherVisualState {
@@ -82,17 +84,19 @@ impl WeatherOverride {
                 snow_line_m: target_elev_m + 900.0,
                 snow_cover_factor: 0.05,
                 cloud_low: 0.88,
-                cloud_mid: 0.85,
-                cloud_high: 0.72,
+                cloud_mid: 0.84,
+                cloud_high: 0.68,
+                cloud_base_m: (target_elev_m + 1250.0).clamp(1800.0, 4800.0),
+                cloud_top_m: (target_elev_m + 4100.0).clamp(4800.0, 8200.0),
                 fog_base_m: (target_elev_m - 1400.0).max(0.0),
                 fog_top_m: (target_elev_m - 680.0).max(120.0),
-                fog_density: 0.24,
+                fog_density: 0.16,
                 wind_east_ms: 8.5,
                 wind_north_ms: 3.2,
-                aod_550: 0.13,
-                direct_transmittance: 0.20,
-                storm_darkening: 0.74,
-                sun_beam_rgb: [0.55, 0.62, 0.72],
+                aod_550: 0.12,
+                direct_transmittance: 0.22,
+                storm_darkening: 0.68,
+                sun_beam_rgb: [0.58, 0.65, 0.76],
                 sky_fire_intensity: 0.12,
             },
             Self::Snowstorm => WeatherVisualState {
@@ -103,16 +107,18 @@ impl WeatherOverride {
                 snow_line_m: (target_elev_m - 1200.0).max(300.0),
                 snow_cover_factor: 0.95,
                 cloud_low: 0.90,
-                cloud_mid: 0.88,
-                cloud_high: 0.80,
-                fog_base_m: (target_elev_m - 1000.0).max(0.0),
-                fog_top_m: (target_elev_m - 200.0).max(150.0),
-                fog_density: 0.30,
+                cloud_mid: 0.86,
+                cloud_high: 0.74,
+                cloud_base_m: (target_elev_m + 1220.0).clamp(1800.0, 4800.0),
+                cloud_top_m: (target_elev_m + 4200.0).clamp(5000.0, 8400.0),
+                fog_base_m: (target_elev_m - 1100.0).max(0.0),
+                fog_top_m: (target_elev_m - 420.0).max(150.0),
+                fog_density: 0.18,
                 wind_east_ms: 6.0,
                 wind_north_ms: -2.5,
-                aod_550: 0.18,
-                direct_transmittance: 0.22,
-                storm_darkening: 0.58,
+                aod_550: 0.15,
+                direct_transmittance: 0.24,
+                storm_darkening: 0.54,
                 sun_beam_rgb: [0.76, 0.82, 0.92],
                 sky_fire_intensity: 0.18,
             },
@@ -123,19 +129,21 @@ impl WeatherOverride {
                 surface_wetness: 0.15,
                 snow_line_m: 3800.0,
                 snow_cover_factor: 0.0,
-                cloud_low: 0.78,
-                cloud_mid: 0.12,
-                cloud_high: 0.28,
+                cloud_low: 0.12,
+                cloud_mid: 0.10,
+                cloud_high: 0.34,
+                cloud_base_m: 30.0,
+                cloud_top_m: (target_elev_m * 0.60).clamp(240.0, 1450.0),
                 fog_base_m: 0.0,
-                fog_top_m: (target_elev_m * 0.62).clamp(240.0, 1500.0),
+                fog_top_m: (target_elev_m * 0.60).clamp(240.0, 1450.0),
                 fog_density: 0.88,
                 wind_east_ms: 5.0,
                 wind_north_ms: 1.5,
-                aod_550: 0.11,
-                direct_transmittance: 0.78,
+                aod_550: 0.10,
+                direct_transmittance: 0.82,
                 storm_darkening: 0.05,
                 sun_beam_rgb: [1.0, 0.56, 0.20],
-                sky_fire_intensity: 0.72,
+                sky_fire_intensity: 0.76,
             },
         }
     }
@@ -264,6 +272,8 @@ pub struct HudContext<'a> {
     pub weather: Option<&'a WeatherReport>,
     pub weather_error: Option<&'a str>,
     pub scrubbed_verdict: Option<&'a ActionableVerdict>,
+    pub active_visual: WeatherVisualState,
+    pub corridor_slab: Option<&'a TroposphericCorridorSlab>,
     pub trails: &'a [PhotoTrail],
     pub trails_loading: bool,
     pub clicked_hit: Option<TerrainHit>,
@@ -1606,6 +1616,108 @@ fn draw_brief_tab(
                         }
                     });
                     ui.add_space(4.0);
+                }
+            }
+
+            // Tropospheric Cloud Layers & 1 km -> 100 km Horizon Light-Casting Gates
+            if let Some(slab) = hc.corridor_slab {
+                if !slab.gates.is_empty() {
+                    ui.add_space(5.0);
+                    Frame::NONE
+                        .fill(Color32::from_rgba_unmultiplied(15, 23, 42, 185))
+                        .stroke(Stroke::new(
+                            1.0,
+                            Color32::from_rgba_unmultiplied(148, 163, 184, 42),
+                        ))
+                        .corner_radius(CornerRadius::same(8))
+                        .inner_margin(Margin::symmetric(8, 6))
+                        .show(ui, |ui| {
+                            let base_ft = (hc.active_visual.cloud_base_m * 3.28084).round() as i32;
+                            let freeze_ft =
+                                (hc.active_visual.snow_line_m * 3.28084).round() as i32;
+                            ui.horizontal(|ui| {
+                                ui.label(
+                                    egui::RichText::new("TROPOSPHERE & LIGHT GATES (1→100 km)")
+                                        .strong()
+                                        .size(9.5)
+                                        .color(Color32::from_rgb(148, 163, 184)),
+                                );
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        ui.label(
+                                            egui::RichText::new(format!(
+                                                "Base {}ft · Frz {}ft",
+                                                base_ft, freeze_ft
+                                            ))
+                                            .size(9.5)
+                                            .color(Color32::from_rgb(186, 230, 253)),
+                                        );
+                                    },
+                                );
+                            });
+                            ui.add_space(3.0);
+                            ui.columns(slab.gates.len(), |cols| {
+                                for (idx, g) in slab.gates.iter().enumerate() {
+                                    let surv_pct = (g.cumulative_survival * 100.0).round() as i32;
+                                    let bar_col = if g.cumulative_survival >= 0.55 {
+                                        Color32::from_rgb(251, 191, 36)
+                                    } else if g.cumulative_survival >= 0.28 {
+                                        Color32::from_rgb(245, 158, 11)
+                                    } else {
+                                        Color32::from_rgb(100, 116, 139)
+                                    };
+                                    let lbl = if g.distance_km >= 100.0 {
+                                        "100k".to_string()
+                                    } else {
+                                        format!("{}k", g.distance_km.round() as i32)
+                                    };
+                                    let resp = cols[idx]
+                                        .vertical_centered(|ui| {
+                                            let (rect, r) = ui.allocate_exact_size(
+                                                Vec2::new(ui.available_width().min(36.0), 22.0),
+                                                egui::Sense::hover(),
+                                            );
+                                            let p = ui.painter();
+                                            p.rect_filled(
+                                                rect,
+                                                CornerRadius::same(3),
+                                                Color32::from_rgba_unmultiplied(30, 41, 59, 210),
+                                            );
+                                            let fill_h =
+                                                (rect.height() * g.cumulative_survival.clamp(0.06, 1.0))
+                                                    .max(2.0);
+                                            let fill_rect = Rect::from_min_max(
+                                                Pos2::new(rect.left(), rect.bottom() - fill_h),
+                                                rect.max,
+                                            );
+                                            p.rect_filled(fill_rect, CornerRadius::same(3), bar_col);
+                                            ui.label(
+                                                egui::RichText::new(&lbl)
+                                                    .size(9.0)
+                                                    .color(Color32::from_rgb(203, 213, 225)),
+                                            );
+                                            ui.label(
+                                                egui::RichText::new(format!("{}%", surv_pct))
+                                                    .size(8.5)
+                                                    .color(bar_col),
+                                            );
+                                            r
+                                        })
+                                        .inner;
+                                    resp.on_hover_text(format!(
+                                        "{:.0} km gate · Ray alt {:.0} ft ASL\nLow {:.0}% · Mid {:.0}% · High {:.0}%\nGate pass {:.0}% · Net beam {:.0}%",
+                                        g.distance_km,
+                                        g.ray_altitude_asl_m * 3.28084,
+                                        g.low_cloud_pct,
+                                        g.mid_cloud_pct,
+                                        g.high_cloud_pct,
+                                        g.gate_transmittance * 100.0,
+                                        g.cumulative_survival * 100.0,
+                                    ));
+                                }
+                            });
+                        });
                 }
             }
 

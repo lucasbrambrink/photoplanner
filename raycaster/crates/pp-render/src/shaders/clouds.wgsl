@@ -1,6 +1,12 @@
-// Half-Resolution Depth-Aware 3D Volumetric Fluid Cloud Raymarch & Composite Shader (`clouds.wgsl`)
-// Samples `pp-atmosphere::FluidAtmosphere` 64x64x48 3D RGBA8 volume + 64x64x64 Worley/Perlin detail noise
-// + hardware terrain Depth32Float buffer + 380 km CorridorRadiativeLut for physically accurate sunset fire!
+// Half-Resolution Depth-Aware Curved-Earth 3D Tropospheric Cloud Raymarcher (`clouds.wgsl`)
+//
+// Features:
+// 1. Exact curved-Earth atmospheric sphere intersection (`0..130 km`, zero horizon seam!).
+// 2. Near-Field 3D Navier-Stokes Fluid Core (`t_cloud_vol`) seamlessly merged with the
+//    Mid-to-Horizon Tropospheric Corridor Slab (`t_corridor_slab`, 1 km -> 100 km horizon gates!).
+// 3. Smooth multi-scale sculptural 3D clouds (zero salt-and-pepper dithering), dramatic backlit
+//    silver linings, fiery sunset underlighting through open horizon gates, and brooding
+//    textured nimbostratus ceilings during rain & snow storms!
 
 struct SceneUniforms {
     view_proj: mat4x4<f32>,
@@ -9,12 +15,13 @@ struct SceneUniforms {
     sun_dir: vec4<f32>,         // xyz = normalized sun dir (+X East, +Y Up, +Z South), w = sun_el_deg
     sun_beam_rgb: vec4<f32>,    // rgb = corridor beam color, w = direct_transmittance
     terrain_params: vec4<f32>,  // x = span_m, y = near_span_m, z = min_elev_m, w = max_elev_m
-    weather_a: vec4<f32>,
+    weather_a: vec4<f32>,       // x = rain, y = snow, z = snow_line_m, w = wetness
     weather_b: vec4<f32>,       // x = cloud_low, y = cloud_mid, z = cloud_high, w = snow_cover
-    fog_params: vec4<f32>,
+    fog_params: vec4<f32>,      // x = fog_base, y = fog_top, z = fog_density, w = aod_550
     wind_storm: vec4<f32>,      // x = wind_e, y = wind_n, z = storm_darkening, w = sky_fire
     render_flags: vec4<f32>,    // x = style, y = shadow_depth, z = has_imagery, w = has_corridor_lut
     ray_params: vec4<f32>,      // x = ray_opacity, y = cloud_domain_m, z = cloud_z_base_m, w = cloud_z_top_m
+    cloud_params: vec4<f32>,    // x = cloud_base_m, y = cloud_top_m, z = has_corridor_slab, w = slab_max_dist_km
 };
 
 // Group 0 for half-res raymarch pass
@@ -25,6 +32,7 @@ struct SceneUniforms {
 @group(0) @binding(4) var t_corridor_lut: texture_2d<f32>;
 @group(0) @binding(5) var s_linear: sampler;
 @group(0) @binding(6) var s_repeat: sampler;
+@group(0) @binding(7) var t_corridor_slab: texture_2d<f32>;
 
 struct VsOut {
     @builtin(position) clip_pos: vec4<f32>,
@@ -41,8 +49,10 @@ fn vs_fullscreen(@builtin(vertex_index) vid: u32) -> VsOut {
     return out;
 }
 
-// Analytical inverse of pp-atmosphere stretched vertical grid:
-// z(s) = z_base + span * (0.26 * s + 0.74 * s^2)
+const EARTH_RADIUS_M: f32 = 6371000.0;
+const SLAB_MAX_ALT_M: f32 = 13000.0;
+
+// Analytical inverse of pp-atmosphere stretched vertical grid
 fn alt_to_s(z_m: f32, z_base: f32, z_top: f32) -> f32 {
     let span = max(z_top - z_base, 1000.0);
     let zeta = clamp((z_m - z_base) / span, 0.0, 1.0);
@@ -60,46 +70,155 @@ fn ign(p: vec2<f32>) -> f32 {
     return fract(52.9829189 * fract(0.06711056 * p.x + 0.00583715 * p.y));
 }
 
-fn intersect_aabb(ro: vec3<f32>, rd: vec3<f32>, bmin: vec3<f32>, bmax: vec3<f32>) -> vec2<f32> {
-    let inv_d = 1.0 / (rd + vec3<f32>(1e-6));
-    let t0 = (bmin - ro) * inv_d;
-    let t1 = (bmax - ro) * inv_d;
-    let tmin_v = min(t0, t1);
-    let tmax_v = max(t0, t1);
-    let t_enter = max(max(tmin_v.x, tmin_v.y), tmin_v.z);
-    let t_exit = min(min(tmax_v.x, tmax_v.y), tmax_v.z);
-    return vec2<f32>(t_enter, t_exit);
+// Smooth 2D value noise for crisp large-scale mesoscale cloud banks (zero grid tiling!)
+fn hash21(p: vec2<f32>) -> f32 {
+    let p3 = fract(vec3<f32>(p.x, p.y, p.x) * 0.1031);
+    let d = dot(p3, p3.yzx + vec3<f32>(33.33));
+    return fract((p3.x + p3.y) * d);
 }
 
-// Returns vec2(liquid_density, ice_density) in [0..1]
-fn sample_cloud_density(p: vec3<f32>, domain_xy: f32, z_base: f32, z_top: f32) -> vec2<f32> {
-    let half = domain_xy * 0.5;
-    let u_x = (p.x + half) / domain_xy;
-    let u_y = (-p.z + half) / domain_xy;
-    if (u_x <= 0.005 || u_x >= 0.995 || u_y <= 0.005 || u_y >= 0.995 || p.y <= z_base || p.y >= z_top) {
-        return vec2<f32>(0.0);
+fn vnoise2(p: vec2<f32>) -> f32 {
+    let i = floor(p);
+    let f = fract(p);
+    let s = f * f * (3.0 - 2.0 * f);
+    return mix(
+        mix(hash21(i), hash21(i + vec2<f32>(1.0, 0.0)), s.x),
+        mix(hash21(i + vec2<f32>(0.0, 1.0)), hash21(i + vec2<f32>(1.0, 1.0)), s.x),
+        s.y,
+    );
+}
+
+fn fbm2(p_in: vec2<f32>) -> f32 {
+    var p = p_in;
+    var acc = 0.0;
+    var amp = 0.54;
+    for (var i = 0; i < 4; i = i + 1) {
+        acc += amp * vnoise2(p);
+        p = mat2x2<f32>(1.65, 1.18, -1.18, 1.65) * p + vec2<f32>(3.7, 2.1);
+        amp *= 0.48;
+    }
+    return acc;
+}
+
+// Curved-Earth true altitude ASL at world position `p`:
+// Earth curves downward by `r^2 / (2*R)` so constant-altitude tropospheric layers dip naturally toward the horizon!
+fn world_to_curved_asl(p: vec3<f32>) -> f32 {
+    let r2 = dot(p.xz, p.xz);
+    return p.y + r2 / (2.0 * EARTH_RADIUS_M);
+}
+
+// Continuous curved-Earth sphere intersection: solves `|ro + (0,R,0) + rd*t|^2 = (R + alt)^2`
+// Returns positive hit distance `t` (or `-1.0` if no forward hit). Zero branch discontinuity at `rd.y == 0`!
+fn hit_curved_alt_shell(ro: vec3<f32>, rd: vec3<f32>, alt_m: f32) -> vec2<f32> {
+    let oc = ro + vec3<f32>(0.0, EARTH_RADIUS_M, 0.0);
+    let rad = EARTH_RADIUS_M + alt_m;
+    let b = dot(oc, rd);
+    // Numerically stable formulation: `c = |ro|^2 + 2*R*ro.y - 2*R*alt - alt^2`
+    let c = dot(ro, ro) + 2.0 * EARTH_RADIUS_M * (ro.y - alt_m) - alt_m * alt_m;
+    let disc = b * b - c;
+    if (disc < 0.0) {
+        return vec2<f32>(-1.0, -1.0);
+    }
+    let s = sqrt(disc);
+    return vec2<f32>(-b - s, -b + s);
+}
+
+// Samples the 64x32 tropospheric corridor slab at curved-Earth `(p, z_asl)`.
+// Returns vec4(liq_density, ice_density, gate_beam_survival, gate_warmth)
+fn sample_corridor_slab(p: vec3<f32>, z_asl: f32, sun_horiz: vec2<f32>) -> vec4<f32> {
+    if (u.cloud_params.z < 0.5 || z_asl <= 20.0 || z_asl >= SLAB_MAX_ALT_M) {
+        return vec4<f32>(0.0, 0.0, u.sun_beam_rgb.w, 0.35);
+    }
+    let max_d_km = max(u.cloud_params.w, 40.0);
+    let along_sun_km = max(dot(p.xz, sun_horiz), 0.0) * 0.001;
+    let radial_km = length(p.xz) * 0.001;
+    let eff_d_km = mix(radial_km * 0.72, along_sun_km, 0.65);
+    let u_s = sqrt(clamp(eff_d_km / max_d_km, 0.0, 1.0));
+    let v_s = clamp(z_asl / SLAB_MAX_ALT_M, 0.0, 1.0);
+    return textureSampleLevel(t_corridor_slab, s_linear, vec2<f32>(u_s, v_s), 0.0);
+}
+
+// Samples unified 3D tropospheric cloud density at world point `p`:
+// Returns vec4(liquid_density, ice_density, gate_survival, gate_warmth)
+fn sample_tropospheric_cloud(
+    p: vec3<f32>,
+    domain_xy: f32,
+    z_base: f32,
+    z_top: f32,
+    sun_horiz: vec2<f32>,
+    detail_pass: bool,
+) -> vec4<f32> {
+    let z_asl = world_to_curved_asl(p);
+    if (z_asl < 20.0 || z_asl > 12200.0) {
+        return vec4<f32>(0.0, 0.0, 1.0, 0.3);
     }
 
-    // Soft horizontal domain edge taper so clouds never show hard box walls
-    let edge = smoothstep(0.0, 0.14, min(min(u_x, 1.0 - u_x), min(u_y, 1.0 - u_y)));
-    let s_z = alt_to_s(p.y, z_base, z_top);
-    let vol = textureSampleLevel(t_cloud_vol, s_linear, vec3<f32>(u_x, u_y, s_z), 0.0);
+    let slab = sample_corridor_slab(p, z_asl, sun_horiz);
+    var liq_macro = slab.r;
+    var ice_macro = slab.g;
 
-    let liq_raw = vol.r;
-    let ice_raw = vol.g;
-    if (liq_raw + ice_raw < 0.025) {
-        return vec2<f32>(0.0);
+    // Near-field 3D Navier-Stokes FluidAtmosphere core (wraps mountain peaks & valley floors!)
+    if (domain_xy > 500.0) {
+        let half = domain_xy * 0.5;
+        let u_x = (p.x + half) / domain_xy;
+        let u_y = (-p.z + half) / domain_xy;
+        if (u_x > 0.004 && u_x < 0.996 && u_y > 0.004 && u_y < 0.996 && z_asl > z_base && z_asl < z_top) {
+            let edge = smoothstep(0.0, 0.22, min(min(u_x, 1.0 - u_x), min(u_y, 1.0 - u_y)));
+            let s_z = alt_to_s(z_asl, z_base, z_top);
+            let vol = textureSampleLevel(t_cloud_vol, s_linear, vec3<f32>(u_x, u_y, s_z), 0.0);
+            // Let near-field fluid dynamics sculpt real orographic structure while honoring forecasted slab ceiling!
+            let storm_floor = smoothstep(0.55, 0.92, max(slab.r, slab.g)) * 0.62;
+            liq_macro = mix(liq_macro, max(vol.r, slab.r * storm_floor), edge * 0.65);
+            ice_macro = mix(ice_macro, max(vol.g, slab.g * storm_floor), edge * 0.65);
+        }
     }
 
-    // Advected 3D Worley/Perlin detail erosion for billowy cumulus & feathery cirrus
-    let drift = vec3<f32>(u.wind_storm.x, 0.0, -u.wind_storm.y) * (u.camera_pos.w * 2.5);
-    let det_coord = (p + drift) * vec3<f32>(0.00028, 0.00052, 0.00028);
-    let det = textureSampleLevel(t_detail_noise, s_repeat, det_coord, 0.0);
-    let fbm = det.r * 0.60 + det.g * 0.28 + det.b * 0.12;
+    if (liq_macro + ice_macro < 0.025) {
+        return vec4<f32>(0.0, 0.0, slab.b, slab.a);
+    }
 
-    let liq = max(0.0, liq_raw - (1.0 - fbm) * 0.30 * (1.0 - liq_raw * 0.55)) * edge;
-    let ice = max(0.0, ice_raw - (1.0 - det.g) * 0.26) * edge;
-    return vec2<f32>(liq, ice);
+    let r_horiz = length(p.xz);
+    let far_fade = 1.0 - smoothstep(72000.0, 122000.0, r_horiz);
+
+    // Smooth mesoscale cloud banks (8-22 km synoptic waves) + soft 3D Worley billow sculpting!
+    // Never uses high-frequency peppery noise so clouds look cinematic, soft, and sculptural.
+    let drift = vec3<f32>(u.wind_storm.x, 0.0, -u.wind_storm.y) * (u.camera_pos.w * 2.0);
+    let p_adv = p + drift;
+
+    // Distinct mesoscale cloud banks & clear sky corridors via smooth 2D fbm
+    let bank_uv = p_adv.xz * 0.000058 + vec2<f32>(z_asl * 0.000045, -z_asl * 0.00003);
+    let bank_n = fbm2(bank_uv);
+
+    // Soft 3D Worley/Perlin volumetric turret billow
+    var billow = bank_n;
+    if (detail_pass) {
+        let w_scale = select(
+            vec3<f32>(0.000085, 0.00022, 0.000085),
+            vec3<f32>(0.000055, 0.00018, 0.000095),
+            z_asl > 6800.0,
+        );
+        let w_s = textureSampleLevel(t_detail_noise, s_repeat, p_adv * w_scale, 0.0);
+        billow = w_s.r * 0.62 + w_s.g * 0.28 + w_s.b * 0.10;
+    }
+
+    let shape = bank_n * 0.62 + billow * 0.38;
+
+    // Marine fog sea keeps smooth continuous valley-hugging tops; cumulus/nimbostratus get sculpted rolls!
+    let is_fog = smoothstep(u.fog_params.y + 180.0, u.fog_params.y - 60.0, z_asl) * smoothstep(0.25, 0.65, u.fog_params.z);
+    let liq_erode_amp = mix(mix(0.68, 0.24, smoothstep(0.25, 0.88, liq_macro)), 0.10, is_fog);
+    let liq_raw = clamp((liq_macro - (1.0 - shape) * liq_erode_amp) / max(1.0 - liq_erode_amp * 0.60, 0.25), 0.0, 1.0);
+    // Sculptural contrast curve separates billowy turrets cleanly from open sky
+    let liq = smoothstep(0.04, 0.72, liq_raw) * far_fade;
+
+    // Upper-tropospheric cirrus forms sweeping jet-sheared streaks & feathery mares' tails
+    let cirrus_uv = p_adv.xz * vec2<f32>(0.000075, 0.000028) + vec2<f32>(bank_n * 0.65, -bank_n * 0.35);
+    let cirrus_streak = fbm2(cirrus_uv);
+    let ice_shape = mix(shape, cirrus_streak * 0.70 + billow * 0.30, smoothstep(6200.0, 8000.0, z_asl));
+    let ice_erode_amp = mix(0.62, 0.26, smoothstep(0.25, 0.88, ice_macro));
+    let ice_raw = clamp((ice_macro - (1.0 - ice_shape) * ice_erode_amp) / max(1.0 - ice_erode_amp * 0.58, 0.25), 0.0, 1.0);
+    let ice = smoothstep(0.06, 0.78, ice_raw) * far_fade;
+
+    return vec4<f32>(liq, ice, slab.b, slab.a);
 }
 
 @fragment
@@ -107,7 +226,7 @@ fn fs_raymarch(in: VsOut) -> @location(0) vec4<f32> {
     let domain_xy = u.ray_params.y;
     let z_base = u.ray_params.z;
     let z_top = u.ray_params.w;
-    if (domain_xy < 500.0) {
+    if (domain_xy < 500.0 && u.cloud_params.z < 0.5) {
         return vec4<f32>(0.0);
     }
 
@@ -120,8 +239,7 @@ fn fs_raymarch(in: VsOut) -> @location(0) vec4<f32> {
     let ro = u.camera_pos.xyz;
     let rd = normalize(p_far - p_near);
 
-    // Sample hardware terrain depth at full-res 2x coordinate (taking max distance across 2x2 neighborhood?
-    // Actually use center pixel so sharp ridge silhouettes never bleed!)
+    // Hardware terrain depth for crisp mountain silhouettes cutting through/under clouds
     let d_dims = textureDimensions(t_depth, 0);
     let d_coord = clamp(
         vec2<i32>(in.uv * vec2<f32>(d_dims)),
@@ -129,102 +247,162 @@ fn fs_raymarch(in: VsOut) -> @location(0) vec4<f32> {
         vec2<i32>(d_dims) - vec2<i32>(1),
     );
     let hw_depth = textureLoad(t_depth, d_coord, 0);
-    var max_dist = 42000.0;
+    var max_dist = 128000.0;
     if (hw_depth < 0.99992) {
         let hit_h = u.inv_view_proj * vec4<f32>(ndc, hw_depth, 1.0);
         let hit_world = hit_h.xyz / hit_h.w;
-        max_dist = length(hit_world - ro);
+        max_dist = min(length(hit_world - ro), 128000.0);
     }
 
-    let half = domain_xy * 0.5;
-    let bmin = vec3<f32>(-half, z_base, -half);
-    let bmax = vec3<f32>(half, z_top, half);
-    let hit_box = intersect_aabb(ro, rd, bmin, bmax);
-    let t_start = max(hit_box.x, 90.0);
-    let t_end = min(hit_box.y, max_dist);
+    // Continuous curved-Earth tropospheric shell bounds (`[0 .. 12.2 km ASL]`): ZERO horizon seam!
+    let top_hit = hit_curved_alt_shell(ro, rd, 12200.0);
+    var t_start = 160.0;
+    var t_end = max_dist;
+    if (top_hit.y > 0.0) {
+        t_end = min(t_end, top_hit.y);
+    } else {
+        return vec4<f32>(0.0);
+    }
+    // If looking downward toward sea level with no terrain hit, stop cleanly at curved sea-level shell
+    let sea_hit = hit_curved_alt_shell(ro, rd, 0.0);
+    if (sea_hit.x > 160.0) {
+        t_end = min(t_end, sea_hit.x);
+    }
+
+    // Tighten start distance smoothly (no rd.y branch!) when camera sits below lowest cloud/fog base
+    let has_fog = u.fog_params.z > 0.05;
+    let lowest_deck = select(u.cloud_params.x, min(u.cloud_params.x, u.fog_params.x), has_fog);
+    if (ro.y < lowest_deck - 240.0) {
+        let base_hit = hit_curved_alt_shell(ro, rd, lowest_deck - 220.0);
+        if (base_hit.y > t_start && base_hit.y < t_end) {
+            t_start = base_hit.y;
+        }
+    }
+
     if (t_end <= t_start + 40.0) {
         return vec4<f32>(0.0);
     }
 
     let sun_dir = normalize(u.sun_dir.xyz);
+    let sun_horiz = normalize(sun_dir.xz + vec2<f32>(1e-5, 0.0));
     let sun_el = u.sun_dir.w;
-    let golden = smoothstep(22.0, 2.0, sun_el);
+    let golden = smoothstep(20.0, 1.5, sun_el);
+    let twilight = smoothstep(-7.0, 1.0, sun_el) * (1.0 - smoothstep(1.0, 6.0, sun_el));
     let day_fac = smoothstep(-5.5, 2.5, sun_el);
     let storm = u.wind_storm.z;
+    let precip = max(u.weather_a.x, u.weather_a.y);
     let cos_th = dot(rd, sun_dir);
-    let phase = mix(hg_phase(cos_th, -0.22), hg_phase(cos_th, 0.62), 0.72);
+    let phase = mix(hg_phase(cos_th, -0.28), hg_phase(cos_th, 0.68), 0.72);
 
-    // Live CorridorRadiativeLut + solar palette
-    var sun_col = mix(vec3<f32>(1.0, 0.95, 0.88), vec3<f32>(1.0, 0.52, 0.20), golden);
-    let beam_tint = mix(vec3<f32>(1.0), clamp(u.sun_beam_rgb.rgb * 1.4, vec3<f32>(0.45), vec3<f32>(1.35)), 0.55);
-    sun_col *= beam_tint * (1.0 - storm * 0.62) * day_fac;
+    var base_sun_col = mix(vec3<f32>(1.0, 0.96, 0.90), vec3<f32>(1.0, 0.46, 0.16), golden);
+    let beam_tint = mix(vec3<f32>(1.0), clamp(u.sun_beam_rgb.rgb * 1.35, vec3<f32>(0.45), vec3<f32>(1.35)), 0.48);
+    base_sun_col *= beam_tint * day_fac;
 
-    let sky_amb_top = mix(vec3<f32>(0.36, 0.50, 0.74), vec3<f32>(0.24, 0.28, 0.42), storm) * (0.14 + 0.86 * day_fac);
-    let sky_amb_bot = mix(vec3<f32>(0.18, 0.22, 0.34), vec3<f32>(0.42, 0.26, 0.22), golden * (1.0 - storm * 0.7)) * (0.12 + 0.88 * day_fac);
+    // High-contrast volumetric hemisphere shading: luminous sunlit tops vs rich slate-blue brooding undersides!
+    let sky_amb_top = mix(vec3<f32>(0.48, 0.62, 0.86), vec3<f32>(0.38, 0.43, 0.52), max(storm, precip * 0.72))
+        * (0.16 + 0.84 * day_fac);
+    let sky_amb_bot = mix(
+        mix(vec3<f32>(0.16, 0.21, 0.34), vec3<f32>(0.54, 0.26, 0.18), (golden + twilight * 0.6) * (1.0 - storm * 0.82)),
+        vec3<f32>(0.085, 0.105, 0.145),
+        max(storm * 0.88, precip * 0.82),
+    ) * (0.14 + 0.86 * day_fac);
 
-    let n_steps = 36;
-    let dt = (t_end - t_start) / f32(n_steps);
-    let jitter = ign(in.clip_pos.xy) * dt;
+    // Horizon aerial perspective color (exact match to sky.wgsl & terrain.wgsl)
+    let sun_az_align = clamp(dot(normalize(rd.xz + vec2<f32>(1e-5)), sun_horiz) * 0.5 + 0.5, 0.0, 1.0);
+    let horiz_clear = mix(vec3<f32>(0.34, 0.48, 0.72), vec3<f32>(0.96, 0.52, 0.22), golden * (0.28 + 0.72 * pow(sun_az_align, 1.6)));
+    let overcast = max(storm, smoothstep(0.68, 0.96, max(u.weather_b.x, u.weather_b.y)) * 0.65);
+    let horiz_haze = mix(
+        horiz_clear * (0.16 + 0.84 * day_fac),
+        vec3<f32>(0.175, 0.198, 0.238) * (0.28 + 0.72 * day_fac),
+        overcast * 0.88,
+    );
+
+    // 56 adaptive curved-Earth raymarch steps
+    let n_steps = 56;
+    let span = t_end - t_start;
+    let j = ign(in.clip_pos.xy);
 
     var trans = 1.0;
     var accum = vec3<f32>(0.0);
 
     for (var i = 0; i < n_steps; i = i + 1) {
-        if (trans < 0.03) {
+        if (trans < 0.02) {
             break;
         }
-        let t = t_start + (f32(i) + 0.25) * dt + jitter * 0.75;
-        if (t >= t_end) {
-            break;
-        }
+        let f0 = f32(i) / f32(n_steps);
+        let f1 = f32(i + 1) / f32(n_steps);
+        let fm = mix(f0, f1, 0.25 + 0.50 * j);
+        let t0 = t_start + span * (0.34 * f0 + 0.66 * f0 * f0);
+        let t1 = t_start + span * (0.34 * f1 + 0.66 * f1 * f1);
+        let t = t_start + span * (0.34 * fm + 0.66 * fm * fm);
+        let dt = max(t1 - t0, 18.0);
+
         let p = ro + rd * t;
-        let dens = sample_cloud_density(p, domain_xy, z_base, z_top);
-        let sigma = dens.x * 0.0021 + dens.y * 0.00055;
-        if (sigma > 0.00003) {
-            // 3-step sun-direction self-shadowing (Beer-Lambert + multi-scatter powder approximation)
+        let sample = sample_tropospheric_cloud(p, domain_xy, z_base, z_top, sun_horiz, true);
+        // Gentle near-camera clear zone (220..900 m) prevents flat grey soup if camera grazes a cloud base!
+        let near_cam_fade = smoothstep(180.0, 920.0, t);
+        let liq = sample.x * near_cam_fade;
+        let ice = sample.y * near_cam_fade;
+
+        let sigma = liq * 0.0028 + ice * 0.00095;
+        if (sigma > 0.00002) {
+            // 4-step sun-direction self-shadowing (sculpts crisp sunlit billows & dark brooding bases!)
             var sun_od = 0.0;
-            for (var s = 1; s <= 3; s = s + 1) {
-                let sd = f32(s) * 260.0;
+            let step_sun = clamp(dt * 0.70, 220.0, 1100.0);
+            for (var s = 1; s <= 4; s = s + 1) {
+                let sd = f32(s) * step_sun;
                 let sp = p + sun_dir * sd;
-                let sdens = sample_cloud_density(sp, domain_xy, z_base, z_top);
-                sun_od += (sdens.x * 0.0020 + sdens.y * 0.0005) * 260.0;
+                let s_val = sample_tropospheric_cloud(sp, domain_xy, z_base, z_top, sun_horiz, false);
+                sun_od += (s_val.x * 0.0029 + s_val.y * 0.0009) * step_sun;
             }
-            let beer = exp(-sun_od);
-            let multi_scatter = exp(-sun_od * 0.28) * 0.48;
-            let powder = 1.0 - 0.55 * exp(-sigma * dt * 2.4);
-            let sun_vis = max(beer, multi_scatter) * powder;
+            let beer = exp(-sun_od * 1.15);
+            let multi_scatter = exp(-sun_od * 0.24) * 0.42;
+            let powder = 1.0 - 0.58 * exp(-sigma * dt * 2.6);
+            // Real upwind 100 km -> ... -> 1 km corridor gate survival!
+            let gate_surv = mix(0.18, 1.0, sample.z);
+            let sun_vis = max(beer, multi_scatter) * powder * gate_surv;
 
-            // Height-based ambient gradient + warm sunset underside bounce
-            let h_frac = clamp((p.y - z_base) / max(z_top - z_base, 1000.0), 0.0, 1.0);
-            var amb = mix(sky_amb_bot, sky_amb_top, smoothstep(0.05, 0.70, h_frac));
+            let z_asl = world_to_curved_asl(p);
+            let deck_h = clamp((z_asl - u.cloud_params.x) / max(u.cloud_params.y - u.cloud_params.x, 1400.0), 0.0, 1.0);
+            var amb = mix(sky_amb_bot, sky_amb_top, smoothstep(0.06, 0.78, deck_h));
 
-            // Optional CorridorRadiativeLut alpenglow fire on mid/high clouds!
-            var lut_boost = vec3<f32>(1.0);
-            if (u.render_flags.w > 0.5 && p.y > 2200.0) {
+            // Corridor gate spectral warmth + optional 360-deg CorridorRadiativeLut alpenglow
+            let gate_warm = sample.w * (golden + twilight * 0.8);
+            var fire_tint = mix(vec3<f32>(1.0), vec3<f32>(1.36, 0.66, 0.30), clamp(gate_warm * 0.88, 0.0, 1.0));
+            if (u.render_flags.w > 0.5 && z_asl > 2000.0) {
                 let sun_az = atan2(sun_dir.x, -sun_dir.z);
                 let lut_u = fract(sun_az / 6.2831853 + 1.0);
-                let lut_v = clamp(p.y / 12000.0, 0.02, 0.98);
+                let lut_v = pow(clamp(z_asl / 12500.0, 0.0, 1.0), 1.0 / 1.6);
                 let ls = textureSampleLevel(t_corridor_lut, s_linear, vec2<f32>(lut_u, lut_v), 0.0);
-                lut_boost = mix(vec3<f32>(1.0), clamp(ls.rgb * 1.6, vec3<f32>(0.5), vec3<f32>(1.6)), 0.48);
+                fire_tint *= mix(vec3<f32>(1.0), clamp(ls.rgb * 1.55, vec3<f32>(0.45), vec3<f32>(1.55)), 0.45);
             }
 
-            let lit = sun_col * lut_boost * sun_vis * (0.45 + 3.8 * phase) + amb * (0.72 + 0.28 * dens.y);
+            // Fiery sunset/alpenglow underlighting when the 100 km horizon gate is open!
+            let under_fire = (1.0 - deck_h * 0.85) * sample.z * (golden * 0.75 + twilight * 0.90) * (1.0 - storm * 0.85);
+            let under_col = vec3<f32>(1.28, 0.46, 0.20) * under_fire * (0.45 + 0.55 * u.wind_storm.w);
+
+            let lit = base_sun_col * fire_tint * sun_vis * (0.48 + 3.6 * phase)
+                + amb * (0.76 + 0.24 * ice)
+                + under_col;
+
+            // Smooth atmospheric aerial perspective into the distant horizon
+            let dist_haze = 1.0 - exp(-t * (0.0000075 + u.fog_params.w * 0.000022 + overcast * 0.000018));
+            let shaded = mix(lit, horiz_haze, clamp(dist_haze * 0.82, 0.0, 0.88));
+
             let step_trans = exp(-sigma * dt);
-            let scatter = lit * (1.0 - step_trans);
-            accum += trans * scatter;
+            accum += trans * shaded * (1.0 - step_trans);
             trans *= step_trans;
         }
     }
 
     let raw_alpha = clamp(1.0 - trans, 0.0, 1.0);
-    let alpha = clamp(raw_alpha * 0.90, 0.0, 0.90);
+    let alpha = clamp(raw_alpha * 0.95, 0.0, 0.95);
     if (alpha < 0.004) {
         return vec4<f32>(0.0);
     }
-    // Unpremultiply so straight-alpha ALPHA_BLENDING composites without dark fringes!
     let straight_rad = accum / max(raw_alpha, 0.004);
-    // Filmic tone-map & linear -> sRGB encode matching terrain.wgsl / sky.wgsl
-    let mapped = straight_rad / (vec3<f32>(1.0) + straight_rad * 0.72);
-    let srgb = pow(clamp(mapped, vec3<f32>(0.0), vec3<f32>(1.0)), vec3<f32>(1.0 / 2.2));
-    return vec4<f32>(srgb, alpha);
+    let mapped = clamp((straight_rad * (2.51 * straight_rad + 0.03)) / (straight_rad * (2.43 * straight_rad + 0.59) + 0.14), vec3<f32>(0.0), vec3<f32>(1.0));
+    let srgb = pow(mapped, vec3<f32>(1.0 / 2.2));
+    // Output premultiplied sRGB so half-res bilinear filtering in clouds_composite.wgsl has ZERO dark fringes!
+    return vec4<f32>(srgb * alpha, alpha);
 }
