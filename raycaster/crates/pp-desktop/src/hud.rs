@@ -9,8 +9,12 @@
 //! - Single collapsible right-hand tabbed inspector drawer:
 //!   `Brief · Trails · Hunt · Astro · Cams · Ray · Scene`.
 
+use crate::icons::{
+    draw_icon, hazard_icon_from_label, icon_pill_button, weather_icon_from_verdict,
+    weather_icon_from_wmo, UiIcon,
+};
 use crate::landmarks::{LandmarkPreset, PRESET_LANDMARKS};
-use crate::trails::PhotoTrail;
+use crate::trails::{PhotoTrail, SpotInspectionReport};
 use egui::{Align2, Color32, CornerRadius, Frame, Margin, Pos2, Rect, Stroke, Vec2};
 use pp_atmosphere::AtmosphereTelemetry;
 use pp_raycast::{CorridorCrossSectionSample, SkyDomeFireReport};
@@ -21,7 +25,6 @@ use pp_weather::{
     field_card::FieldReportSummary,
     geocode::PlaceSearchResult,
     hunt::{HuntPhase, HuntRegion, HuntScope, RegionalHuntReport},
-    verdict::wmo_weather_label,
     webcams::{LoadedWebcamFrame, WebcamCandidate},
     ActionableVerdict, ConfidenceTier, HazardSeverity, PrecipKind, WeatherReport,
     WeatherVisualState,
@@ -40,10 +43,10 @@ impl WeatherOverride {
     pub fn label(self) -> &'static str {
         match self {
             Self::Live => "Live",
-            Self::GoldenClear => "☀ Clear",
-            Self::Rainstorm => "🌧 Rain",
-            Self::Snowstorm => "❄ Snow",
-            Self::CoastalFog => "🌫 Fog",
+            Self::GoldenClear => "Clear",
+            Self::Rainstorm => "Rain",
+            Self::Snowstorm => "Snow",
+            Self::CoastalFog => "Fog",
         }
     }
 
@@ -264,6 +267,7 @@ pub struct HudContext<'a> {
     pub trails: &'a [PhotoTrail],
     pub trails_loading: bool,
     pub clicked_hit: Option<TerrainHit>,
+    pub spot_inspection: Option<&'a SpotInspectionReport>,
     pub sightline_report: Option<&'a CustomTripodAnalysisReport>,
     pub sightline_loading: bool,
     pub custom_target_name: Option<&'a str>,
@@ -406,6 +410,11 @@ pub fn draw_viewfinder_overlay(
     );
 }
 
+fn strip_non_ascii_prefix(s: &str) -> &str {
+    s.trim_start_matches(|c: char| !c.is_ascii_alphanumeric() && c != '-' && c != '+')
+        .trim()
+}
+
 fn fmt_hour_hhmm(h: f32) -> String {
     let clamped = h.rem_euclid(24.0);
     let mut hh = clamped.floor() as u32;
@@ -433,15 +442,16 @@ pub fn draw_hud(ctx: &egui::Context, hud: &mut HudState, hc: &mut HudContext<'_>
                 if hud.panel_collapsed {
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = 6.0;
-                        if pill_button(ui, "▶", true)
+                        if pill_button(ui, ">", true)
                             .on_hover_text("Expand LightFinder control panel")
                             .clicked()
                         {
                             hud.panel_collapsed = false;
                         }
+                        draw_icon(ui, UiIcon::Mountain, 15.0);
                         ui.label(
                             egui::RichText::new(format!(
-                                "🏔 {} · {}",
+                                "{} · {}",
                                 hc.active_name,
                                 fmt_hour_hhmm(*hc.local_hour)
                             ))
@@ -450,8 +460,9 @@ pub fn draw_hud(ctx: &egui::Context, hud: &mut HudState, hc: &mut HudContext<'_>
                             .color(Color32::from_rgb(254, 249, 195)),
                         );
                         if let Some(v) = active_v {
+                            draw_icon(ui, weather_icon_from_verdict(v), 14.0);
                             ui.label(
-                                egui::RichText::new(format!("{} {}", v.icon, v.headline))
+                                egui::RichText::new(&v.headline)
                                     .size(11.5)
                                     .color(Color32::from_rgb(226, 232, 240)),
                             );
@@ -460,15 +471,16 @@ pub fn draw_hud(ctx: &egui::Context, hud: &mut HudState, hc: &mut HudContext<'_>
                     return;
                 }
 
-                ui.set_width(376.0);
+                ui.set_width(382.0);
                 ui.set_max_height((screen_h - 36.0).max(460.0));
                 ui.spacing_mut().item_spacing.y = 5.0;
 
-                // ── ROW 1: Brand + Location Selector + Search + Coords + Collapse ──
+                // ROW 1: Brand + Location Selector + Search + Coords + Collapse
                 ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 4.0;
+                    ui.spacing_mut().item_spacing.x = 4.5;
+                    draw_icon(ui, UiIcon::Mountain, 15.0);
                     ui.label(
-                        egui::RichText::new("🏔 LightFinder")
+                        egui::RichText::new("LightFinder")
                             .strong()
                             .size(13.0)
                             .color(Color32::from_rgb(253, 224, 71)),
@@ -476,7 +488,7 @@ pub fn draw_hud(ctx: &egui::Context, hud: &mut HudState, hc: &mut HudContext<'_>
 
                     egui::ComboBox::from_id_salt("landmark_combo")
                         .selected_text(hc.active_name)
-                        .width(142.0)
+                        .width(138.0)
                         .show_ui(ui, |ui| {
                             for preset in PRESET_LANDMARKS {
                                 let sel = preset.name == hc.active_name;
@@ -492,7 +504,7 @@ pub fn draw_hud(ctx: &egui::Context, hud: &mut HudState, hc: &mut HudContext<'_>
                             }
                         });
 
-                    if pill_button(ui, "🔍", hud.show_place_search)
+                    if icon_pill_button(ui, UiIcon::Search, "", hud.show_place_search)
                         .on_hover_text("Search any mountain, park, or trailhead by name")
                         .clicked()
                     {
@@ -502,7 +514,7 @@ pub fn draw_hud(ctx: &egui::Context, hud: &mut HudState, hc: &mut HudContext<'_>
                         }
                     }
 
-                    if pill_button(ui, "📍", hud.show_custom_coords)
+                    if icon_pill_button(ui, UiIcon::Pin, "", hud.show_custom_coords)
                         .on_hover_text("Jump to custom Lat / Lon")
                         .clicked()
                     {
@@ -517,7 +529,7 @@ pub fn draw_hud(ctx: &egui::Context, hud: &mut HudState, hc: &mut HudContext<'_>
                     }
 
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if pill_button(ui, "◀", false)
+                        if pill_button(ui, "<", false)
                             .on_hover_text("Collapse panel for full-screen 3D view")
                             .clicked()
                         {
@@ -534,8 +546,8 @@ pub fn draw_hud(ctx: &egui::Context, hud: &mut HudState, hc: &mut HudContext<'_>
                     ui.horizontal(|ui| {
                         let resp = ui.add(
                             egui::TextEdit::singleline(&mut hud.place_query)
-                                .hint_text("Search Mt Whitney, Zion, Rainier…")
-                                .desired_width(248.0),
+                                .hint_text("Search Mt Whitney, Zion, Rainier...")
+                                .desired_width(250.0),
                         );
                         let enter_hit =
                             resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
@@ -548,16 +560,19 @@ pub fn draw_hud(ctx: &egui::Context, hud: &mut HudState, hc: &mut HudContext<'_>
                         if hc.place_loading {
                             ui.spinner();
                         }
-                        if ui.small_button("✕").clicked() {
+                        if ui.small_button("x").clicked() {
                             hud.show_place_search = false;
                         }
                     });
                     if let Some(err) = hc.place_error {
-                        ui.label(
-                            egui::RichText::new(format!("⚠ {}", err))
-                                .size(10.5)
-                                .color(Color32::from_rgb(252, 165, 165)),
-                        );
+                        ui.horizontal(|ui| {
+                            draw_icon(ui, UiIcon::Warning, 13.0);
+                            ui.label(
+                                egui::RichText::new(err)
+                                    .size(10.5)
+                                    .color(Color32::from_rgb(252, 165, 165)),
+                            );
+                        });
                     }
                     if !hc.place_results.is_empty() {
                         ui.horizontal_wrapped(|ui| {
@@ -596,10 +611,10 @@ pub fn draw_hud(ctx: &egui::Context, hud: &mut HudState, hc: &mut HudContext<'_>
                     });
                 }
 
-                // ── ROW 2: Date Stepper + Time Slider + Real Golden Hour Jump Buttons ──
+                // ROW 2: Date Stepper + Time Slider + Real Golden Hour Jump Buttons
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 4.0;
-                    if pill_button(ui, "◀", false)
+                    if pill_button(ui, "<", false)
                         .on_hover_text("Previous day forecast")
                         .clicked()
                     {
@@ -611,7 +626,7 @@ pub fn draw_hud(ctx: &egui::Context, hud: &mut HudState, hc: &mut HudContext<'_>
                             .size(10.8)
                             .color(Color32::from_rgb(226, 232, 240)),
                     );
-                    if pill_button(ui, "▶", false)
+                    if pill_button(ui, ">", false)
                         .on_hover_text("Next day forecast")
                         .clicked()
                     {
@@ -624,7 +639,7 @@ pub fn draw_hud(ctx: &egui::Context, hud: &mut HudState, hc: &mut HudContext<'_>
                             .size(11.5)
                             .color(Color32::from_rgb(254, 249, 195)),
                     );
-                    ui.spacing_mut().slider_width = 104.0;
+                    ui.spacing_mut().slider_width = 102.0;
                     ui.add(
                         egui::Slider::new(hc.local_hour, 0.0..=23.5)
                             .show_value(false)
@@ -634,9 +649,14 @@ pub fn draw_hud(ctx: &egui::Context, hud: &mut HudState, hc: &mut HudContext<'_>
                         "Jump to Sunrise Golden Hour ({})",
                         fmt_hour_hhmm(hc.sunrise_golden_hour)
                     );
-                    if pill_button(ui, "🌅", (*hc.local_hour - hc.sunrise_golden_hour).abs() < 0.25)
-                        .on_hover_text(sr_tip)
-                        .clicked()
+                    if icon_pill_button(
+                        ui,
+                        UiIcon::Sunrise,
+                        "",
+                        (*hc.local_hour - hc.sunrise_golden_hour).abs() < 0.25,
+                    )
+                    .on_hover_text(sr_tip)
+                    .clicked()
                     {
                         actions.jump_hour = Some(hc.sunrise_golden_hour);
                     }
@@ -644,15 +664,20 @@ pub fn draw_hud(ctx: &egui::Context, hud: &mut HudState, hc: &mut HudContext<'_>
                         "Jump to Sunset Golden Hour ({}, ~21 min before sunset)",
                         fmt_hour_hhmm(hc.sunset_golden_hour)
                     );
-                    if pill_button(ui, "🌇", (*hc.local_hour - hc.sunset_golden_hour).abs() < 0.25)
-                        .on_hover_text(ss_tip)
-                        .clicked()
+                    if icon_pill_button(
+                        ui,
+                        UiIcon::Sunset,
+                        "",
+                        (*hc.local_hour - hc.sunset_golden_hour).abs() < 0.25,
+                    )
+                    .on_hover_text(ss_tip)
+                    .clicked()
                     {
                         actions.jump_hour = Some(hc.sunset_golden_hour);
                     }
                 });
 
-                // ── ROW 3: Camera Mode + Layer Toggles + Surface Style ──
+                // ROW 3: Camera Mode + Layer Toggles + Surface Style
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 3.5;
                     for (mode, lbl, tip) in [
@@ -668,20 +693,20 @@ pub fn draw_hud(ctx: &egui::Context, hud: &mut HudState, hc: &mut HudContext<'_>
                         }
                     }
                     ui.separator();
-                    if pill_button(ui, "☀", *hc.show_light_rays)
+                    if icon_pill_button(ui, UiIcon::SunRays, "", *hc.show_light_rays)
                         .on_hover_text("Toggle 3D Light-Ray Vector Field & Shadow Boundaries")
                         .clicked()
                     {
                         *hc.show_light_rays = !*hc.show_light_rays;
                     }
-                    if pill_button(ui, "☁", *hc.show_volumetric_clouds)
+                    if icon_pill_button(ui, UiIcon::Cloud, "", *hc.show_volumetric_clouds)
                         .on_hover_text("Toggle 3D Volumetric Fluid Clouds")
                         .clicked()
                     {
                         *hc.show_volumetric_clouds = !*hc.show_volumetric_clouds;
                     }
-                    if pill_button(ui, "🥾", *hc.show_trails)
-                        .on_hover_text("Toggle 3D Ground-Draped Trails")
+                    if icon_pill_button(ui, UiIcon::Trail, "", *hc.show_trails)
+                        .on_hover_text("Toggle 3D Lighting-Spectrum Trail Ribbons")
                         .clicked()
                     {
                         *hc.show_trails = !*hc.show_trails;
@@ -700,12 +725,13 @@ pub fn draw_hud(ctx: &egui::Context, hud: &mut HudState, hc: &mut HudContext<'_>
 
                 ui.separator();
 
-                // ── HERO WEATHER VERDICT + CONDITIONS + SIM OVERRIDE ──
+                // HERO WEATHER VERDICT + CONDITIONS + SIM OVERRIDE
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 5.0;
                     if let Some(v) = active_v {
+                        draw_icon(ui, weather_icon_from_verdict(v), 17.0);
                         ui.label(
-                            egui::RichText::new(format!("{} {}", v.icon, v.headline))
+                            egui::RichText::new(&v.headline)
                                 .strong()
                                 .size(14.0)
                                 .color(Color32::from_rgb(254, 249, 195)),
@@ -733,21 +759,23 @@ pub fn draw_hud(ctx: &egui::Context, hud: &mut HudState, hc: &mut HudContext<'_>
                                 );
                             });
                     } else if let Some(err) = hc.weather_error {
+                        draw_icon(ui, UiIcon::Warning, 14.0);
                         ui.label(
-                            egui::RichText::new(format!("⚠ {}", err))
+                            egui::RichText::new(err)
                                 .size(11.0)
                                 .color(Color32::from_rgb(252, 165, 165)),
                         );
                     } else {
+                        ui.spinner();
                         ui.label(
-                            egui::RichText::new("⏳ Fetching NOAA NWS + HRRR…")
+                            egui::RichText::new("Fetching NOAA NWS + HRRR...")
                                 .size(11.5)
                                 .color(Color32::from_rgb(203, 213, 225)),
                         );
                     }
 
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if pill_button(ui, "↻", false)
+                        if icon_pill_button(ui, UiIcon::Refresh, "", false)
                             .on_hover_text("Refresh live weather forecast")
                             .clicked()
                         {
@@ -759,7 +787,7 @@ pub fn draw_hud(ctx: &egui::Context, hud: &mut HudState, hc: &mut HudContext<'_>
                         };
                         egui::ComboBox::from_id_salt("weather_sim_combo")
                             .selected_text(sim_label)
-                            .width(74.0)
+                            .width(72.0)
                             .show_ui(ui, |ui| {
                                 for ov in [
                                     WeatherOverride::Live,
@@ -769,7 +797,7 @@ pub fn draw_hud(ctx: &egui::Context, hud: &mut HudState, hc: &mut HudContext<'_>
                                     WeatherOverride::CoastalFog,
                                 ] {
                                     let label = if ov == WeatherOverride::Live {
-                                        "📡 Live Forecast"
+                                        "Live Forecast"
                                     } else {
                                         ov.label()
                                     };
@@ -787,8 +815,9 @@ pub fn draw_hud(ctx: &egui::Context, hud: &mut HudState, hc: &mut HudContext<'_>
 
                 if let Some(v) = active_v {
                     ui.horizontal(|ui| {
+                        let cond_clean = strip_non_ascii_prefix(&v.conditions_pill);
                         ui.label(
-                            egui::RichText::new(&v.conditions_pill)
+                            egui::RichText::new(cond_clean)
                                 .size(11.5)
                                 .color(Color32::from_rgb(226, 232, 240)),
                         )
@@ -841,16 +870,21 @@ pub fn draw_hud(ctx: &egui::Context, hud: &mut HudState, hc: &mut HudContext<'_>
                                     .corner_radius(CornerRadius::same(7))
                                     .inner_margin(Margin::symmetric(5, 2))
                                     .show(ui, |ui| {
-                                        ui.label(
-                                            egui::RichText::new(format!(
-                                                "{} {}",
-                                                hz.icon, hz.short_label
-                                            ))
-                                            .size(10.5)
-                                            .strong()
-                                            .color(fg),
-                                        )
-                                        .on_hover_text(&hz.detail);
+                                        ui.horizontal(|ui| {
+                                            ui.spacing_mut().item_spacing.x = 3.5;
+                                            draw_icon(
+                                                ui,
+                                                hazard_icon_from_label(&hz.short_label),
+                                                12.0,
+                                            );
+                                            ui.label(
+                                                egui::RichText::new(&hz.short_label)
+                                                    .size(10.5)
+                                                    .strong()
+                                                    .color(fg),
+                                            )
+                                            .on_hover_text(&hz.detail);
+                                        });
                                     });
                             }
                             if let Some(ref sw) = v.swing_warning {
@@ -861,7 +895,7 @@ pub fn draw_hud(ctx: &egui::Context, hud: &mut HudState, hc: &mut HudContext<'_>
                                     .inner_margin(Margin::symmetric(5, 2))
                                     .show(ui, |ui| {
                                         ui.label(
-                                            egui::RichText::new("↕ Boom-or-bust")
+                                            egui::RichText::new("+/- Boom-or-bust")
                                                 .size(10.5)
                                                 .color(Color32::from_rgb(254, 240, 138)),
                                         )
@@ -872,115 +906,14 @@ pub fn draw_hud(ctx: &egui::Context, hud: &mut HudState, hc: &mut HudContext<'_>
                     }
                 }
 
-                // ── INLINE CLICKED-SPOT 64-POINT SIGHTLINE CARD (only when a point is clicked) ──
+                // INLINE CLICKED TRAIL-POINT / SPOT SIGHTLINE + BEST TIMES CARD
                 if let Some(hit) = hc.clicked_hit {
-                    Frame::NONE
-                        .fill(Color32::from_rgba_unmultiplied(30, 41, 59, 175))
-                        .stroke(Stroke::new(
-                            0.8,
-                            Color32::from_rgba_unmultiplied(253, 224, 71, 95),
-                        ))
-                        .corner_radius(CornerRadius::same(8))
-                        .inner_margin(Margin::symmetric(8, 5))
-                        .show(ui, |ui| {
-                            ui.horizontal(|ui| {
-                                ui.label(
-                                    egui::RichText::new(format!(
-                                        "📍 {:.0} ft · Slope {:.0}°",
-                                        hit.elev_m * 3.28084,
-                                        hit.slope_deg
-                                    ))
-                                    .strong()
-                                    .size(11.5)
-                                    .color(Color32::from_rgb(254, 240, 138)),
-                                );
-                                if pill_button(ui, "📷 Stand", true).clicked() {
-                                    actions.stand_at_hit = Some(hit);
-                                }
-                                if pill_button(
-                                    ui,
-                                    "Tripod",
-                                    hud.click_mode == ClickInspectMode::Tripod,
-                                )
-                                .clicked()
-                                {
-                                    hud.click_mode = ClickInspectMode::Tripod;
-                                }
-                                if pill_button(
-                                    ui,
-                                    "Target",
-                                    hud.click_mode == ClickInspectMode::Target,
-                                )
-                                .clicked()
-                                {
-                                    hud.click_mode = ClickInspectMode::Target;
-                                }
-                                ui.with_layout(
-                                    egui::Layout::right_to_left(egui::Align::Center),
-                                    |ui| {
-                                        if ui.small_button("✕").clicked() {
-                                            actions.clear_clicked_hit = true;
-                                        }
-                                    },
-                                );
-                            });
-                            if let Some(tgt) = hc.custom_target_name {
-                                ui.label(
-                                    egui::RichText::new(format!("🎯 Target: {}", tgt))
-                                        .size(10.0)
-                                        .color(Color32::from_rgb(125, 211, 252)),
-                                );
-                            }
-                            if hc.sightline_loading {
-                                ui.horizontal(|ui| {
-                                    ui.spinner();
-                                    ui.label(
-                                        egui::RichText::new("Raycasting 3D sightline…")
-                                            .size(10.5)
-                                            .color(Color32::LIGHT_GRAY),
-                                    );
-                                });
-                            } else if let Some(rep) = hc.sightline_report {
-                                let los = &rep.sightline;
-                                let (status_txt, status_col) = if los.is_visible {
-                                    (
-                                        format!(
-                                            "✅ Clear to {} ({:.1} mi · {:.0}° {} · {})",
-                                            rep.target_name,
-                                            los.distance_to_landmark_miles,
-                                            los.bearing_to_landmark_deg,
-                                            los.compass_direction,
-                                            los.recommended_focal_length_mm
-                                        ),
-                                        Color32::from_rgb(52, 211, 153),
-                                    )
-                                } else {
-                                    let dist_txt = rep
-                                        .obstruction_distance_miles
-                                        .map(|d| format!(" at {:.1} mi", d))
-                                        .unwrap_or_default();
-                                    (
-                                        format!(
-                                            "⛔ Blocked (+{:.0} ft above ray{})",
-                                            rep.max_obstruction_above_ray_ft, dist_txt
-                                        ),
-                                        Color32::from_rgb(248, 113, 113),
-                                    )
-                                };
-                                ui.label(
-                                    egui::RichText::new(status_txt)
-                                        .size(10.5)
-                                        .strong()
-                                        .color(status_col),
-                                );
-                                draw_sightline_profile_plot(ui, rep);
-                            }
-                        });
+                    draw_clicked_spot_card(ui, hud, hc, hit, &mut actions);
                 }
 
                 ui.separator();
 
-                // ── UNIFIED SINGLE TAB BAR ──
+                // UNIFIED SINGLE TAB BAR
                 let active_tab = hud.active_drawer.unwrap_or(HudDrawer::Brief);
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 3.0;
@@ -1040,13 +973,14 @@ pub fn draw_hud(ctx: &egui::Context, hud: &mut HudState, hc: &mut HudContext<'_>
         .anchor(Align2::RIGHT_TOP, Vec2::new(-12.0, 12.0))
         .show(ctx, |ui| {
             let hdg = hc.camera.compass_heading_deg();
-            let lbl = format!("🧭 {} {:.0}°", compass_cardinal(hdg), hdg);
+            let lbl = format!("{} {:.0}°", compass_cardinal(hdg), hdg);
             glass_frame().inner_margin(Margin::symmetric(8, 5)).show(ui, |ui| {
                 ui.horizontal(|ui| {
                     if hc.weather_drifted_km >= 10.0
-                        && pill_button(
+                        && icon_pill_button(
                             ui,
-                            &format!("📡 Forecast Here ({:.0}km)", hc.weather_drifted_km),
+                            UiIcon::Target,
+                            &format!("Forecast Here ({:.0}km)", hc.weather_drifted_km),
                             true,
                         )
                         .on_hover_text(
@@ -1059,7 +993,7 @@ pub fn draw_hud(ctx: &egui::Context, hud: &mut HudState, hc: &mut HudContext<'_>
                     if hc.stream_in_flight {
                         ui.spinner();
                     }
-                    if pill_button(ui, &lbl, hdg < 2.0 || hdg > 358.0)
+                    if icon_pill_button(ui, UiIcon::Compass, &lbl, hdg < 2.0 || hdg > 358.0)
                         .on_hover_text("Click to reset camera North-Up")
                         .clicked()
                     {
@@ -1072,16 +1006,390 @@ pub fn draw_hud(ctx: &egui::Context, hud: &mut HudState, hc: &mut HudContext<'_>
     actions
 }
 
+fn draw_clicked_spot_card(
+    ui: &mut egui::Ui,
+    hud: &mut HudState,
+    hc: &HudContext<'_>,
+    hit: TerrainHit,
+    actions: &mut HudActions,
+) {
+    Frame::NONE
+        .fill(Color32::from_rgba_unmultiplied(24, 34, 52, 195))
+        .stroke(Stroke::new(
+            0.9,
+            Color32::from_rgba_unmultiplied(253, 224, 71, 105),
+        ))
+        .corner_radius(CornerRadius::same(8))
+        .inner_margin(Margin::symmetric(8, 6))
+        .show(ui, |ui| {
+            ui.spacing_mut().item_spacing.y = 3.5;
+            // Header row: Trail snap name (if snapped to trail!) or elevation + actions
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 4.0;
+                if let Some(spot) = hc.spot_inspection {
+                    if let Some(ref snap) = spot.trail_snap {
+                        draw_icon(ui, UiIcon::Trail, 13.0);
+                        ui.label(
+                            egui::RichText::new(&snap.trail_name)
+                                .strong()
+                                .size(11.5)
+                                .color(Color32::from_rgb(254, 240, 138)),
+                        );
+                    } else {
+                        draw_icon(ui, UiIcon::Pin, 13.0);
+                        ui.label(
+                            egui::RichText::new(format!(
+                                "{:.0} ft · Slope {:.0}°",
+                                hit.elev_m * 3.28084,
+                                hit.slope_deg
+                            ))
+                            .strong()
+                            .size(11.5)
+                            .color(Color32::from_rgb(254, 240, 138)),
+                        );
+                    }
+                } else {
+                    draw_icon(ui, UiIcon::Pin, 13.0);
+                    ui.label(
+                        egui::RichText::new(format!("{:.0} ft Spot", hit.elev_m * 3.28084))
+                            .strong()
+                            .size(11.5)
+                            .color(Color32::from_rgb(254, 240, 138)),
+                    );
+                }
+
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui.small_button("x").clicked() {
+                        actions.clear_clicked_hit = true;
+                    }
+                    if pill_button(ui, "Target", hud.click_mode == ClickInspectMode::Target)
+                        .on_hover_text("Next map click sets a new subject peak")
+                        .clicked()
+                    {
+                        hud.click_mode = ClickInspectMode::Target;
+                    }
+                    if pill_button(ui, "Tripod", hud.click_mode == ClickInspectMode::Tripod)
+                        .on_hover_text("Next map click inspects a trail/tripod vantage")
+                        .clicked()
+                    {
+                        hud.click_mode = ClickInspectMode::Tripod;
+                    }
+                    if icon_pill_button(ui, UiIcon::Camera, "Stand", true)
+                        .on_hover_text("Jump 3D viewfinder camera to eye-level at this spot")
+                        .clicked()
+                    {
+                        actions.stand_at_hit = Some(hit);
+                    }
+                });
+            });
+
+            // Trail hike sub-metrics when clicked on a trail
+            if let Some(spot) = hc.spot_inspection {
+                if let Some(ref snap) = spot.trail_snap {
+                    ui.label(
+                        egui::RichText::new(format!(
+                            "mi {:.1} from TH · {:.0} ft elev · +{} ft climb · ~{}m hike",
+                            snap.distance_from_trailhead_mi,
+                            snap.elev_m * 3.28084,
+                            snap.gain_to_spot_ft,
+                            snap.hike_minutes_to_spot
+                        ))
+                        .size(10.0)
+                        .color(Color32::from_rgb(186, 230, 253)),
+                    );
+                }
+            }
+
+            if let Some(tgt) = hc.custom_target_name {
+                ui.horizontal(|ui| {
+                    draw_icon(ui, UiIcon::Target, 11.5);
+                    ui.label(
+                        egui::RichText::new(format!("Subject: {}", tgt))
+                            .size(10.0)
+                            .color(Color32::from_rgb(125, 211, 252)),
+                    );
+                });
+            }
+
+            // Instant 3D Line-of-Sight status & 64-pt profile plot
+            if let Some(spot) = hc.spot_inspection {
+                let (is_vis, status_txt, status_col) = if let Some(rep) = hc.sightline_report {
+                    let los = &rep.sightline;
+                    if los.is_visible {
+                        (
+                            true,
+                            format!(
+                                "Clear View ({:.0}%) to {} · {:.1} mi · {:.0}° {} · {}",
+                                (spot.visibility_fraction * 100.0).max(50.0),
+                                rep.target_name,
+                                los.distance_to_landmark_miles,
+                                los.bearing_to_landmark_deg,
+                                los.compass_direction,
+                                los.recommended_focal_length_mm
+                            ),
+                            Color32::from_rgb(52, 211, 153),
+                        )
+                    } else {
+                        let dist_txt = rep
+                            .obstruction_distance_miles
+                            .map(|d| format!(" at {:.1} mi", d))
+                            .unwrap_or_default();
+                        (
+                            false,
+                            format!(
+                                "Blocked (+{:.0} ft ridge{}) to {}",
+                                rep.max_obstruction_above_ray_ft, dist_txt, rep.target_name
+                            ),
+                            Color32::from_rgb(248, 113, 113),
+                        )
+                    }
+                } else if spot.is_visible {
+                    (
+                        true,
+                        format!(
+                            "Clear View ({:.0}%) to {} · {:.1} mi · {:.0}° {} · {}",
+                            spot.visibility_fraction * 100.0,
+                            spot.target_name,
+                            spot.distance_miles,
+                            spot.bearing_deg,
+                            spot.compass_dir,
+                            spot.recommended_focal_mm
+                        ),
+                        Color32::from_rgb(52, 211, 153),
+                    )
+                } else {
+                    let dist_txt = spot
+                        .obstruction_dist_miles
+                        .map(|d| format!(" at {:.1} mi", d))
+                        .unwrap_or_default();
+                    (
+                        false,
+                        format!(
+                            "Blocked (+{:.0} ft ridge{}) to {}",
+                            spot.max_obstruction_ft, dist_txt, spot.target_name
+                        ),
+                        Color32::from_rgb(248, 113, 113),
+                    )
+                };
+
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 4.0;
+                    draw_icon(
+                        ui,
+                        if is_vis { UiIcon::Eye } else { UiIcon::EyeBlocked },
+                        13.0,
+                    );
+                    ui.label(
+                        egui::RichText::new(status_txt)
+                            .size(10.5)
+                            .strong()
+                            .color(status_col),
+                    );
+                });
+
+                if let Some(rep) = hc.sightline_report {
+                    draw_sightline_profile_plot(ui, rep);
+                } else {
+                    draw_fast_sightline_profile_plot(ui, &spot.profile_64, spot.is_visible);
+                }
+
+                // BEST TIME(S) OF DAY AT THIS EXACT SPOT (Conditions-Aware!)
+                if !spot.best_windows.is_empty() {
+                    ui.add_space(2.0);
+                    ui.horizontal(|ui| {
+                        draw_icon(ui, UiIcon::Clock, 11.5);
+                        ui.label(
+                            egui::RichText::new(
+                                "BEST TIMES TODAY (click to preview light & shadows)",
+                            )
+                            .strong()
+                            .size(9.5)
+                            .color(Color32::from_rgb(148, 163, 184)),
+                        );
+                    });
+                    for w in &spot.best_windows {
+                        let sw_col = Color32::from_rgb(
+                            w.lighting_rgb[0],
+                            w.lighting_rgb[1],
+                            w.lighting_rgb[2],
+                        );
+                        let is_now = (*hc.local_hour - w.peak_hour).abs() <= 0.45;
+                        let bg = if is_now {
+                            Color32::from_rgba_unmultiplied(245, 158, 11, 34)
+                        } else {
+                            Color32::from_rgba_unmultiplied(15, 23, 42, 165)
+                        };
+                        let stroke = if is_now {
+                            Stroke::new(0.9, Color32::from_rgb(251, 191, 36))
+                        } else {
+                            Stroke::new(0.7, Color32::from_rgba_unmultiplied(148, 163, 184, 42))
+                        };
+                        let row_resp = Frame::NONE
+                            .fill(bg)
+                            .stroke(stroke)
+                            .corner_radius(CornerRadius::same(6))
+                            .inner_margin(Margin::symmetric(6, 3))
+                            .show(ui, |ui| {
+                                ui.horizontal(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 5.0;
+                                    // Spectrum color dot
+                                    let (dr, _) = ui.allocate_exact_size(
+                                        Vec2::splat(8.0),
+                                        egui::Sense::hover(),
+                                    );
+                                    ui.painter().circle_filled(dr.center(), 4.0, sw_col);
+
+                                    ui.label(
+                                        egui::RichText::new(format!(
+                                            "{}–{}",
+                                            fmt_hour_hhmm(w.start_hour),
+                                            fmt_hour_hhmm(w.end_hour)
+                                        ))
+                                        .monospace()
+                                        .strong()
+                                        .size(10.5)
+                                        .color(Color32::from_rgb(248, 250, 252)),
+                                    );
+                                    ui.label(
+                                        egui::RichText::new(&w.lighting_label)
+                                            .size(10.2)
+                                            .color(sw_col),
+                                    );
+                                    ui.with_layout(
+                                        egui::Layout::right_to_left(egui::Align::Center),
+                                        |ui| {
+                                            let sc_col = if w.score >= 70 {
+                                                Color32::from_rgb(52, 211, 153)
+                                            } else if w.score >= 45 {
+                                                Color32::from_rgb(251, 191, 36)
+                                            } else {
+                                                Color32::from_rgb(148, 163, 184)
+                                            };
+                                            ui.label(
+                                                egui::RichText::new(format!("{}/100", w.score))
+                                                    .strong()
+                                                    .size(10.2)
+                                                    .color(sc_col),
+                                            );
+                                        },
+                                    );
+                                });
+                                let sun_tag = if w.subject_sunlit {
+                                    "Subject sunlit"
+                                } else {
+                                    "Indirect/shadow"
+                                };
+                                let dep_s = w
+                                    .departure_hint
+                                    .as_deref()
+                                    .map(|d| {
+                                        if w.headlamp_needed {
+                                            format!(" · {} (Headlamp)", d)
+                                        } else {
+                                            format!(" · {}", d)
+                                        }
+                                    })
+                                    .unwrap_or_default();
+                                ui.label(
+                                    egui::RichText::new(format!(
+                                        "{} · {}{}",
+                                        w.conditions_note, sun_tag, dep_s
+                                    ))
+                                    .size(9.6)
+                                    .color(Color32::from_rgb(148, 163, 184)),
+                                );
+                            })
+                            .response
+                            .interact(egui::Sense::click())
+                            .on_hover_text("Click to jump 3D lighting to this optimal window");
+                        if row_resp.clicked() {
+                            actions.jump_hour = Some(w.peak_hour);
+                        }
+                    }
+                } else {
+                    ui.label(
+                        egui::RichText::new(&spot.overall_note)
+                            .size(10.0)
+                            .color(Color32::from_rgb(148, 163, 184)),
+                    );
+                }
+            } else if hc.sightline_loading {
+                ui.horizontal(|ui| {
+                    ui.spinner();
+                    ui.label(
+                        egui::RichText::new("Raycasting 3D sightline...")
+                            .size(10.5)
+                            .color(Color32::LIGHT_GRAY),
+                    );
+                });
+            }
+        });
+}
+
+fn draw_fast_sightline_profile_plot(
+    ui: &mut egui::Ui,
+    profile_64: &[(f32, f32, f32)],
+    is_visible: bool,
+) {
+    if profile_64.len() < 2 {
+        return;
+    }
+    let desired = Vec2::new(ui.available_width().clamp(240.0, 355.0), 66.0);
+    let (rect, _) = ui.allocate_exact_size(desired, egui::Sense::hover());
+    let p = ui.painter_at(rect);
+    p.rect_filled(
+        rect,
+        CornerRadius::same(6),
+        Color32::from_rgba_unmultiplied(15, 23, 42, 220),
+    );
+
+    let min_ft = profile_64
+        .iter()
+        .flat_map(|s| [s.1, s.2])
+        .fold(f32::INFINITY, f32::min)
+        - 120.0;
+    let max_ft = profile_64
+        .iter()
+        .flat_map(|s| [s.1, s.2])
+        .fold(f32::NEG_INFINITY, f32::max)
+        + 120.0;
+    let span_ft = (max_ft - min_ft).max(100.0);
+    let max_d = profile_64.last().map(|s| s.0).unwrap_or(1.0).max(0.05);
+
+    let to_pt = |d: f32, ft: f32| -> Pos2 {
+        let nx = (d / max_d).clamp(0.0, 1.0);
+        let ny = ((ft - min_ft) / span_ft).clamp(0.0, 1.0);
+        Pos2::new(
+            rect.left() + 4.0 + nx * (rect.width() - 8.0),
+            rect.bottom() - 4.0 - ny * (rect.height() - 12.0),
+        )
+    };
+
+    let terr_pts: Vec<Pos2> = profile_64.iter().map(|s| to_pt(s.0, s.1)).collect();
+    let ray_pts: Vec<Pos2> = profile_64.iter().map(|s| to_pt(s.0, s.2)).collect();
+    for w in terr_pts.windows(2) {
+        p.line_segment([w[0], w[1]], Stroke::new(1.5, Color32::from_rgb(148, 163, 184)));
+    }
+    let ray_col = if is_visible {
+        Color32::from_rgb(52, 211, 153)
+    } else {
+        Color32::from_rgb(248, 113, 113)
+    };
+    for w in ray_pts.windows(2) {
+        p.line_segment([w[0], w[1]], Stroke::new(1.6, ray_col));
+    }
+}
+
 struct DayPartSlot {
-    phase_icon: &'static str,
+    phase_icon: UiIcon,
     phase_name: &'static str,
     hour_idx: usize,
     jump_hour: f32,
     time_label: String,
-    weather_icon: String,
+    weather_icon: UiIcon,
     temp_f: f64,
     cloud_pct: f64,
-    precip_icon: &'static str,
+    precip_icon: UiIcon,
     precip_prob_pct: f64,
     wind_mph: f64,
     headline: String,
@@ -1119,7 +1427,7 @@ fn build_four_part_forecast(
     let midday_h = ((sr_h + ss_h) / 2).clamp(11, 14);
     let night_h = (ss_h + 4).clamp(21, 23);
 
-    let make_slot = |phase_icon: &'static str,
+    let make_slot = |phase_icon: UiIcon,
                      phase_name: &'static str,
                      h_idx: usize,
                      jump_hour: f32,
@@ -1127,24 +1435,23 @@ fn build_four_part_forecast(
                      is_night: bool|
      -> DayPartSlot {
         let (pt, hv) = rep.verdict_for_hour(h_idx);
-        let (raw_ic, _, _) = wmo_weather_label(pt.weather_code);
-        let weather_icon = if is_night && (raw_ic == "☀" || raw_ic == "🌤") {
-            "🌙".to_string()
+        let weather_icon = if hv.visual_state.precip_kind != PrecipKind::None {
+            weather_icon_from_verdict(&hv)
         } else {
-            raw_ic.to_string()
+            weather_icon_from_wmo(pt.weather_code, is_night)
         };
         let is_snow = pt.snowfall_cm_hr > 0.05 || (pt.temp_c <= 0.5 && pt.precip_prob_pct >= 25.0);
-        let precip_icon = if is_snow { "❄" } else { "💧" };
+        let precip_icon = if is_snow { UiIcon::WeatherFreeze } else { UiIcon::Drop };
         let headline = if is_night {
             if pt.cloud_total_pct < 25.0 && pt.precip_prob_pct < 20.0 {
-                "✨ Clear Starry Sky".to_string()
+                "Clear Starry Sky".to_string()
             } else if pt.precip_prob_pct >= 45.0 {
-                format!("{} {}", hv.icon, hv.headline)
+                hv.headline.clone()
             } else {
-                format!("{} {}% Cloud Deck", weather_icon, pt.cloud_total_pct.round())
+                format!("{}% Cloud Deck", pt.cloud_total_pct.round())
             }
         } else {
-            format!("{} {}", hv.icon, hv.headline)
+            hv.headline.clone()
         };
         DayPartSlot {
             phase_icon,
@@ -1163,10 +1470,10 @@ fn build_four_part_forecast(
     };
 
     [
-        make_slot("🌙", "Night", night_h, night_h as f32, format!("{:02}:00", night_h), true),
-        make_slot("🌅", "Sunrise", sr_h, sunrise_golden_h, sr_lbl, false),
-        make_slot("☀", "Midday", midday_h, midday_h as f32, format!("{:02}:00", midday_h), false),
-        make_slot("🌇", "Sunset", ss_h, sunset_golden_h, ss_lbl, false),
+        make_slot(UiIcon::Moon, "Night", night_h, night_h as f32, format!("{:02}:00", night_h), true),
+        make_slot(UiIcon::Sunrise, "Sunrise", sr_h, sunrise_golden_h, sr_lbl, false),
+        make_slot(UiIcon::Midday, "Midday", midday_h, midday_h as f32, format!("{:02}:00", midday_h), false),
+        make_slot(UiIcon::Sunset, "Sunset", ss_h, sunset_golden_h, ss_lbl, false),
     ]
 }
 
@@ -1178,7 +1485,7 @@ fn draw_brief_tab(
     actions: &mut HudActions,
 ) {
     if let (Some(rep), Some(v)) = (hc.weather, active_v) {
-        egui::ScrollArea::vertical().max_height(460.0).show(ui, |ui| {
+        egui::ScrollArea::vertical().max_height(440.0).show(ui, |ui| {
             ui.label(
                 egui::RichText::new(&v.brief_line)
                     .size(11.5)
@@ -1187,7 +1494,7 @@ fn draw_brief_tab(
             if let Some(ref sw) = v.swing_warning {
                 ui.add_space(3.0);
                 ui.label(
-                    egui::RichText::new(format!("↕ {}", sw))
+                    egui::RichText::new(format!("+/- {}", sw))
                         .size(11.0)
                         .color(Color32::from_rgb(253, 224, 71)),
                 );
@@ -1236,14 +1543,13 @@ fn draw_brief_tab(
                                 .inner_margin(Margin::symmetric(8, 6))
                                 .show(&mut cols[col_idx], |ui| {
                                     ui.horizontal(|ui| {
+                                        ui.spacing_mut().item_spacing.x = 4.0;
+                                        draw_icon(ui, slot.phase_icon, 13.0);
                                         ui.label(
-                                            egui::RichText::new(format!(
-                                                "{} {}",
-                                                slot.phase_icon, slot.phase_name
-                                            ))
-                                            .strong()
-                                            .size(11.5)
-                                            .color(Color32::from_rgb(253, 224, 71)),
+                                            egui::RichText::new(slot.phase_name)
+                                                .strong()
+                                                .size(11.5)
+                                                .color(Color32::from_rgb(253, 224, 71)),
                                         );
                                         ui.with_layout(
                                             egui::Layout::right_to_left(egui::Align::Center),
@@ -1256,23 +1562,34 @@ fn draw_brief_tab(
                                             },
                                         );
                                     });
+                                    ui.horizontal(|ui| {
+                                        ui.spacing_mut().item_spacing.x = 3.5;
+                                        draw_icon(ui, slot.weather_icon, 13.0);
+                                        ui.label(
+                                            egui::RichText::new(format!(
+                                                "{:.0}°F · {:.0}% cld",
+                                                slot.temp_f, slot.cloud_pct
+                                            ))
+                                            .size(10.5)
+                                            .color(Color32::from_rgb(226, 232, 240)),
+                                        );
+                                        draw_icon(ui, slot.precip_icon, 10.5);
+                                        ui.label(
+                                            egui::RichText::new(format!(
+                                                "{:.0}%",
+                                                slot.precip_prob_pct
+                                            ))
+                                            .size(10.5)
+                                            .color(Color32::from_rgb(186, 230, 253)),
+                                        );
+                                    });
                                     ui.label(
                                         egui::RichText::new(format!(
-                                            "{} {:.0}°F · ☁ {:.0}% · {} {:.0}% · 💨 {:.0}",
-                                            slot.weather_icon,
-                                            slot.temp_f,
-                                            slot.cloud_pct,
-                                            slot.precip_icon,
-                                            slot.precip_prob_pct,
-                                            slot.wind_mph
+                                            "{} · {:.0} mph",
+                                            slot.headline, slot.wind_mph
                                         ))
-                                        .size(10.8)
-                                        .color(Color32::from_rgb(226, 232, 240)),
-                                    );
-                                    ui.label(
-                                        egui::RichText::new(&slot.headline)
-                                            .size(10.2)
-                                            .color(Color32::from_rgb(186, 230, 253)),
+                                        .size(10.0)
+                                        .color(Color32::from_rgb(148, 163, 184)),
                                     );
                                 })
                                 .response
@@ -1299,20 +1616,18 @@ fn draw_brief_tab(
                 ui.horizontal_wrapped(|ui| {
                     ui.spacing_mut().item_spacing = Vec2::new(4.0, 4.0);
                     for day in &rep.daily_outlook {
-                        let (ic, _, _) = wmo_weather_label(day.weather_code);
+                        let ic = weather_icon_from_wmo(day.weather_code, false);
                         let short_d = day.date_str.get(5..10).unwrap_or(&day.date_str);
                         let hi_f = (day.temp_max_c * 1.8 + 32.0).round() as i32;
                         let lo_f = (day.temp_min_c * 1.8 + 32.0).round() as i32;
                         let active = day.date_str == hc.date_str;
-                        let precip_tag = if day.snowfall_sum_cm >= 0.5 {
-                            format!(" ❄{:.0}%", day.precip_prob_max_pct)
-                        } else if day.precip_prob_max_pct >= 25.0 {
-                            format!(" 💧{:.0}%", day.precip_prob_max_pct)
+                        let precip_tag = if day.precip_prob_max_pct >= 25.0 {
+                            format!(" {:.0}%", day.precip_prob_max_pct)
                         } else {
                             String::new()
                         };
-                        let chip = format!("{} {} {}/{}°{}", short_d, ic, hi_f, lo_f, precip_tag);
-                        if pill_button(ui, &chip, active)
+                        let chip = format!("{} {}/{}°{}", short_d, hi_f, lo_f, precip_tag);
+                        if icon_pill_button(ui, ic, &chip, active)
                             .on_hover_text(format!(
                                 "{} · High {}°F / Low {}°F · Precip {:.0}% ({:.1} mm) · Gust {:.0} mph",
                                 day.date_str,
@@ -1399,7 +1714,9 @@ fn draw_brief_tab(
             ui.add_space(7.0);
             ui.separator();
             ui.horizontal(|ui| {
-                if pill_button(ui, "📄 Export Offline Field Card", true).clicked() {
+                if icon_pill_button(ui, UiIcon::Document, "Export Offline Field Card", true)
+                    .clicked()
+                {
                     actions.export_field_card = true;
                 }
                 if let Some(ref msg) = hud.field_card_status {
@@ -1412,7 +1729,7 @@ fn draw_brief_tab(
             });
 
             ui.add_space(5.0);
-            ui.collapsing("📝 Log Ground-Truth Field Report (Local SQLite)", |ui| {
+            ui.collapsing("Log Ground-Truth Field Report (Local SQLite)", |ui| {
                 if let Some(sum) = hc.field_report_summary {
                     ui.label(
                         egui::RichText::new(format!(
@@ -1454,18 +1771,121 @@ fn draw_brief_tab(
             });
         });
     } else if let Some(err) = hc.weather_error {
-        ui.label(
-            egui::RichText::new(format!("⚠ Forecast fetch error:\n{}", err))
-                .size(11.5)
-                .color(Color32::from_rgb(252, 165, 165)),
-        );
+        ui.horizontal(|ui| {
+            draw_icon(ui, UiIcon::Warning, 14.0);
+            ui.label(
+                egui::RichText::new(format!("Forecast fetch error:\n{}", err))
+                    .size(11.5)
+                    .color(Color32::from_rgb(252, 165, 165)),
+            );
+        });
         ui.add_space(6.0);
-        if pill_button(ui, "↻ Retry Forecast", true).clicked() {
+        if icon_pill_button(ui, UiIcon::Refresh, "Retry Forecast", true).clicked() {
             actions.refresh_weather = true;
         }
     } else {
-        ui.label("Loading live NOAA NWS + 7-day & 3 km HRRR forecast…");
+        ui.label("Loading live NOAA NWS + 7-day & 3 km HRRR forecast...");
     }
+}
+
+fn draw_trail_spectrum_legend(ui: &mut egui::Ui) {
+    Frame::NONE
+        .fill(Color32::from_rgba_unmultiplied(15, 23, 42, 185))
+        .stroke(Stroke::new(
+            0.7,
+            Color32::from_rgba_unmultiplied(148, 163, 184, 42),
+        ))
+        .corner_radius(CornerRadius::same(7))
+        .inner_margin(Margin::symmetric(8, 5))
+        .show(ui, |ui| {
+            ui.spacing_mut().item_spacing.y = 3.0;
+            // Hue Spectrum Bar (Lighting Angle)
+            let w = ui.available_width().clamp(240.0, 348.0);
+            let (rect, _) = ui.allocate_exact_size(Vec2::new(w, 8.0), egui::Sense::hover());
+            let p = ui.painter_at(rect);
+            let stops = [
+                Color32::from_rgb(224, 66, 240),  // Backlit Magenta
+                Color32::from_rgb(245, 92, 158),  // Rim Rose
+                Color32::from_rgb(26, 219, 240),  // Side-Lit Cyan
+                Color32::from_rgb(255, 199, 36),  // Front-Lit Gold
+            ];
+            let segs = 24;
+            let sw = rect.width() / segs as f32;
+            for i in 0..segs {
+                let u = i as f32 / (segs - 1) as f32 * (stops.len() - 1) as f32;
+                let idx = (u.floor() as usize).min(stops.len() - 2);
+                let frac = u - idx as f32;
+                let a = stops[idx];
+                let b = stops[idx + 1];
+                let col = Color32::from_rgb(
+                    (a.r() as f32 + (b.r() as f32 - a.r() as f32) * frac) as u8,
+                    (a.g() as f32 + (b.g() as f32 - a.g() as f32) * frac) as u8,
+                    (a.b() as f32 + (b.b() as f32 - a.b() as f32) * frac) as u8,
+                );
+                let r = Rect::from_min_size(
+                    Pos2::new(rect.left() + i as f32 * sw, rect.top()),
+                    Vec2::new(sw + 0.6, rect.height()),
+                );
+                p.rect_filled(r, CornerRadius::ZERO, col);
+            }
+            ui.horizontal(|ui| {
+                ui.label(
+                    egui::RichText::new("Backlit")
+                        .size(9.5)
+                        .color(Color32::from_rgb(232, 121, 249)),
+                );
+                ui.add_space(56.0);
+                ui.label(
+                    egui::RichText::new("Side-Lit")
+                        .size(9.5)
+                        .color(Color32::from_rgb(34, 211, 238)),
+                );
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.label(
+                        egui::RichText::new("Front-Lit / Alpenglow")
+                            .size(9.5)
+                            .color(Color32::from_rgb(253, 224, 71)),
+                    );
+                });
+            });
+
+            // Saturation Bar (Subject Visibility: Vivid = Full View -> Dull Grey = Blocked)
+            let (srect, _) = ui.allocate_exact_size(Vec2::new(w, 6.0), egui::Sense::hover());
+            let sp = ui.painter_at(srect);
+            let s_sw = srect.width() / segs as f32;
+            for i in 0..segs {
+                let sat = i as f32 / (segs - 1) as f32;
+                let col = Color32::from_rgb(
+                    (117.0 + (255.0 - 117.0) * sat) as u8,
+                    (125.0 + (199.0 - 125.0) * sat) as u8,
+                    (138.0 + (36.0 - 138.0) * sat) as u8,
+                );
+                let r = Rect::from_min_size(
+                    Pos2::new(srect.left() + i as f32 * s_sw, srect.top()),
+                    Vec2::new(s_sw + 0.6, srect.height()),
+                );
+                sp.rect_filled(r, CornerRadius::ZERO, col);
+            }
+            ui.horizontal(|ui| {
+                ui.label(
+                    egui::RichText::new("Dull Grey = Subject Blocked")
+                        .size(9.3)
+                        .color(Color32::from_rgb(148, 163, 184)),
+                );
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.label(
+                        egui::RichText::new("Vivid = Clear Full View")
+                            .size(9.3)
+                            .color(Color32::from_rgb(254, 240, 138)),
+                    );
+                });
+            });
+            ui.label(
+                egui::RichText::new("Tip: Click any point on a trail for Line of Sight & Best Times")
+                    .size(9.3)
+                    .color(Color32::from_rgb(125, 211, 252)),
+            );
+        });
 }
 
 fn draw_trails_tab(
@@ -1475,20 +1895,23 @@ fn draw_trails_tab(
     actions: &mut HudActions,
 ) {
     ui.horizontal(|ui| {
-        ui.checkbox(hc.show_trails, "3D Color-Coded Trail Ribbons");
+        ui.checkbox(hc.show_trails, "3D Viewpoint & Light-Shaded Trails");
         if hc.trails_loading {
             ui.spinner();
         }
     });
+
+    draw_trail_spectrum_legend(ui);
+    ui.add_space(3.0);
 
     // Light Category filter pills
     ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing = Vec2::new(4.0, 3.0);
         for (f, lbl) in [
             (TrailLightFilter::All, "All Light"),
-            (TrailLightFilter::Alpenglow, "☀ Alpenglow"),
-            (TrailLightFilter::Split, "◐ Split"),
-            (TrailLightFilter::Backlit, "🌅 Backlit"),
+            (TrailLightFilter::Alpenglow, "Front-Lit"),
+            (TrailLightFilter::Split, "Side-Lit"),
+            (TrailLightFilter::Backlit, "Backlit"),
         ] {
             if pill_button(ui, lbl, hud.trail_light_filter == f).clicked() {
                 hud.trail_light_filter = f;
@@ -1501,8 +1924,8 @@ fn draw_trails_tab(
         ui.spacing_mut().item_spacing = Vec2::new(4.0, 3.0);
         for (f, lbl) in [
             (TrailCrowdFilter::All, "All Crowds"),
-            (TrailCrowdFilter::QuietGems, "💎 Quiet Gems"),
-            (TrailCrowdFilter::LowCrowd, "🌲 Low-Crowd"),
+            (TrailCrowdFilter::QuietGems, "Quiet Gems"),
+            (TrailCrowdFilter::LowCrowd, "Low-Crowd"),
         ] {
             if pill_button(ui, lbl, hud.trail_crowd_filter == f).clicked() {
                 hud.trail_crowd_filter = f;
@@ -1532,7 +1955,7 @@ fn draw_trails_tab(
     if filtered.is_empty() {
         ui.label(
             egui::RichText::new(if hc.trails_loading {
-                "Discovering nearby trails (local TrailDB + OSM Overpass)…"
+                "Discovering official USGS & park trails..."
             } else {
                 "No trails match this filter — try 'All Light' or click any ridge to stand there!"
             })
@@ -1540,7 +1963,7 @@ fn draw_trails_tab(
             .color(Color32::LIGHT_GRAY),
         );
     } else {
-        egui::ScrollArea::vertical().max_height(430.0).show(ui, |ui| {
+        egui::ScrollArea::vertical().max_height(355.0).show(ui, |ui| {
             for tr in filtered {
                 let rc = tr.ribbon_color();
                 let dot_col = Color32::from_rgb(
@@ -1548,6 +1971,7 @@ fn draw_trails_tab(
                     (rc[1] * 255.0) as u8,
                     (rc[2] * 255.0) as u8,
                 );
+                let vis_pct = (tr.max_visibility * 100.0).round() as u32;
                 Frame::NONE
                     .fill(Color32::from_rgba_unmultiplied(30, 41, 59, 150))
                     .stroke(Stroke::new(
@@ -1558,25 +1982,35 @@ fn draw_trails_tab(
                     .inner_margin(Margin::symmetric(8, 6))
                     .show(ui, |ui| {
                         ui.horizontal(|ui| {
-                            ui.label(egui::RichText::new("●").size(13.0).color(dot_col));
+                            let (dr, _) =
+                                ui.allocate_exact_size(Vec2::splat(10.0), egui::Sense::hover());
+                            ui.painter().circle_filled(dr.center(), 4.5, dot_col);
                             ui.vertical(|ui| {
                                 ui.label(
                                     egui::RichText::new(&tr.name)
                                         .strong()
-                                        .size(11.8)
+                                        .size(11.5)
                                         .color(Color32::from_rgb(248, 250, 252)),
                                 );
-                                let lamp = if tr.headlamp_needed { " · 🔦" } else { "" };
+                                let lamp = if tr.headlamp_needed { " · Headlamp" } else { "" };
+                                let vis_s = if tr.vertex_visibility.is_empty() {
+                                    String::new()
+                                } else if vis_pct >= 20 {
+                                    format!(" · View {}%", vis_pct)
+                                } else {
+                                    " · Blocked".to_string()
+                                };
                                 ui.label(
                                     egui::RichText::new(format!(
-                                        "{:.1} mi · +{} ft · ~{}m{} · [{}]",
+                                        "{:.1} mi · +{} ft · ~{}m{}{} · [{}]",
                                         tr.distance_mi,
                                         tr.gain_ft,
                                         tr.hike_minutes,
+                                        vis_s,
                                         lamp,
                                         tr.source_tag
                                     ))
-                                    .size(10.5)
+                                    .size(10.2)
                                     .color(Color32::from_rgb(148, 163, 184)),
                                 );
                                 ui.label(
@@ -1586,19 +2020,19 @@ fn draw_trails_tab(
                                         tr.crowd_label(),
                                         tr.best_light
                                     ))
-                                    .size(10.5)
+                                    .size(10.2)
                                     .color(dot_col),
                                 );
                                 for n in &tr.nudges {
                                     ui.label(
-                                        egui::RichText::new(format!("💡 {}", n))
-                                            .size(10.0)
+                                        egui::RichText::new(format!("Tip: {}", n))
+                                            .size(9.8)
                                             .color(Color32::from_rgb(253, 224, 71)),
                                     );
                                 }
                             });
                             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                if pill_button(ui, "📷 View", false).clicked() {
+                                if icon_pill_button(ui, UiIcon::Camera, "View", false).clicked() {
                                     actions.jump_to_trail_vantage =
                                         Some((tr.vantage_lat, tr.vantage_lon));
                                 }
@@ -1619,17 +2053,17 @@ fn draw_hunt_tab(
 ) {
     ui.horizontal(|ui| {
         for phase in [HuntPhase::Sunrise, HuntPhase::Sunset] {
-            let lbl = match phase {
-                HuntPhase::Sunrise => "🌅 Sunrise",
-                HuntPhase::Sunset => "🌇 Sunset",
+            let (ic, lbl) = match phase {
+                HuntPhase::Sunrise => (UiIcon::Sunrise, "Sunrise"),
+                HuntPhase::Sunset => (UiIcon::Sunset, "Sunset"),
             };
-            if pill_button(ui, lbl, hud.hunt_phase == phase).clicked() {
+            if icon_pill_button(ui, ic, lbl, hud.hunt_phase == phase).clicked() {
                 hud.hunt_phase = phase;
                 actions.run_hunt = true;
             }
         }
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            if pill_button(ui, "🔍 Hunt Now", true).clicked() {
+            if icon_pill_button(ui, UiIcon::Search, "Hunt Now", true).clicked() {
                 actions.run_hunt = true;
             }
             if hc.hunt_loading {
@@ -1672,11 +2106,14 @@ fn draw_hunt_tab(
 
     ui.add_space(5.0);
     if let Some(err) = hc.hunt_error {
-        ui.label(
-            egui::RichText::new(format!("⚠ {}", err))
-                .size(11.0)
-                .color(Color32::from_rgb(252, 165, 165)),
-        );
+        ui.horizontal(|ui| {
+            draw_icon(ui, UiIcon::Warning, 13.0);
+            ui.label(
+                egui::RichText::new(err)
+                    .size(11.0)
+                    .color(Color32::from_rgb(252, 165, 165)),
+            );
+        });
     }
 
     if let Some(rep) = hc.hunt_report {
@@ -1734,8 +2171,7 @@ fn draw_hunt_tab(
                         });
                         ui.label(
                             egui::RichText::new(format!(
-                                "{} {} · {:.0}°F · ☁ {:.0}% · 💧 {:.0}% · {:.0} mph · {:.0} mi away",
-                                spot.weather_icon,
+                                "{} · {:.0}°F · {:.0}% cld · {:.0}% precip · {:.0} mph · {:.0} mi",
                                 spot.phenomenon,
                                 spot.temp_f,
                                 spot.cloud_pct,
@@ -1766,14 +2202,15 @@ fn draw_hunt_tab(
 
 fn draw_astro_tab(ui: &mut egui::Ui, hc: &HudContext<'_>, actions: &mut HudActions) {
     ui.horizontal(|ui| {
+        draw_icon(ui, UiIcon::Moon, 14.0);
         ui.label(
-            egui::RichText::new("🌌 Tonight's Astro & Annual Solar Calendar")
+            egui::RichText::new("Tonight's Astro & Annual Solar Calendar")
                 .strong()
                 .size(12.0)
                 .color(Color32::from_rgb(248, 250, 252)),
         );
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            if pill_button(ui, "↻ Recompute", false).clicked() {
+            if icon_pill_button(ui, UiIcon::Refresh, "Recompute", false).clicked() {
                 actions.request_astro_calendar = true;
             }
             if hc.astro_loading {
@@ -1785,31 +2222,34 @@ fn draw_astro_tab(ui: &mut egui::Ui, hc: &HudContext<'_>, actions: &mut HudActio
     ui.add_space(4.0);
     if let Some(rep) = hc.astro_report {
         let a = &rep.astro_night;
-        egui::ScrollArea::vertical().max_height(455.0).show(ui, |ui| {
+        egui::ScrollArea::vertical().max_height(435.0).show(ui, |ui| {
             Frame::NONE
                 .fill(Color32::from_rgba_unmultiplied(30, 41, 59, 155))
                 .corner_radius(CornerRadius::same(8))
                 .inner_margin(Margin::symmetric(8, 7))
                 .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        draw_icon(ui, UiIcon::Moon, 14.0);
+                        ui.label(
+                            egui::RichText::new(format!(
+                                "{} ({:.0}% illuminated)",
+                                a.moon_phase_name, a.moon_illumination_pct
+                            ))
+                            .strong()
+                            .size(12.0)
+                            .color(Color32::from_rgb(254, 240, 138)),
+                        );
+                    });
                     ui.label(
                         egui::RichText::new(format!(
-                            "🌙 {} ({:.0}% illuminated)",
-                            a.moon_phase_name, a.moon_illumination_pct
-                        ))
-                        .strong()
-                        .size(12.0)
-                        .color(Color32::from_rgb(254, 240, 138)),
-                    );
-                    ui.label(
-                        egui::RichText::new(format!(
-                            "Astro Dark: {} → {}",
+                            "Astro Dark: {} - {}",
                             a.astronomical_dusk_local, a.astronomical_dawn_local
                         ))
                         .size(11.0)
                         .color(Color32::from_rgb(226, 232, 240)),
                     );
-                    let mr = a.terrain_moonrise_local.as_deref().unwrap_or("—");
-                    let ms = a.terrain_moonset_local.as_deref().unwrap_or("—");
+                    let mr = a.terrain_moonrise_local.as_deref().unwrap_or("--");
+                    let ms = a.terrain_moonset_local.as_deref().unwrap_or("--");
                     let lead = a
                         .terrain_moonset_lead_minutes
                         .map(|m| format!(" ({}m early behind ridge)", m))
@@ -1822,7 +2262,7 @@ fn draw_astro_tab(ui: &mut egui::Ui, hc: &HudContext<'_>, actions: &mut HudActio
                     if let Some(ref dark_win) = a.shadowed_dark_sky_window_local {
                         ui.label(
                             egui::RichText::new(format!(
-                                "✨ True Dark Sky: {} ({} min)",
+                                "True Dark Sky: {} ({} min)",
                                 dark_win, a.shadowed_dark_sky_duration_minutes
                             ))
                             .size(11.0)
@@ -1831,11 +2271,11 @@ fn draw_astro_tab(ui: &mut egui::Ui, hc: &HudContext<'_>, actions: &mut HudActio
                     }
                     let mw = if a.galactic_core_visible {
                         format!(
-                            "🌌 Galactic Core Visible: {}",
+                            "Galactic Core Visible: {}",
                             a.galactic_core_window_local.as_deref().unwrap_or("Tonight")
                         )
                     } else {
-                        "🌌 Galactic Core below horizon tonight".to_string()
+                        "Galactic Core below horizon tonight".to_string()
                     };
                     ui.label(
                         egui::RichText::new(mw)
@@ -1880,7 +2320,7 @@ fn draw_astro_tab(ui: &mut egui::Ui, hc: &HudContext<'_>, actions: &mut HudActio
             }
         });
     } else if hc.astro_loading {
-        ui.label("Scanning 360° 3D DEM horizon profile & lunar ephemeris…");
+        ui.label("Scanning 360° 3D DEM horizon profile & lunar ephemeris...");
     } else {
         ui.label("Click Recompute to scan horizon notches and tonight's Milky Way windows.");
     }
@@ -1888,14 +2328,15 @@ fn draw_astro_tab(ui: &mut egui::Ui, hc: &HudContext<'_>, actions: &mut HudActio
 
 fn draw_webcams_tab(ui: &mut egui::Ui, hc: &HudContext<'_>, actions: &mut HudActions) {
     ui.horizontal(|ui| {
+        draw_icon(ui, UiIcon::Camera, 14.0);
         ui.label(
-            egui::RichText::new("📹 Live Mountain Webcams (ALERTCA & PhenoCam)")
+            egui::RichText::new("Live Mountain Webcams (ALERTCA & PhenoCam)")
                 .strong()
                 .size(11.5)
                 .color(Color32::from_rgb(248, 250, 252)),
         );
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            if pill_button(ui, "↻", false).clicked() {
+            if icon_pill_button(ui, UiIcon::Refresh, "", false).clicked() {
                 actions.request_webcams = true;
             }
             if hc.webcams_loading {
@@ -1905,11 +2346,14 @@ fn draw_webcams_tab(ui: &mut egui::Ui, hc: &HudContext<'_>, actions: &mut HudAct
     });
 
     if let Some(err) = hc.webcam_error {
-        ui.label(
-            egui::RichText::new(format!("⚠ {}", err))
-                .size(11.0)
-                .color(Color32::from_rgb(252, 165, 165)),
-        );
+        ui.horizontal(|ui| {
+            draw_icon(ui, UiIcon::Warning, 13.0);
+            ui.label(
+                egui::RichText::new(err)
+                    .size(11.0)
+                    .color(Color32::from_rgb(252, 165, 165)),
+            );
+        });
     }
 
     if !hc.webcams.is_empty() {
@@ -1957,11 +2401,11 @@ fn draw_webcams_tab(ui: &mut egui::Ui, hc: &HudContext<'_>, actions: &mut HudAct
             .color(Color32::from_rgb(253, 224, 71)),
         );
         ui.add_space(4.0);
-        if pill_button(ui, "📷 Snap 3D Camera to Webcam Pose", true).clicked() {
+        if icon_pill_button(ui, UiIcon::Camera, "Snap 3D Camera to Webcam Pose", true).clicked() {
             actions.snap_camera_to_webcam = Some(frame.camera.clone());
         }
     } else if hc.webcams_loading {
-        ui.label("Fetching nearest live mountain webcam feed…");
+        ui.label("Fetching nearest live mountain webcam feed...");
     } else if hc.webcams.is_empty() {
         ui.label(
             egui::RichText::new("No ALERTCalifornia or PhenoCam feeds found within 90 km of this coordinate.")
@@ -1972,13 +2416,16 @@ fn draw_webcams_tab(ui: &mut egui::Ui, hc: &HudContext<'_>, actions: &mut HudAct
 }
 
 fn draw_raylab_tab(ui: &mut egui::Ui, hc: &HudContext<'_>) {
-    egui::ScrollArea::vertical().max_height(480.0).show(ui, |ui| {
-        ui.label(
-            egui::RichText::new("☀ 0–380 km Solar Ray Cross-Section")
-                .strong()
-                .size(12.0)
-                .color(Color32::from_rgb(248, 250, 252)),
-        );
+    egui::ScrollArea::vertical().max_height(460.0).show(ui, |ui| {
+        ui.horizontal(|ui| {
+            draw_icon(ui, UiIcon::SunRays, 14.0);
+            ui.label(
+                egui::RichText::new("0–380 km Solar Ray Cross-Section")
+                    .strong()
+                    .size(12.0)
+                    .color(Color32::from_rgb(248, 250, 252)),
+            );
+        });
         if let Some(cs) = hc
             .weather
             .and_then(|r| r.corridor_ray.as_ref())
@@ -1986,21 +2433,24 @@ fn draw_raylab_tab(ui: &mut egui::Ui, hc: &HudContext<'_>) {
         {
             draw_cross_section_plot(ui, cs);
         } else {
-            ui.label("Loading 0–380 km corridor raymarch…");
+            ui.label("Loading 0–380 km corridor raymarch...");
         }
 
         ui.add_space(10.0);
         ui.separator();
-        ui.label(
-            egui::RichText::new("🔥 Directional Sky-Dome Fire Compass")
-                .strong()
-                .size(12.0)
-                .color(Color32::from_rgb(248, 250, 252)),
-        );
+        ui.horizontal(|ui| {
+            draw_icon(ui, UiIcon::WeatherFire, 14.0);
+            ui.label(
+                egui::RichText::new("Directional Sky-Dome Fire Compass")
+                    .strong()
+                    .size(12.0)
+                    .color(Color32::from_rgb(248, 250, 252)),
+            );
+        });
         if let Some(sdf) = hc.weather.and_then(|r| r.sky_dome_fire.as_ref()) {
             draw_sky_dome_compass(ui, sdf, hc.sun_az_deg);
         } else {
-            ui.label("Loading directional sky-dome fire…");
+            ui.label("Loading directional sky-dome fire...");
         }
     });
 }
@@ -2036,11 +2486,11 @@ fn draw_scene_tab(ui: &mut egui::Ui, hc: &mut HudContext<'_>, actions: &mut HudA
 
     ui.add_space(6.0);
     ui.separator();
-    ui.checkbox(hc.show_volumetric_clouds, "☁ 3D Volumetric Fluid Clouds (Half-Res GPU)");
+    ui.checkbox(hc.show_volumetric_clouds, "3D Volumetric Fluid Clouds (Half-Res GPU)");
     if *hc.show_volumetric_clouds {
         ui.horizontal(|ui| {
             ui.checkbox(hc.live_wind_evolution, "Live Wind Advection");
-            if pill_button(ui, "↻ Reseed", false).clicked() {
+            if icon_pill_button(ui, UiIcon::Refresh, "Reseed", false).clicked() {
                 actions.rebuild_clouds = true;
             }
         });
@@ -2062,19 +2512,19 @@ fn draw_scene_tab(ui: &mut egui::Ui, hc: &mut HudContext<'_>, actions: &mut HudA
     }
 
     ui.add_space(4.0);
-    ui.checkbox(hc.show_light_rays, "☀ 3D Light-Ray Vector Field & Shadow Boundaries");
+    ui.checkbox(hc.show_light_rays, "3D Light-Ray Vector Field & Shadow Boundaries");
     if *hc.show_light_rays {
         ui.add(egui::Slider::new(hc.light_ray_opacity, 0.25..=1.8).text("Light Ray Intensity"));
     }
     ui.add(egui::Slider::new(hc.shadow_depth, 0.7..=1.55).text("Shadow Darkness"));
-    ui.checkbox(hc.show_trees, "🌲 3D Instanced Conifer Forests");
-    ui.checkbox(hc.show_trails, "🥾 3D Color-Coded Trail Ribbons");
-    ui.checkbox(hc.show_precip, "🌧 3D Rain & Snow Precipitation");
+    ui.checkbox(hc.show_trees, "3D Instanced Conifer Forests");
+    ui.checkbox(hc.show_trails, "3D Viewpoint & Light-Shaded Trails");
+    ui.checkbox(hc.show_precip, "3D Rain & Snow Precipitation");
 
     ui.add_space(6.0);
     ui.separator();
     ui.label(
-        egui::RichText::new("🗺 US-WIDE TILE STREAMING & OFFLINE PACKS")
+        egui::RichText::new("US-WIDE TILE STREAMING & OFFLINE PACKS")
             .strong()
             .size(10.0)
             .color(Color32::from_rgb(148, 163, 184)),
@@ -2093,7 +2543,13 @@ fn draw_scene_tab(ui: &mut egui::Ui, hc: &mut HudContext<'_>, actions: &mut HudA
             .color(Color32::from_rgb(148, 163, 184)),
     );
     ui.horizontal(|ui| {
-        if pill_button(ui, "⬇ Save Offline Pack (25 km)", !hc.offline_pack_saving).clicked()
+        if icon_pill_button(
+            ui,
+            UiIcon::Document,
+            "Save Offline Pack (25 km)",
+            !hc.offline_pack_saving,
+        )
+        .clicked()
             && !hc.offline_pack_saving
         {
             actions.save_offline_pack = true;
@@ -2115,8 +2571,8 @@ fn draw_scene_tab(ui: &mut egui::Ui, hc: &mut HudContext<'_>, actions: &mut HudA
             ui.spacing_mut().item_spacing = Vec2::new(4.0, 3.0);
             for pk in hc.offline_packs.iter().take(6) {
                 let mb = pk.bytes_on_disk as f64 / (1024.0 * 1024.0);
-                let lbl = format!("📦 {} ({:.1}MB)", pk.name, mb);
-                if pill_button(ui, &lbl, false)
+                let lbl = format!("{} ({:.1}MB)", pk.name, mb);
+                if icon_pill_button(ui, UiIcon::Mountain, &lbl, false)
                     .on_hover_text(format!(
                         "{} tiles cached offline ({:.0} km radius)",
                         pk.tile_count, pk.radius_km
@@ -2281,7 +2737,7 @@ fn draw_cross_section_plot(ui: &mut egui::Ui, samples: &[CorridorCrossSectionSam
 
     ui.label(
         egui::RichText::new(
-            "380 km Horizon (Left) → 0 km Target (Right) · Teal=Fog · Grey=Mid · Gold=Cirrus",
+            "380 km Horizon (Left) -> 0 km Target (Right) · Teal=Fog · Grey=Mid · Gold=Cirrus",
         )
         .size(10.0)
         .color(Color32::from_rgb(148, 163, 184)),

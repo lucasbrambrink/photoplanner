@@ -19,8 +19,8 @@ pub use renderer::{
 };
 pub use terrain_data::{
     build_streamed_terrain_scene_data, build_terrain_scene_data, default_3dep_cache_dir,
-    default_srtm_cache_dir, open_terrain_for_location, TerrainHit, TerrainSceneData,
-    DEFAULT_TERRAIN_SPAN_M, HEIGHTMAP_RES,
+    default_srtm_cache_dir, open_terrain_for_location, ColoredTrailInput, FastLosProfile,
+    TerrainHit, TerrainSceneData, DEFAULT_TERRAIN_SPAN_M, HEIGHTMAP_RES,
 };
 pub use tiles::{
     default_tiles_cache_dir, download_offline_region_pack, list_offline_region_packs,

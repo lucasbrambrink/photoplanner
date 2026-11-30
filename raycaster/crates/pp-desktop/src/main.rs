@@ -6,6 +6,7 @@
 //!   seamless client-direct fallback.
 
 mod hud;
+mod icons;
 mod landmarks;
 mod trails;
 
@@ -51,7 +52,11 @@ use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
-use trails::{discover_and_enrich_trails, refresh_trail_light_categories, PhotoTrail};
+use trails::{
+    build_shaded_trail_inputs, compute_trail_visibilities, discover_and_enrich_trails,
+    inspect_clicked_spot, refresh_trail_light_categories, snap_click_to_nearest_trail, PhotoTrail,
+    SpotInspectionReport,
+};
 
 #[derive(Parser, Debug)]
 #[command(
@@ -211,16 +216,21 @@ fn compute_solar_golden_hours(
 fn build_trails_geometry(
     scene: &TerrainSceneData,
     trails: &[PhotoTrail],
+    target_lat: f64,
+    target_lon: f64,
+    sun_az_deg: f32,
+    sun_el_deg: f32,
+    sky_transmittance: f32,
 ) -> Vec<pp_render::TrailVertex> {
-    let inputs: Vec<(Vec<[f64; 2]>, [f32; 4], f32)> = trails
-        .iter()
-        .enumerate()
-        .map(|(i, t)| {
-            let width = if i < 6 { 11.0 } else { 8.5 };
-            (t.coords.clone(), t.ribbon_color(), width)
-        })
-        .collect();
-    scene.build_trail_ribbons(&inputs)
+    let inputs = build_shaded_trail_inputs(
+        trails,
+        target_lat,
+        target_lon,
+        sun_az_deg,
+        sun_el_deg,
+        sky_transmittance,
+    );
+    scene.build_colored_trail_ribbons(&inputs)
 }
 
 fn stand_camera_at_latlon(
@@ -491,7 +501,7 @@ fn run_headless_screenshot(cli: &Cli, out_path: &std::path::Path) -> Result<()> 
     }
 
     let eval_el = if sun_el < 1.5 { 6.5 } else { sun_el };
-    let discovered_trails = if cli.show_trails || cli.viewfinder {
+    let mut discovered_trails = if cli.show_trails || cli.viewfinder {
         let surf = TerrariumElevationSurface::new(Arc::clone(&tile_cache), 12);
         let api_url = configured_api_base_url();
         discover_and_enrich_trails(
@@ -506,6 +516,9 @@ fn run_headless_screenshot(cli: &Cli, out_path: &std::path::Path) -> Result<()> 
     } else {
         Vec::new()
     };
+    if !discovered_trails.is_empty() {
+        compute_trail_visibilities(&mut discovered_trails, &scene_data, lat, lon);
+    }
     if cli.viewfinder {
         if let Some(first_t) = discovered_trails.first() {
             stand_camera_at_latlon(
@@ -521,7 +534,15 @@ fn run_headless_screenshot(cli: &Cli, out_path: &std::path::Path) -> Result<()> 
     }
 
     let trail_verts = if cli.show_trails {
-        build_trails_geometry(&scene_data, &discovered_trails)
+        build_trails_geometry(
+            &scene_data,
+            &discovered_trails,
+            lat,
+            lon,
+            sun_az,
+            eval_el,
+            visual.direct_transmittance,
+        )
     } else {
         Vec::new()
     };
@@ -721,6 +742,7 @@ struct PhotoPlannerApp {
     clicked_hit: Option<TerrainHit>,
     custom_target: Option<(f64, f64, String)>,
     sightline_report: Option<CustomTripodAnalysisReport>,
+    spot_inspection: Option<SpotInspectionReport>,
 
     weather_report: Option<WeatherReport>,
     weather_error: Option<String>,
@@ -838,6 +860,7 @@ impl PhotoPlannerApp {
             clicked_hit: None,
             custom_target: None,
             sightline_report: None,
+            spot_inspection: None,
             weather_report: None,
             weather_error: None,
             place_results: Vec::new(),
@@ -864,6 +887,72 @@ impl PhotoPlannerApp {
         app
     }
 
+    fn active_target_coords(&self) -> (f64, f64, String) {
+        self.custom_target
+            .clone()
+            .unwrap_or_else(|| (self.lat, self.lon, self.active_name.clone()))
+    }
+
+    fn current_sky_transmittance(&self) -> f32 {
+        let base = self
+            .weather_report
+            .as_ref()
+            .map(|r| {
+                let h = (self.local_hour.round() as usize).min(23);
+                r.verdict_for_hour(h).1.visual_state
+            })
+            .unwrap_or_default();
+        self.weather_override
+            .visual_state_override(base, self.center_elev_m)
+            .direct_transmittance
+    }
+
+    /// Recomputes (when requested) per-vertex 3D subject visibility along every trail and uploads
+    /// per-vertex spectrum-shaded & visibility-saturated ribbons to the GPU.
+    fn rebuild_shaded_trails(&mut self, recompute_visibility: bool) {
+        let Some(scene) = self.scene_arc.clone() else {
+            return;
+        };
+        let (t_lat, t_lon, _) = self.active_target_coords();
+        let utc_off = self.weather_report.as_ref().map(|r| r.utc_offset_seconds);
+        let (sun_az, sun_el) = compute_sun(self.lat, self.lon, &self.date_str, self.local_hour, utc_off);
+        if recompute_visibility && !self.trails.is_empty() {
+            compute_trail_visibilities(&mut self.trails, &scene, t_lat, t_lon);
+        }
+        refresh_trail_light_categories(&mut self.trails, t_lat, t_lon, sun_az as f64, sun_el as f64);
+        let trans = self.current_sky_transmittance();
+        let verts = build_trails_geometry(&scene, &self.trails, t_lat, t_lon, sun_az, sun_el, trans);
+        self.renderer.upload_trails(&self.device, &verts);
+    }
+
+    /// Recomputes instant 64-pt Line of Sight + Conditions-Aware Best Time(s) of Day for `self.clicked_hit`.
+    fn refresh_spot_inspection(&mut self, keep_trail_snap: Option<trails::SnappedTrailPoint>) {
+        let (Some(hit), Some(ref sc)) = (self.clicked_hit, &self.scene_arc) else {
+            self.spot_inspection = None;
+            return;
+        };
+        let snap = keep_trail_snap.or_else(|| {
+            self.spot_inspection
+                .as_ref()
+                .and_then(|r| r.trail_snap.clone())
+        });
+        let (t_lat, t_lon, t_name) = self.active_target_coords();
+        let rep = inspect_clicked_spot(
+            sc,
+            hit.lat,
+            hit.lon,
+            hit.elev_m,
+            hit.slope_deg,
+            snap,
+            t_lat,
+            t_lon,
+            &t_name,
+            &self.date_str,
+            self.weather_report.as_ref(),
+        );
+        self.spot_inspection = Some(rep);
+    }
+
     fn start_location_load(
         &mut self,
         lat: f64,
@@ -886,6 +975,7 @@ impl PhotoPlannerApp {
         self.clicked_hit = None;
         self.custom_target = None;
         self.sightline_report = None;
+        self.spot_inspection = None;
         self.grab_anchor = None;
         self.astro_report = None;
         self.webcams.clear();
@@ -1393,9 +1483,8 @@ impl PhotoPlannerApp {
                     self.camera.target.y = scene.center_elev_m - 120.0;
                     self.renderer
                         .upload_terrain_scene(&self.device, &self.queue, &scene);
-                    let trail_verts = build_trails_geometry(&scene, &self.trails);
-                    self.renderer.upload_trails(&self.device, &trail_verts);
                     self.scene_arc = Some(scene);
+                    self.rebuild_shaded_trails(true);
                     self.terrain_loading = false;
                     need_cloud_build = true;
                 }
@@ -1416,9 +1505,8 @@ impl PhotoPlannerApp {
                         self.tree_count = scene.trees.len();
                         self.renderer
                             .upload_terrain_scene(&self.device, &self.queue, &scene);
-                        let trail_verts = build_trails_geometry(&scene, &self.trails);
-                        self.renderer.upload_trails(&self.device, &trail_verts);
                         self.scene_arc = Some(scene);
+                        self.rebuild_shaded_trails(true);
                     }
                     self.terrain_arc = Some(terrain);
                     self.terrain_loading = false;
@@ -1450,19 +1538,15 @@ impl PhotoPlannerApp {
                     self.tree_count = scene.trees.len();
                     self.renderer
                         .upload_terrain_scene(&self.device, &self.queue, &scene);
-                    let trail_verts = build_trails_geometry(&scene, &self.trails);
-                    self.renderer.upload_trails(&self.device, &trail_verts);
                     self.scene_arc = Some(scene);
+                    self.rebuild_shaded_trails(true);
                     self.stream_in_flight = false;
                 }
                 BgMessage::TrailsReady { req_id, trails } if req_id == self.req_seq => {
                     self.trails_loading = false;
                     if !trails.is_empty() {
                         self.trails = trails;
-                        if let Some(ref sc) = self.scene_arc {
-                            let trail_verts = build_trails_geometry(sc, &self.trails);
-                            self.renderer.upload_trails(&self.device, &trail_verts);
-                        }
+                        self.rebuild_shaded_trails(true);
                     }
                 }
                 BgMessage::WeatherReady { req_id, report } if req_id == self.weather_req_seq => {
@@ -1486,6 +1570,12 @@ impl PhotoPlannerApp {
                     }
                     self.weather_error = None;
                     self.weather_report = Some(*report);
+                    if !self.trails.is_empty() {
+                        self.rebuild_shaded_trails(false);
+                    }
+                    if self.clicked_hit.is_some() {
+                        self.refresh_spot_inspection(None);
+                    }
                     if (was_none || upgraded) && self.scene_arc.is_some() {
                         need_cloud_build = true;
                     }
@@ -1691,21 +1781,11 @@ impl eframe::App for PhotoPlannerApp {
             self.start_cloud_wind_step();
         }
 
-        // Re-color 3D trail ribbons live when user scrubs solar hour significantly
-        if (self.local_hour - self.last_trail_recolor_hour).abs() >= 0.35 && !self.trails.is_empty()
+        // Re-color 3D trail ribbons smoothly live as user scrubs solar time
+        if (self.local_hour - self.last_trail_recolor_hour).abs() >= 0.12 && !self.trails.is_empty()
         {
             self.last_trail_recolor_hour = self.local_hour;
-            refresh_trail_light_categories(
-                &mut self.trails,
-                self.lat,
-                self.lon,
-                sun_az as f64,
-                sun_el as f64,
-            );
-            if let Some(ref sc) = self.scene_arc {
-                let verts = build_trails_geometry(sc, &self.trails);
-                self.renderer.upload_trails(&self.device, &verts);
-            }
+            self.rebuild_shaded_trails(false);
         }
 
         // Keyboard map navigation (WASD / Arrows pan, Q/E rotate, R resets view)
@@ -1820,32 +1900,138 @@ impl eframe::App for PhotoPlannerApp {
                         ctx.set_cursor_icon(egui::CursorIcon::Grab);
                     }
 
-                    // Click-to-inspect terrain point (Tripod LOS sightline OR Custom Target)
+                    // Click any trail or ridge -> snap to trail + instant 3D LOS + conditions-aware Best Times!
                     if resp.clicked() {
-                        if let (Some(pos), Some(ref sc)) =
-                            (resp.interact_pointer_pos(), &self.scene_arc)
+                        if let (Some(pos), Some(sc)) =
+                            (resp.interact_pointer_pos(), self.scene_arc.clone())
                         {
                             let uv_x =
                                 ((pos.x - rect.left()) / rect.width().max(1.0)).clamp(0.0, 1.0);
                             let uv_y =
                                 ((pos.y - rect.top()) / rect.height().max(1.0)).clamp(0.0, 1.0);
                             let (orig, dir) = self.camera.screen_ray(uv_x, uv_y, aspect);
-                            if let Some(hit) = sc.raycast_world(orig, dir) {
+                            if let Some(mut hit) = sc.raycast_world(orig, dir) {
                                 match self.hud.click_mode {
                                     ClickInspectMode::Tripod => {
+                                        let snap_r =
+                                            (self.camera.distance_m as f64 * 0.045).clamp(75.0, 320.0);
+                                        let trail_snap = if self.show_trails {
+                                            snap_click_to_nearest_trail(
+                                                &self.trails,
+                                                hit.lat,
+                                                hit.lon,
+                                                snap_r,
+                                                &sc,
+                                            )
+                                        } else {
+                                            None
+                                        };
+                                        if let Some(ref sn) = trail_snap {
+                                            let m_per_lon =
+                                                meters_per_deg_lon(sc.origin_lat).max(100.0);
+                                            hit.lat = sn.lat;
+                                            hit.lon = sn.lon;
+                                            hit.elev_m = sn.elev_m;
+                                            hit.east_m = ((sn.lon - sc.origin_lon) * m_per_lon) as f32;
+                                            hit.north_m =
+                                                ((sn.lat - sc.origin_lat) * METERS_PER_DEG_LAT) as f32;
+                                        }
                                         self.clicked_hit = Some(hit);
+                                        self.refresh_spot_inspection(trail_snap);
                                         self.start_sightline_analysis(hit.lat, hit.lon);
                                     }
                                     ClickInspectMode::Target => {
                                         let lbl = format!("{:.0} ft Peak", hit.elev_m * 3.28084);
                                         self.custom_target = Some((hit.lat, hit.lon, lbl));
                                         self.hud.click_mode = ClickInspectMode::Tripod;
+                                        self.rebuild_shaded_trails(true);
                                         if let Some(prev) = self.clicked_hit {
+                                            self.refresh_spot_inspection(None);
                                             self.start_sightline_analysis(prev.lat, prev.lon);
                                         }
                                     }
                                 }
                             }
+                        }
+                    }
+
+                    // Project clicked trail/ridge marker & live sightline ray directly onto 3D viewport!
+                    if let (Some(ref spot), Some(ref sc)) = (&self.spot_inspection, &self.scene_arc) {
+                        let vp = self.camera.view_proj(aspect);
+                        let project_latlon = |la: f64, lo: f64, lift_m: f32| -> Option<egui::Pos2> {
+                            let m_per_lon = meters_per_deg_lon(sc.origin_lat).max(100.0);
+                            let e = ((lo - sc.origin_lon) * m_per_lon) as f32;
+                            let n = ((la - sc.origin_lat) * METERS_PER_DEG_LAT) as f32;
+                            let y = sc.sample_elev_m(e as f64, n as f64) + lift_m;
+                            let clip = vp * glam::Vec4::new(e, y, -n, 1.0);
+                            if clip.w <= 0.1 {
+                                return None;
+                            }
+                            let ndc = clip.truncate() / clip.w;
+                            if ndc.x.abs() > 1.2 || ndc.y.abs() > 1.2 {
+                                return None;
+                            }
+                            Some(egui::Pos2::new(
+                                rect.left() + (ndc.x * 0.5 + 0.5) * rect.width(),
+                                rect.top() + (0.5 - ndc.y * 0.5) * rect.height(),
+                            ))
+                        };
+                        let (t_lat, t_lon, _) = self.active_target_coords();
+                        let painter = ui.painter_at(rect);
+                        let col = if spot.is_visible {
+                            egui::Color32::from_rgb(52, 211, 153)
+                        } else {
+                            egui::Color32::from_rgb(248, 113, 113)
+                        };
+                        if let Some(p_spot) = project_latlon(spot.lat, spot.lon, 22.0) {
+                            if let Some(p_tgt) = project_latlon(t_lat, t_lon, 25.0) {
+                                painter.line_segment(
+                                    [p_spot, p_tgt],
+                                    egui::Stroke::new(
+                                        1.6,
+                                        egui::Color32::from_rgba_unmultiplied(
+                                            col.r(),
+                                            col.g(),
+                                            col.b(),
+                                            175,
+                                        ),
+                                    ),
+                                );
+                                painter.circle_stroke(
+                                    p_tgt,
+                                    6.0,
+                                    egui::Stroke::new(1.5, egui::Color32::from_rgb(253, 224, 71)),
+                                );
+                            }
+                            painter.circle_filled(p_spot, 5.5, col);
+                            painter.circle_stroke(
+                                p_spot,
+                                9.5,
+                                egui::Stroke::new(1.8, egui::Color32::WHITE),
+                            );
+                            let tag = spot
+                                .trail_snap
+                                .as_ref()
+                                .map(|s| format!("{} (mi {:.1})", s.trail_name, s.distance_from_trailhead_mi))
+                                .unwrap_or_else(|| format!("{:.0} ft Spot", spot.elev_m * 3.28084));
+                            let galley = painter.layout_no_wrap(
+                                tag,
+                                egui::FontId::proportional(11.0),
+                                egui::Color32::WHITE,
+                            );
+                            let box_pos = egui::Pos2::new(p_spot.x + 12.0, p_spot.y - 11.0);
+                            let box_rect = egui::Rect::from_min_size(
+                                egui::Pos2::new(box_pos.x - 5.0, box_pos.y - 2.0),
+                                egui::Vec2::new(galley.size().x + 10.0, galley.size().y + 4.0),
+                            );
+                            painter.rect(
+                                box_rect,
+                                egui::CornerRadius::same(6),
+                                egui::Color32::from_rgba_unmultiplied(11, 17, 29, 215),
+                                egui::Stroke::new(1.0, col),
+                                egui::StrokeKind::Inside,
+                            );
+                            painter.galley(box_pos, galley, egui::Color32::WHITE);
                         }
                     }
 
@@ -1971,6 +2157,7 @@ impl eframe::App for PhotoPlannerApp {
             trails: &self.trails,
             trails_loading: self.trails_loading,
             clicked_hit: self.clicked_hit,
+            spot_inspection: self.spot_inspection.as_ref(),
             sightline_report: self.sightline_report.as_ref(),
             sightline_loading: self.sightline_loading,
             custom_target_name: custom_tgt_name,
@@ -2035,6 +2222,7 @@ impl eframe::App for PhotoPlannerApp {
                     self.local_hour = gs;
                 }
                 self.astro_report = None;
+                self.refresh_spot_inspection(None);
                 self.start_weather_only_load();
             }
         } else if actions.step_day != 0 {
@@ -2055,6 +2243,7 @@ impl eframe::App for PhotoPlannerApp {
                         self.local_hour = gs;
                     }
                     self.astro_report = None;
+                    self.refresh_spot_inspection(None);
                     self.start_weather_only_load();
                 }
             }
@@ -2065,6 +2254,10 @@ impl eframe::App for PhotoPlannerApp {
         if let Some(jh) = actions.jump_hour {
             self.local_hour = jh;
             self.user_scrubbed_time = true;
+            if !self.trails.is_empty() {
+                self.last_trail_recolor_hour = jh;
+                self.rebuild_shaded_trails(false);
+            }
         }
         if let Some(hit) = actions.stand_at_hit {
             if let Some(ref sc) = self.scene_arc {
@@ -2078,20 +2271,14 @@ impl eframe::App for PhotoPlannerApp {
         }
         if let Some((vlat, vlon)) = actions.jump_to_trail_vantage {
             if let Some(ref sc) = self.scene_arc {
-                stand_camera_at_latlon(
-                    &mut self.camera,
-                    sc,
-                    vlat,
-                    vlon,
-                    self.lat,
-                    self.lon,
-                    50.0,
-                );
+                let (t_lat, t_lon, _) = self.active_target_coords();
+                stand_camera_at_latlon(&mut self.camera, sc, vlat, vlon, t_lat, t_lon, 50.0);
             }
         }
         if actions.clear_clicked_hit {
             self.clicked_hit = None;
             self.sightline_report = None;
+            self.spot_inspection = None;
         }
         if let Some(q) = actions.run_place_search {
             self.start_place_search(q);
