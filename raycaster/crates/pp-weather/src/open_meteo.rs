@@ -288,7 +288,13 @@ pub fn fetch_open_meteo_corridor(
 
     let agent = http_agent();
     let (corr_res, spread_res) = rayon::join(
-        || agent.get(&corridor_url).call().and_then(|r| Ok(r.into_json::<serde_json::Value>()?)),
+        || {
+            agent
+                .get(&corridor_url)
+                .call()
+                .map_err(|e| e.to_string())
+                .and_then(|r| r.into_json::<serde_json::Value>().map_err(|e| e.to_string()))
+        },
         || agent.get(&spread_url).call().ok().and_then(|r| r.into_json::<serde_json::Value>().ok()),
     );
 
@@ -319,8 +325,8 @@ pub fn fetch_open_meteo_corridor(
     let h_idx = target_hour_local.min(n_hours.saturating_sub(1));
 
     let mut target_hourly = Vec::with_capacity(n_hours);
-    for i in 0..n_hours {
-        let time_iso = times[i].as_str().unwrap_or("").to_string();
+    for (i, time_val) in times.iter().enumerate().take(n_hours) {
+        let time_iso = time_val.as_str().unwrap_or("").to_string();
         let temp_c = arr_f64(origin_hourly, "temperature_2m", i, 10.0);
         let dewpoint_c = arr_f64(origin_hourly, "dewpoint_2m", i, 3.0);
         let rh_pct = arr_f64(origin_hourly, "relative_humidity_2m", i, 55.0);

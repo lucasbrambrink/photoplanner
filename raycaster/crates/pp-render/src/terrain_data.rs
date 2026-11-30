@@ -2,15 +2,27 @@
 //! and satellite-guided 3D conifer forest scatterer for `pp-render`.
 
 use crate::imagery::{fetch_nested_imagery, NestedImageryAtlases};
-use crate::mesh::TreeInstance;
+use crate::mesh::{TrailVertex, TreeInstance};
+use glam::Vec3;
 use pp_terrain::{
-    meters_per_deg_lon, ElevationSurface, HybridTerrain, SrtmCache, METERS_PER_DEG_LAT,
+    meters_per_deg_lon, ElevationSurface, HybridTerrain, MaxMipmapGrid1m, SrtmCache,
+    METERS_PER_DEG_LAT,
 };
 use rayon::prelude::*;
 use std::path::{Path, PathBuf};
 
 pub const HEIGHTMAP_RES: u32 = 1024;
 pub const DEFAULT_TERRAIN_SPAN_M: f64 = 28_000.0;
+
+#[derive(Debug, Clone, Copy)]
+pub struct TerrainHit {
+    pub east_m: f32,
+    pub elev_m: f32,
+    pub north_m: f32,
+    pub lat: f64,
+    pub lon: f64,
+    pub slope_deg: f32,
+}
 
 pub struct TerrainSceneData {
     pub origin_lat: f64,
@@ -51,6 +63,117 @@ impl TerrainSceneData {
         let b = h01 * (1.0 - tx) + h11 * tx;
         a * (1.0 - ty) + b * ty
     }
+
+    /// Fast ray-heightmap intersection in scene coordinates (`+X East, +Y Up, +Z South = -North`).
+    pub fn raycast_world(&self, ray_origin: Vec3, ray_dir: Vec3) -> Option<TerrainHit> {
+        let half = (self.span_m * 0.5) as f32;
+        let mut t = 15.0_f32;
+        let mut prev_t = t;
+        let mut prev_above = true;
+
+        while t < 48_000.0 {
+            let p = ray_origin + ray_dir * t;
+            let east = p.x;
+            let north = -p.z;
+            if east.abs() <= half && north.abs() <= half {
+                let ground = self.sample_elev_m(east as f64, north as f64);
+                let above = p.y > ground;
+                if !above && prev_above {
+                    // Binary search refinement (10 iterations -> sub-meter hit precision!)
+                    let mut lo = prev_t;
+                    let mut hi = t;
+                    for _ in 0..10 {
+                        let mid = 0.5 * (lo + hi);
+                        let pm = ray_origin + ray_dir * mid;
+                        let gm = self.sample_elev_m(pm.x as f64, (-pm.z) as f64);
+                        if pm.y > gm {
+                            lo = mid;
+                        } else {
+                            hi = mid;
+                        }
+                    }
+                    let ph = ray_origin + ray_dir * hi;
+                    let eh = ph.x as f64;
+                    let nh = (-ph.z) as f64;
+                    let gh = self.sample_elev_m(eh, nh);
+                    let gx = self.sample_elev_m(eh + 18.0, nh) - self.sample_elev_m(eh - 18.0, nh);
+                    let gy = self.sample_elev_m(eh, nh + 18.0) - self.sample_elev_m(eh, nh - 18.0);
+                    let slope_deg = ((gx * gx + gy * gy).sqrt() / 36.0).atan().to_degrees();
+                    let lat = self.origin_lat + nh / METERS_PER_DEG_LAT;
+                    let lon = self.origin_lon + eh / meters_per_deg_lon(self.origin_lat).max(100.0);
+                    return Some(TerrainHit {
+                        east_m: ph.x,
+                        elev_m: gh,
+                        north_m: -ph.z,
+                        lat,
+                        lon,
+                        slope_deg,
+                    });
+                }
+                prev_above = above;
+            }
+            prev_t = t;
+            t += (t * 0.012).clamp(18.0, 260.0);
+        }
+        None
+    }
+
+    /// Converts geographic `[lon, lat]` polylines into densely-draped 3D ribbon triangles (25 m spacing)!
+    #[allow(clippy::type_complexity)]
+    pub fn build_trail_ribbons(&self, routes: &[(Vec<[f64; 2]>, [f32; 4], f32)]) -> Vec<TrailVertex> {
+        let mut verts = Vec::new();
+        let half = self.span_m * 0.5;
+        let m_per_lon = meters_per_deg_lon(self.origin_lat).max(100.0);
+
+        for (coords, color, half_width_m) in routes {
+            if coords.len() < 2 {
+                continue;
+            }
+            let mut pts: Vec<Vec3> = Vec::new();
+            for win in coords.windows(2) {
+                let e0 = (win[0][0] - self.origin_lon) * m_per_lon;
+                let n0 = (win[0][1] - self.origin_lat) * METERS_PER_DEG_LAT;
+                let e1 = (win[1][0] - self.origin_lon) * m_per_lon;
+                let n1 = (win[1][1] - self.origin_lat) * METERS_PER_DEG_LAT;
+                let seg_len = ((e1 - e0).powi(2) + (n1 - n0).powi(2)).sqrt();
+                let steps = (seg_len / 25.0).ceil().clamp(1.0, 200.0) as usize;
+                let start_k = if pts.is_empty() { 0 } else { 1 };
+                for k in start_k..=steps {
+                    let t = k as f64 / steps as f64;
+                    let east = e0 + (e1 - e0) * t;
+                    let north = n0 + (n1 - n0) * t;
+                    if east.abs() <= half * 0.96 && north.abs() <= half * 0.96 {
+                        let elev = self.sample_elev_m(east, north) + 7.5;
+                        pts.push(Vec3::new(east as f32, elev, -north as f32));
+                    }
+                }
+            }
+
+            for seg in pts.windows(2) {
+                let a = seg[0];
+                let b = seg[1];
+                let d = b - a;
+                let horiz = Vec3::new(d.x, 0.0, d.z);
+                if horiz.length_squared() < 1.0 {
+                    continue;
+                }
+                let side = Vec3::Y.cross(horiz).normalize() * (*half_width_m);
+                let a0 = a - side;
+                let a1 = a + side;
+                let b0 = b - side;
+                let b1 = b + side;
+                verts.extend_from_slice(&[
+                    TrailVertex { pos: a0.to_array(), color: *color },
+                    TrailVertex { pos: b0.to_array(), color: *color },
+                    TrailVertex { pos: b1.to_array(), color: *color },
+                    TrailVertex { pos: a0.to_array(), color: *color },
+                    TrailVertex { pos: b1.to_array(), color: *color },
+                    TrailVertex { pos: a1.to_array(), color: *color },
+                ]);
+            }
+        }
+        verts
+    }
 }
 
 /// Resolves default SRTM cache directory matching existing PhotoPlanner layout.
@@ -68,12 +191,43 @@ pub fn default_srtm_cache_dir() -> PathBuf {
     repo_cache
 }
 
-/// Builds a `HybridTerrain` backed by local + AWS Skadi SRTM tiles (and optional 1m 3DEP).
+pub fn default_3dep_cache_dir() -> PathBuf {
+    let repo_cache = PathBuf::from("data/3dep_cache");
+    if repo_cache.exists() {
+        return repo_cache;
+    }
+    if let Ok(home) = std::env::var("HOME") {
+        return PathBuf::from(home)
+            .join(".cache")
+            .join("photoplanner")
+            .join("3dep");
+    }
+    repo_cache
+}
+
+/// Builds a `HybridTerrain` backed by local + AWS Skadi SRTM tiles AND real USGS 3DEP 1m LiDAR
+/// (`2000m x 2000m` core over the target landmark in CONUS, auto-cached to disk!).
 pub fn open_terrain_for_location(lat: f64, lon: f64, span_m: f64, srtm_dir: &Path) -> HybridTerrain {
     let mut srtm = SrtmCache::with_aws_skadi_cache(vec![srtm_dir.to_path_buf()], srtm_dir.to_path_buf());
     let deg_pad = (span_m / METERS_PER_DEG_LAT) * 0.75 + 0.25;
     srtm.preload_bbox(lat - deg_pad, lon - deg_pad * 1.4, lat + deg_pad, lon + deg_pad * 1.4);
-    HybridTerrain::new(None, srtm)
+
+    // Fetch real 1m USGS 3DEP LiDAR over the central 2 km x 2 km massif for US landmarks!
+    let near_1m = if (24.0..=50.0).contains(&lat) && (-126.0..=-66.0).contains(&lon) {
+        let dep_dir = default_3dep_cache_dir();
+        Some(MaxMipmapGrid1m::fetch_or_load_3dep_1m(
+            &dep_dir,
+            &srtm,
+            lat,
+            lon,
+            2000,
+            2000,
+        ))
+    } else {
+        None
+    };
+
+    HybridTerrain::new(near_1m, srtm)
 }
 
 #[inline]
@@ -107,12 +261,12 @@ pub fn build_terrain_scene_data(
                 let v = (row as f64 + 0.5) / res as f64;
                 let north_m = -half + v * span_m;
                 let lat = origin_lat + north_m / METERS_PER_DEG_LAT;
-                for col in 0..res {
+                for (col, cell) in row_slice.iter_mut().enumerate().take(res) {
                     let u = (col as f64 + 0.5) / res as f64;
                     let east_m = -half + u * span_m;
                     let lon = origin_lon + east_m / m_per_lon;
                     let z = terrain.elevation_m(lat, lon);
-                    row_slice[col] = if z.is_finite() { z as f32 } else { 0.0 };
+                    *cell = if z.is_finite() { z as f32 } else { 0.0 };
                 }
             });
             heights

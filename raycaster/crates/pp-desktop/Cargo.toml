@@ -15,6 +15,7 @@ eframe.workspace = true
 egui.workspace = true
 egui-wgpu.workspace = true
 glam.workspace = true
+pollster.workspace = true
 wgpu.workspace = true
 pp-solar = { path = "../pp-solar" }
 pp-terrain = { path = "../pp-terrain" }

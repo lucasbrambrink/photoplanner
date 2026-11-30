@@ -163,9 +163,6 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
             let cloud_col = mix(base_dark, base_lit, clamp(under_glow * (1.0 - n_detail * 0.42), 0.0, 1.0));
             sky = mix(sky, cloud_col, density * (0.70 + 0.28 * storm));
         }
-    } else {
-        // Below horizon smoothly continues the horizon color (exact match to terrain ocean edge fade)
-        sky = horizon;
     }
 
     // Filmic ACES tonemap + exact linear->sRGB gamma encode

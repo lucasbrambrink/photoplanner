@@ -91,7 +91,10 @@ fn fetch_single_tile(z: u32, x: u32, y: u32, cache_dir: &Path) -> Option<RgbaIma
             {
                 if let Ok(img) = image::load_from_memory(&bytes) {
                     let _ = fs::create_dir_all(cache_dir);
-                    let _ = fs::write(&tile_path, &bytes);
+                    let tmp_path = cache_dir.join(format!("z{}_{}_{}.tmp.{:?}", z, x, y, std::thread::current().id()));
+                    if fs::write(&tmp_path, &bytes).is_ok() {
+                        let _ = fs::rename(&tmp_path, &tile_path);
+                    }
                     return Some(img.to_rgba8());
                 }
             }

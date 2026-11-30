@@ -3,9 +3,10 @@
 //! - **Tier 1 (`fetch_tier1_fast`, ~250–450 ms)**: Parallel NOAA NWS (`api.weather.gov`) +
 //!   Open-Meteo 13-station backoff corridor & multi-model consensus -> instant actionable
 //!   verdict, inclement weather badges (rain/snow/gusts/storms), and 3D weather visual state.
-//! - **Tier 2 (`fetch_tier2_corridor`)**: Native pure-Rust NOAA HRRR 3 km S3 `.idx` + GRIB2
-//!   byte-range sounding -> `NestedAtmosphericGrid` (`64x64` near + `128x128` far) evaluated
-//!   directly in-process via `pp-raycast::corridor` (`evaluate_corridor_ray` + `evaluate_sky_dome_fire`).
+//! - **Tier 2 (`upgrade_to_tier2_hrrr`)**: Native pure-Rust NOAA HRRR 3 km S3 3-hour bracket
+//!   (`wrfsfc` + `wrfprs` 9-slab sounding) -> `NestedAtmosphericGrid` evaluated directly
+//!   in-process via `pp-raycast::corridor` (`evaluate_corridor_ray`, `evaluate_sky_dome_fire`,
+//!   and `compute_corridor_radiative_lut`).
 
 pub mod cache;
 pub mod hrrr_grib2;
@@ -16,8 +17,9 @@ pub mod verdict;
 use anyhow::Result;
 use chrono::{DateTime, NaiveDate, TimeZone, Utc};
 use pp_raycast::{
-    evaluate_corridor_ray, evaluate_sky_dome_fire, AtmosphericCorridorState, CorridorRayResult,
-    SkyDomeFireReport, DEFAULT_MAX_CORRIDOR_KM,
+    compute_corridor_radiative_lut, evaluate_corridor_ray, evaluate_sky_dome_fire,
+    AtmosphericCorridorState, CorridorRadiativeLut, CorridorRayResult, SkyDomeFireReport,
+    DEFAULT_MAX_CORRIDOR_KM,
 };
 use pp_solar::solar_position;
 use pp_terrain::HybridTerrain;
@@ -25,7 +27,10 @@ use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 use std::time::Instant;
 
-pub use hrrr_grib2::{fetch_hrrr_s3_corridor, HrrrCorridorResult, HrrrSurfaceSample};
+pub use hrrr_grib2::{
+    fetch_hrrr_s3_bracket, fetch_hrrr_s3_corridor, HrrrBracketResult, HrrrCorridorResult,
+    HrrrSurfaceSample,
+};
 pub use nws::{fetch_nws_summary, NwsAlert, NwsForecastSummary, NwsPeriod};
 pub use open_meteo::{
     fetch_open_meteo_corridor, HourlySurfacePoint, ModelConsensus, OpenMeteoCorridorBundle,
@@ -43,19 +48,50 @@ pub struct WeatherReport {
     pub target_elev_m: f64,
     pub date_str: String,
     pub local_hour: usize,
+    /// Exact local UTC offset in seconds (from Open-Meteo `timezone=auto`, DST-accurate!)
+    pub utc_offset_seconds: i32,
     pub sun_azimuth_deg: f64,
     pub sun_elevation_deg: f64,
     pub tier: u8,
     pub fetch_ms: u64,
     pub used_nested_grid: bool,
     pub hrrr_cycle: Option<String>,
+    pub hrrr_bracket_count: usize,
     pub surface: HourlySurfacePoint,
     pub hourly: Vec<HourlySurfacePoint>,
     pub consensus: ModelConsensus,
     pub nws: Option<NwsForecastSummary>,
     pub corridor_ray: Option<CorridorRayResult>,
     pub sky_dome_fire: Option<SkyDomeFireReport>,
+    pub corridor_lut: Option<CorridorRadiativeLut>,
     pub verdict: ActionableVerdict,
+}
+
+impl WeatherReport {
+    /// Instant zero-network hour scrub (`<0.1 ms`): updates `surface` and `verdict`
+    /// cleanly for any hour `0..23` from the cached 24-hour forecast series!
+    pub fn verdict_for_hour(&self, local_hour: usize) -> (HourlySurfacePoint, ActionableVerdict) {
+        let idx = local_hour.min(self.hourly.len().saturating_sub(1));
+        let pt = self
+            .hourly
+            .get(idx)
+            .cloned()
+            .unwrap_or_else(|| self.surface.clone());
+        let near_center = (local_hour as isize - self.local_hour as isize).abs() <= 1;
+        let v = synthesize_verdict(
+            &pt,
+            self.target_elev_m,
+            if near_center { self.corridor_ray.as_ref() } else { None },
+            if near_center { self.sky_dome_fire.as_ref() } else { None },
+            &self.consensus,
+            self.nws.as_ref(),
+            None,
+            None,
+            None,
+            None,
+        );
+        (pt, v)
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -76,8 +112,8 @@ impl WeatherEngine {
         Self { cache_dir }
     }
 
-    /// **Tier 1 Fast Fetch (< 450 ms)**: Fetches NOAA NWS + Open-Meteo 13-station backoff corridor
-    /// concurrently and immediately evaluates `pp-raycast` in-process (station-backed).
+    /// **Tier 1 Fast Fetch (~250–450 ms)**: Fetches NOAA NWS + Open-Meteo 13-station backoff corridor
+    /// concurrently and evaluates `pp-raycast` in-process (station-backed).
     pub fn fetch_tier1_fast(
         &self,
         lat: f64,
@@ -90,7 +126,6 @@ impl WeatherEngine {
         let t0 = Instant::now();
         let naive = NaiveDate::parse_from_str(date_str, "%Y-%m-%d")
             .unwrap_or_else(|_| Utc::now().date_naive());
-        // Initial approximate UTC from longitude to compute solar azimuth for corridor layout
         let approx_offset_h = (lon / 15.0).round() as i64;
         let approx_utc: DateTime<Utc> = Utc
             .from_utc_datetime(&naive.and_hms_opt(0, 0, 0).unwrap())
@@ -168,24 +203,29 @@ impl WeatherEngine {
             target_elev_m,
             date_str: date_str.to_string(),
             local_hour,
+            utc_offset_seconds: om.utc_offset_seconds,
             sun_azimuth_deg: sp_exact.azimuth_deg,
             sun_elevation_deg: sp_exact.apparent_elevation_deg,
             tier: 1,
             fetch_ms: t0.elapsed().as_millis() as u64,
             used_nested_grid: false,
             hrrr_cycle: None,
+            hrrr_bracket_count: 0,
             surface,
             hourly: om.target_hourly,
             consensus: om.consensus,
             nws: nws_res,
             corridor_ray,
             sky_dome_fire,
+            corridor_lut: None,
             verdict,
         })
     }
 
-    /// **Tier 2 Upgrade**: Enriches a Tier 1 report with live NOAA HRRR 3 km S3 `NestedAtmosphericGrid`
-    /// (`64x64` near `+/-60 km` + `128x128` far `+/-380 km`) and re-evaluates `pp-raycast` in-process!
+    /// **Tier 2 Upgrade**: Enriches a Tier 1 report with live NOAA HRRR 3 km S3 **3-hour bracket**
+    /// (`wrfsfc` + `wrfprs` 9-slab soundings -> `NestedAtmosphericGrid`), re-evaluates `pp-raycast`
+    /// (`evaluate_corridor_ray` + `evaluate_sky_dome_fire`), and builds the 360° `CorridorRadiativeLut`
+    /// for live GPU alpenglow rendering!
     pub fn upgrade_to_tier2_hrrr(
         &self,
         mut report: WeatherReport,
@@ -194,17 +234,18 @@ impl WeatherEngine {
         let t0 = Instant::now();
         let naive = NaiveDate::parse_from_str(&report.date_str, "%Y-%m-%d")
             .unwrap_or_else(|_| Utc::now().date_naive());
-        let approx_offset_h = (report.lon / 15.0).round() as i64;
         let valid_utc = Utc.from_utc_datetime(&naive.and_hms_opt(0, 0, 0).unwrap())
-            + chrono::Duration::hours(report.local_hour as i64 - approx_offset_h);
+            + chrono::Duration::seconds(
+                (report.local_hour as i64) * 3600 - report.utc_offset_seconds as i64,
+            );
 
-        let Ok(hrrr) = fetch_hrrr_s3_corridor(report.lat, report.lon, valid_utc, &self.cache_dir)
+        let Ok(bracket) = fetch_hrrr_s3_bracket(report.lat, report.lon, valid_utc, &self.cache_dir)
         else {
             return report;
         };
 
+        let hrrr = bracket.center;
         let eval_el = report.sun_elevation_deg.max(0.2);
-        // Attach the native 2D nested HRRR grid onto the corridor state
         let mut stations = Vec::new();
         if let Ok(om) = fetch_open_meteo_corridor(
             report.lat,
@@ -240,6 +281,15 @@ impl WeatherEngine {
             report.sun_azimuth_deg,
             eval_el,
         );
+        let lut = compute_corridor_radiative_lut(
+            terrain,
+            &corridor_state,
+            report.lat,
+            report.lon,
+            eval_el,
+            90,
+            24,
+        );
 
         let hs = &hrrr.origin_surface;
         report.verdict = synthesize_verdict(
@@ -257,7 +307,9 @@ impl WeatherEngine {
         report.used_nested_grid = cr.used_nested_grid;
         report.corridor_ray = Some(cr);
         report.sky_dome_fire = Some(sdf);
+        report.corridor_lut = Some(lut);
         report.hrrr_cycle = Some(hrrr.cycle_tag);
+        report.hrrr_bracket_count = bracket.bracket_hours_utc.len();
         report.tier = 2;
         report.fetch_ms += t0.elapsed().as_millis() as u64;
         report

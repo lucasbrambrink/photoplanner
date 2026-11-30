@@ -7,9 +7,11 @@ use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-static MEM_CACHE: OnceLock<Mutex<HashMap<String, (u64, Vec<u8>)>>> = OnceLock::new();
+type MemCacheMap = HashMap<String, (u64, Vec<u8>)>;
 
-fn mem_cache() -> &'static Mutex<HashMap<String, (u64, Vec<u8>)>> {
+static MEM_CACHE: OnceLock<Mutex<MemCacheMap>> = OnceLock::new();
+
+fn mem_cache() -> &'static Mutex<MemCacheMap> {
     MEM_CACHE.get_or_init(|| Mutex::new(HashMap::new()))
 }
 

@@ -161,4 +161,34 @@ impl SceneCamera {
             }
         }
     }
+
+    /// Computes world-space `(origin, unit_dir)` ray from normalized viewport coordinates `uv in [0, 1]^2`
+    /// (`uv.x = 0` left, `uv.y = 0` top).
+    pub fn screen_ray(&self, uv_x: f32, uv_y: f32, aspect: f32) -> (Vec3, Vec3) {
+        let ndc_x = uv_x * 2.0 - 1.0;
+        let ndc_y = 1.0 - uv_y * 2.0;
+        let inv_vp = self.view_proj(aspect).inverse();
+        let near_clip = inv_vp * glam::Vec4::new(ndc_x, ndc_y, 0.0, 1.0);
+        let far_clip = inv_vp * glam::Vec4::new(ndc_x, ndc_y, 1.0, 1.0);
+        let p_near = near_clip.truncate() / near_clip.w.max(1e-6);
+        let p_far = far_clip.truncate() / far_clip.w.max(1e-6);
+        (p_near, (p_far - p_near).normalize())
+    }
+
+    /// Prevents the camera eye from dipping underneath terrain elevation at its horizontal location.
+    pub fn clamp_above_terrain(&mut self, ground_elev_at_eye_m: f32) {
+        match self.mode {
+            CameraMode::Orbit => {
+                let eye = self.eye_position();
+                let min_y = ground_elev_at_eye_m + 35.0;
+                if eye.y < min_y {
+                    let needed_sin = ((min_y - self.target.y) / self.distance_m.max(100.0)).clamp(0.06, 0.98);
+                    self.pitch_deg = self.pitch_deg.max(needed_sin.asin().to_degrees());
+                }
+            }
+            CameraMode::Viewfinder => {
+                self.eye_pos.y = self.eye_pos.y.max(ground_elev_at_eye_m + 1.8);
+            }
+        }
+    }
 }

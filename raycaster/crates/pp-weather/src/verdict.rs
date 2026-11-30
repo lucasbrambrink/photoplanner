@@ -179,6 +179,7 @@ pub fn compass_dir(deg: f64) -> &'static str {
     DIRS[idx]
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn synthesize_verdict(
     surface: &HourlySurfacePoint,
     target_elev_m: f64,

@@ -3047,6 +3047,7 @@ dependencies = [
  "egui",
  "egui-wgpu",
  "glam",
+ "pollster",
  "pp-raycast",
  "pp-render",
  "pp-solar",

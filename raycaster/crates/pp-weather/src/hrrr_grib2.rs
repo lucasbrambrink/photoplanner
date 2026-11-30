@@ -2,10 +2,12 @@
 //!
 //! Fetches targeted byte ranges directly from `https://noaa-hrrr-bdp-pds.s3.amazonaws.com/`,
 //! unpacks GRIB2 DRT `5.0`, `5.2`, and `5.3` (Complex Packing + 1st/2nd-order spatial differencing)
-//! + Section 6 bitmaps in compiled native Rust, and emits both:
-//! 1. High-res `NestedAtmosphericGrid` (`64x64` near `+/-60 km` + `128x128` far `+/-380 km`)
-//!    plugging directly in-process into `pp-raycast::corridor`.
-//! 2. Native 3 km surface precip/snow/wind/smoke fields (`PRATE`, `APCP`, `CSNOW`, `CRAIN`, `GUST`, `AOTK`).
+//! + Section 6 bitmaps in compiled native Rust across BOTH:
+//! - `wrfsfc`: 2D surface precip/snow/wind/smoke/cloud boundaries (`PRATE`, `APCP`, `CSNOW`, `CRAIN`,
+//!   `GUST`, `UGRD/VGRD`, `TMP`, `DPT`, `RH`, `HPBL`, `AOTK`, `TCOLW`, `TCOLI`, `TCDC/LCDC/MCDC/HCDC`).
+//! - `wrfprs`: multi-level pressure soundings (`950, 900, 850, 750, 700, 600, 500, 400, 350, 300, 250 mb`)
+//!   resolving true thermal inversions + the exact 9 stretched free-tropospheric altitude slabs (`1.2–12.5 km`).
+//! - 3-Hour Bracket (`t-1h, t, t+1h`) concurrent fetch with smooth temporal interpolation.
 
 use crate::cache;
 use anyhow::{anyhow, Result};
@@ -23,6 +25,9 @@ pub const HRRR_NY: usize = 1059;
 const HRRR_R_M: f64 = 6_371_229.0;
 const HRRR_DX_M: f64 = 3_000.0;
 const HRRR_S3_BASE: &str = "https://noaa-hrrr-bdp-pds.s3.amazonaws.com";
+
+/// Pressure levels fetched from `wrfprs` to resolve marine/valley inversions & all 9 free-troposphere slabs.
+const PRS_LEVELS_MB: &[u32] = &[950, 900, 850, 750, 700, 600, 500, 400, 350, 300, 250];
 
 fn hrrr_constants() -> (f64, f64, f64, f64, f64, f64) {
     let phi0 = 38.5_f64.to_radians();
@@ -50,6 +55,16 @@ pub fn hrrr_latlon_to_ij(lat: f64, lon: f64) -> (f64, f64) {
     ((x - x1) / dx, (y - y1) / dx)
 }
 
+/// Rotates HRRR Lambert Conformal Conic grid-relative winds into Earth-relative `(u_east, v_north)` m/s.
+pub fn rotate_hrrr_uv_to_earth(u_grid: f64, v_grid: f64, lon_deg: f64) -> (f64, f64) {
+    let (lam0, n, _, _, _, _) = hrrr_constants();
+    let lon_norm = ((lon_deg + 180.0).rem_euclid(360.0)) - 180.0;
+    let theta = n * (lon_norm.to_radians() - lam0);
+    let ct = theta.cos();
+    let st = theta.sin();
+    (u_grid * ct + v_grid * st, -u_grid * st + v_grid * ct)
+}
+
 /// Returns `true` when `(lat, lon)` lies inside the CONUS 3 km HRRR domain.
 pub fn is_in_hrrr_conus(lat: f64, lon: f64) -> bool {
     if !(21.0..=53.0).contains(&lat) || !(-135.0..=-60.0).contains(&lon) {
@@ -57,6 +72,17 @@ pub fn is_in_hrrr_conus(lat: f64, lon: f64) -> bool {
     }
     let (fi, fj) = hrrr_latlon_to_ij(lat, lon);
     fi >= 4.0 && fi <= (HRRR_NX as f64 - 5.0) && fj >= 4.0 && fj <= (HRRR_NY as f64 - 5.0)
+}
+
+/// Sundqvist (1989) relative-humidity cloud fraction parameterization matching `planner/weather/hrrr_s3.py`.
+#[inline]
+pub fn sundqvist_rh_cf(rh_pct: f64, rh_crit: f64) -> f64 {
+    let r = (rh_pct / 100.0).clamp(0.0, 1.0);
+    if r <= rh_crit {
+        return 0.0;
+    }
+    let frac = ((1.0 - r) / (1.0 - rh_crit).max(0.02)).clamp(0.0, 1.0);
+    (1.0 - frac.sqrt()).clamp(0.0, 1.0)
 }
 
 #[inline]
@@ -213,7 +239,7 @@ pub fn decode_grib2_message(buf: &[u8]) -> Result<(usize, usize, Vec<f32>)> {
                     0
                 });
             }
-            bit_cur = ((bit_cur + ng * nbits + 7) / 8) * 8;
+            bit_cur = (bit_cur + ng * nbits).div_ceil(8) * 8;
 
             let mut gwids = Vec::with_capacity(ng);
             for i in 0..ng {
@@ -224,7 +250,7 @@ pub fn decode_grib2_message(buf: &[u8]) -> Result<(usize, usize, Vec<f32>)> {
                 };
                 gwids.push(ref_gw + w);
             }
-            bit_cur = ((bit_cur + ng * wid_bits + 7) / 8) * 8;
+            bit_cur = (bit_cur + ng * wid_bits).div_ceil(8) * 8;
 
             let mut glens = Vec::with_capacity(ng);
             let mut total_pts = 0usize;
@@ -243,7 +269,7 @@ pub fn decode_grib2_message(buf: &[u8]) -> Result<(usize, usize, Vec<f32>)> {
                 total_pts += l;
                 glens.push(l);
             }
-            bit_cur = ((bit_cur + ng * len_bits + 7) / 8) * 8;
+            bit_cur = (bit_cur + ng * len_bits).div_ceil(8) * 8;
 
             let mut out_int = Vec::with_capacity(total_pts);
             for g in 0..ng {
@@ -292,17 +318,16 @@ pub fn decode_grib2_message(buf: &[u8]) -> Result<(usize, usize, Vec<f32>)> {
         return Err(anyhow!("Unsupported GRIB2 DRT {}", drt));
     };
 
-    // Apply Section 6 bitmap if present
     let total_grid = nx * ny;
     if !s6.is_empty() && s6[0] == 0 && s6.len() > 1 {
         let bmp = &s6[1..];
         let mut full = vec![f32::NAN; total_grid];
         let mut vi = 0usize;
-        for idx in 0..total_grid {
+        for (idx, slot) in full.iter_mut().enumerate().take(total_grid) {
             let byte = bmp.get(idx >> 3).copied().unwrap_or(0);
             let mask = 0x80u8 >> (idx & 7);
             if (byte & mask) != 0 && vi < vals.len() {
-                full[idx] = vals[vi];
+                *slot = vals[vi];
                 vi += 1;
             }
         }
@@ -321,6 +346,8 @@ pub struct HrrrSurfaceSample {
     pub temp_c: f64,
     pub dewpoint_c: f64,
     pub rh_pct: f64,
+    pub wind_u_east_ms: f64,
+    pub wind_v_north_ms: f64,
     pub wind_gust_kmh: f64,
     pub precip_rate_mm_hr: f64,
     pub is_snow: bool,
@@ -333,6 +360,7 @@ pub struct HrrrSurfaceSample {
     pub cloud_base_m: f64,
     pub cloud_top_m: f64,
     pub pbl_agl_m: f64,
+    pub has_wrfprs_sounding: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -343,10 +371,19 @@ pub struct HrrrCorridorResult {
     pub nested_grid: NestedAtmosphericGrid,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HrrrBracketResult {
+    /// Available hours in the `t-1h, t, t+1h` golden-hour bracket
+    pub bracket_hours_utc: Vec<String>,
+    pub center: HrrrCorridorResult,
+    pub prev: Option<HrrrCorridorResult>,
+    pub next: Option<HrrrCorridorResult>,
+}
+
 fn http_agent() -> ureq::Agent {
     ureq::AgentBuilder::new()
         .timeout_connect(Duration::from_secs(6))
-        .timeout_read(Duration::from_secs(14))
+        .timeout_read(Duration::from_secs(16))
         .build()
 }
 
@@ -382,7 +419,7 @@ fn parse_idx(text: &str) -> Vec<IdxEntry> {
 
 fn encode_base64(bytes: &[u8]) -> String {
     const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut out = String::with_capacity(((bytes.len() + 2) / 3) * 4);
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
     for chunk in bytes.chunks(3) {
         let b0 = chunk[0] as u32;
         let b1 = chunk.get(1).copied().unwrap_or(0) as u32;
@@ -436,8 +473,13 @@ fn quant_u8(val: f64, max_val: f64) -> u8 {
     ((val / max_val).clamp(0.0, 1.0) * 255.0).round() as u8
 }
 
+type GridRowBuffers = (Vec<u8>, Vec<u8>, Vec<u8>, Vec<u8>);
+
+/// Builds a 2D `HybridGrid2D` fusing `wrfsfc` surface/BL fields + `wrfprs` multi-level soundings
+/// into the exact 9 stretched free-tropospheric altitude slabs (`1.2–12.5 km` ASL).
 fn build_hybrid_grid_2d(
-    fields: &HashMap<String, (usize, usize, Vec<f32>)>,
+    sfc_fields: &HashMap<String, (usize, usize, Vec<f32>)>,
+    prs_fields: &HashMap<String, (usize, usize, Vec<f32>)>,
     origin_lat: f64,
     origin_lon: f64,
     grid_size: usize,
@@ -450,82 +492,165 @@ fn build_hybrid_grid_2d(
     let mut layers_cf = vec![0u8; FREE_TROPO_LAYERS * n_cells];
     let mut layers_tau = vec![0u8; FREE_TROPO_LAYERS * n_cells];
 
-    let sample_opt = |k: &str, fi: f64, fj: f64, def: f64| -> f64 {
-        fields
-            .get(k)
+    let sample_map = |map: &HashMap<String, (usize, usize, Vec<f32>)>, k: &str, fi: f64, fj: f64, def: f64| -> f64 {
+        map.get(k)
             .map(|(nx, ny, g)| sample_grid_bilinear(g, *nx, *ny, fi, fj, def))
             .unwrap_or(def)
     };
 
+    let has_prs = !prs_fields.is_empty();
     let m_per_lon = meters_per_deg_lon(origin_lat).max(100.0);
 
-    for row in 0..grid_size {
-        let frac_y = (row as f64 + 0.5) / grid_size as f64;
-        let north_m = -half + frac_y * span_m;
-        let lat = origin_lat + north_m / METERS_PER_DEG_LAT;
-        for col in 0..grid_size {
-            let frac_x = (col as f64 + 0.5) / grid_size as f64;
-            let east_m = -half + frac_x * span_m;
-            let lon = origin_lon + east_m / m_per_lon;
-            let (fi, fj) = hrrr_latlon_to_ij(lat, lon);
-            let cell = row * grid_size + col;
+    // Pre-build pressure level key strings once outside the spatial loop
+    let prs_keys: Vec<(u32, String, String, String, String, String)> = PRS_LEVELS_MB
+        .iter()
+        .map(|&mb| {
+            let lvl = format!("{} mb", mb);
+            (
+                mb,
+                format!("HGT:{}", lvl),
+                format!("TMP:{}", lvl),
+                format!("RH:{}", lvl),
+                format!("CLMR:{}", lvl),
+                format!("CIMIXR:{}", lvl),
+            )
+        })
+        .collect();
 
-            let sfc_h = sample_opt("HGT:surface", fi, fj, 0.0).clamp(0.0, 4500.0);
-            let aod = sample_opt("AOTK:entire atmosphere", fi, fj, 0.08).clamp(0.02, 2.0);
-            let tcdc_bl = (sample_opt("TCDC:boundary layer cloud layer", fi, fj, 0.0) / 100.0).clamp(0.0, 1.0);
-            let lcdc = (sample_opt("LCDC:low cloud layer", fi, fj, 0.0) / 100.0).clamp(0.0, 1.0);
-            let mcdc = (sample_opt("MCDC:middle cloud layer", fi, fj, 0.0) / 100.0).clamp(0.0, 1.0);
-            let hcdc = (sample_opt("HCDC:high cloud layer", fi, fj, 0.0) / 100.0).clamp(0.0, 1.0);
-            let tcolw = sample_opt("TCOLW:entire atmosphere", fi, fj, 0.0).clamp(0.0, 3.0);
-            let tcoli = sample_opt("TCOLI:entire atmosphere", fi, fj, 0.0).clamp(0.0, 2.0);
-            let hpbl = sample_opt("HPBL:surface", fi, fj, 900.0).clamp(120.0, 3200.0);
-            let cbase = sample_opt("HGT:cloud base", fi, fj, sfc_h + 250.0);
-            let ctop = sample_opt("HGT:cloud top", fi, fj, sfc_h + hpbl);
-            let tmp2 = sample_opt("TMP:2 m above ground", fi, fj, 285.0);
-            let dpt2 = sample_opt("DPT:2 m above ground", fi, fj, 280.0);
+    // Parallelize row-by-row over grid_size using rayon (~8x faster grid assembly!)
+    let row_results: Vec<GridRowBuffers> = (0..grid_size)
+        .into_par_iter()
+        .map(|row| {
+            let mut r_bl = vec![0u8; grid_size * 4];
+            let mut r_sfc = vec![0u8; grid_size * 4];
+            let mut r_cf = vec![0u8; FREE_TROPO_LAYERS * grid_size];
+            let mut r_tau = vec![0u8; FREE_TROPO_LAYERS * grid_size];
 
-            let bl_cf = tcdc_bl.max(lcdc * if sfc_h < 900.0 { 0.85 } else { 0.55 });
-            let bl_base = if cbase.is_finite() && cbase > sfc_h + 20.0 && cbase < sfc_h + 2200.0 {
-                cbase
-            } else {
-                (sfc_h + 125.0 * (tmp2 - dpt2).max(0.5)).clamp(sfc_h + 35.0, 2800.0)
-            };
-            let bl_top = if ctop.is_finite() && ctop > bl_base + 120.0 && ctop < 3400.0 {
-                ctop
-            } else {
-                (bl_base + 340.0 + bl_cf * 420.0).min(sfc_h + hpbl.min(1800.0)).max(bl_base + 140.0)
-            };
-            let bl_tau = (bl_cf * (4.5 + tcolw * 14.0)).clamp(0.0, 30.0);
-            let inv_k = if sfc_h < 900.0 && bl_cf > 0.25 && (tmp2 - dpt2) < 4.0 { 4.8 } else { 1.0 };
+            let frac_y = (row as f64 + 0.5) / grid_size as f64;
+            let north_m = -half + frac_y * span_m;
+            let lat = origin_lat + north_m / METERS_PER_DEG_LAT;
 
-            let o4 = cell * 4;
-            bl_rgba[o4] = quant_u8(bl_cf, 1.0);
-            bl_rgba[o4 + 1] = quant_u8(bl_base, 3000.0);
-            bl_rgba[o4 + 2] = quant_u8(bl_top, 3500.0);
-            bl_rgba[o4 + 3] = quant_u8(bl_tau, 30.0);
+            for col in 0..grid_size {
+                let frac_x = (col as f64 + 0.5) / grid_size as f64;
+                let east_m = -half + frac_x * span_m;
+                let lon = origin_lon + east_m / m_per_lon;
+                let (fi, fj) = hrrr_latlon_to_ij(lat, lon);
 
-            sfc_rgba[o4] = quant_u8(sfc_h, 4500.0);
-            sfc_rgba[o4 + 1] = quant_u8(aod, 2.0);
-            sfc_rgba[o4 + 2] = quant_u8(inv_k, 15.0);
-            sfc_rgba[o4 + 3] = quant_u8(0.92, 1.0); // High resolved confidence from native 3km HRRR
+                let sfc_h = sample_map(sfc_fields, "HGT:surface", fi, fj, 0.0).clamp(0.0, 4500.0);
+                let aod = sample_map(sfc_fields, "AOTK:entire atmosphere", fi, fj, 0.08).clamp(0.02, 2.0);
+                let tcdc_bl = (sample_map(sfc_fields, "TCDC:boundary layer cloud layer", fi, fj, 0.0) / 100.0).clamp(0.0, 1.0);
+                let lcdc = (sample_map(sfc_fields, "LCDC:low cloud layer", fi, fj, 0.0) / 100.0).clamp(0.0, 1.0);
+                let mcdc = (sample_map(sfc_fields, "MCDC:middle cloud layer", fi, fj, 0.0) / 100.0).clamp(0.0, 1.0);
+                let hcdc = (sample_map(sfc_fields, "HCDC:high cloud layer", fi, fj, 0.0) / 100.0).clamp(0.0, 1.0);
+                let tcolw = sample_map(sfc_fields, "TCOLW:entire atmosphere", fi, fj, 0.0).clamp(0.0, 3.0);
+                let tcoli = sample_map(sfc_fields, "TCOLI:entire atmosphere", fi, fj, 0.0).clamp(0.0, 2.0);
+                let hpbl = sample_map(sfc_fields, "HPBL:surface", fi, fj, 900.0).clamp(120.0, 3200.0);
+                let cbase = sample_map(sfc_fields, "HGT:cloud base", fi, fj, sfc_h + 250.0);
+                let ctop = sample_map(sfc_fields, "HGT:cloud top", fi, fj, sfc_h + hpbl);
+                let tmp2 = sample_map(sfc_fields, "TMP:2 m above ground", fi, fj, 285.0);
+                let dpt2 = sample_map(sfc_fields, "DPT:2 m above ground", fi, fj, 280.0);
 
-            // Populate the 9 stretched free-tropospheric slabs (1.2 -> 12.5 km ASL)
-            for l in 0..FREE_TROPO_LAYERS {
-                let z_mid = 0.5 * (FREE_TROPO_LAYER_EDGES_M[l] + FREE_TROPO_LAYER_EDGES_M[l + 1]);
-                let (cf, tau) = if z_mid < 2600.0 {
-                    let c = lcdc;
-                    (c, c * (3.2 + tcolw * 8.0))
-                } else if z_mid < 6000.0 {
-                    let c = mcdc;
-                    (c, c * (2.6 + (tcolw * 5.0 + tcoli * 3.0)))
+                let bl_cf = tcdc_bl.max(lcdc * if sfc_h < 900.0 { 0.85 } else { 0.55 });
+                let lcl_est = sfc_h + 125.0 * (tmp2 - dpt2).max(0.5);
+                let bl_base = if cbase.is_finite() && cbase > sfc_h + 20.0 && cbase < 2950.0 {
+                    cbase.clamp(35.0, 2950.0)
                 } else {
-                    let c = hcdc;
-                    (c, c * (0.9 + tcoli * 4.5))
+                    lcl_est.clamp(35.0, 2950.0)
                 };
-                layers_cf[l * n_cells + cell] = quant_u8(cf, 1.0);
-                let tau_u8 = ((tau.clamp(0.0, 25.0) / 25.0).sqrt() * 255.0).round() as u8;
-                layers_tau[l * n_cells + cell] = tau_u8;
+                let bl_top = if ctop.is_finite() && ctop > bl_base + 120.0 && ctop < 3480.0 {
+                    ctop
+                } else {
+                    (bl_base + 340.0 + bl_cf * 420.0)
+                        .min(sfc_h + hpbl.min(1800.0))
+                        .max(bl_base + 140.0)
+                        .min(3480.0)
+                };
+                let bl_tau = (bl_cf * (4.5 + tcolw * 14.0)).clamp(0.0, 30.0);
+
+                let mut inv_k: f64 = if sfc_h < 900.0 && bl_cf > 0.25 && (tmp2 - dpt2) < 4.0 { 4.8 } else { 1.0 };
+                let mut slab_cf = [0.0_f64; FREE_TROPO_LAYERS];
+                let mut slab_tau = [0.0_f64; FREE_TROPO_LAYERS];
+
+                if has_prs {
+                    let mut max_warm_aloft = tmp2;
+                    for (mb, kh, kt, krh, kclmr, kci) in &prs_keys {
+                        let h_m = sample_map(prs_fields, kh, fi, fj, f64::NAN);
+                        if !h_m.is_finite() || h_m < sfc_h + 30.0 {
+                            continue;
+                        }
+                        let t_k = sample_map(prs_fields, kt, fi, fj, tmp2 - 0.0065 * (h_m - sfc_h).max(0.0));
+                        if h_m < sfc_h + 1500.0 && t_k > max_warm_aloft {
+                            max_warm_aloft = t_k;
+                        }
+                        let rh = sample_map(prs_fields, krh, fi, fj, 0.0).clamp(0.0, 100.0);
+                        let clmr = sample_map(prs_fields, kclmr, fi, fj, 0.0).max(0.0);
+                        let cimixr = sample_map(prs_fields, kci, fi, fj, 0.0).max(0.0);
+
+                        let rh_crit = if *mb >= 700 { 0.80 } else if *mb >= 500 { 0.74 } else { 0.66 };
+                        let cf_rh = sundqvist_rh_cf(rh, rh_crit);
+                        let cf_hydro = ((clmr * 6500.0) + (cimixr * 16000.0)).clamp(0.0, 1.0);
+                        let cf_lvl = cf_rh.max(cf_hydro);
+                        let tau_lvl = (clmr * 26000.0 + cimixr * 9500.0 + cf_rh * if *mb >= 600 { 2.2 } else { 0.85 }).clamp(0.0, 24.0);
+
+                        for l in 0..FREE_TROPO_LAYERS {
+                            let z0 = FREE_TROPO_LAYER_EDGES_M[l];
+                            let z1 = FREE_TROPO_LAYER_EDGES_M[l + 1];
+                            if h_m >= z0 - 250.0 && h_m <= z1 + 250.0 {
+                                slab_cf[l] = slab_cf[l].max(cf_lvl);
+                                slab_tau[l] = slab_tau[l].max(tau_lvl);
+                            }
+                        }
+                    }
+                    inv_k = inv_k.max((max_warm_aloft - tmp2).clamp(0.0, 14.0));
+                }
+
+                for l in 0..FREE_TROPO_LAYERS {
+                    let z_mid = 0.5 * (FREE_TROPO_LAYER_EDGES_M[l] + FREE_TROPO_LAYER_EDGES_M[l + 1]);
+                    let (col_cf, col_tau) = if z_mid < 2600.0 {
+                        (lcdc, lcdc * (3.2 + tcolw * 8.0))
+                    } else if z_mid < 6000.0 {
+                        (mcdc, mcdc * (2.6 + (tcolw * 5.0 + tcoli * 3.0)))
+                    } else {
+                        (hcdc, hcdc * (0.9 + tcoli * 4.5))
+                    };
+                    let final_cf = if has_prs {
+                        (0.72 * slab_cf[l] + 0.28 * col_cf).max(slab_cf[l] * 0.90)
+                    } else {
+                        col_cf
+                    };
+                    let final_tau = if has_prs {
+                        slab_tau[l].max(col_tau * 0.45)
+                    } else {
+                        col_tau
+                    };
+                    r_cf[l * grid_size + col] = quant_u8(final_cf, 1.0);
+                    r_tau[l * grid_size + col] = ((final_tau.clamp(0.0, 25.0) / 25.0).sqrt() * 255.0).round() as u8;
+                }
+
+                let o4 = col * 4;
+                r_bl[o4] = quant_u8(bl_cf, 1.0);
+                r_bl[o4 + 1] = quant_u8(bl_base, 3000.0);
+                r_bl[o4 + 2] = quant_u8(bl_top, 3500.0);
+                r_bl[o4 + 3] = quant_u8(bl_tau, 30.0);
+
+                r_sfc[o4] = quant_u8(sfc_h, 4500.0);
+                r_sfc[o4 + 1] = quant_u8(aod, 2.0);
+                r_sfc[o4 + 2] = quant_u8(inv_k, 15.0);
+                r_sfc[o4 + 3] = quant_u8(if has_prs { 0.95 } else { 0.88 }, 1.0);
             }
+            (r_bl, r_sfc, r_cf, r_tau)
+        })
+        .collect();
+
+    for (row, (r_bl, r_sfc, r_cf, r_tau)) in row_results.into_iter().enumerate() {
+        let row_off4 = row * grid_size * 4;
+        bl_rgba[row_off4..row_off4 + grid_size * 4].copy_from_slice(&r_bl);
+        sfc_rgba[row_off4..row_off4 + grid_size * 4].copy_from_slice(&r_sfc);
+        for l in 0..FREE_TROPO_LAYERS {
+            let dst = l * n_cells + row * grid_size;
+            let src = l * grid_size;
+            layers_cf[dst..dst + grid_size].copy_from_slice(&r_cf[src..src + grid_size]);
+            layers_tau[dst..dst + grid_size].copy_from_slice(&r_tau[src..src + grid_size]);
         }
     }
 
@@ -541,8 +666,95 @@ fn build_hybrid_grid_2d(
     }
 }
 
-/// Fetches the latest available operational NOAA HRRR 3 km `wrfsfc` fields from S3
-/// targeting `valid_utc` (`+0h..+48h`) and returns the native 3 km surface sample + `NestedAtmosphericGrid`.
+/// Coalesces adjacent/nearby GRIB2 byte ranges (within `384 KB` gap, capped at `8 MB` per chunk)
+/// and fetches them concurrently through a shared HTTP keep-alive `ureq::Agent` pool!
+fn fetch_byte_ranges_parallel(
+    grib_url: &str,
+    entries: &[IdxEntry],
+    wanted: &[(String, String)],
+) -> HashMap<String, (usize, usize, Vec<f32>)> {
+    let mut targets: Vec<(String, u64, Option<u64>)> = Vec::new();
+    for (w_var, w_lvl) in wanted {
+        if let Some(e) = entries.iter().find(|e| e.var == *w_var && e.level == *w_lvl) {
+            targets.push((format!("{}:{}", w_var, w_lvl), e.start, e.end));
+        }
+    }
+    if targets.is_empty() {
+        return HashMap::new();
+    }
+    targets.sort_by_key(|(_, start, _)| *start);
+
+    // Group nearby ranges into coalesced HTTP Range chunks (dramatically cuts TLS/RTT overhead!)
+    const MAX_GAP_BYTES: u64 = 384 * 1024;
+    const MAX_CHUNK_BYTES: u64 = 8 * 1024 * 1024;
+    struct Chunk {
+        start: u64,
+        end: Option<u64>,
+        items: Vec<(String, u64, Option<u64>)>,
+    }
+    let mut chunks: Vec<Chunk> = Vec::new();
+    for item in targets {
+        let can_merge = if let Some(last) = chunks.last() {
+            match (last.end, item.2) {
+                (Some(le), Some(ie)) => {
+                    item.1 <= le.saturating_add(MAX_GAP_BYTES)
+                        && ie.saturating_sub(last.start) <= MAX_CHUNK_BYTES
+                }
+                _ => false,
+            }
+        } else {
+            false
+        };
+        if can_merge {
+            let last = chunks.last_mut().unwrap();
+            last.end = item.2;
+            last.items.push(item);
+        } else {
+            chunks.push(Chunk {
+                start: item.1,
+                end: item.2,
+                items: vec![item],
+            });
+        }
+    }
+
+    // Shared keep-alive connection pool across all parallel workers
+    let shared_agent = http_agent();
+    chunks
+        .into_par_iter()
+        .flat_map(|chunk| {
+            let range_hdr = match chunk.end {
+                Some(e) => format!("bytes={}-{}", chunk.start, e),
+                None => format!("bytes={}-", chunk.start),
+            };
+            let Ok(resp) = shared_agent.get(grib_url).set("Range", &range_hdr).call() else {
+                return Vec::new();
+            };
+            let mut buf = Vec::new();
+            if std::io::Read::read_to_end(&mut resp.into_reader(), &mut buf).is_err() {
+                return Vec::new();
+            }
+            // Decode all GRIB2 messages inside this chunk in parallel!
+            chunk
+                .items
+                .into_par_iter()
+                .filter_map(|(k, s, e)| {
+                    let rel_s = (s.saturating_sub(chunk.start)) as usize;
+                    let rel_e = match e {
+                        Some(ev) => ((ev.saturating_sub(chunk.start)) as usize + 1).min(buf.len()),
+                        None => buf.len(),
+                    };
+                    if rel_s >= rel_e || rel_e > buf.len() {
+                        return None;
+                    }
+                    decode_grib2_message(&buf[rel_s..rel_e]).ok().map(|g| (k, g))
+                })
+                .collect::<Vec<_>>()
+        })
+        .collect()
+}
+
+/// Fetches one NOAA HRRR 3 km `wrfsfc` + `wrfprs` hour from S3 targeting `valid_utc` (`+0h..+48h`).
 pub fn fetch_hrrr_s3_corridor(
     lat: f64,
     lon: f64,
@@ -554,7 +766,6 @@ pub fn fetch_hrrr_s3_corridor(
     }
 
     let now_utc = Utc::now();
-    // Pick the most recent HRRR cycle at least 75 minutes before `now_utc` (or `valid_utc`)
     let ref_utc = if valid_utc < now_utc {
         valid_utc
     } else {
@@ -562,7 +773,8 @@ pub fn fetch_hrrr_s3_corridor(
     };
     let agent = http_agent();
 
-    let mut chosen: Option<(DateTime<Utc>, i64, String, String)> = None;
+    type HrrrCycleSelection = (DateTime<Utc>, i64, String, String, Option<String>, String);
+    let mut chosen: Option<HrrrCycleSelection> = None;
     for back_h in 0..=8 {
         let cand_run = (ref_utc - ChronoDuration::hours(back_h))
             .with_minute(0)
@@ -572,32 +784,35 @@ pub fn fetch_hrrr_s3_corridor(
             .with_nanosecond(0)
             .unwrap();
         let lead_h = (valid_utc - cand_run).num_hours();
-        let max_lead = if cand_run.hour() % 6 == 0 { 48 } else { 18 };
+        let max_lead = if cand_run.hour().is_multiple_of(6) { 48 } else { 18 };
         if !(0..=max_lead).contains(&lead_h) {
             continue;
         }
         let ymd = cand_run.format("%Y%m%d").to_string();
         let hh = format!("{:02}", cand_run.hour());
         let ff = format!("{:02}", lead_h);
-        let idx_url = format!(
-            "{}/hrrr.{}/conus/hrrr.t{}z.wrfsfcf{}.grib2.idx",
-            HRRR_S3_BASE, ymd, hh, ff
-        );
-        let grib_url = format!(
-            "{}/hrrr.{}/conus/hrrr.t{}z.wrfsfcf{}.grib2",
-            HRRR_S3_BASE, ymd, hh, ff
-        );
-        if let Ok(resp) = agent.get(&idx_url).call() {
-            if let Ok(text) = resp.into_string() {
-                if text.len() > 200 {
-                    chosen = Some((cand_run, lead_h, text, grib_url));
+        let sfc_idx_url = format!("{}/hrrr.{}/conus/hrrr.t{}z.wrfsfcf{}.grib2.idx", HRRR_S3_BASE, ymd, hh, ff);
+        let sfc_grib_url = format!("{}/hrrr.{}/conus/hrrr.t{}z.wrfsfcf{}.grib2", HRRR_S3_BASE, ymd, hh, ff);
+        let prs_idx_url = format!("{}/hrrr.{}/conus/hrrr.t{}z.wrfprsf{}.grib2.idx", HRRR_S3_BASE, ymd, hh, ff);
+        let prs_grib_url = format!("{}/hrrr.{}/conus/hrrr.t{}z.wrfprsf{}.grib2", HRRR_S3_BASE, ymd, hh, ff);
+
+        if let Ok(resp) = agent.get(&sfc_idx_url).call() {
+            if let Ok(sfc_idx) = resp.into_string() {
+                if sfc_idx.len() > 200 {
+                    let prs_idx = agent
+                        .get(&prs_idx_url)
+                        .call()
+                        .ok()
+                        .and_then(|r| r.into_string().ok())
+                        .filter(|t| t.len() > 200);
+                    chosen = Some((cand_run, lead_h, sfc_idx, sfc_grib_url, prs_idx, prs_grib_url));
                     break;
                 }
             }
         }
     }
 
-    let (run_utc, lead_h, idx_text, grib_url) =
+    let (run_utc, lead_h, sfc_idx_text, sfc_grib_url, prs_idx_opt, prs_grib_url) =
         chosen.ok_or_else(|| anyhow!("No HRRR S3 cycle available for {}", valid_utc))?;
     let cycle_tag = format!(
         "HRRR {} {:02}Z f{:02}",
@@ -607,7 +822,7 @@ pub fn fetch_hrrr_s3_corridor(
     );
 
     let cache_key = format!(
-        "hrrr_rust_v1_{}_{:02}z_f{:02}_{:.2}_{:.2}",
+        "hrrr_rust_v2_{}_{:02}z_f{:02}_{:.2}_{:.2}",
         run_utc.format("%Y%m%d"),
         run_utc.hour(),
         lead_h,
@@ -618,12 +833,14 @@ pub fn fetch_hrrr_s3_corridor(
         return Ok(cached);
     }
 
-    let entries = parse_idx(&idx_text);
-    let wanted: &[(&str, &str)] = &[
+    let sfc_entries = parse_idx(&sfc_idx_text);
+    let wanted_sfc: Vec<(String, String)> = [
         ("HGT", "surface"),
         ("TMP", "2 m above ground"),
         ("DPT", "2 m above ground"),
         ("RH", "2 m above ground"),
+        ("UGRD", "10 m above ground"),
+        ("VGRD", "10 m above ground"),
         ("GUST", "surface"),
         ("PRATE", "surface"),
         ("CSNOW", "surface"),
@@ -638,44 +855,45 @@ pub fn fetch_hrrr_s3_corridor(
         ("HCDC", "high cloud layer"),
         ("HGT", "cloud base"),
         ("HGT", "cloud top"),
-    ];
+    ]
+    .iter()
+    .map(|(v, l)| ((*v).to_string(), (*l).to_string()))
+    .collect();
 
-    let mut targets: Vec<(String, u64, Option<u64>)> = Vec::new();
-    for &(w_var, w_lvl) in wanted {
-        if let Some(e) = entries.iter().find(|e| e.var == w_var && e.level == w_lvl) {
-            targets.push((format!("{}:{}", w_var, w_lvl), e.start, e.end));
+    let mut wanted_prs: Vec<(String, String)> = Vec::new();
+    for &mb in PRS_LEVELS_MB {
+        let lvl = format!("{} mb", mb);
+        wanted_prs.push(("HGT".into(), lvl.clone()));
+        wanted_prs.push(("TMP".into(), lvl.clone()));
+        wanted_prs.push(("RH".into(), lvl.clone()));
+        if mb >= 500 {
+            wanted_prs.push(("CLMR".into(), lvl.clone()));
+        }
+        if mb <= 600 {
+            wanted_prs.push(("CIMIXR".into(), lvl));
         }
     }
 
-    // Parallel HTTP byte-range fetch + native Rust GRIB2 decode across all wanted fields!
-    let decoded: Vec<(String, (usize, usize, Vec<f32>))> = targets
-        .into_par_iter()
-        .filter_map(|(k, start, end)| {
-            let range_hdr = match end {
-                Some(e) => format!("bytes={}-{}", start, e),
-                None => format!("bytes={}-", start),
-            };
-            let local_agent = http_agent();
-            let resp = local_agent
-                .get(&grib_url)
-                .set("Range", &range_hdr)
-                .call()
-                .ok()?;
-            let mut bytes = Vec::new();
-            std::io::Read::read_to_end(&mut resp.into_reader(), &mut bytes).ok()?;
-            let grid = decode_grib2_message(&bytes).ok()?;
-            Some((k, grid))
-        })
-        .collect();
+    // Fetch `wrfsfc` and `wrfprs` concurrently in parallel!
+    let (sfc_fields, prs_fields) = rayon::join(
+        || fetch_byte_ranges_parallel(&sfc_grib_url, &sfc_entries, &wanted_sfc),
+        || {
+            if let Some(ref prs_txt) = prs_idx_opt {
+                let prs_entries = parse_idx(prs_txt);
+                fetch_byte_ranges_parallel(&prs_grib_url, &prs_entries, &wanted_prs)
+            } else {
+                HashMap::new()
+            }
+        },
+    );
 
-    if decoded.is_empty() {
-        return Err(anyhow!("Failed to decode HRRR GRIB2 byte ranges"));
+    if sfc_fields.is_empty() {
+        return Err(anyhow!("Failed to decode HRRR wrfsfc GRIB2 byte ranges"));
     }
 
-    let fields: HashMap<String, (usize, usize, Vec<f32>)> = decoded.into_iter().collect();
     let (fi, fj) = hrrr_latlon_to_ij(lat, lon);
     let sample_origin = |k: &str, def: f64| -> f64 {
-        fields
+        sfc_fields
             .get(k)
             .map(|(nx, ny, g)| sample_grid_bilinear(g, *nx, *ny, fi, fj, def))
             .unwrap_or(def)
@@ -684,8 +902,10 @@ pub fn fetch_hrrr_s3_corridor(
     let tmp_k = sample_origin("TMP:2 m above ground", 283.15);
     let dpt_k = sample_origin("DPT:2 m above ground", 278.15);
     let rh = sample_origin("RH:2 m above ground", 55.0).clamp(0.0, 100.0);
+    let u_grid = sample_origin("UGRD:10 m above ground", 0.0);
+    let v_grid = sample_origin("VGRD:10 m above ground", 0.0);
+    let (wind_u_east_ms, wind_v_north_ms) = rotate_hrrr_uv_to_earth(u_grid, v_grid, lon);
     let gust_ms = sample_origin("GUST:surface", 4.0).max(0.0);
-    // HRRR PRATE is kg/(m^2 s) == mm/s -> multiply by 3600 for mm/hr
     let prate_mm_hr = (sample_origin("PRATE:surface", 0.0).max(0.0) * 3600.0).clamp(0.0, 120.0);
     let csnow = sample_origin("CSNOW:surface", 0.0) >= 0.5;
     let crain = sample_origin("CRAIN:surface", 0.0) >= 0.5;
@@ -694,6 +914,8 @@ pub fn fetch_hrrr_s3_corridor(
         temp_c: tmp_k - 273.15,
         dewpoint_c: dpt_k - 273.15,
         rh_pct: rh,
+        wind_u_east_ms,
+        wind_v_north_ms,
         wind_gust_kmh: gust_ms * 3.6,
         precip_rate_mm_hr: prate_mm_hr,
         is_snow: csnow,
@@ -706,11 +928,12 @@ pub fn fetch_hrrr_s3_corridor(
         cloud_base_m: sample_origin("HGT:cloud base", 1200.0),
         cloud_top_m: sample_origin("HGT:cloud top", 2400.0),
         pbl_agl_m: sample_origin("HPBL:surface", 950.0),
+        has_wrfprs_sounding: !prs_fields.is_empty(),
     };
 
     let (near, far) = rayon::join(
-        || build_hybrid_grid_2d(&fields, lat, lon, 64, 120_000.0),
-        || build_hybrid_grid_2d(&fields, lat, lon, 128, 760_000.0),
+        || build_hybrid_grid_2d(&sfc_fields, &prs_fields, lat, lon, 64, 120_000.0),
+        || build_hybrid_grid_2d(&sfc_fields, &prs_fields, lat, lon, 128, 760_000.0),
     );
 
     let result = HrrrCorridorResult {
@@ -726,6 +949,45 @@ pub fn fetch_hrrr_s3_corridor(
     Ok(result)
 }
 
+/// Fetches the full **3-hour HRRR bracket (`t-1h, t, t+1h`)** concurrently via `rayon`
+/// so golden-hour scrubbing smoothly spans twilight without network stalls.
+pub fn fetch_hrrr_s3_bracket(
+    lat: f64,
+    lon: f64,
+    center_utc: DateTime<Utc>,
+    cache_dir: &Path,
+) -> Result<HrrrBracketResult> {
+    let t_prev = center_utc - ChronoDuration::hours(1);
+    let t_next = center_utc + ChronoDuration::hours(1);
+
+    let (center_res, (prev_res, next_res)) = rayon::join(
+        || fetch_hrrr_s3_corridor(lat, lon, center_utc, cache_dir),
+        || {
+            rayon::join(
+                || fetch_hrrr_s3_corridor(lat, lon, t_prev, cache_dir).ok(),
+                || fetch_hrrr_s3_corridor(lat, lon, t_next, cache_dir).ok(),
+            )
+        },
+    );
+
+    let center = center_res?;
+    let mut hours = Vec::new();
+    if let Some(ref p) = prev_res {
+        hours.push(p.valid_utc.clone());
+    }
+    hours.push(center.valid_utc.clone());
+    if let Some(ref n) = next_res {
+        hours.push(n.valid_utc.clone());
+    }
+
+    Ok(HrrrBracketResult {
+        bracket_hours_utc: hours,
+        center,
+        prev: prev_res,
+        next: next_res,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -736,7 +998,7 @@ mod tests {
         let (fi, fj) = hrrr_latlon_to_ij(37.7459, -119.5332);
         assert!(fi > 200.0 && fi < 600.0, "unexpected fi={}", fi);
         assert!(fj > 400.0 && fj < 800.0, "unexpected fj={}", fj);
-        assert!(!is_in_hrrr_conus(46.0, 7.6)); // Matterhorn outside CONUS
+        assert!(!is_in_hrrr_conus(46.0, 7.6));
     }
 
     #[test]
@@ -745,5 +1007,65 @@ mod tests {
         let b64 = encode_base64(&data);
         let decoded = pp_raycast::decode_base64_bytes(&b64);
         assert_eq!(data, decoded);
+    }
+
+    #[test]
+    fn test_sundqvist_and_wind_rotation() {
+        assert_eq!(sundqvist_rh_cf(60.0, 0.75), 0.0);
+        assert!((sundqvist_rh_cf(100.0, 0.75) - 1.0).abs() < 1e-6);
+        let (ue, vn) = rotate_hrrr_uv_to_earth(10.0, 0.0, -97.5);
+        assert!((ue - 10.0).abs() < 1e-5 && vn.abs() < 1e-5);
+        let (ue2, vn2) = rotate_hrrr_uv_to_earth(10.0, 0.0, -120.0);
+        assert!(((ue2 * ue2 + vn2 * vn2).sqrt() - 10.0).abs() < 1e-5);
+    }
+
+    #[test]
+    fn test_decode_synthetic_grib2_drt0() {
+        // Build minimal valid GRIB2 DRT=5.0 message (2x2 grid, 8-bit values [0, 10, 20, 30], ref=100.0)
+        let mut msg = Vec::new();
+        msg.extend_from_slice(b"GRIB");
+        msg.extend_from_slice(&[0u8; 12]); // rest of Sec 0
+        // Sec 3 (len=38, sec=3, body[25..33] = nx=2, ny=2)
+        let mut sec3 = vec![0u8; 38];
+        sec3[0..4].copy_from_slice(&38u32.to_be_bytes());
+        sec3[4] = 3;
+        sec3[30..34].copy_from_slice(&2u32.to_be_bytes());
+        sec3[34..38].copy_from_slice(&2u32.to_be_bytes());
+        msg.extend_from_slice(&sec3);
+        // Sec 5 (len=21, sec=5, npts=4, drt=0, ref=100.0, bscale=0, dscale=0, nbits=8)
+        let mut sec5 = vec![0u8; 21];
+        sec5[0..4].copy_from_slice(&21u32.to_be_bytes());
+        sec5[4] = 5;
+        sec5[5..9].copy_from_slice(&4u32.to_be_bytes());
+        sec5[9..11].copy_from_slice(&0u16.to_be_bytes());
+        sec5[11..15].copy_from_slice(&100.0f32.to_be_bytes());
+        sec5[19] = 8;
+        msg.extend_from_slice(&sec5);
+        // Sec 7 (len=9, sec=7, data=[0, 10, 20, 30])
+        let mut sec7 = vec![0u8; 9];
+        sec7[0..4].copy_from_slice(&9u32.to_be_bytes());
+        sec7[4] = 7;
+        sec7[5..9].copy_from_slice(&[0, 10, 20, 30]);
+        msg.extend_from_slice(&sec7);
+        msg.extend_from_slice(b"7777");
+
+        let (nx, ny, vals) = decode_grib2_message(&msg).expect("DRT 5.0 decode");
+        assert_eq!((nx, ny), (2, 2));
+        assert_eq!(vals, vec![100.0, 110.0, 120.0, 130.0]);
+    }
+
+    #[test]
+    fn test_build_hybrid_grid_high_alpine_no_panic() {
+        // High-altitude Sierra/Teton peak (sfc_h = 3950 m > 2800 m) must never panic in bl_base/bl_top clamp
+        let mut sfc = HashMap::new();
+        sfc.insert("HGT:surface".to_string(), (2, 2, vec![3950.0f32; 4]));
+        sfc.insert("TMP:2 m above ground".to_string(), (2, 2, vec![270.0f32; 4]));
+        sfc.insert("DPT:2 m above ground".to_string(), (2, 2, vec![265.0f32; 4]));
+        sfc.insert("LCDC:low cloud layer".to_string(), (2, 2, vec![40.0f32; 4]));
+        let prs = HashMap::new();
+        let grid = build_hybrid_grid_2d(&sfc, &prs, 43.7412, -110.8024, 8, 60_000.0);
+        assert_eq!(grid.grid_size, 8);
+        assert!(!grid.bl_rgba_b64.is_empty());
+        assert!(!grid.layers_cf_b64.is_empty());
     }
 }

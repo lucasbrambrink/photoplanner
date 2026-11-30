@@ -1,14 +1,22 @@
 //! Sleek, Compact Icon-Driven Floating Glass HUD for PhotoPlanner Desktop (`egui`).
 //!
-//! Designed around immediate outdoor scannability ("Conditions ☁ 87% · 37°F · 9 mph | Brief | Ray Path | Sky Fire")
-//! with decisive NWS-style verdicts, first-class Rain/Snow/Wind/Storm badges, and expandable pro drawers
-//! (0–380 km cross-section, Directional Sky-Dome Fire Compass, P10/P50/P90 Forecast Spread, and 16–200mm Lens).
+//! Features:
+//! - Compact scannable bottom dock: Decisive NWS-style Verdict + Confidence + Conditions Pill +
+//!   Inclement Weather Badges (Rain/Snow/Wind/Storm/NWS) + 24h Hourly Icon Strip + Drawer Pills
+//!   (`Brief`, `Ray 380km`, `Sky Fire`, `Trails`, `Lens`).
+//! - Expandable `P10 / P50 / P90` Forecast Spread & Multi-Model section tucked cleanly inside `Brief`.
+//! - Click-to-Inspect Terrain Pin floating card with one-click "Stand Here (Viewfinder)".
+//! - Ground Viewfinder 16–200 mm Rule-of-Thirds & Compass Overlay.
 
 use crate::landmarks::{LandmarkPreset, PRESET_LANDMARKS};
+use crate::trails::PhotoTrail;
 use egui::{Align2, Color32, CornerRadius, Frame, Margin, Pos2, Rect, Stroke, Vec2};
 use pp_raycast::{CorridorCrossSectionSample, SkyDomeFireReport};
-use pp_render::{CameraMode, SceneCamera, SurfaceStyle};
-use pp_weather::{ConfidenceTier, HazardSeverity, PrecipKind, WeatherReport, WeatherVisualState};
+use pp_render::{CameraMode, SceneCamera, SurfaceStyle, TerrainHit};
+use pp_weather::{
+    verdict::wmo_weather_label, ActionableVerdict, ConfidenceTier, HazardSeverity, PrecipKind,
+    WeatherReport, WeatherVisualState,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WeatherOverride {
@@ -130,6 +138,7 @@ pub enum HudDrawer {
     Brief,
     CrossSection,
     SkyFire,
+    Trails,
     CameraScene,
 }
 
@@ -138,11 +147,14 @@ pub struct HudActions {
     pub switch_custom: Option<(f64, f64)>,
     pub refresh_weather: bool,
     pub jump_hour: Option<f32>,
+    pub stand_at_hit: Option<TerrainHit>,
+    pub jump_to_trail_vantage: Option<(f64, f64)>,
+    pub clear_clicked_hit: bool,
 }
 
 fn glass_frame() -> Frame {
     Frame::NONE
-        .fill(Color32::from_rgba_unmultiplied(11, 17, 29, 218))
+        .fill(Color32::from_rgba_unmultiplied(11, 17, 29, 222))
         .stroke(Stroke::new(1.0, Color32::from_rgba_unmultiplied(148, 163, 184, 52)))
         .corner_radius(CornerRadius::same(11))
         .inner_margin(Margin::symmetric(10, 7))
@@ -172,6 +184,52 @@ fn pill_button(ui: &mut egui::Ui, label: &str, active: bool) -> egui::Response {
     )
 }
 
+/// Draws crisp photographer framing guides (Rule of Thirds + Lens Focal Length + Compass Azimuth)
+/// directly over the 3D scene when Ground Viewfinder mode is active.
+pub fn draw_viewfinder_overlay(ctx: &egui::Context, camera: &SceneCamera, sun_az_deg: f32, sun_el_deg: f32) {
+    if camera.mode != CameraMode::Viewfinder {
+        return;
+    }
+    let screen = ctx.content_rect();
+    let painter = ctx.layer_painter(egui::LayerId::new(
+        egui::Order::Foreground,
+        egui::Id::unique("pp_viewfinder_overlay"),
+    ));
+
+    // Rule of thirds lines (subtle translucent white)
+    let stroke = Stroke::new(0.75, Color32::from_rgba_unmultiplied(248, 250, 252, 55));
+    let w = screen.width();
+    let h = screen.height();
+    for frac in [1.0 / 3.0, 2.0 / 3.0] {
+        painter.line_segment(
+            [Pos2::new(screen.left() + w * frac, screen.top() + 65.0), Pos2::new(screen.left() + w * frac, screen.bottom() - 120.0)],
+            stroke,
+        );
+        painter.line_segment(
+            [Pos2::new(screen.left() + 40.0, screen.top() + h * frac), Pos2::new(screen.right() - 40.0, screen.top() + h * frac)],
+            stroke,
+        );
+    }
+    // Center reticle
+    let c = screen.center();
+    let ret_stroke = Stroke::new(1.1, Color32::from_rgba_unmultiplied(253, 224, 71, 140));
+    painter.line_segment([Pos2::new(c.x - 10.0, c.y), Pos2::new(c.x + 10.0, c.y)], ret_stroke);
+    painter.line_segment([Pos2::new(c.x, c.y - 10.0), Pos2::new(c.x, c.y + 10.0)], ret_stroke);
+
+    // Top-right viewfinder optical readout
+    let fov_h = (2.0 * (18.0_f32 / camera.focal_length_mm.clamp(14.0, 400.0)).atan()).to_degrees();
+    painter.text(
+        Pos2::new(screen.right() - 18.0, screen.top() + 72.0),
+        Align2::RIGHT_TOP,
+        format!(
+            "{:.0}mm  |  HFOV {:.0}°  |  AZ {:.0}°  |  PITCH {:+.1}°  |  SUN {:.0}° / {:+.1}°",
+            camera.focal_length_mm, fov_h, camera.look_az_deg, camera.look_pitch_deg, sun_az_deg, sun_el_deg
+        ),
+        egui::FontId::monospace(11.5),
+        Color32::from_rgba_unmultiplied(254, 240, 138, 220),
+    );
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn draw_hud(
     ctx: &egui::Context,
@@ -188,8 +246,12 @@ pub fn draw_hud(
     shadow_depth: &mut f32,
     show_trees: &mut bool,
     show_precip: &mut bool,
+    show_trails: &mut bool,
     camera: &mut SceneCamera,
     weather: Option<&WeatherReport>,
+    scrubbed_verdict: Option<&ActionableVerdict>,
+    trails: &[PhotoTrail],
+    clicked_hit: Option<TerrainHit>,
     weather_loading: bool,
     terrain_loading: bool,
     tree_count: usize,
@@ -199,9 +261,14 @@ pub fn draw_hud(
         switch_custom: None,
         refresh_weather: false,
         jump_hour: None,
+        stand_at_hit: None,
+        jump_to_trail_vantage: None,
+        clear_clicked_hit: false,
     };
 
-    // 1. TOP COMPACT FLOATING BAR — Landmark, Time Scrubber, Surface & Weather Preview
+    draw_viewfinder_overlay(ctx, camera, sun_az_deg, sun_el_deg);
+
+    // 1. TOP COMPACT FLOATING BAR
     egui::Area::new(egui::Id::unique("pp_top_bar"))
         .anchor(Align2::CENTER_TOP, Vec2::new(0.0, 12.0))
         .show(ctx, |ui| {
@@ -216,10 +283,9 @@ pub fn draw_hud(
                     );
                     ui.separator();
 
-                    // Landmark quick switcher
                     egui::ComboBox::from_id_salt("landmark_combo")
                         .selected_text(format!("{} · {}", active_name, active_region))
-                        .width(210.0)
+                        .width(205.0)
                         .show_ui(ui, |ui| {
                             for preset in PRESET_LANDMARKS {
                                 let sel = preset.name == active_name;
@@ -232,7 +298,10 @@ pub fn draw_hud(
                             }
                         });
 
-                    if pill_button(ui, "📍", hud.show_custom_coords).on_hover_text("Custom Lat / Lon").clicked() {
+                    if pill_button(ui, "📍", hud.show_custom_coords)
+                        .on_hover_text("Custom Lat / Lon")
+                        .clicked()
+                    {
                         hud.show_custom_coords = !hud.show_custom_coords;
                         if hud.custom_lat_str.is_empty() {
                             hud.custom_lat_str = format!("{:.4}", lat);
@@ -242,7 +311,6 @@ pub fn draw_hud(
 
                     ui.separator();
 
-                    // Time of day scrubber + quick golden hour jumps
                     let hh = local_hour.floor() as u32;
                     let mm = ((*local_hour - local_hour.floor()) * 60.0).round() as u32;
                     ui.label(
@@ -257,16 +325,21 @@ pub fn draw_hud(
                             .show_value(false)
                             .step_by(0.1),
                     );
-                    if pill_button(ui, "🌅 AM", false).on_hover_text("Jump to Sunrise Golden Hour").clicked() {
+                    if pill_button(ui, "🌅 AM", false)
+                        .on_hover_text("Jump to Sunrise Golden Hour")
+                        .clicked()
+                    {
                         actions.jump_hour = Some(7.0);
                     }
-                    if pill_button(ui, "🌇 PM", false).on_hover_text("Jump to Sunset Golden Hour").clicked() {
+                    if pill_button(ui, "🌇 PM", false)
+                        .on_hover_text("Jump to Sunset Golden Hour")
+                        .clicked()
+                    {
                         actions.jump_hour = Some(17.5);
                     }
 
                     ui.separator();
 
-                    // Surface style toggle
                     for (st, lbl) in [
                         (SurfaceStyle::Photoreal, "Sat"),
                         (SurfaceStyle::Topo, "Topo"),
@@ -279,7 +352,6 @@ pub fn draw_hud(
 
                     ui.separator();
 
-                    // Weather preview selector (Live vs Rain/Snow/Fog/Clear showcase)
                     for ov in [
                         WeatherOverride::Live,
                         WeatherOverride::Rainstorm,
@@ -318,7 +390,42 @@ pub fn draw_hud(
             });
         });
 
-    // 2. BOTTOM-LEFT COMPACT ICON PILL DOCK ("Conditions ☁ 87% · 37°F · 9 mph | Brief | Ray Path | Sky Fire")
+    // 2. CLICKED TERRAIN SPOT INSPECTOR CARD (Top-Left, only when user clicked a ridge/trail)
+    if let Some(hit) = clicked_hit {
+        egui::Area::new(egui::Id::unique("pp_clicked_spot"))
+            .anchor(Align2::LEFT_TOP, Vec2::new(14.0, 68.0))
+            .show(ctx, |ui| {
+                glass_frame().show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            egui::RichText::new(format!(
+                                "📍 {:.0} ft ({:.0} m) · Slope {:.0}°",
+                                hit.elev_m * 3.28084,
+                                hit.elev_m,
+                                hit.slope_deg
+                            ))
+                            .strong()
+                            .size(12.0)
+                            .color(Color32::from_rgb(254, 240, 138)),
+                        );
+                        if pill_button(ui, "📷 Stand Here", true).clicked() {
+                            actions.stand_at_hit = Some(hit);
+                        }
+                        if ui.small_button("✕").clicked() {
+                            actions.clear_clicked_hit = true;
+                        }
+                    });
+                    ui.label(
+                        egui::RichText::new(format!("{:.4}°, {:.4}°", hit.lat, hit.lon))
+                            .size(10.5)
+                            .color(Color32::from_rgb(148, 163, 184)),
+                    );
+                });
+            });
+    }
+
+    // 3. BOTTOM-LEFT COMPACT ICON PILL DOCK
+    let active_v = scrubbed_verdict.or_else(|| weather.map(|r| &r.verdict));
     egui::Area::new(egui::Id::unique("pp_bottom_dock"))
         .anchor(Align2::LEFT_BOTTOM, Vec2::new(14.0, -14.0))
         .show(ctx, |ui| {
@@ -328,8 +435,7 @@ pub fn draw_hud(
 
                     // Row 1: Decisive NWS-style Verdict + Confidence Badge + Conditions Pill
                     ui.horizontal(|ui| {
-                        if let Some(rep) = weather {
-                            let v = &rep.verdict;
+                        if let Some(v) = active_v {
                             ui.label(
                                 egui::RichText::new(format!("{} {}", v.icon, v.headline))
                                     .strong()
@@ -365,9 +471,8 @@ pub fn draw_hud(
                         }
                     });
 
-                    // Row 2: Inclement Weather Badges (Rain / Snow / Wind Gusts / Storm / NWS Alerts) & Swing Callout
-                    if let Some(rep) = weather {
-                        let v = &rep.verdict;
+                    // Row 2: Inclement Weather Badges & Swing Warning
+                    if let Some(v) = active_v {
                         if !v.hazards.is_empty() || v.swing_warning.is_some() {
                             ui.horizontal_wrapped(|ui| {
                                 for hz in &v.hazards {
@@ -419,7 +524,35 @@ pub fn draw_hud(
                         }
                     }
 
-                    // Row 3: Compact Icon Navigation Pills (Brief · Ray Path · Sky Fire · Lens/Scene · Refresh)
+                    // Row 3: Compact Daytime Hourly Icon Strip (6am..8pm — click any hour for instant scrub!)
+                    if let Some(rep) = weather {
+                        if rep.hourly.len() >= 20 {
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 3.0;
+                                let cur_h = local_hour.round() as usize;
+                                for h in (6..=20).step_by(2) {
+                                    let pt = &rep.hourly[h];
+                                    let (ic, _, _) = wmo_weather_label(pt.weather_code);
+                                    let lbl = format!("{} {:02}h", ic, h);
+                                    let is_cur = cur_h == h || cur_h == h + 1;
+                                    if pill_button(ui, &lbl, is_cur)
+                                        .on_hover_text(format!(
+                                            "{:02}:00 · {:.0}°F · Cloud {:.0}% · Precip {:.0}%",
+                                            h,
+                                            pt.temp_c * 1.8 + 32.0,
+                                            pt.cloud_total_pct,
+                                            pt.precip_prob_pct
+                                        ))
+                                        .clicked()
+                                    {
+                                        actions.jump_hour = Some(h as f32);
+                                    }
+                                }
+                            });
+                        }
+                    }
+
+                    // Row 4: Compact Icon Navigation Pills (Brief · Trails · Ray 380km · Sky Fire · Lens)
                     ui.horizontal(|ui| {
                         let toggle_drawer = |hud: &mut HudState, d: HudDrawer| {
                             hud.active_drawer = if hud.active_drawer == Some(d) { None } else { Some(d) };
@@ -427,13 +560,22 @@ pub fn draw_hud(
                         if pill_button(ui, "📋 Brief", hud.active_drawer == Some(HudDrawer::Brief)).clicked() {
                             toggle_drawer(hud, HudDrawer::Brief);
                         }
+                        if pill_button(
+                            ui,
+                            &format!("🥾 Trails {}", trails.len()),
+                            hud.active_drawer == Some(HudDrawer::Trails),
+                        )
+                        .clicked()
+                        {
+                            toggle_drawer(hud, HudDrawer::Trails);
+                        }
                         if pill_button(ui, "☀ Ray 380km", hud.active_drawer == Some(HudDrawer::CrossSection)).clicked() {
                             toggle_drawer(hud, HudDrawer::CrossSection);
                         }
-                        let fire_lbl = weather
-                            .and_then(|r| {
-                                if r.verdict.best_sky_fire_score > 1.0 {
-                                    Some(format!("🔥 Sky {:.0}", r.verdict.best_sky_fire_score))
+                        let fire_lbl = active_v
+                            .and_then(|v| {
+                                if v.best_sky_fire_score > 1.0 {
+                                    Some(format!("🔥 Sky {:.0}", v.best_sky_fire_score))
                                 } else {
                                     None
                                 }
@@ -457,7 +599,7 @@ pub fn draw_hud(
                         let tier_str = weather
                             .map(|r| {
                                 if r.used_nested_grid {
-                                    format!("HRRR 3km · {}ms", r.fetch_ms)
+                                    format!("HRRR {}h · {}ms", r.hrrr_bracket_count.max(1), r.fetch_ms)
                                 } else {
                                     format!("Tier 1 · {}ms", r.fetch_ms)
                                 }
@@ -473,18 +615,19 @@ pub fn draw_hud(
             });
         });
 
-    // 3. COLLAPSIBLE FLOATING DRAWER (Right side, only visible when toggled)
+    // 4. COLLAPSIBLE FLOATING DRAWER (Right side)
     if let Some(drawer) = hud.active_drawer {
         egui::Area::new(egui::Id::unique("pp_drawer"))
             .anchor(Align2::RIGHT_BOTTOM, Vec2::new(-14.0, -14.0))
             .show(ctx, |ui| {
                 glass_frame().show(ui, |ui| {
-                    ui.set_width(350.0);
+                    ui.set_width(356.0);
                     ui.horizontal(|ui| {
                         let title = match drawer {
                             HudDrawer::Brief => "📋 Photographer Brief & Forecast",
                             HudDrawer::CrossSection => "☀ 0–380 km Solar Ray Cross-Section",
                             HudDrawer::SkyFire => "🔥 Directional Sky-Dome Fire",
+                            HudDrawer::Trails => "🥾 Photography Trails & Viewpoints",
                             HudDrawer::CameraScene => "📷 Lens, Shadows & 3D Scene",
                         };
                         ui.label(egui::RichText::new(title).strong().size(13.0).color(Color32::from_rgb(248, 250, 252)));
@@ -498,8 +641,7 @@ pub fn draw_hud(
 
                     match drawer {
                         HudDrawer::Brief => {
-                            if let Some(rep) = weather {
-                                let v = &rep.verdict;
+                            if let (Some(rep), Some(v)) = (weather, active_v) {
                                 ui.label(egui::RichText::new(&v.brief_line).size(12.0).color(Color32::from_rgb(226, 232, 240)));
                                 if let Some(ref sw) = v.swing_warning {
                                     ui.add_space(4.0);
@@ -511,11 +653,17 @@ pub fn draw_hud(
                                 }
                                 if let Some(ref cyc) = rep.hrrr_cycle {
                                     ui.add_space(4.0);
-                                    ui.label(egui::RichText::new(format!("Source: {} (Nested 2D 3 km Grid)", cyc)).size(10.5).color(Color32::from_rgb(148, 163, 184)));
+                                    ui.label(
+                                        egui::RichText::new(format!(
+                                            "Source: {} ({}-hr bracket · Nested 2D 3 km Grid)",
+                                            cyc,
+                                            rep.hrrr_bracket_count.max(1)
+                                        ))
+                                        .size(10.5)
+                                        .color(Color32::from_rgb(148, 163, 184)),
+                                    );
                                 }
-
                                 ui.add_space(6.0);
-                                // Expandable P10 / P50 / P90 & Model Spread Drawer (hidden by default!)
                                 ui.collapsing("Forecast Spread & Models (P10 / P50 / P90)", |ui| {
                                     ui.label(
                                         egui::RichText::new(format!(
@@ -535,6 +683,41 @@ pub fn draw_hud(
                                 });
                             } else {
                                 ui.label("Waiting for live weather data…");
+                            }
+                        }
+                        HudDrawer::Trails => {
+                            ui.checkbox(show_trails, "Show 3D Trail Ribbons on Terrain");
+                            ui.add_space(4.0);
+                            if trails.is_empty() {
+                                ui.label(egui::RichText::new("No curated trails for custom pin — click any ridge to inspect & stand there!").size(11.5).color(Color32::LIGHT_GRAY));
+                            } else {
+                                for tr in trails {
+                                    Frame::NONE
+                                        .fill(Color32::from_rgba_unmultiplied(30, 41, 59, 145))
+                                        .corner_radius(CornerRadius::same(7))
+                                        .inner_margin(Margin::symmetric(8, 6))
+                                        .show(ui, |ui| {
+                                            ui.horizontal(|ui| {
+                                                ui.vertical(|ui| {
+                                                    ui.label(egui::RichText::new(tr.name).strong().size(12.0).color(Color32::from_rgb(248, 250, 252)));
+                                                    ui.label(
+                                                        egui::RichText::new(format!(
+                                                            "{:.1} mi · +{} ft · {}",
+                                                            tr.distance_mi, tr.gain_ft, tr.best_light
+                                                        ))
+                                                        .size(10.5)
+                                                        .color(Color32::from_rgb(148, 163, 184)),
+                                                    );
+                                                });
+                                                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                                    if pill_button(ui, "📷 View", false).clicked() {
+                                                        actions.jump_to_trail_vantage = Some((tr.vantage_lat, tr.vantage_lon));
+                                                    }
+                                                });
+                                            });
+                                        });
+                                    ui.add_space(4.0);
+                                }
                             }
                         }
                         HudDrawer::CrossSection => {
@@ -573,9 +756,10 @@ pub fn draw_hud(
                             ui.add_space(6.0);
                             ui.add(egui::Slider::new(shadow_depth, 0.7..=1.55).text("Shadow Darkness"));
                             ui.checkbox(show_trees, "3D Instanced Conifer Forests");
+                            ui.checkbox(show_trails, "3D Trail Ribbons");
                             ui.checkbox(show_precip, "3D Rain & Snow Precipitation");
                             ui.label(
-                                egui::RichText::new("Drag: Orbit/Look · Right-Drag: Pan · Scroll: Zoom/Focal Length")
+                                egui::RichText::new("Click Terrain: Inspect · Drag: Orbit · Right-Drag: Pan · Scroll: Zoom")
                                     .size(10.5)
                                     .color(Color32::from_rgb(148, 163, 184)),
                             );
@@ -589,7 +773,7 @@ pub fn draw_hud(
 }
 
 fn draw_cross_section_plot(ui: &mut egui::Ui, samples: &[CorridorCrossSectionSample]) {
-    let desired = Vec2::new(330.0, 128.0);
+    let desired = Vec2::new(336.0, 128.0);
     let (rect, _) = ui.allocate_exact_size(desired, egui::Sense::hover());
     let painter = ui.painter_at(rect);
     painter.rect_filled(rect, 6.0, Color32::from_rgba_unmultiplied(15, 23, 42, 220));
@@ -620,11 +804,9 @@ fn draw_cross_section_plot(ui: &mut egui::Ui, samples: &[CorridorCrossSectionSam
         }
     }
 
-    // Terrain profile line
     let terr_pts: Vec<Pos2> = samples.iter().map(|s| Pos2::new(x_of(s.distance_km as f32), y_of(s.terrain_asl_m as f32))).collect();
     painter.add(egui::Shape::line(terr_pts, Stroke::new(1.6, Color32::from_rgb(100, 116, 139))));
 
-    // Refracted RGB solar ray
     for win in samples.windows(2) {
         let a = &win[0];
         let b = &win[1];
@@ -662,7 +844,7 @@ fn draw_sky_dome_compass(ui: &mut egui::Ui, sdf: &SkyDomeFireReport, sun_az_deg:
         .size(11.0)
         .color(Color32::from_rgb(254, 215, 170)),
     );
-    let desired = Vec2::new(330.0, 125.0);
+    let desired = Vec2::new(336.0, 125.0);
     let (rect, _) = ui.allocate_exact_size(desired, egui::Sense::hover());
     let painter = ui.painter_at(rect);
     painter.rect_filled(rect, 6.0, Color32::from_rgba_unmultiplied(15, 23, 42, 220));
@@ -699,15 +881,14 @@ fn draw_sky_dome_compass(ui: &mut egui::Ui, sdf: &SkyDomeFireReport, sun_az_deg:
                 Color32::from_rgba_unmultiplied(51, 65, 85, 130)
             } else {
                 Color32::from_rgba_unmultiplied(
-                    (170.0 + rgb[0] as f32 * 85.0).clamp(0.0, 255.0) as u8,
-                    (48.0 + rgb[1] as f32 * 145.0).clamp(0.0, 255.0) as u8,
-                    (32.0 + rgb[2] as f32 * 95.0).clamp(0.0, 255.0) as u8,
+                    (170.0 + rgb[0] * 85.0).clamp(0.0, 255.0) as u8,
+                    (48.0 + rgb[1] * 145.0).clamp(0.0, 255.0) as u8,
+                    (32.0 + rgb[2] * 95.0).clamp(0.0, 255.0) as u8,
                     (75.0 + s * 175.0) as u8,
                 )
             };
             painter.circle_filled(p, if sec.ring_km < 1.0 { 9.5 } else { 7.5 }, col);
         }
-        // Sun direction dot
         let srad = (sun_az_deg - 90.0).to_radians();
         painter.circle_filled(
             Pos2::new(center.x + 44.0 * srad.cos(), center.y + 44.0 * srad.sin()),
