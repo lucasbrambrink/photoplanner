@@ -10,6 +10,8 @@ rayon.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 ureq.workspace = true
+image.workspace = true
+rusqlite.workspace = true
 pp-solar = { path = "../pp-solar" }
 pp-terrain = { path = "../pp-terrain" }
 pp-raycast = { path = "../pp-raycast" }

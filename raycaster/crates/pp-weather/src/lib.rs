@@ -9,10 +9,15 @@
 //!   and `compute_corridor_radiative_lut`).
 
 pub mod cache;
+pub mod calendar;
+pub mod field_card;
+pub mod geocode;
 pub mod hrrr_grib2;
+pub mod hunt;
 pub mod nws;
 pub mod open_meteo;
 pub mod verdict;
+pub mod webcams;
 
 use anyhow::Result;
 use chrono::{DateTime, NaiveDate, TimeZone, Utc};

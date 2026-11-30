@@ -13,7 +13,9 @@ pub use mesh::{
     build_conifer_mesh, build_warped_terrain_mesh, TerrainVertex, TrailVertex, TreeInstance,
     TreeVertex,
 };
-pub use renderer::{render_headless_png, FrameParams, PhotoRenderer, SurfaceStyle};
+pub use renderer::{
+    build_fluid_cloud_volume, render_headless_png, FrameParams, PhotoRenderer, SurfaceStyle,
+};
 pub use terrain_data::{
     build_terrain_scene_data, default_3dep_cache_dir, default_srtm_cache_dir,
     open_terrain_for_location, TerrainHit, TerrainSceneData, DEFAULT_TERRAIN_SPAN_M, HEIGHTMAP_RES,

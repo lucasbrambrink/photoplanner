@@ -5,6 +5,7 @@ use glam::{Mat4, Vec3};
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CameraMode {
     Orbit,
+    Map2D,
     Viewfinder,
 }
 
@@ -17,8 +18,11 @@ pub struct SceneCamera {
     pub yaw_deg: f32,
     /// Pitch above horizontal in degrees (`5..82` in orbit mode)
     pub pitch_deg: f32,
-    /// Distance from target in meters (orbit mode)
+    /// Distance from target in meters (orbit / 2D map mode)
     pub distance_m: f32,
+    /// Saved 3D orbit orientation when switching into Map2D
+    saved_orbit_yaw_deg: f32,
+    saved_orbit_pitch_deg: f32,
     /// Full-frame 35mm equivalent lens focal length in mm (Viewfinder mode: 16..200mm)
     pub focal_length_mm: f32,
     /// Ground eye position in scene coordinates when in Viewfinder mode
@@ -36,6 +40,8 @@ impl Default for SceneCamera {
             yaw_deg: 215.0,
             pitch_deg: 22.0,
             distance_m: 6200.0,
+            saved_orbit_yaw_deg: 215.0,
+            saved_orbit_pitch_deg: 22.0,
             focal_length_mm: 35.0,
             eye_pos: Vec3::new(-3200.0, 2250.0, 2600.0),
             look_az_deg: 50.0,
@@ -45,11 +51,56 @@ impl Default for SceneCamera {
 }
 
 impl SceneCamera {
+    pub fn set_mode(&mut self, next: CameraMode) {
+        if self.mode == next {
+            return;
+        }
+        if self.mode == CameraMode::Orbit && next == CameraMode::Map2D {
+            self.saved_orbit_yaw_deg = self.yaw_deg;
+            self.saved_orbit_pitch_deg = self.pitch_deg;
+            self.yaw_deg = 0.0;
+            self.pitch_deg = 84.5;
+            self.distance_m = self.distance_m.clamp(2_200.0, 26_000.0);
+        } else if self.mode == CameraMode::Map2D && next == CameraMode::Orbit {
+            self.yaw_deg = self.saved_orbit_yaw_deg;
+            self.pitch_deg = self.saved_orbit_pitch_deg.clamp(8.0, 72.0);
+        } else if next == CameraMode::Map2D {
+            self.yaw_deg = 0.0;
+            self.pitch_deg = 84.5;
+            self.distance_m = self.distance_m.clamp(3_500.0, 26_000.0);
+        }
+        self.mode = next;
+    }
+
+    /// Snaps camera heading to True North-up (`yaw = 0°` in Orbit/Map2D, `look_az = 0°` in Viewfinder).
+    pub fn reset_north_up(&mut self) {
+        match self.mode {
+            CameraMode::Orbit | CameraMode::Map2D => {
+                self.yaw_deg = 0.0;
+            }
+            CameraMode::Viewfinder => {
+                self.look_az_deg = 0.0;
+            }
+        }
+    }
+
+    /// Compass heading in degrees clockwise from True North (where the top of the screen points).
+    pub fn compass_heading_deg(&self) -> f32 {
+        match self.mode {
+            CameraMode::Orbit | CameraMode::Map2D => (-self.yaw_deg).rem_euclid(360.0),
+            CameraMode::Viewfinder => self.look_az_deg.rem_euclid(360.0),
+        }
+    }
+
     pub fn eye_position(&self) -> Vec3 {
         match self.mode {
-            CameraMode::Orbit => {
+            CameraMode::Orbit | CameraMode::Map2D => {
                 let yaw = self.yaw_deg.to_radians();
-                let pitch = self.pitch_deg.clamp(3.0, 84.0).to_radians();
+                let pitch = if self.mode == CameraMode::Map2D {
+                    84.5_f32.to_radians()
+                } else {
+                    self.pitch_deg.clamp(3.0, 84.0).to_radians()
+                };
                 let horiz = self.distance_m * pitch.cos();
                 let offset = Vec3::new(
                     horiz * yaw.sin(),
@@ -64,7 +115,7 @@ impl SceneCamera {
 
     pub fn forward_dir(&self) -> Vec3 {
         match self.mode {
-            CameraMode::Orbit => (self.target - self.eye_position()).normalize_or_zero(),
+            CameraMode::Orbit | CameraMode::Map2D => (self.target - self.eye_position()).normalize_or_zero(),
             CameraMode::Viewfinder => {
                 let az = self.look_az_deg.to_radians();
                 let pitch = self.look_pitch_deg.clamp(-75.0, 75.0).to_radians();
@@ -83,6 +134,7 @@ impl SceneCamera {
     pub fn vertical_fov_rad(&self) -> f32 {
         match self.mode {
             CameraMode::Orbit => 46.0_f32.to_radians(),
+            CameraMode::Map2D => 42.0_f32.to_radians(),
             CameraMode::Viewfinder => {
                 let fl = self.focal_length_mm.clamp(14.0, 400.0);
                 2.0 * (12.0_f32 / fl).atan()
@@ -93,7 +145,7 @@ impl SceneCamera {
     pub fn view_matrix(&self) -> Mat4 {
         let eye = self.eye_position();
         let center = match self.mode {
-            CameraMode::Orbit => self.target,
+            CameraMode::Orbit | CameraMode::Map2D => self.target,
             CameraMode::Viewfinder => eye + self.forward_dir() * 1000.0,
         };
         let f = (center - eye).normalize();
@@ -132,6 +184,10 @@ impl SceneCamera {
                 self.yaw_deg = (self.yaw_deg - dx * 0.32).rem_euclid(360.0);
                 self.pitch_deg = (self.pitch_deg + dy * 0.25).clamp(4.0, 82.0);
             }
+            CameraMode::Map2D => {
+                // Allow horizontal compass rotation in 2D map mode while staying top-down
+                self.yaw_deg = (self.yaw_deg - dx * 0.30).rem_euclid(360.0);
+            }
             CameraMode::Viewfinder => {
                 self.look_az_deg = (self.look_az_deg + dx * 0.22).rem_euclid(360.0);
                 self.look_pitch_deg = (self.look_pitch_deg - dy * 0.22).clamp(-65.0, 65.0);
@@ -140,7 +196,7 @@ impl SceneCamera {
     }
 
     pub fn pan_drag(&mut self, dx: f32, dy: f32) {
-        if self.mode == CameraMode::Orbit {
+        if matches!(self.mode, CameraMode::Orbit | CameraMode::Map2D) {
             let yaw = self.yaw_deg.to_radians();
             let right = Vec3::new(yaw.cos(), 0.0, -yaw.sin());
             let forward_horiz = Vec3::new(-yaw.sin(), 0.0, -yaw.cos());
@@ -167,7 +223,7 @@ impl SceneCamera {
     /// grabbed 3D terrain `anchor` stays locked directly beneath the current cursor screen ray.
     /// Returns `true` if ground-locked pan succeeded (caller can fall back to `pan_drag` if `false`).
     pub fn grab_pan_to_ray(&mut self, anchor: Vec3, uv_x: f32, uv_y: f32, aspect: f32) -> bool {
-        if self.mode != CameraMode::Orbit {
+        if !matches!(self.mode, CameraMode::Orbit | CameraMode::Map2D) {
             return false;
         }
         let (orig, dir) = self.screen_ray(uv_x, uv_y, aspect);
@@ -185,7 +241,7 @@ impl SceneCamera {
 
     pub fn zoom(&mut self, delta: f32) {
         match self.mode {
-            CameraMode::Orbit => {
+            CameraMode::Orbit | CameraMode::Map2D => {
                 let factor = (1.0 - delta * 0.0015).clamp(0.75, 1.35);
                 self.distance_m = (self.distance_m * factor).clamp(450.0, 32_000.0);
             }
@@ -220,9 +276,35 @@ impl SceneCamera {
                     self.pitch_deg = self.pitch_deg.max(needed_sin.asin().to_degrees());
                 }
             }
+            CameraMode::Map2D => {
+                let eye = self.eye_position();
+                let min_y = ground_elev_at_eye_m + 180.0;
+                if eye.y < min_y {
+                    self.distance_m = self.distance_m.max((min_y - self.target.y) + 250.0);
+                }
+            }
             CameraMode::Viewfinder => {
                 self.eye_pos.y = self.eye_pos.y.max(ground_elev_at_eye_m + 1.8);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_map2d_mode_toggle_preserves_orbit_orientation() {
+        let mut cam = SceneCamera::default();
+        cam.yaw_deg = 142.0;
+        cam.pitch_deg = 27.0;
+        cam.set_mode(CameraMode::Map2D);
+        assert_eq!(cam.mode, CameraMode::Map2D);
+        assert!((cam.yaw_deg - 0.0).abs() < 1e-3);
+        assert!(cam.pitch_deg > 80.0);
+        cam.set_mode(CameraMode::Orbit);
+        assert!((cam.yaw_deg - 142.0).abs() < 1e-3);
+        assert!((cam.pitch_deg - 27.0).abs() < 1e-3);
     }
 }

@@ -94,17 +94,17 @@ pub const PRESET_LANDMARKS: &[LandmarkPreset] = &[
 
 impl LandmarkPreset {
     pub fn default_camera(&self, center_elev_m: f32) -> SceneCamera {
-        SceneCamera {
-            mode: CameraMode::Orbit,
-            target: Vec3::new(0.0, center_elev_m - 120.0, 0.0),
-            yaw_deg: self.default_yaw_deg,
-            pitch_deg: self.default_pitch_deg,
-            distance_m: self.default_dist_m,
-            focal_length_mm: 35.0,
-            eye_pos: Vec3::new(-2800.0, center_elev_m - 260.0, 2400.0),
-            look_az_deg: 50.0,
-            look_pitch_deg: 5.0,
-        }
+        let mut cam = SceneCamera::default();
+        cam.mode = CameraMode::Orbit;
+        cam.target = Vec3::new(0.0, center_elev_m - 120.0, 0.0);
+        cam.yaw_deg = self.default_yaw_deg;
+        cam.pitch_deg = self.default_pitch_deg;
+        cam.distance_m = self.default_dist_m;
+        cam.focal_length_mm = 35.0;
+        cam.eye_pos = Vec3::new(-2800.0, center_elev_m - 260.0, 2400.0);
+        cam.look_az_deg = 50.0;
+        cam.look_pitch_deg = 5.0;
+        cam
     }
 }
 

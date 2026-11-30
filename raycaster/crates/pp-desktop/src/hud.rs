@@ -1,21 +1,30 @@
 //! Sleek, Compact Icon-Driven Floating Glass HUD for PhotoPlanner Desktop (`egui`).
 //!
-//! Features:
-//! - Compact scannable bottom dock: Decisive NWS-style Verdict + Confidence + Conditions Pill +
-//!   Inclement Weather Badges (Rain/Snow/Wind/Storm/NWS) + 24h Hourly Icon Strip + Drawer Pills
-//!   (`Brief`, `Ray 380km`, `Sky Fire`, `Trails`, `Lens`).
-//! - Expandable `P10 / P50 / P90` Forecast Spread & Multi-Model section tucked cleanly inside `Brief`.
-//! - Click-to-Inspect Terrain Pin floating card with one-click "Stand Here (Viewfinder)".
-//! - Ground Viewfinder 16–200 mm Rule-of-Thirds & Compass Overlay.
+//! Layout keeps 85%+ of the 3D viewport full-bleed:
+//! - Compact top floating bar: Presets, Place Search (`🔍`), Custom Lat/Lon (`📍`), Date Stepper,
+//!   Time Slider, `2D | 3D | Lens` mode switcher, `☀ Rays` / `☁ Clouds`, Surface Style, Weather Sim.
+//! - Top-right clickable Compass Rose Pill (`N` north-up reset).
+//! - Top-left Click-to-Inspect Spot Card with 64-point 3D Sightline Elevation Profile & Tripod/Target toggle.
+//! - Bottom-left compact Verdict + Confidence + Conditions Pill + Hazards + 2h Strip + Drawer Launchers.
+//! - Single collapsible right-hand tabbed inspector drawer:
+//!   `Brief · Trails · Hunt · Astro · Cams · Ray · Scene`.
 
 use crate::landmarks::{LandmarkPreset, PRESET_LANDMARKS};
 use crate::trails::PhotoTrail;
 use egui::{Align2, Color32, CornerRadius, Frame, Margin, Pos2, Rect, Stroke, Vec2};
+use pp_atmosphere::AtmosphereTelemetry;
 use pp_raycast::{CorridorCrossSectionSample, SkyDomeFireReport};
 use pp_render::{CameraMode, SceneCamera, SurfaceStyle, TerrainHit};
+use pp_trails::{CrowdTier, CustomTripodAnalysisReport, LightCategory};
 use pp_weather::{
-    verdict::wmo_weather_label, ActionableVerdict, ConfidenceTier, HazardSeverity, PrecipKind,
-    WeatherReport, WeatherVisualState,
+    calendar::AstroCalendarReport,
+    field_card::FieldReportSummary,
+    geocode::PlaceSearchResult,
+    hunt::{HuntPhase, HuntRegion, HuntScope, RegionalHuntReport},
+    verdict::wmo_weather_label,
+    webcams::{LoadedWebcamFrame, WebcamCandidate},
+    ActionableVerdict, ConfidenceTier, HazardSeverity, PrecipKind, WeatherReport,
+    WeatherVisualState,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -38,7 +47,11 @@ impl WeatherOverride {
         }
     }
 
-    pub fn visual_state_override(self, base: WeatherVisualState, target_elev_m: f32) -> WeatherVisualState {
+    pub fn visual_state_override(
+        self,
+        base: WeatherVisualState,
+        target_elev_m: f32,
+    ) -> WeatherVisualState {
         match self {
             Self::Live => base,
             Self::GoldenClear => WeatherVisualState {
@@ -125,12 +138,54 @@ impl WeatherOverride {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HudDrawer {
+    Brief,
+    Trails,
+    Hunt,
+    Astro,
+    Webcams,
+    RayLab,
+    CameraScene,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ClickInspectMode {
+    Tripod,
+    Target,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TrailLightFilter {
+    All,
+    Alpenglow,
+    Split,
+    Backlit,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TrailCrowdFilter {
+    All,
+    QuietGems,
+    LowCrowd,
+}
+
 #[derive(Debug)]
 pub struct HudState {
     pub active_drawer: Option<HudDrawer>,
     pub show_custom_coords: bool,
     pub custom_lat_str: String,
     pub custom_lon_str: String,
+    pub show_place_search: bool,
+    pub place_query: String,
+    pub click_mode: ClickInspectMode,
+    pub trail_light_filter: TrailLightFilter,
+    pub trail_crowd_filter: TrailCrowdFilter,
+    pub hunt_phase: HuntPhase,
+    pub hunt_scope: HuntScope,
+    pub field_report_outcome: &'static str,
+    pub field_report_crowd: &'static str,
+    pub field_card_status: Option<String>,
 }
 
 impl Default for HudState {
@@ -140,22 +195,24 @@ impl Default for HudState {
             show_custom_coords: false,
             custom_lat_str: String::new(),
             custom_lon_str: String::new(),
+            show_place_search: false,
+            place_query: String::new(),
+            click_mode: ClickInspectMode::Tripod,
+            trail_light_filter: TrailLightFilter::All,
+            trail_crowd_filter: TrailCrowdFilter::All,
+            hunt_phase: HuntPhase::Sunset,
+            hunt_scope: HuntScope::RadiusMiles(150),
+            field_report_outcome: "epic",
+            field_report_crowd: "empty",
+            field_card_status: None,
         }
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum HudDrawer {
-    Brief,
-    CrossSection,
-    SkyFire,
-    Trails,
-    CameraScene,
-}
-
+#[derive(Default)]
 pub struct HudActions {
     pub switch_preset: Option<&'static LandmarkPreset>,
-    pub switch_custom: Option<(f64, f64)>,
+    pub switch_custom: Option<(f64, f64, Option<String>)>,
     pub switch_date: Option<String>,
     pub step_day: i32,
     pub refresh_weather: bool,
@@ -163,19 +220,83 @@ pub struct HudActions {
     pub stand_at_hit: Option<TerrainHit>,
     pub jump_to_trail_vantage: Option<(f64, f64)>,
     pub clear_clicked_hit: bool,
+    pub run_place_search: Option<String>,
+    pub run_hunt: bool,
+    pub jump_to_hunt_spot: Option<(String, String, f64, f64, usize)>,
+    pub request_astro_calendar: bool,
+    pub request_webcams: bool,
+    pub select_webcam_idx: Option<usize>,
+    pub snap_camera_to_webcam: Option<WebcamCandidate>,
+    pub export_field_card: bool,
+    pub submit_field_report: Option<(&'static str, &'static str)>,
+    pub rebuild_clouds: bool,
+}
+
+pub struct HudContext<'a> {
+    pub active_name: &'a str,
+    pub active_region: &'a str,
+    pub date_str: &'a str,
+    pub lat: f64,
+    pub lon: f64,
+    pub local_hour: &'a mut f32,
+    pub sun_az_deg: f32,
+    pub sun_el_deg: f32,
+    pub surface_style: &'a mut SurfaceStyle,
+    pub weather_override: &'a mut WeatherOverride,
+    pub shadow_depth: &'a mut f32,
+    pub show_trees: &'a mut bool,
+    pub show_precip: &'a mut bool,
+    pub show_trails: &'a mut bool,
+    pub show_light_rays: &'a mut bool,
+    pub light_ray_opacity: &'a mut f32,
+    pub show_volumetric_clouds: &'a mut bool,
+    pub live_wind_evolution: &'a mut bool,
+    pub camera: &'a mut SceneCamera,
+    pub weather: Option<&'a WeatherReport>,
+    pub weather_error: Option<&'a str>,
+    pub scrubbed_verdict: Option<&'a ActionableVerdict>,
+    pub trails: &'a [PhotoTrail],
+    pub trails_loading: bool,
+    pub clicked_hit: Option<TerrainHit>,
+    pub sightline_report: Option<&'a CustomTripodAnalysisReport>,
+    pub sightline_loading: bool,
+    pub custom_target_name: Option<&'a str>,
+    pub weather_loading: bool,
+    pub terrain_loading: bool,
+    pub tree_count: usize,
+    pub cloud_telemetry: Option<&'a AtmosphereTelemetry>,
+    pub clouds_loading: bool,
+    pub place_results: &'a [PlaceSearchResult],
+    pub place_loading: bool,
+    pub place_error: Option<&'a str>,
+    pub hunt_report: Option<&'a RegionalHuntReport>,
+    pub hunt_loading: bool,
+    pub hunt_error: Option<&'a str>,
+    pub astro_report: Option<&'a AstroCalendarReport>,
+    pub astro_loading: bool,
+    pub webcams: &'a [WebcamCandidate],
+    pub selected_webcam_idx: usize,
+    pub webcam_frame: Option<&'a LoadedWebcamFrame>,
+    pub webcam_texture: Option<&'a egui::TextureHandle>,
+    pub webcams_loading: bool,
+    pub webcam_error: Option<&'a str>,
+    pub field_report_summary: Option<&'a FieldReportSummary>,
 }
 
 fn glass_frame() -> Frame {
     Frame::NONE
-        .fill(Color32::from_rgba_unmultiplied(11, 17, 29, 222))
-        .stroke(Stroke::new(1.0, Color32::from_rgba_unmultiplied(148, 163, 184, 52)))
+        .fill(Color32::from_rgba_unmultiplied(11, 17, 29, 224))
+        .stroke(Stroke::new(
+            1.0,
+            Color32::from_rgba_unmultiplied(148, 163, 184, 54),
+        ))
         .corner_radius(CornerRadius::same(11))
         .inner_margin(Margin::symmetric(10, 7))
 }
 
 fn pill_button(ui: &mut egui::Ui, label: &str, active: bool) -> egui::Response {
     let fill = if active {
-        Color32::from_rgba_unmultiplied(245, 158, 11, 52)
+        Color32::from_rgba_unmultiplied(245, 158, 11, 56)
     } else {
         Color32::from_rgba_unmultiplied(30, 41, 59, 175)
     };
@@ -190,16 +311,35 @@ fn pill_button(ui: &mut egui::Ui, label: &str, active: bool) -> egui::Response {
         Color32::from_rgb(226, 232, 240)
     };
     ui.add(
-        egui::Button::new(egui::RichText::new(label).size(12.0).color(text_col))
+        egui::Button::new(egui::RichText::new(label).size(11.5).color(text_col))
             .fill(fill)
             .stroke(stroke)
             .corner_radius(CornerRadius::same(8)),
     )
 }
 
-/// Draws crisp photographer framing guides (Rule of Thirds + Lens Focal Length + Compass Azimuth)
+fn compass_cardinal(deg: f32) -> &'static str {
+    let d = deg.rem_euclid(360.0);
+    match ((d + 22.5) / 45.0) as usize % 8 {
+        0 => "N",
+        1 => "NE",
+        2 => "E",
+        3 => "SE",
+        4 => "S",
+        5 => "SW",
+        6 => "W",
+        _ => "NW",
+    }
+}
+
+/// Draws photographer framing guides (Rule of Thirds + Lens Focal Length + Compass Azimuth)
 /// directly over the 3D scene when Ground Viewfinder mode is active.
-pub fn draw_viewfinder_overlay(ctx: &egui::Context, camera: &SceneCamera, sun_az_deg: f32, sun_el_deg: f32) {
+pub fn draw_viewfinder_overlay(
+    ctx: &egui::Context,
+    camera: &SceneCamera,
+    sun_az_deg: f32,
+    sun_el_deg: f32,
+) {
     if camera.mode != CameraMode::Viewfinder {
         return;
     }
@@ -209,107 +349,79 @@ pub fn draw_viewfinder_overlay(ctx: &egui::Context, camera: &SceneCamera, sun_az
         egui::Id::unique("pp_viewfinder_overlay"),
     ));
 
-    // Rule of thirds lines (subtle translucent white)
     let stroke = Stroke::new(0.75, Color32::from_rgba_unmultiplied(248, 250, 252, 55));
     let w = screen.width();
     let h = screen.height();
     for frac in [1.0 / 3.0, 2.0 / 3.0] {
         painter.line_segment(
-            [Pos2::new(screen.left() + w * frac, screen.top() + 65.0), Pos2::new(screen.left() + w * frac, screen.bottom() - 120.0)],
+            [
+                Pos2::new(screen.left() + w * frac, screen.top() + 65.0),
+                Pos2::new(screen.left() + w * frac, screen.bottom() - 120.0),
+            ],
             stroke,
         );
         painter.line_segment(
-            [Pos2::new(screen.left() + 40.0, screen.top() + h * frac), Pos2::new(screen.right() - 40.0, screen.top() + h * frac)],
+            [
+                Pos2::new(screen.left() + 40.0, screen.top() + h * frac),
+                Pos2::new(screen.right() - 40.0, screen.top() + h * frac),
+            ],
             stroke,
         );
     }
-    // Center reticle
     let c = screen.center();
     let ret_stroke = Stroke::new(1.1, Color32::from_rgba_unmultiplied(253, 224, 71, 140));
     painter.line_segment([Pos2::new(c.x - 10.0, c.y), Pos2::new(c.x + 10.0, c.y)], ret_stroke);
     painter.line_segment([Pos2::new(c.x, c.y - 10.0), Pos2::new(c.x, c.y + 10.0)], ret_stroke);
 
-    // Top-right viewfinder optical readout
     let fov_h = (2.0 * (18.0_f32 / camera.focal_length_mm.clamp(14.0, 400.0)).atan()).to_degrees();
     painter.text(
-        Pos2::new(screen.right() - 18.0, screen.top() + 72.0),
+        Pos2::new(screen.right() - 18.0, screen.top() + 108.0),
         Align2::RIGHT_TOP,
         format!(
             "{:.0}mm  |  HFOV {:.0}°  |  AZ {:.0}°  |  PITCH {:+.1}°  |  SUN {:.0}° / {:+.1}°",
-            camera.focal_length_mm, fov_h, camera.look_az_deg, camera.look_pitch_deg, sun_az_deg, sun_el_deg
+            camera.focal_length_mm,
+            fov_h,
+            camera.look_az_deg,
+            camera.look_pitch_deg,
+            sun_az_deg,
+            sun_el_deg
         ),
         egui::FontId::monospace(11.5),
         Color32::from_rgba_unmultiplied(254, 240, 138, 220),
     );
 }
 
-#[allow(clippy::too_many_arguments)]
-pub fn draw_hud(
-    ctx: &egui::Context,
-    hud: &mut HudState,
-    active_name: &str,
-    active_region: &str,
-    date_str: &str,
-    lat: f64,
-    lon: f64,
-    local_hour: &mut f32,
-    sun_az_deg: f32,
-    sun_el_deg: f32,
-    surface_style: &mut SurfaceStyle,
-    weather_override: &mut WeatherOverride,
-    shadow_depth: &mut f32,
-    show_trees: &mut bool,
-    show_precip: &mut bool,
-    show_trails: &mut bool,
-    show_light_rays: &mut bool,
-    light_ray_opacity: &mut f32,
-    camera: &mut SceneCamera,
-    weather: Option<&WeatherReport>,
-    weather_error: Option<&str>,
-    scrubbed_verdict: Option<&ActionableVerdict>,
-    trails: &[PhotoTrail],
-    clicked_hit: Option<TerrainHit>,
-    weather_loading: bool,
-    terrain_loading: bool,
-    tree_count: usize,
-) -> HudActions {
-    let mut actions = HudActions {
-        switch_preset: None,
-        switch_custom: None,
-        switch_date: None,
-        step_day: 0,
-        refresh_weather: false,
-        jump_hour: None,
-        stand_at_hit: None,
-        jump_to_trail_vantage: None,
-        clear_clicked_hit: false,
-    };
+pub fn draw_hud(ctx: &egui::Context, hud: &mut HudState, hc: &mut HudContext<'_>) -> HudActions {
+    let mut actions = HudActions::default();
 
-    draw_viewfinder_overlay(ctx, camera, sun_az_deg, sun_el_deg);
+    draw_viewfinder_overlay(ctx, hc.camera, hc.sun_az_deg, hc.sun_el_deg);
 
     // 1. TOP COMPACT FLOATING BAR
     egui::Area::new(egui::Id::unique("pp_top_bar"))
-        .anchor(Align2::CENTER_TOP, Vec2::new(0.0, 12.0))
+        .anchor(Align2::CENTER_TOP, Vec2::new(0.0, 10.0))
         .show(ctx, |ui| {
             glass_frame().show(ui, |ui| {
                 ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 6.0;
+                    ui.spacing_mut().item_spacing.x = 5.0;
                     ui.label(
                         egui::RichText::new("🏔 LightFinder")
                             .strong()
-                            .size(13.5)
+                            .size(13.0)
                             .color(Color32::from_rgb(253, 224, 71)),
                     );
                     ui.separator();
 
                     egui::ComboBox::from_id_salt("landmark_combo")
-                        .selected_text(format!("{} · {}", active_name, active_region))
-                        .width(195.0)
+                        .selected_text(format!("{} · {}", hc.active_name, hc.active_region))
+                        .width(178.0)
                         .show_ui(ui, |ui| {
                             for preset in PRESET_LANDMARKS {
-                                let sel = preset.name == active_name;
+                                let sel = preset.name == hc.active_name;
                                 if ui
-                                    .selectable_label(sel, format!("{} ({})", preset.name, preset.region))
+                                    .selectable_label(
+                                        sel,
+                                        format!("{} ({})", preset.name, preset.region),
+                                    )
                                     .clicked()
                                 {
                                     actions.switch_preset = Some(preset);
@@ -317,20 +429,32 @@ pub fn draw_hud(
                             }
                         });
 
+                    if pill_button(ui, "🔍", hud.show_place_search)
+                        .on_hover_text("Search any mountain, park, or trailhead by name")
+                        .clicked()
+                    {
+                        hud.show_place_search = !hud.show_place_search;
+                        if hud.show_place_search {
+                            hud.show_custom_coords = false;
+                        }
+                    }
+
                     if pill_button(ui, "📍", hud.show_custom_coords)
                         .on_hover_text("Custom Lat / Lon")
                         .clicked()
                     {
                         hud.show_custom_coords = !hud.show_custom_coords;
-                        if hud.custom_lat_str.is_empty() {
-                            hud.custom_lat_str = format!("{:.4}", lat);
-                            hud.custom_lon_str = format!("{:.4}", lon);
+                        if hud.show_custom_coords {
+                            hud.show_place_search = false;
+                            if hud.custom_lat_str.is_empty() {
+                                hud.custom_lat_str = format!("{:.4}", hc.lat);
+                                hud.custom_lon_str = format!("{:.4}", hc.lon);
+                            }
                         }
                     }
 
                     ui.separator();
 
-                    // Date stepper (◀ YYYY-MM-DD ▶)
                     if pill_button(ui, "◀", false)
                         .on_hover_text("Previous day forecast")
                         .clicked()
@@ -338,9 +462,9 @@ pub fn draw_hud(
                         actions.step_day = -1;
                     }
                     ui.label(
-                        egui::RichText::new(date_str)
+                        egui::RichText::new(hc.date_str)
                             .monospace()
-                            .size(11.5)
+                            .size(11.0)
                             .color(Color32::from_rgb(226, 232, 240)),
                     );
                     if pill_button(ui, "▶", false)
@@ -352,27 +476,27 @@ pub fn draw_hud(
 
                     ui.separator();
 
-                    let hh = local_hour.floor() as u32;
-                    let mm = ((*local_hour - local_hour.floor()) * 60.0).round() as u32;
+                    let hh = hc.local_hour.floor() as u32;
+                    let mm = ((*hc.local_hour - hc.local_hour.floor()) * 60.0).round() as u32;
                     ui.label(
                         egui::RichText::new(format!("{:02}:{:02}", hh % 24, mm % 60))
                             .monospace()
                             .strong()
-                            .size(12.5)
+                            .size(12.0)
                             .color(Color32::from_rgb(248, 250, 252)),
                     );
                     ui.add(
-                        egui::Slider::new(local_hour, 5.0..=21.0)
+                        egui::Slider::new(hc.local_hour, 5.0..=21.0)
                             .show_value(false)
                             .step_by(0.1),
                     );
-                    if pill_button(ui, "🌅 AM", false)
+                    if pill_button(ui, "🌅", false)
                         .on_hover_text("Jump to Sunrise Golden Hour")
                         .clicked()
                     {
                         actions.jump_hour = Some(7.0);
                     }
-                    if pill_button(ui, "🌇 PM", false)
+                    if pill_button(ui, "🌇", false)
                         .on_hover_text("Jump to Sunset Golden Hour")
                         .clicked()
                     {
@@ -381,11 +505,34 @@ pub fn draw_hud(
 
                     ui.separator();
 
-                    if pill_button(ui, "☀ Rays", *show_light_rays)
+                    // 2D Map / 3D Orbit / Ground Viewfinder switcher
+                    for (mode, lbl, tip) in [
+                        (CameraMode::Map2D, "2D", "Top-down north-up 2D map mode"),
+                        (CameraMode::Orbit, "3D", "3D free-orbit terrain mode"),
+                        (CameraMode::Viewfinder, "Lens", "Ground-level tripod viewfinder"),
+                    ] {
+                        if pill_button(ui, lbl, hc.camera.mode == mode)
+                            .on_hover_text(tip)
+                            .clicked()
+                        {
+                            hc.camera.set_mode(mode);
+                        }
+                    }
+
+                    ui.separator();
+
+                    if pill_button(ui, "☀ Rays", *hc.show_light_rays)
                         .on_hover_text("Toggle 3D Light-Ray Vector Field & Shadow Boundaries")
                         .clicked()
                     {
-                        *show_light_rays = !*show_light_rays;
+                        *hc.show_light_rays = !*hc.show_light_rays;
+                    }
+
+                    if pill_button(ui, "☁ Clouds", *hc.show_volumetric_clouds)
+                        .on_hover_text("Toggle 3D Volumetric Fluid Cloud Raymarch")
+                        .clicked()
+                    {
+                        *hc.show_volumetric_clouds = !*hc.show_volumetric_clouds;
                     }
 
                     ui.separator();
@@ -395,20 +542,20 @@ pub fn draw_hud(
                         (SurfaceStyle::Topo, "Topo"),
                         (SurfaceStyle::Relief, "Relief"),
                     ] {
-                        if pill_button(ui, lbl, *surface_style == st).clicked() {
-                            *surface_style = st;
+                        if pill_button(ui, lbl, *hc.surface_style == st).clicked() {
+                            *hc.surface_style = st;
                         }
                     }
 
                     ui.separator();
 
-                    let sim_label = match *weather_override {
-                        WeatherOverride::Live => "Live Forecast".to_string(),
-                        other => format!("Sim: {}", other.label()),
+                    let sim_label = match *hc.weather_override {
+                        WeatherOverride::Live => "Live".to_string(),
+                        other => other.label().to_string(),
                     };
                     egui::ComboBox::from_id_salt("weather_sim_combo")
                         .selected_text(sim_label)
-                        .width(106.0)
+                        .width(86.0)
                         .show_ui(ui, |ui| {
                             for ov in [
                                 WeatherOverride::Live,
@@ -422,30 +569,87 @@ pub fn draw_hud(
                                 } else {
                                     ov.label()
                                 };
-                                if ui.selectable_label(*weather_override == ov, label).clicked() {
-                                    *weather_override = ov;
+                                if ui.selectable_label(*hc.weather_override == ov, label).clicked() {
+                                    *hc.weather_override = ov;
+                                    actions.rebuild_clouds = true;
                                 }
                             }
                         });
 
-                    if terrain_loading || weather_loading {
+                    if hc.terrain_loading || hc.weather_loading || hc.clouds_loading {
                         ui.spinner();
                     }
                 });
 
+                // Place Name Search Popover
+                if hud.show_place_search {
+                    ui.add_space(6.0);
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            egui::RichText::new("🔍 Place:")
+                                .size(11.5)
+                                .color(Color32::from_rgb(203, 213, 225)),
+                        );
+                        let resp = ui.add(
+                            egui::TextEdit::singleline(&mut hud.place_query)
+                                .hint_text("e.g. Mt Whitney, Zion, Kirkjufell, Rainier…")
+                                .desired_width(260.0),
+                        );
+                        let enter_hit =
+                            resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                        if pill_button(ui, "Search", true).clicked() || enter_hit {
+                            let q = hud.place_query.trim().to_string();
+                            if q.len() >= 2 {
+                                actions.run_place_search = Some(q);
+                            }
+                        }
+                        if hc.place_loading {
+                            ui.spinner();
+                        }
+                        if ui.small_button("✕").clicked() {
+                            hud.show_place_search = false;
+                        }
+                    });
+                    if let Some(err) = hc.place_error {
+                        ui.label(
+                            egui::RichText::new(format!("⚠ {}", err))
+                                .size(11.0)
+                                .color(Color32::from_rgb(252, 165, 165)),
+                        );
+                    }
+                    if !hc.place_results.is_empty() {
+                        ui.add_space(3.0);
+                        ui.horizontal_wrapped(|ui| {
+                            for p in hc.place_results.iter().take(6) {
+                                if pill_button(ui, &p.display_label(), false).clicked() {
+                                    actions.switch_custom =
+                                        Some((p.lat, p.lon, Some(p.name.clone())));
+                                    hud.show_place_search = false;
+                                }
+                            }
+                        });
+                    }
+                }
+
+                // Custom Lat/Lon Popover
                 if hud.show_custom_coords {
                     ui.add_space(5.0);
                     ui.horizontal(|ui| {
                         ui.label(egui::RichText::new("Lat:").size(11.5).color(Color32::LIGHT_GRAY));
-                        ui.add(egui::TextEdit::singleline(&mut hud.custom_lat_str).desired_width(82.0));
+                        ui.add(
+                            egui::TextEdit::singleline(&mut hud.custom_lat_str).desired_width(82.0),
+                        );
                         ui.label(egui::RichText::new("Lon:").size(11.5).color(Color32::LIGHT_GRAY));
-                        ui.add(egui::TextEdit::singleline(&mut hud.custom_lon_str).desired_width(92.0));
+                        ui.add(
+                            egui::TextEdit::singleline(&mut hud.custom_lon_str).desired_width(92.0),
+                        );
                         if pill_button(ui, "Go", true).clicked() {
                             if let (Ok(la), Ok(lo)) = (
                                 hud.custom_lat_str.trim().parse::<f64>(),
                                 hud.custom_lon_str.trim().parse::<f64>(),
                             ) {
-                                actions.switch_custom = Some((la.clamp(-80.0, 80.0), lo.clamp(-180.0, 180.0)));
+                                actions.switch_custom =
+                                    Some((la.clamp(-80.0, 80.0), lo.clamp(-180.0, 180.0), None));
                                 hud.show_custom_coords = false;
                             }
                         }
@@ -454,12 +658,31 @@ pub fn draw_hud(
             });
         });
 
-    // 2. CLICKED TERRAIN SPOT INSPECTOR CARD (Top-Left, only when user clicked a ridge/trail)
-    if let Some(hit) = clicked_hit {
+    // 1B. CLICKABLE FLOATING COMPASS ROSE PILL (Top-Right below top bar)
+    egui::Area::new(egui::Id::unique("pp_compass_pill"))
+        .anchor(Align2::RIGHT_TOP, Vec2::new(-14.0, 62.0))
+        .show(ctx, |ui| {
+            let hdg = hc.camera.compass_heading_deg();
+            let lbl = format!("🧭 {} {:.0}°", compass_cardinal(hdg), hdg);
+            glass_frame().inner_margin(Margin::symmetric(8, 5)).show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    if pill_button(ui, &lbl, hdg < 2.0 || hdg > 358.0)
+                        .on_hover_text("Click to reset camera North-Up")
+                        .clicked()
+                    {
+                        hc.camera.reset_north_up();
+                    }
+                });
+            });
+        });
+
+    // 2. CLICKED TERRAIN SPOT INSPECTOR & 64-POINT SIGHTLINE PROFILE (Top-Left)
+    if let Some(hit) = hc.clicked_hit {
         egui::Area::new(egui::Id::unique("pp_clicked_spot"))
-            .anchor(Align2::LEFT_TOP, Vec2::new(14.0, 68.0))
+            .anchor(Align2::LEFT_TOP, Vec2::new(14.0, 64.0))
             .show(ctx, |ui| {
                 glass_frame().show(ui, |ui| {
+                    ui.set_max_width(340.0);
                     ui.horizontal(|ui| {
                         ui.label(
                             egui::RichText::new(format!(
@@ -479,31 +702,99 @@ pub fn draw_hud(
                             actions.clear_clicked_hit = true;
                         }
                     });
-                    ui.label(
-                        egui::RichText::new(format!("{:.4}°, {:.4}°", hit.lat, hit.lon))
-                            .size(10.5)
-                            .color(Color32::from_rgb(148, 163, 184)),
-                    );
+
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            egui::RichText::new(format!("{:.4}°, {:.4}°", hit.lat, hit.lon))
+                                .size(10.5)
+                                .color(Color32::from_rgb(148, 163, 184)),
+                        );
+                        ui.separator();
+                        ui.label(
+                            egui::RichText::new("Click sets:")
+                                .size(10.5)
+                                .color(Color32::from_rgb(148, 163, 184)),
+                        );
+                        if pill_button(ui, "Tripod", hud.click_mode == ClickInspectMode::Tripod)
+                            .clicked()
+                        {
+                            hud.click_mode = ClickInspectMode::Tripod;
+                        }
+                        if pill_button(ui, "Target", hud.click_mode == ClickInspectMode::Target)
+                            .clicked()
+                        {
+                            hud.click_mode = ClickInspectMode::Target;
+                        }
+                    });
+
+                    if let Some(tgt) = hc.custom_target_name {
+                        ui.label(
+                            egui::RichText::new(format!("🎯 Custom sightline target: {}", tgt))
+                                .size(10.5)
+                                .color(Color32::from_rgb(125, 211, 252)),
+                        );
+                    }
+
+                    if hc.sightline_loading {
+                        ui.horizontal(|ui| {
+                            ui.spinner();
+                            ui.label(
+                                egui::RichText::new("Raycasting 3D line-of-sight profile…")
+                                    .size(11.0)
+                                    .color(Color32::LIGHT_GRAY),
+                            );
+                        });
+                    } else if let Some(rep) = hc.sightline_report {
+                        ui.add_space(4.0);
+                        let los = &rep.sightline;
+                        let (status_txt, status_col) = if los.is_visible {
+                            (
+                                format!(
+                                    "✅ Clear Sightline to {} ({:.1} mi · {:.0}° {} · {})",
+                                    rep.target_name,
+                                    los.distance_to_landmark_miles,
+                                    los.bearing_to_landmark_deg,
+                                    los.compass_direction,
+                                    los.recommended_focal_length_mm
+                                ),
+                                Color32::from_rgb(52, 211, 153),
+                            )
+                        } else {
+                            let dist_txt = rep
+                                .obstruction_distance_miles
+                                .map(|d| format!(" at {:.1} mi", d))
+                                .unwrap_or_default();
+                            (
+                                format!(
+                                    "⛔ Blocked by ridge (+{:.0} ft above ray{})",
+                                    rep.max_obstruction_above_ray_ft, dist_txt
+                                ),
+                                Color32::from_rgb(248, 113, 113),
+                            )
+                        };
+                        ui.label(egui::RichText::new(status_txt).size(11.0).strong().color(status_col));
+                        draw_sightline_profile_plot(ui, rep);
+                    }
                 });
             });
     }
 
-    // 3. BOTTOM-LEFT COMPACT ICON PILL DOCK
-    let active_v = scrubbed_verdict.or_else(|| weather.map(|r| &r.verdict));
+    // 3. BOTTOM-LEFT COMPACT FLOATING GLASS PILL DOCK
+    let active_v = hc.scrubbed_verdict.or_else(|| hc.weather.map(|r| &r.verdict));
     egui::Area::new(egui::Id::unique("pp_bottom_dock"))
         .anchor(Align2::LEFT_BOTTOM, Vec2::new(14.0, -14.0))
         .show(ctx, |ui| {
             glass_frame().show(ui, |ui| {
                 ui.vertical(|ui| {
-                    ui.spacing_mut().item_spacing.y = 6.0;
+                    ui.spacing_mut().item_spacing.y = 5.0;
 
-                    // Row 1: Decisive NWS-style Verdict + Confidence Badge + Conditions Pill
+                    // Row 1: Decisive Verdict + Confidence + Conditions Pill
                     ui.horizontal(|ui| {
                         if let Some(v) = active_v {
                             ui.label(
                                 egui::RichText::new(format!("{} {}", v.icon, v.headline))
                                     .strong()
-                                    .size(14.5)
+                                    .size(14.0)
                                     .color(Color32::from_rgb(254, 249, 195)),
                             );
                             let conf_col = match v.confidence {
@@ -512,24 +803,33 @@ pub fn draw_hud(
                                 ConfidenceTier::Low => Color32::from_rgb(248, 113, 113),
                             };
                             Frame::NONE
-                                .fill(Color32::from_rgba_unmultiplied(conf_col.r(), conf_col.g(), conf_col.b(), 30))
+                                .fill(Color32::from_rgba_unmultiplied(
+                                    conf_col.r(),
+                                    conf_col.g(),
+                                    conf_col.b(),
+                                    30,
+                                ))
                                 .stroke(Stroke::new(0.8, conf_col))
                                 .corner_radius(CornerRadius::same(6))
                                 .inner_margin(Margin::symmetric(6, 2))
                                 .show(ui, |ui| {
-                                    ui.label(egui::RichText::new(v.confidence.short_label()).size(11.0).color(conf_col));
+                                    ui.label(
+                                        egui::RichText::new(v.confidence.short_label())
+                                            .size(10.5)
+                                            .color(conf_col),
+                                    );
                                 });
 
                             ui.separator();
                             ui.label(
                                 egui::RichText::new(&v.conditions_pill)
-                                    .size(12.5)
+                                    .size(12.0)
                                     .color(Color32::from_rgb(226, 232, 240)),
                             );
-                        } else if let Some(err) = weather_error {
+                        } else if let Some(err) = hc.weather_error {
                             ui.label(
                                 egui::RichText::new(format!("⚠ Weather offline: {}", err))
-                                    .size(12.0)
+                                    .size(11.5)
                                     .color(Color32::from_rgb(252, 165, 165)),
                             );
                             if pill_button(ui, "↻ Retry", true).clicked() {
@@ -537,14 +837,16 @@ pub fn draw_hud(
                             }
                         } else {
                             ui.label(
-                                egui::RichText::new("⏳ Fetching NOAA NWS + 7-day & 3 km HRRR forecast…")
-                                    .size(12.5)
-                                    .color(Color32::from_rgb(203, 213, 225)),
+                                egui::RichText::new(
+                                    "⏳ Fetching NOAA NWS + 7-day & 3 km HRRR forecast…",
+                                )
+                                .size(12.0)
+                                .color(Color32::from_rgb(203, 213, 225)),
                             );
                         }
                     });
 
-                    // Row 2: Inclement Weather Badges & Swing Warning
+                    // Row 2: Inclement Weather Hazard Badges & Swing Warning
                     if let Some(v) = active_v {
                         if !v.hazards.is_empty() || v.swing_warning.is_some() {
                             ui.horizontal_wrapped(|ui| {
@@ -567,13 +869,16 @@ pub fn draw_hud(
                                         .fill(bg)
                                         .stroke(Stroke::new(0.8, fg.gamma_multiply(0.75)))
                                         .corner_radius(CornerRadius::same(7))
-                                        .inner_margin(Margin::symmetric(7, 2))
+                                        .inner_margin(Margin::symmetric(6, 2))
                                         .show(ui, |ui| {
                                             ui.label(
-                                                egui::RichText::new(format!("{} {}", hz.icon, hz.short_label))
-                                                    .size(11.5)
-                                                    .strong()
-                                                    .color(fg),
+                                                egui::RichText::new(format!(
+                                                    "{} {}",
+                                                    hz.icon, hz.short_label
+                                                ))
+                                                .size(11.0)
+                                                .strong()
+                                                .color(fg),
                                             )
                                             .on_hover_text(&hz.detail);
                                         });
@@ -583,11 +888,11 @@ pub fn draw_hud(
                                         .fill(Color32::from_rgba_unmultiplied(245, 158, 11, 36))
                                         .stroke(Stroke::new(0.8, Color32::from_rgb(251, 191, 36)))
                                         .corner_radius(CornerRadius::same(7))
-                                        .inner_margin(Margin::symmetric(7, 2))
+                                        .inner_margin(Margin::symmetric(6, 2))
                                         .show(ui, |ui| {
                                             ui.label(
                                                 egui::RichText::new("↕ Boom-or-bust")
-                                                    .size(11.5)
+                                                    .size(11.0)
                                                     .color(Color32::from_rgb(254, 240, 138)),
                                             )
                                             .on_hover_text(sw);
@@ -597,12 +902,12 @@ pub fn draw_hud(
                         }
                     }
 
-                    // Row 3: Compact Daytime Hourly Icon Strip (6am..8pm — click any hour for instant scrub!)
-                    if let Some(rep) = weather {
+                    // Row 3: Compact Daytime Hourly Icon Strip
+                    if let Some(rep) = hc.weather {
                         if rep.hourly.len() >= 20 {
                             ui.horizontal(|ui| {
                                 ui.spacing_mut().item_spacing.x = 3.0;
-                                let cur_h = local_hour.round() as usize;
+                                let cur_h = hc.local_hour.round() as usize;
                                 for h in (6..=20).step_by(2) {
                                     let pt = &rep.hourly[h];
                                     let (ic, _, _) = wmo_weather_label(pt.weather_code);
@@ -625,51 +930,83 @@ pub fn draw_hud(
                         }
                     }
 
-                    // Row 4: Compact Icon Navigation Pills (Brief · Trails · Ray 380km · Sky Fire · Lens)
+                    // Row 4: Compact Tabbed Inspector Launcher Pills
                     ui.horizontal(|ui| {
-                        let toggle_drawer = |hud: &mut HudState, d: HudDrawer| {
-                            hud.active_drawer = if hud.active_drawer == Some(d) { None } else { Some(d) };
+                        let toggle = |hud: &mut HudState, d: HudDrawer| {
+                            hud.active_drawer =
+                                if hud.active_drawer == Some(d) { None } else { Some(d) };
                         };
-                        if pill_button(ui, "📋 Brief", hud.active_drawer == Some(HudDrawer::Brief)).clicked() {
-                            toggle_drawer(hud, HudDrawer::Brief);
+                        if pill_button(ui, "📋 Brief", hud.active_drawer == Some(HudDrawer::Brief))
+                            .clicked()
+                        {
+                            toggle(hud, HudDrawer::Brief);
                         }
                         if pill_button(
                             ui,
-                            &format!("🥾 Trails {}", trails.len()),
+                            &format!("🥾 Trails {}", hc.trails.len()),
                             hud.active_drawer == Some(HudDrawer::Trails),
                         )
                         .clicked()
                         {
-                            toggle_drawer(hud, HudDrawer::Trails);
+                            toggle(hud, HudDrawer::Trails);
                         }
-                        if pill_button(ui, "☀ Ray 380km", hud.active_drawer == Some(HudDrawer::CrossSection)).clicked() {
-                            toggle_drawer(hud, HudDrawer::CrossSection);
+                        if pill_button(ui, "🧭 Hunt", hud.active_drawer == Some(HudDrawer::Hunt))
+                            .clicked()
+                        {
+                            toggle(hud, HudDrawer::Hunt);
+                            if hud.active_drawer == Some(HudDrawer::Hunt)
+                                && hc.hunt_report.is_none()
+                                && !hc.hunt_loading
+                            {
+                                actions.run_hunt = true;
+                            }
                         }
-                        let fire_lbl = active_v
-                            .and_then(|v| {
-                                if v.best_sky_fire_score > 1.0 {
-                                    Some(format!("🔥 Sky {:.0}", v.best_sky_fire_score))
-                                } else {
-                                    None
-                                }
-                            })
-                            .unwrap_or_else(|| "🔥 Sky Fire".to_string());
-                        if pill_button(ui, &fire_lbl, hud.active_drawer == Some(HudDrawer::SkyFire)).clicked() {
-                            toggle_drawer(hud, HudDrawer::SkyFire);
+                        if pill_button(ui, "📅 Astro", hud.active_drawer == Some(HudDrawer::Astro))
+                            .clicked()
+                        {
+                            toggle(hud, HudDrawer::Astro);
+                            if hud.active_drawer == Some(HudDrawer::Astro)
+                                && hc.astro_report.is_none()
+                                && !hc.astro_loading
+                            {
+                                actions.request_astro_calendar = true;
+                            }
                         }
-                        let cam_lbl = match camera.mode {
-                            CameraMode::Orbit => "📷 Orbit",
-                            CameraMode::Viewfinder => "📷 Lens",
-                        };
-                        if pill_button(ui, cam_lbl, hud.active_drawer == Some(HudDrawer::CameraScene)).clicked() {
-                            toggle_drawer(hud, HudDrawer::CameraScene);
+                        if pill_button(ui, "📹 Cams", hud.active_drawer == Some(HudDrawer::Webcams))
+                            .clicked()
+                        {
+                            toggle(hud, HudDrawer::Webcams);
+                            if hud.active_drawer == Some(HudDrawer::Webcams)
+                                && hc.webcams.is_empty()
+                                && !hc.webcams_loading
+                            {
+                                actions.request_webcams = true;
+                            }
                         }
-                        if pill_button(ui, "↻", false).on_hover_text("Refresh live weather").clicked() {
+                        if pill_button(ui, "☀ Ray", hud.active_drawer == Some(HudDrawer::RayLab))
+                            .clicked()
+                        {
+                            toggle(hud, HudDrawer::RayLab);
+                        }
+                        if pill_button(
+                            ui,
+                            "📷 Scene",
+                            hud.active_drawer == Some(HudDrawer::CameraScene),
+                        )
+                        .clicked()
+                        {
+                            toggle(hud, HudDrawer::CameraScene);
+                        }
+                        if pill_button(ui, "↻", false)
+                            .on_hover_text("Refresh live weather")
+                            .clicked()
+                        {
                             actions.refresh_weather = true;
                         }
 
                         ui.separator();
-                        let tier_str = weather
+                        let tier_str = hc
+                            .weather
                             .map(|r| {
                                 if r.used_nested_grid {
                                     format!("HRRR {}h · {}ms", r.hrrr_bracket_count.max(1), r.fetch_ms)
@@ -677,10 +1014,12 @@ pub fn draw_hud(
                                     format!("Tier 1 · {}ms", r.fetch_ms)
                                 }
                             })
-                            .unwrap_or_else(|| format!("Sun {:.0}°/{:.1}°", sun_az_deg, sun_el_deg));
+                            .unwrap_or_else(|| {
+                                format!("Sun {:.0}°/{:.1}°", hc.sun_az_deg, hc.sun_el_deg)
+                            });
                         ui.label(
-                            egui::RichText::new(format!("{} · {}k trees", tier_str, tree_count / 1000))
-                                .size(10.5)
+                            egui::RichText::new(format!("{} · {}k trees", tier_str, hc.tree_count / 1000))
+                                .size(10.0)
                                 .color(Color32::from_rgb(148, 163, 184)),
                         );
                     });
@@ -688,22 +1027,47 @@ pub fn draw_hud(
             });
         });
 
-    // 4. COLLAPSIBLE FLOATING DRAWER (Right side)
+    // 4. SINGLE COLLAPSIBLE RIGHT-HAND TABBED INSPECTOR DRAWER
     if let Some(drawer) = hud.active_drawer {
         egui::Area::new(egui::Id::unique("pp_drawer"))
             .anchor(Align2::RIGHT_BOTTOM, Vec2::new(-14.0, -14.0))
             .show(ctx, |ui| {
                 glass_frame().show(ui, |ui| {
-                    ui.set_width(356.0);
+                    ui.set_width(374.0);
+                    // Compact Drawer Tab Strip + Close button
                     ui.horizontal(|ui| {
-                        let title = match drawer {
-                            HudDrawer::Brief => "📋 Photographer Brief & Forecast",
-                            HudDrawer::CrossSection => "☀ 0–380 km Solar Ray Cross-Section",
-                            HudDrawer::SkyFire => "🔥 Directional Sky-Dome Fire",
-                            HudDrawer::Trails => "🥾 Photography Trails & Viewpoints",
-                            HudDrawer::CameraScene => "📷 Lens, Shadows & 3D Scene",
-                        };
-                        ui.label(egui::RichText::new(title).strong().size(13.0).color(Color32::from_rgb(248, 250, 252)));
+                        ui.spacing_mut().item_spacing.x = 3.0;
+                        for (d, lbl) in [
+                            (HudDrawer::Brief, "Brief"),
+                            (HudDrawer::Trails, "Trails"),
+                            (HudDrawer::Hunt, "Hunt"),
+                            (HudDrawer::Astro, "Astro"),
+                            (HudDrawer::Webcams, "Cams"),
+                            (HudDrawer::RayLab, "Ray"),
+                            (HudDrawer::CameraScene, "Scene"),
+                        ] {
+                            if pill_button(ui, lbl, drawer == d).clicked() {
+                                hud.active_drawer = Some(d);
+                                if d == HudDrawer::Hunt
+                                    && hc.hunt_report.is_none()
+                                    && !hc.hunt_loading
+                                {
+                                    actions.run_hunt = true;
+                                }
+                                if d == HudDrawer::Astro
+                                    && hc.astro_report.is_none()
+                                    && !hc.astro_loading
+                                {
+                                    actions.request_astro_calendar = true;
+                                }
+                                if d == HudDrawer::Webcams
+                                    && hc.webcams.is_empty()
+                                    && !hc.webcams_loading
+                                {
+                                    actions.request_webcams = true;
+                                }
+                            }
+                        }
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             if ui.small_button("✕").clicked() {
                                 hud.active_drawer = None;
@@ -712,279 +1076,14 @@ pub fn draw_hud(
                     });
                     ui.separator();
 
-                    match drawer {
-                        HudDrawer::Brief => {
-                            if let (Some(rep), Some(v)) = (weather, active_v) {
-                                egui::ScrollArea::vertical().max_height(470.0).show(ui, |ui| {
-                                    ui.label(egui::RichText::new(&v.brief_line).size(12.0).color(Color32::from_rgb(226, 232, 240)));
-                                    if let Some(ref sw) = v.swing_warning {
-                                        ui.add_space(4.0);
-                                        ui.label(egui::RichText::new(format!("↕ {}", sw)).size(11.5).color(Color32::from_rgb(253, 224, 71)));
-                                    }
-
-                                    // Sunrise & Sunset Golden Hour Shoot Window Cards
-                                    if rep.hourly.len() >= 20 {
-                                        ui.add_space(6.0);
-                                        let today_d = rep.daily_outlook.iter().find(|d| d.date_str == date_str).or_else(|| rep.daily_outlook.first());
-                                        let parse_hhmm = |iso: &str, fallback_h: usize| -> (usize, String) {
-                                            if let Some(tpart) = iso.split('T').nth(1) {
-                                                let h = tpart.get(0..2).and_then(|s| s.parse::<usize>().ok()).unwrap_or(fallback_h);
-                                                return (h.min(23), tpart.chars().take(5).collect());
-                                            }
-                                            (fallback_h, format!("{:02}:00", fallback_h))
-                                        };
-                                        let (sr_h, sr_lbl) = today_d
-                                            .map(|d| parse_hhmm(&d.sunrise_iso, 7))
-                                            .unwrap_or((7, "07:00".to_string()));
-                                        let (ss_h, ss_lbl) = today_d
-                                            .map(|d| parse_hhmm(&d.sunset_iso, 17))
-                                            .unwrap_or((17, "17:00".to_string()));
-
-                                        ui.columns(2, |cols| {
-                                            for (col_idx, (title, h_idx, t_lbl)) in [
-                                                ("🌅 Sunrise", sr_h, sr_lbl),
-                                                ("🌇 Sunset", ss_h, ss_lbl),
-                                            ]
-                                            .into_iter()
-                                            .enumerate()
-                                            {
-                                                let (pt, hv) = rep.verdict_for_hour(h_idx);
-                                                let (ic, _, _) = wmo_weather_label(pt.weather_code);
-                                                Frame::NONE
-                                                    .fill(Color32::from_rgba_unmultiplied(30, 41, 59, 155))
-                                                    .stroke(Stroke::new(0.8, Color32::from_rgba_unmultiplied(148, 163, 184, 48)))
-                                                    .corner_radius(CornerRadius::same(8))
-                                                    .inner_margin(Margin::symmetric(8, 6))
-                                                    .show(&mut cols[col_idx], |ui| {
-                                                        ui.horizontal(|ui| {
-                                                            ui.label(egui::RichText::new(title).strong().size(11.5).color(Color32::from_rgb(253, 224, 71)));
-                                                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                                                if pill_button(ui, &t_lbl, false).clicked() {
-                                                                    actions.jump_hour = Some(h_idx as f32);
-                                                                }
-                                                            });
-                                                        });
-                                                        ui.label(
-                                                            egui::RichText::new(format!(
-                                                                "{} {:.0}°F · ☁ {:.0}% · 💧 {:.0}%",
-                                                                ic,
-                                                                pt.temp_c * 1.8 + 32.0,
-                                                                pt.cloud_total_pct,
-                                                                pt.precip_prob_pct
-                                                            ))
-                                                            .size(11.0)
-                                                            .color(Color32::from_rgb(226, 232, 240)),
-                                                        );
-                                                        ui.label(
-                                                            egui::RichText::new(format!("{} {}", hv.icon, hv.headline))
-                                                                .size(10.5)
-                                                                .color(Color32::from_rgb(186, 230, 253)),
-                                                        );
-                                                    });
-                                            }
-                                        });
-                                    }
-
-                                    // Clickable 7-Day Multi-Day Forecast Strip
-                                    if !rep.daily_outlook.is_empty() {
-                                        ui.add_space(7.0);
-                                        ui.label(
-                                            egui::RichText::new("7-DAY FORECAST (click any day)")
-                                                .strong()
-                                                .size(10.0)
-                                                .color(Color32::from_rgb(148, 163, 184)),
-                                        );
-                                        ui.add_space(2.0);
-                                        ui.horizontal_wrapped(|ui| {
-                                            ui.spacing_mut().item_spacing = Vec2::new(4.0, 4.0);
-                                            for day in &rep.daily_outlook {
-                                                let (ic, _, _) = wmo_weather_label(day.weather_code);
-                                                let short_d = day.date_str.get(5..10).unwrap_or(&day.date_str);
-                                                let hi_f = (day.temp_max_c * 1.8 + 32.0).round() as i32;
-                                                let lo_f = (day.temp_min_c * 1.8 + 32.0).round() as i32;
-                                                let active = day.date_str == date_str;
-                                                let precip_tag = if day.snowfall_sum_cm >= 0.5 {
-                                                    format!(" ❄{:.0}%", day.precip_prob_max_pct)
-                                                } else if day.precip_prob_max_pct >= 25.0 {
-                                                    format!(" 💧{:.0}%", day.precip_prob_max_pct)
-                                                } else {
-                                                    String::new()
-                                                };
-                                                let chip = format!("{} {} {}/{}°{}", short_d, ic, hi_f, lo_f, precip_tag);
-                                                if pill_button(ui, &chip, active)
-                                                    .on_hover_text(format!(
-                                                        "{} · High {}°F / Low {}°F · Precip {:.0}% ({:.1} mm) · Gust {:.0} mph",
-                                                        day.date_str,
-                                                        hi_f,
-                                                        lo_f,
-                                                        day.precip_prob_max_pct,
-                                                        day.precip_sum_mm,
-                                                        day.wind_gust_max_kmh * 0.621371
-                                                    ))
-                                                    .clicked()
-                                                {
-                                                    actions.switch_date = Some(day.date_str.clone());
-                                                }
-                                            }
-                                        });
-                                    }
-
-                                    // Official NOAA NWS Multi-Period Narrative Forecast
-                                    if let Some(ref nws) = rep.nws {
-                                        if !nws.periods.is_empty() {
-                                            ui.add_space(7.0);
-                                            ui.label(
-                                                egui::RichText::new(format!("NOAA NWS FORECAST ({})", nws.office))
-                                                    .strong()
-                                                    .size(10.0)
-                                                    .color(Color32::from_rgb(125, 211, 252)),
-                                            );
-                                            for p in nws.periods.iter().take(3) {
-                                                let pop_s = p
-                                                    .precip_prob_pct
-                                                    .map(|v| format!(" · {:.0}% precip", v))
-                                                    .unwrap_or_default();
-                                                ui.label(
-                                                    egui::RichText::new(format!(
-                                                        "{}: {:.0}°F · {}{}",
-                                                        p.name, p.temperature_f, p.short_forecast, pop_s
-                                                    ))
-                                                    .size(11.0)
-                                                    .color(Color32::from_rgb(226, 232, 240)),
-                                                )
-                                                .on_hover_text(&p.detailed_forecast);
-                                            }
-                                        }
-                                    }
-
-                                    if let Some(ref cyc) = rep.hrrr_cycle {
-                                        ui.add_space(5.0);
-                                        ui.label(
-                                            egui::RichText::new(format!(
-                                                "Source: {} ({}-hr bracket · Nested 2D 3 km Grid)",
-                                                cyc,
-                                                rep.hrrr_bracket_count.max(1)
-                                            ))
-                                            .size(10.5)
-                                            .color(Color32::from_rgb(148, 163, 184)),
-                                        );
-                                    }
-                                    ui.add_space(6.0);
-                                    ui.collapsing("Forecast Spread & Models (P10 / P50 / P90)", |ui| {
-                                        ui.label(
-                                            egui::RichText::new(format!(
-                                                "Direct Light Odds:  P10 {:.0}%  ·  Expected {:.0}%  ·  P90 {:.0}%",
-                                                v.light_p10_pct, v.light_p50_pct, v.light_p90_pct
-                                            ))
-                                            .size(11.5)
-                                            .color(Color32::from_rgb(226, 232, 240)),
-                                        );
-                                        for (m, c) in rep.consensus.model_names.iter().zip(rep.consensus.cloud_total_pcts.iter()) {
-                                            ui.label(
-                                                egui::RichText::new(format!("  • {}: {:.0}% cloud", m, c))
-                                                    .size(11.0)
-                                                    .color(Color32::from_rgb(148, 163, 184)),
-                                            );
-                                        }
-                                    });
-                                });
-                            } else if let Some(err) = weather_error {
-                                ui.label(
-                                    egui::RichText::new(format!("⚠ Forecast fetch error:\n{}", err))
-                                        .size(11.5)
-                                        .color(Color32::from_rgb(252, 165, 165)),
-                                );
-                                ui.add_space(6.0);
-                                if pill_button(ui, "↻ Retry Forecast", true).clicked() {
-                                    actions.refresh_weather = true;
-                                }
-                            } else {
-                                ui.label("Loading live NOAA NWS + 7-day & 3 km HRRR forecast…");
-                            }
-                        }
-                        HudDrawer::Trails => {
-                            ui.checkbox(show_trails, "Show 3D Trail Ribbons on Terrain");
-                            ui.add_space(4.0);
-                            if trails.is_empty() {
-                                ui.label(egui::RichText::new("No curated trails for custom pin — click any ridge to inspect & stand there!").size(11.5).color(Color32::LIGHT_GRAY));
-                            } else {
-                                for tr in trails {
-                                    Frame::NONE
-                                        .fill(Color32::from_rgba_unmultiplied(30, 41, 59, 145))
-                                        .corner_radius(CornerRadius::same(7))
-                                        .inner_margin(Margin::symmetric(8, 6))
-                                        .show(ui, |ui| {
-                                            ui.horizontal(|ui| {
-                                                ui.vertical(|ui| {
-                                                    ui.label(egui::RichText::new(tr.name).strong().size(12.0).color(Color32::from_rgb(248, 250, 252)));
-                                                    ui.label(
-                                                        egui::RichText::new(format!(
-                                                            "{:.1} mi · +{} ft · {}",
-                                                            tr.distance_mi, tr.gain_ft, tr.best_light
-                                                        ))
-                                                        .size(10.5)
-                                                        .color(Color32::from_rgb(148, 163, 184)),
-                                                    );
-                                                });
-                                                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                                    if pill_button(ui, "📷 View", false).clicked() {
-                                                        actions.jump_to_trail_vantage = Some((tr.vantage_lat, tr.vantage_lon));
-                                                    }
-                                                });
-                                            });
-                                        });
-                                    ui.add_space(4.0);
-                                }
-                            }
-                        }
-                        HudDrawer::CrossSection => {
-                            if let Some(cs) = weather.and_then(|r| r.corridor_ray.as_ref()).map(|c| &c.cross_section) {
-                                draw_cross_section_plot(ui, cs);
-                            } else {
-                                ui.label("Loading 0–380 km corridor raymarch…");
-                            }
-                        }
-                        HudDrawer::SkyFire => {
-                            if let Some(sdf) = weather.and_then(|r| r.sky_dome_fire.as_ref()) {
-                                draw_sky_dome_compass(ui, sdf, sun_az_deg);
-                            } else {
-                                ui.label("Loading directional sky-dome fire…");
-                            }
-                        }
-                        HudDrawer::CameraScene => {
-                            ui.horizontal(|ui| {
-                                if pill_button(ui, "Orbit", camera.mode == CameraMode::Orbit).clicked() {
-                                    camera.mode = CameraMode::Orbit;
-                                }
-                                if pill_button(ui, "Ground Viewfinder", camera.mode == CameraMode::Viewfinder).clicked() {
-                                    camera.mode = CameraMode::Viewfinder;
-                                }
-                            });
-                            if camera.mode == CameraMode::Viewfinder {
-                                ui.add_space(4.0);
-                                ui.horizontal_wrapped(|ui| {
-                                    for fl in [16.0, 24.0, 35.0, 50.0, 85.0, 135.0, 200.0] {
-                                        if pill_button(ui, &format!("{:.0}mm", fl), (camera.focal_length_mm - fl).abs() < 2.0).clicked() {
-                                            camera.focal_length_mm = fl;
-                                        }
-                                    }
-                                });
-                            }
-                            ui.add_space(6.0);
-                            ui.checkbox(show_light_rays, "3D Light-Ray Vector Field & Shadow Boundaries");
-                            if *show_light_rays {
-                                ui.add(egui::Slider::new(light_ray_opacity, 0.25..=1.8).text("Light Ray Intensity"));
-                            }
-                            ui.add(egui::Slider::new(shadow_depth, 0.7..=1.55).text("Shadow Darkness"));
-                            ui.checkbox(show_trees, "3D Instanced Conifer Forests");
-                            ui.checkbox(show_trails, "3D Trail Ribbons");
-                            ui.checkbox(show_precip, "3D Rain & Snow Precipitation");
-                            ui.label(
-                                egui::RichText::new("Grab & Drag: Pan · Right/Shift-Drag: Orbit · Scroll/Pinch: Zoom · Click: Inspect")
-                                    .size(10.5)
-                                    .color(Color32::from_rgb(148, 163, 184)),
-                            );
-                        }
+                    match hud.active_drawer.unwrap_or(drawer) {
+                        HudDrawer::Brief => draw_brief_tab(ui, hud, hc, active_v, &mut actions),
+                        HudDrawer::Trails => draw_trails_tab(ui, hud, hc, &mut actions),
+                        HudDrawer::Hunt => draw_hunt_tab(ui, hud, hc, &mut actions),
+                        HudDrawer::Astro => draw_astro_tab(ui, hc, &mut actions),
+                        HudDrawer::Webcams => draw_webcams_tab(ui, hc, &mut actions),
+                        HudDrawer::RayLab => draw_raylab_tab(ui, hc),
+                        HudDrawer::CameraScene => draw_scene_tab(ui, hc, &mut actions),
                     }
                 });
             });
@@ -993,8 +1092,963 @@ pub fn draw_hud(
     actions
 }
 
+fn draw_brief_tab(
+    ui: &mut egui::Ui,
+    hud: &mut HudState,
+    hc: &HudContext<'_>,
+    active_v: Option<&ActionableVerdict>,
+    actions: &mut HudActions,
+) {
+    if let (Some(rep), Some(v)) = (hc.weather, active_v) {
+        egui::ScrollArea::vertical().max_height(500.0).show(ui, |ui| {
+            ui.label(
+                egui::RichText::new(&v.brief_line)
+                    .size(12.0)
+                    .color(Color32::from_rgb(226, 232, 240)),
+            );
+            if let Some(ref sw) = v.swing_warning {
+                ui.add_space(4.0);
+                ui.label(
+                    egui::RichText::new(format!("↕ {}", sw))
+                        .size(11.5)
+                        .color(Color32::from_rgb(253, 224, 71)),
+                );
+            }
+
+            // Sunrise & Sunset Golden Hour Cards
+            if rep.hourly.len() >= 20 {
+                ui.add_space(6.0);
+                let today_d = rep
+                    .daily_outlook
+                    .iter()
+                    .find(|d| d.date_str == hc.date_str)
+                    .or_else(|| rep.daily_outlook.first());
+                let parse_hhmm = |iso: &str, fallback_h: usize| -> (usize, String) {
+                    if let Some(tpart) = iso.split('T').nth(1) {
+                        let h = tpart
+                            .get(0..2)
+                            .and_then(|s| s.parse::<usize>().ok())
+                            .unwrap_or(fallback_h);
+                        return (h.min(23), tpart.chars().take(5).collect());
+                    }
+                    (fallback_h, format!("{:02}:00", fallback_h))
+                };
+                let (sr_h, sr_lbl) = today_d
+                    .map(|d| parse_hhmm(&d.sunrise_iso, 7))
+                    .unwrap_or((7, "07:00".to_string()));
+                let (ss_h, ss_lbl) = today_d
+                    .map(|d| parse_hhmm(&d.sunset_iso, 17))
+                    .unwrap_or((17, "17:00".to_string()));
+
+                ui.columns(2, |cols| {
+                    for (col_idx, (title, h_idx, t_lbl)) in [
+                        ("🌅 Sunrise", sr_h, sr_lbl),
+                        ("🌇 Sunset", ss_h, ss_lbl),
+                    ]
+                    .into_iter()
+                    .enumerate()
+                    {
+                        let (pt, hv) = rep.verdict_for_hour(h_idx);
+                        let (ic, _, _) = wmo_weather_label(pt.weather_code);
+                        Frame::NONE
+                            .fill(Color32::from_rgba_unmultiplied(30, 41, 59, 155))
+                            .stroke(Stroke::new(
+                                0.8,
+                                Color32::from_rgba_unmultiplied(148, 163, 184, 48),
+                            ))
+                            .corner_radius(CornerRadius::same(8))
+                            .inner_margin(Margin::symmetric(8, 6))
+                            .show(&mut cols[col_idx], |ui| {
+                                ui.horizontal(|ui| {
+                                    ui.label(
+                                        egui::RichText::new(title)
+                                            .strong()
+                                            .size(11.5)
+                                            .color(Color32::from_rgb(253, 224, 71)),
+                                    );
+                                    ui.with_layout(
+                                        egui::Layout::right_to_left(egui::Align::Center),
+                                        |ui| {
+                                            if pill_button(ui, &t_lbl, false).clicked() {
+                                                actions.jump_hour = Some(h_idx as f32);
+                                            }
+                                        },
+                                    );
+                                });
+                                ui.label(
+                                    egui::RichText::new(format!(
+                                        "{} {:.0}°F · ☁ {:.0}% · 💧 {:.0}%",
+                                        ic,
+                                        pt.temp_c * 1.8 + 32.0,
+                                        pt.cloud_total_pct,
+                                        pt.precip_prob_pct
+                                    ))
+                                    .size(11.0)
+                                    .color(Color32::from_rgb(226, 232, 240)),
+                                );
+                                ui.label(
+                                    egui::RichText::new(format!("{} {}", hv.icon, hv.headline))
+                                        .size(10.5)
+                                        .color(Color32::from_rgb(186, 230, 253)),
+                                );
+                            });
+                    }
+                });
+            }
+
+            // Clickable 7-Day Multi-Day Forecast Strip
+            if !rep.daily_outlook.is_empty() {
+                ui.add_space(7.0);
+                ui.label(
+                    egui::RichText::new("7-DAY FORECAST (click any day)")
+                        .strong()
+                        .size(10.0)
+                        .color(Color32::from_rgb(148, 163, 184)),
+                );
+                ui.add_space(2.0);
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = Vec2::new(4.0, 4.0);
+                    for day in &rep.daily_outlook {
+                        let (ic, _, _) = wmo_weather_label(day.weather_code);
+                        let short_d = day.date_str.get(5..10).unwrap_or(&day.date_str);
+                        let hi_f = (day.temp_max_c * 1.8 + 32.0).round() as i32;
+                        let lo_f = (day.temp_min_c * 1.8 + 32.0).round() as i32;
+                        let active = day.date_str == hc.date_str;
+                        let precip_tag = if day.snowfall_sum_cm >= 0.5 {
+                            format!(" ❄{:.0}%", day.precip_prob_max_pct)
+                        } else if day.precip_prob_max_pct >= 25.0 {
+                            format!(" 💧{:.0}%", day.precip_prob_max_pct)
+                        } else {
+                            String::new()
+                        };
+                        let chip = format!("{} {} {}/{}°{}", short_d, ic, hi_f, lo_f, precip_tag);
+                        if pill_button(ui, &chip, active)
+                            .on_hover_text(format!(
+                                "{} · High {}°F / Low {}°F · Precip {:.0}% ({:.1} mm) · Gust {:.0} mph",
+                                day.date_str,
+                                hi_f,
+                                lo_f,
+                                day.precip_prob_max_pct,
+                                day.precip_sum_mm,
+                                day.wind_gust_max_kmh * 0.621371
+                            ))
+                            .clicked()
+                        {
+                            actions.switch_date = Some(day.date_str.clone());
+                        }
+                    }
+                });
+            }
+
+            // Official NOAA NWS Multi-Period Narrative Forecast
+            if let Some(ref nws) = rep.nws {
+                if !nws.periods.is_empty() {
+                    ui.add_space(7.0);
+                    ui.label(
+                        egui::RichText::new(format!("NOAA NWS FORECAST ({})", nws.office))
+                            .strong()
+                            .size(10.0)
+                            .color(Color32::from_rgb(125, 211, 252)),
+                    );
+                    for p in nws.periods.iter().take(3) {
+                        let pop_s = p
+                            .precip_prob_pct
+                            .map(|v| format!(" · {:.0}% precip", v))
+                            .unwrap_or_default();
+                        ui.label(
+                            egui::RichText::new(format!(
+                                "{}: {:.0}°F · {}{}",
+                                p.name, p.temperature_f, p.short_forecast, pop_s
+                            ))
+                            .size(11.0)
+                            .color(Color32::from_rgb(226, 232, 240)),
+                        )
+                        .on_hover_text(&p.detailed_forecast);
+                    }
+                }
+            }
+
+            if let Some(ref cyc) = rep.hrrr_cycle {
+                ui.add_space(5.0);
+                ui.label(
+                    egui::RichText::new(format!(
+                        "Source: {} ({}-hr bracket · Nested 2D 3 km Grid)",
+                        cyc,
+                        rep.hrrr_bracket_count.max(1)
+                    ))
+                    .size(10.5)
+                    .color(Color32::from_rgb(148, 163, 184)),
+                );
+            }
+
+            ui.add_space(6.0);
+            ui.collapsing("Forecast Spread & Models (P10 / P50 / P90)", |ui| {
+                ui.label(
+                    egui::RichText::new(format!(
+                        "Direct Light Odds:  P10 {:.0}%  ·  Expected {:.0}%  ·  P90 {:.0}%",
+                        v.light_p10_pct, v.light_p50_pct, v.light_p90_pct
+                    ))
+                    .size(11.5)
+                    .color(Color32::from_rgb(226, 232, 240)),
+                );
+                for (m, c) in rep
+                    .consensus
+                    .model_names
+                    .iter()
+                    .zip(rep.consensus.cloud_total_pcts.iter())
+                {
+                    ui.label(
+                        egui::RichText::new(format!("  • {}: {:.0}% cloud", m, c))
+                            .size(11.0)
+                            .color(Color32::from_rgb(148, 163, 184)),
+                    );
+                }
+            });
+
+            // Offline Backcountry Field Card Export & Local Field Report Check-In
+            ui.add_space(7.0);
+            ui.separator();
+            ui.horizontal(|ui| {
+                if pill_button(ui, "📄 Export Offline Field Card", true).clicked() {
+                    actions.export_field_card = true;
+                }
+                if let Some(ref msg) = hud.field_card_status {
+                    ui.label(
+                        egui::RichText::new(msg)
+                            .size(10.0)
+                            .color(Color32::from_rgb(52, 211, 153)),
+                    );
+                }
+            });
+
+            ui.add_space(5.0);
+            ui.collapsing("📝 Log Ground-Truth Field Report (Local SQLite)", |ui| {
+                if let Some(sum) = hc.field_report_summary {
+                    ui.label(
+                        egui::RichText::new(format!(
+                            "History ({} logs): Epic {} · Partial {} · Bust {} · {}",
+                            sum.total_reports,
+                            sum.epic_count,
+                            sum.partial_count,
+                            sum.bust_count,
+                            sum.dominant_crowd
+                        ))
+                        .size(10.5)
+                        .color(Color32::from_rgb(186, 230, 253)),
+                    );
+                }
+                ui.horizontal(|ui| {
+                    ui.label(egui::RichText::new("Light:").size(11.0).color(Color32::LIGHT_GRAY));
+                    for (val, lbl) in [("epic", "Epic"), ("partial", "Partial"), ("bust", "Bust")] {
+                        if pill_button(ui, lbl, hud.field_report_outcome == val).clicked() {
+                            hud.field_report_outcome = val;
+                        }
+                    }
+                });
+                ui.horizontal(|ui| {
+                    ui.label(egui::RichText::new("Crowd:").size(11.0).color(Color32::LIGHT_GRAY));
+                    for (val, lbl) in [
+                        ("empty", "Empty"),
+                        ("moderate", "Moderate"),
+                        ("packed", "Packed"),
+                    ] {
+                        if pill_button(ui, lbl, hud.field_report_crowd == val).clicked() {
+                            hud.field_report_crowd = val;
+                        }
+                    }
+                    if pill_button(ui, "Save", true).clicked() {
+                        actions.submit_field_report =
+                            Some((hud.field_report_outcome, hud.field_report_crowd));
+                    }
+                });
+            });
+        });
+    } else if let Some(err) = hc.weather_error {
+        ui.label(
+            egui::RichText::new(format!("⚠ Forecast fetch error:\n{}", err))
+                .size(11.5)
+                .color(Color32::from_rgb(252, 165, 165)),
+        );
+        ui.add_space(6.0);
+        if pill_button(ui, "↻ Retry Forecast", true).clicked() {
+            actions.refresh_weather = true;
+        }
+    } else {
+        ui.label("Loading live NOAA NWS + 7-day & 3 km HRRR forecast…");
+    }
+}
+
+fn draw_trails_tab(
+    ui: &mut egui::Ui,
+    hud: &mut HudState,
+    hc: &mut HudContext<'_>,
+    actions: &mut HudActions,
+) {
+    ui.horizontal(|ui| {
+        ui.checkbox(hc.show_trails, "3D Color-Coded Trail Ribbons");
+        if hc.trails_loading {
+            ui.spinner();
+        }
+    });
+
+    // Light Category filter pills
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = Vec2::new(4.0, 3.0);
+        for (f, lbl) in [
+            (TrailLightFilter::All, "All Light"),
+            (TrailLightFilter::Alpenglow, "☀ Alpenglow"),
+            (TrailLightFilter::Split, "◐ Split"),
+            (TrailLightFilter::Backlit, "🌅 Backlit"),
+        ] {
+            if pill_button(ui, lbl, hud.trail_light_filter == f).clicked() {
+                hud.trail_light_filter = f;
+            }
+        }
+    });
+
+    // Crowd Tier filter pills
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = Vec2::new(4.0, 3.0);
+        for (f, lbl) in [
+            (TrailCrowdFilter::All, "All Crowds"),
+            (TrailCrowdFilter::QuietGems, "💎 Quiet Gems"),
+            (TrailCrowdFilter::LowCrowd, "🌲 Low-Crowd"),
+        ] {
+            if pill_button(ui, lbl, hud.trail_crowd_filter == f).clicked() {
+                hud.trail_crowd_filter = f;
+            }
+        }
+    });
+
+    ui.add_space(4.0);
+    let filtered: Vec<&PhotoTrail> = hc
+        .trails
+        .iter()
+        .filter(|tr| match hud.trail_light_filter {
+            TrailLightFilter::All => true,
+            TrailLightFilter::Alpenglow => tr.light_category == LightCategory::Alpenglow,
+            TrailLightFilter::Split => tr.light_category == LightCategory::Split,
+            TrailLightFilter::Backlit => tr.light_category == LightCategory::Backlit,
+        })
+        .filter(|tr| match hud.trail_crowd_filter {
+            TrailCrowdFilter::All => true,
+            TrailCrowdFilter::QuietGems => tr.crowd_tier == CrowdTier::QuietGem,
+            TrailCrowdFilter::LowCrowd => {
+                matches!(tr.crowd_tier, CrowdTier::QuietGem | CrowdTier::LowCrowd)
+            }
+        })
+        .collect();
+
+    if filtered.is_empty() {
+        ui.label(
+            egui::RichText::new(if hc.trails_loading {
+                "Discovering nearby trails (local TrailDB + OSM Overpass)…"
+            } else {
+                "No trails match this filter — try 'All Light' or click any ridge to stand there!"
+            })
+            .size(11.5)
+            .color(Color32::LIGHT_GRAY),
+        );
+    } else {
+        egui::ScrollArea::vertical().max_height(430.0).show(ui, |ui| {
+            for tr in filtered {
+                let rc = tr.ribbon_color();
+                let dot_col = Color32::from_rgb(
+                    (rc[0] * 255.0) as u8,
+                    (rc[1] * 255.0) as u8,
+                    (rc[2] * 255.0) as u8,
+                );
+                Frame::NONE
+                    .fill(Color32::from_rgba_unmultiplied(30, 41, 59, 150))
+                    .stroke(Stroke::new(
+                        0.8,
+                        Color32::from_rgba_unmultiplied(148, 163, 184, 42),
+                    ))
+                    .corner_radius(CornerRadius::same(7))
+                    .inner_margin(Margin::symmetric(8, 6))
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.label(egui::RichText::new("●").size(13.0).color(dot_col));
+                            ui.vertical(|ui| {
+                                ui.label(
+                                    egui::RichText::new(&tr.name)
+                                        .strong()
+                                        .size(11.8)
+                                        .color(Color32::from_rgb(248, 250, 252)),
+                                );
+                                let lamp = if tr.headlamp_needed { " · 🔦" } else { "" };
+                                ui.label(
+                                    egui::RichText::new(format!(
+                                        "{:.1} mi · +{} ft · ~{}m{} · [{}]",
+                                        tr.distance_mi,
+                                        tr.gain_ft,
+                                        tr.hike_minutes,
+                                        lamp,
+                                        tr.source_tag
+                                    ))
+                                    .size(10.5)
+                                    .color(Color32::from_rgb(148, 163, 184)),
+                                );
+                                ui.label(
+                                    egui::RichText::new(format!(
+                                        "{} · {} · {}",
+                                        tr.light_label(),
+                                        tr.crowd_label(),
+                                        tr.best_light
+                                    ))
+                                    .size(10.5)
+                                    .color(dot_col),
+                                );
+                                for n in &tr.nudges {
+                                    ui.label(
+                                        egui::RichText::new(format!("💡 {}", n))
+                                            .size(10.0)
+                                            .color(Color32::from_rgb(253, 224, 71)),
+                                    );
+                                }
+                            });
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                if pill_button(ui, "📷 View", false).clicked() {
+                                    actions.jump_to_trail_vantage =
+                                        Some((tr.vantage_lat, tr.vantage_lon));
+                                }
+                            });
+                        });
+                    });
+                ui.add_space(4.0);
+            }
+        });
+    }
+}
+
+fn draw_hunt_tab(
+    ui: &mut egui::Ui,
+    hud: &mut HudState,
+    hc: &HudContext<'_>,
+    actions: &mut HudActions,
+) {
+    ui.horizontal(|ui| {
+        for phase in [HuntPhase::Sunrise, HuntPhase::Sunset] {
+            let lbl = match phase {
+                HuntPhase::Sunrise => "🌅 Sunrise",
+                HuntPhase::Sunset => "🌇 Sunset",
+            };
+            if pill_button(ui, lbl, hud.hunt_phase == phase).clicked() {
+                hud.hunt_phase = phase;
+                actions.run_hunt = true;
+            }
+        }
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            if pill_button(ui, "🔍 Hunt Now", true).clicked() {
+                actions.run_hunt = true;
+            }
+            if hc.hunt_loading {
+                ui.spinner();
+            }
+        });
+    });
+
+    ui.add_space(3.0);
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = Vec2::new(4.0, 3.0);
+        for miles in [75u32, 150, 300] {
+            let sc = HuntScope::RadiusMiles(miles);
+            if pill_button(ui, &format!("{} mi", miles), hud.hunt_scope == sc).clicked() {
+                hud.hunt_scope = sc;
+                actions.run_hunt = true;
+            }
+        }
+        for reg in [
+            HuntRegion::BayArea,
+            HuntRegion::Sierra,
+            HuntRegion::Tetons,
+            HuntRegion::Cascades,
+            HuntRegion::Southwest,
+        ] {
+            let sc = HuntScope::Region(reg);
+            let short = match reg {
+                HuntRegion::BayArea => "Bay Area",
+                HuntRegion::Sierra => "Sierra",
+                HuntRegion::Tetons => "Tetons",
+                HuntRegion::Cascades => "Cascades",
+                HuntRegion::Southwest => "Southwest",
+            };
+            if pill_button(ui, short, hud.hunt_scope == sc).clicked() {
+                hud.hunt_scope = sc;
+                actions.run_hunt = true;
+            }
+        }
+    });
+
+    ui.add_space(5.0);
+    if let Some(err) = hc.hunt_error {
+        ui.label(
+            egui::RichText::new(format!("⚠ {}", err))
+                .size(11.0)
+                .color(Color32::from_rgb(252, 165, 165)),
+        );
+    }
+
+    if let Some(rep) = hc.hunt_report {
+        ui.label(
+            egui::RichText::new(format!(
+                "{} · {} ({} · {} ms)",
+                rep.scope_label,
+                rep.phase.label(),
+                rep.date_str,
+                rep.fetch_ms
+            ))
+            .size(10.5)
+            .color(Color32::from_rgb(148, 163, 184)),
+        );
+        ui.add_space(4.0);
+        egui::ScrollArea::vertical().max_height(395.0).show(ui, |ui| {
+            for (idx, spot) in rep.spots.iter().enumerate() {
+                let score_col = if spot.score >= 74.0 {
+                    Color32::from_rgb(52, 211, 153)
+                } else if spot.score >= 52.0 {
+                    Color32::from_rgb(251, 191, 36)
+                } else {
+                    Color32::from_rgb(248, 113, 113)
+                };
+                Frame::NONE
+                    .fill(Color32::from_rgba_unmultiplied(30, 41, 59, 150))
+                    .stroke(Stroke::new(0.8, score_col.gamma_multiply(0.55)))
+                    .corner_radius(CornerRadius::same(8))
+                    .inner_margin(Margin::symmetric(8, 6))
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                egui::RichText::new(format!("#{} {}", idx + 1, spot.name))
+                                    .strong()
+                                    .size(11.8)
+                                    .color(Color32::from_rgb(248, 250, 252)),
+                            );
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                if pill_button(ui, "Jump", false).clicked() {
+                                    actions.jump_to_hunt_spot = Some((
+                                        spot.name.clone(),
+                                        spot.state.clone(),
+                                        spot.lat,
+                                        spot.lon,
+                                        spot.target_hour_local,
+                                    ));
+                                }
+                                ui.label(
+                                    egui::RichText::new(format!("{:.0}", spot.score))
+                                        .strong()
+                                        .size(13.5)
+                                        .color(score_col),
+                                );
+                            });
+                        });
+                        ui.label(
+                            egui::RichText::new(format!(
+                                "{} {} · {:.0}°F · ☁ {:.0}% · 💧 {:.0}% · {:.0} mph · {:.0} mi away",
+                                spot.weather_icon,
+                                spot.phenomenon,
+                                spot.temp_f,
+                                spot.cloud_pct,
+                                spot.precip_prob_pct,
+                                spot.wind_mph,
+                                spot.distance_miles
+                            ))
+                            .size(10.5)
+                            .color(score_col),
+                        );
+                        ui.label(
+                            egui::RichText::new(&spot.causal_note)
+                                .size(10.5)
+                                .color(Color32::from_rgb(203, 213, 225)),
+                        );
+                    });
+                ui.add_space(4.0);
+            }
+        });
+    } else if !hc.hunt_loading {
+        ui.label(
+            egui::RichText::new("Click 'Hunt Now' to rank the best sunrise/sunset spots nearby in one batched forecast pass.")
+                .size(11.5)
+                .color(Color32::LIGHT_GRAY),
+        );
+    }
+}
+
+fn draw_astro_tab(ui: &mut egui::Ui, hc: &HudContext<'_>, actions: &mut HudActions) {
+    ui.horizontal(|ui| {
+        ui.label(
+            egui::RichText::new("🌌 Tonight's Astro & Annual Solar Calendar")
+                .strong()
+                .size(12.0)
+                .color(Color32::from_rgb(248, 250, 252)),
+        );
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            if pill_button(ui, "↻ Recompute", false).clicked() {
+                actions.request_astro_calendar = true;
+            }
+            if hc.astro_loading {
+                ui.spinner();
+            }
+        });
+    });
+
+    ui.add_space(4.0);
+    if let Some(rep) = hc.astro_report {
+        let a = &rep.astro_night;
+        egui::ScrollArea::vertical().max_height(455.0).show(ui, |ui| {
+            Frame::NONE
+                .fill(Color32::from_rgba_unmultiplied(30, 41, 59, 155))
+                .corner_radius(CornerRadius::same(8))
+                .inner_margin(Margin::symmetric(8, 7))
+                .show(ui, |ui| {
+                    ui.label(
+                        egui::RichText::new(format!(
+                            "🌙 {} ({:.0}% illuminated)",
+                            a.moon_phase_name, a.moon_illumination_pct
+                        ))
+                        .strong()
+                        .size(12.0)
+                        .color(Color32::from_rgb(254, 240, 138)),
+                    );
+                    ui.label(
+                        egui::RichText::new(format!(
+                            "Astro Dark: {} → {}",
+                            a.astronomical_dusk_local, a.astronomical_dawn_local
+                        ))
+                        .size(11.0)
+                        .color(Color32::from_rgb(226, 232, 240)),
+                    );
+                    let mr = a.terrain_moonrise_local.as_deref().unwrap_or("—");
+                    let ms = a.terrain_moonset_local.as_deref().unwrap_or("—");
+                    let lead = a
+                        .terrain_moonset_lead_minutes
+                        .map(|m| format!(" ({}m early behind ridge)", m))
+                        .unwrap_or_default();
+                    ui.label(
+                        egui::RichText::new(format!("3D Ridge Moonrise {} · Moonset {}{}", mr, ms, lead))
+                            .size(10.5)
+                            .color(Color32::from_rgb(186, 230, 253)),
+                    );
+                    if let Some(ref dark_win) = a.shadowed_dark_sky_window_local {
+                        ui.label(
+                            egui::RichText::new(format!(
+                                "✨ True Dark Sky: {} ({} min)",
+                                dark_win, a.shadowed_dark_sky_duration_minutes
+                            ))
+                            .size(11.0)
+                            .color(Color32::from_rgb(52, 211, 153)),
+                        );
+                    }
+                    let mw = if a.galactic_core_visible {
+                        format!(
+                            "🌌 Galactic Core Visible: {}",
+                            a.galactic_core_window_local.as_deref().unwrap_or("Tonight")
+                        )
+                    } else {
+                        "🌌 Galactic Core below horizon tonight".to_string()
+                    };
+                    ui.label(
+                        egui::RichText::new(mw)
+                            .size(11.0)
+                            .color(Color32::from_rgb(196, 181, 253)),
+                    );
+                });
+
+            ui.add_space(7.0);
+            ui.label(
+                egui::RichText::new(format!(
+                    "ANNUAL SOLAR NOTCH ALIGNMENTS ({} · {} terrain notches — click date to preview)",
+                    rep.year, rep.notches_detected
+                ))
+                .strong()
+                .size(10.0)
+                .color(Color32::from_rgb(148, 163, 184)),
+            );
+            ui.add_space(3.0);
+
+            if rep.annual_alignments.is_empty() {
+                ui.label(
+                    egui::RichText::new("No deep horizon notches detected from center pin — open terrain horizon!")
+                        .size(11.0)
+                        .color(Color32::LIGHT_GRAY),
+                );
+            } else {
+                for entry in rep.annual_alignments.iter().take(24) {
+                    let lbl = format!(
+                        "{} · {} {} · Az {:.0}° / El {:.1}°",
+                        entry.date_str,
+                        entry.phase,
+                        entry.peak_local_time,
+                        entry.sun_azimuth_deg,
+                        entry.sun_elevation_deg
+                    );
+                    let active = entry.date_str == hc.date_str;
+                    if pill_button(ui, &lbl, active).clicked() {
+                        actions.switch_date = Some(entry.date_str.clone());
+                    }
+                }
+            }
+        });
+    } else if hc.astro_loading {
+        ui.label("Scanning 360° 3D DEM horizon profile & lunar ephemeris…");
+    } else {
+        ui.label("Click Recompute to scan horizon notches and tonight's Milky Way windows.");
+    }
+}
+
+fn draw_webcams_tab(ui: &mut egui::Ui, hc: &HudContext<'_>, actions: &mut HudActions) {
+    ui.horizontal(|ui| {
+        ui.label(
+            egui::RichText::new("📹 Live Mountain Webcams (ALERTCA & PhenoCam)")
+                .strong()
+                .size(11.5)
+                .color(Color32::from_rgb(248, 250, 252)),
+        );
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            if pill_button(ui, "↻", false).clicked() {
+                actions.request_webcams = true;
+            }
+            if hc.webcams_loading {
+                ui.spinner();
+            }
+        });
+    });
+
+    if let Some(err) = hc.webcam_error {
+        ui.label(
+            egui::RichText::new(format!("⚠ {}", err))
+                .size(11.0)
+                .color(Color32::from_rgb(252, 165, 165)),
+        );
+    }
+
+    if !hc.webcams.is_empty() {
+        ui.add_space(3.0);
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = Vec2::new(4.0, 3.0);
+            for (idx, cam) in hc.webcams.iter().enumerate() {
+                let short_name: String = cam.name.chars().take(20).collect();
+                let lbl = format!("{} ({:.0}km)", short_name, cam.distance_km);
+                if pill_button(ui, &lbl, idx == hc.selected_webcam_idx).clicked() {
+                    actions.select_webcam_idx = Some(idx);
+                }
+            }
+        });
+    }
+
+    ui.add_space(5.0);
+    if let (Some(frame), Some(tex)) = (hc.webcam_frame, hc.webcam_texture) {
+        let w = 352.0_f32;
+        let aspect = frame.width as f32 / frame.height.max(1) as f32;
+        let h = (w / aspect).clamp(140.0, 240.0);
+        ui.image(egui::load::SizedTexture::new(tex.id(), Vec2::new(w, h)));
+        ui.add_space(4.0);
+        ui.horizontal(|ui| {
+            ui.label(
+                egui::RichText::new(format!(
+                    "{} · {} ({:.0} ft)",
+                    frame.camera.source,
+                    frame.camera.name,
+                    frame.camera.elevation_m * 3.28084
+                ))
+                .strong()
+                .size(11.0)
+                .color(Color32::from_rgb(248, 250, 252)),
+            );
+        });
+        ui.label(
+            egui::RichText::new(format!(
+                "Empirical Sky: {} · Alpenglow {:.0}/100 · R/B {:.2}",
+                frame.metrics.sky_label,
+                frame.metrics.empirical_alpenglow_score,
+                frame.metrics.rb_warmth
+            ))
+            .size(11.0)
+            .color(Color32::from_rgb(253, 224, 71)),
+        );
+        ui.add_space(4.0);
+        if pill_button(ui, "📷 Snap 3D Camera to Webcam Pose", true).clicked() {
+            actions.snap_camera_to_webcam = Some(frame.camera.clone());
+        }
+    } else if hc.webcams_loading {
+        ui.label("Fetching nearest live mountain webcam feed…");
+    } else if hc.webcams.is_empty() {
+        ui.label(
+            egui::RichText::new("No ALERTCalifornia or PhenoCam feeds found within 90 km of this coordinate.")
+                .size(11.0)
+                .color(Color32::LIGHT_GRAY),
+        );
+    }
+}
+
+fn draw_raylab_tab(ui: &mut egui::Ui, hc: &HudContext<'_>) {
+    egui::ScrollArea::vertical().max_height(480.0).show(ui, |ui| {
+        ui.label(
+            egui::RichText::new("☀ 0–380 km Solar Ray Cross-Section")
+                .strong()
+                .size(12.0)
+                .color(Color32::from_rgb(248, 250, 252)),
+        );
+        if let Some(cs) = hc
+            .weather
+            .and_then(|r| r.corridor_ray.as_ref())
+            .map(|c| &c.cross_section)
+        {
+            draw_cross_section_plot(ui, cs);
+        } else {
+            ui.label("Loading 0–380 km corridor raymarch…");
+        }
+
+        ui.add_space(10.0);
+        ui.separator();
+        ui.label(
+            egui::RichText::new("🔥 Directional Sky-Dome Fire Compass")
+                .strong()
+                .size(12.0)
+                .color(Color32::from_rgb(248, 250, 252)),
+        );
+        if let Some(sdf) = hc.weather.and_then(|r| r.sky_dome_fire.as_ref()) {
+            draw_sky_dome_compass(ui, sdf, hc.sun_az_deg);
+        } else {
+            ui.label("Loading directional sky-dome fire…");
+        }
+    });
+}
+
+fn draw_scene_tab(ui: &mut egui::Ui, hc: &mut HudContext<'_>, actions: &mut HudActions) {
+    ui.horizontal(|ui| {
+        if pill_button(ui, "2D Map", hc.camera.mode == CameraMode::Map2D).clicked() {
+            hc.camera.set_mode(CameraMode::Map2D);
+        }
+        if pill_button(ui, "3D Orbit", hc.camera.mode == CameraMode::Orbit).clicked() {
+            hc.camera.set_mode(CameraMode::Orbit);
+        }
+        if pill_button(ui, "Viewfinder", hc.camera.mode == CameraMode::Viewfinder).clicked() {
+            hc.camera.set_mode(CameraMode::Viewfinder);
+        }
+    });
+    if hc.camera.mode == CameraMode::Viewfinder {
+        ui.add_space(4.0);
+        ui.horizontal_wrapped(|ui| {
+            for fl in [16.0, 24.0, 35.0, 50.0, 85.0, 135.0, 200.0] {
+                if pill_button(
+                    ui,
+                    &format!("{:.0}mm", fl),
+                    (hc.camera.focal_length_mm - fl).abs() < 2.0,
+                )
+                .clicked()
+                {
+                    hc.camera.focal_length_mm = fl;
+                }
+            }
+        });
+    }
+
+    ui.add_space(6.0);
+    ui.separator();
+    ui.checkbox(hc.show_volumetric_clouds, "☁ 3D Volumetric Fluid Clouds (Half-Res GPU)");
+    if *hc.show_volumetric_clouds {
+        ui.horizontal(|ui| {
+            ui.checkbox(hc.live_wind_evolution, "Live Wind Advection");
+            if pill_button(ui, "↻ Reseed", false).clicked() {
+                actions.rebuild_clouds = true;
+            }
+        });
+        if let Some(tel) = hc.cloud_telemetry {
+            ui.label(
+                egui::RichText::new(format!(
+                    "LCL {:.0} ft · Freeze {:.0} ft · Fr {:.2} · Cloud L/M/H {:.0}/{:.0}/{:.0}%",
+                    tel.lcl_altitude_m * 3.28084,
+                    tel.freezing_level_m * 3.28084,
+                    tel.froude_number,
+                    tel.low_cloud_coverage,
+                    tel.mid_cloud_coverage,
+                    tel.high_cirrus_coverage
+                ))
+                .size(10.5)
+                .color(Color32::from_rgb(186, 230, 253)),
+            );
+        }
+    }
+
+    ui.add_space(4.0);
+    ui.checkbox(hc.show_light_rays, "☀ 3D Light-Ray Vector Field & Shadow Boundaries");
+    if *hc.show_light_rays {
+        ui.add(egui::Slider::new(hc.light_ray_opacity, 0.25..=1.8).text("Light Ray Intensity"));
+    }
+    ui.add(egui::Slider::new(hc.shadow_depth, 0.7..=1.55).text("Shadow Darkness"));
+    ui.checkbox(hc.show_trees, "🌲 3D Instanced Conifer Forests");
+    ui.checkbox(hc.show_trails, "🥾 3D Color-Coded Trail Ribbons");
+    ui.checkbox(hc.show_precip, "🌧 3D Rain & Snow Precipitation");
+    ui.add_space(4.0);
+    ui.label(
+        egui::RichText::new(
+            "Grab & Drag: Pan · Right/Shift-Drag: Orbit · Scroll/Pinch: Zoom · WASD/QE/R · Click: Inspect LOS",
+        )
+        .size(10.0)
+        .color(Color32::from_rgb(148, 163, 184)),
+    );
+}
+
+fn draw_sightline_profile_plot(ui: &mut egui::Ui, rep: &CustomTripodAnalysisReport) {
+    let samples = &rep.sightline_profile;
+    if samples.len() < 2 {
+        return;
+    }
+    let desired = Vec2::new(320.0, 92.0);
+    let (rect, _) = ui.allocate_exact_size(desired, egui::Sense::hover());
+    let painter = ui.painter_at(rect);
+    painter.rect_filled(rect, 6.0, Color32::from_rgba_unmultiplied(15, 23, 42, 220));
+
+    let max_d = samples.last().map(|s| s.distance_m).unwrap_or(1000.0).max(50.0) as f32;
+    let mut min_z = f32::INFINITY;
+    let mut max_z = f32::NEG_INFINITY;
+    for s in samples {
+        min_z = min_z
+            .min(s.terrain_elevation_m as f32)
+            .min(s.sightline_elevation_m as f32);
+        max_z = max_z
+            .max(s.terrain_elevation_m as f32)
+            .max(s.sightline_elevation_m as f32);
+    }
+    let z_span = (max_z - min_z).max(80.0);
+    let pad = 7.0;
+    let x_of = |d: f32| rect.left() + pad + (d / max_d).clamp(0.0, 1.0) * (rect.width() - pad * 2.0);
+    let y_of = |z: f32| {
+        rect.bottom() - pad - ((z - min_z) / z_span).clamp(0.0, 1.0) * (rect.height() - pad * 2.0)
+    };
+
+    // Terrain profile polyline + subtle vertical fill bars
+    let terr_pts: Vec<Pos2> = samples
+        .iter()
+        .map(|s| Pos2::new(x_of(s.distance_m as f32), y_of(s.terrain_elevation_m as f32)))
+        .collect();
+    for p in &terr_pts {
+        painter.line_segment(
+            [*p, Pos2::new(p.x, rect.bottom() - pad)],
+            Stroke::new(3.5, Color32::from_rgba_unmultiplied(71, 85, 105, 130)),
+        );
+    }
+    painter.add(egui::Shape::line(
+        terr_pts,
+        Stroke::new(1.6, Color32::from_rgb(148, 163, 184)),
+    ));
+
+    // Sightline ray
+    let ray_col = if rep.sightline.is_visible {
+        Color32::from_rgb(52, 211, 153)
+    } else {
+        Color32::from_rgb(248, 113, 113)
+    };
+    let ray_pts: Vec<Pos2> = samples
+        .iter()
+        .map(|s| Pos2::new(x_of(s.distance_m as f32), y_of(s.sightline_elevation_m as f32)))
+        .collect();
+    painter.add(egui::Shape::line(ray_pts, Stroke::new(2.0, ray_col)));
+}
+
 fn draw_cross_section_plot(ui: &mut egui::Ui, samples: &[CorridorCrossSectionSample]) {
-    let desired = Vec2::new(336.0, 128.0);
+    let desired = Vec2::new(350.0, 128.0);
     let (rect, _) = ui.allocate_exact_size(desired, egui::Sense::hover());
     let painter = ui.painter_at(rect);
     painter.rect_filled(rect, 6.0, Color32::from_rgba_unmultiplied(15, 23, 42, 220));
@@ -1005,28 +2059,58 @@ fn draw_cross_section_plot(ui: &mut egui::Ui, samples: &[CorridorCrossSectionSam
     let max_d = samples.last().map(|s| s.distance_km).unwrap_or(380.0).max(180.0) as f32;
     let max_alt = 12_500.0_f32;
     let pad = 8.0;
-    let x_of = |d_km: f32| rect.right() - pad - (d_km / max_d).clamp(0.0, 1.0) * (rect.width() - pad * 2.0);
-    let y_of = |z_m: f32| rect.bottom() - pad - (z_m / max_alt).clamp(0.0, 1.0) * (rect.height() - pad * 2.0);
+    let x_of =
+        |d_km: f32| rect.right() - pad - (d_km / max_d).clamp(0.0, 1.0) * (rect.width() - pad * 2.0);
+    let y_of = |z_m: f32| {
+        rect.bottom() - pad - (z_m / max_alt).clamp(0.0, 1.0) * (rect.height() - pad * 2.0)
+    };
 
     let col_w = ((rect.width() - pad * 2.0) / samples.len().max(1) as f32).max(4.0);
     for s in samples {
         let cx = x_of(s.distance_km as f32);
         if s.high_cf > 0.05 {
-            let r = Rect::from_min_max(Pos2::new(cx - col_w * 0.5, y_of(11_200.0)), Pos2::new(cx + col_w * 0.5, y_of(6_200.0)));
-            painter.rect_filled(r, 0.0, Color32::from_rgba_unmultiplied(251, 191, 36, (s.high_cf * 150.0) as u8));
+            let r = Rect::from_min_max(
+                Pos2::new(cx - col_w * 0.5, y_of(11_200.0)),
+                Pos2::new(cx + col_w * 0.5, y_of(6_200.0)),
+            );
+            painter.rect_filled(
+                r,
+                0.0,
+                Color32::from_rgba_unmultiplied(251, 191, 36, (s.high_cf * 150.0) as u8),
+            );
         }
         if s.mid_cf > 0.05 {
-            let r = Rect::from_min_max(Pos2::new(cx - col_w * 0.5, y_of(5_800.0)), Pos2::new(cx + col_w * 0.5, y_of(2_600.0)));
-            painter.rect_filled(r, 0.0, Color32::from_rgba_unmultiplied(148, 163, 184, (s.mid_cf * 170.0) as u8));
+            let r = Rect::from_min_max(
+                Pos2::new(cx - col_w * 0.5, y_of(5_800.0)),
+                Pos2::new(cx + col_w * 0.5, y_of(2_600.0)),
+            );
+            painter.rect_filled(
+                r,
+                0.0,
+                Color32::from_rgba_unmultiplied(148, 163, 184, (s.mid_cf * 170.0) as u8),
+            );
         }
         if s.bl_cf > 0.05 {
-            let r = Rect::from_min_max(Pos2::new(cx - col_w * 0.5, y_of(s.bl_top_asl_m as f32)), Pos2::new(cx + col_w * 0.5, y_of(s.terrain_asl_m as f32)));
-            painter.rect_filled(r, 0.0, Color32::from_rgba_unmultiplied(45, 212, 191, (s.bl_cf * 195.0) as u8));
+            let r = Rect::from_min_max(
+                Pos2::new(cx - col_w * 0.5, y_of(s.bl_top_asl_m as f32)),
+                Pos2::new(cx + col_w * 0.5, y_of(s.terrain_asl_m as f32)),
+            );
+            painter.rect_filled(
+                r,
+                0.0,
+                Color32::from_rgba_unmultiplied(45, 212, 191, (s.bl_cf * 195.0) as u8),
+            );
         }
     }
 
-    let terr_pts: Vec<Pos2> = samples.iter().map(|s| Pos2::new(x_of(s.distance_km as f32), y_of(s.terrain_asl_m as f32))).collect();
-    painter.add(egui::Shape::line(terr_pts, Stroke::new(1.6, Color32::from_rgb(100, 116, 139))));
+    let terr_pts: Vec<Pos2> = samples
+        .iter()
+        .map(|s| Pos2::new(x_of(s.distance_km as f32), y_of(s.terrain_asl_m as f32)))
+        .collect();
+    painter.add(egui::Shape::line(
+        terr_pts,
+        Stroke::new(1.6, Color32::from_rgb(100, 116, 139)),
+    ));
 
     for win in samples.windows(2) {
         let a = &win[0];
@@ -1046,9 +2130,11 @@ fn draw_cross_section_plot(ui: &mut egui::Ui, samples: &[CorridorCrossSectionSam
     }
 
     ui.label(
-        egui::RichText::new("380 km Horizon (Left) → 0 km Target (Right) · Teal=Fog · Grey=Mid · Gold=Cirrus")
-            .size(10.0)
-            .color(Color32::from_rgb(148, 163, 184)),
+        egui::RichText::new(
+            "380 km Horizon (Left) → 0 km Target (Right) · Teal=Fog · Grey=Mid · Gold=Cirrus",
+        )
+        .size(10.0)
+        .color(Color32::from_rgb(148, 163, 184)),
     );
 }
 
@@ -1065,14 +2151,14 @@ fn draw_sky_dome_compass(ui: &mut egui::Ui, sdf: &SkyDomeFireReport, sun_az_deg:
         .size(11.0)
         .color(Color32::from_rgb(254, 215, 170)),
     );
-    let desired = Vec2::new(336.0, 125.0);
+    let desired = Vec2::new(350.0, 128.0);
     let (rect, _) = ui.allocate_exact_size(desired, egui::Sense::hover());
     let painter = ui.painter_at(rect);
     painter.rect_filled(rect, 6.0, Color32::from_rgba_unmultiplied(15, 23, 42, 220));
 
     let centers = [
-        (Pos2::new(rect.left() + 85.0, rect.center().y + 5.0), false, "Golden Hour"),
-        (Pos2::new(rect.right() - 85.0, rect.center().y + 5.0), true, "Alpenglow (-1.8°)"),
+        (Pos2::new(rect.left() + 88.0, rect.center().y + 5.0), false, "Golden Hour"),
+        (Pos2::new(rect.right() - 88.0, rect.center().y + 5.0), true, "Alpenglow (-1.8°)"),
     ];
     for (center, is_alp, title) in centers {
         painter.text(
@@ -1082,12 +2168,28 @@ fn draw_sky_dome_compass(ui: &mut egui::Ui, sdf: &SkyDomeFireReport, sun_az_deg:
             egui::FontId::proportional(10.5),
             Color32::from_rgb(203, 213, 225),
         );
-        painter.circle_stroke(center, 44.0, Stroke::new(1.0, Color32::from_rgba_unmultiplied(148, 163, 184, 70)));
-        painter.circle_stroke(center, 24.0, Stroke::new(0.8, Color32::from_rgba_unmultiplied(148, 163, 184, 45)));
+        painter.circle_stroke(
+            center,
+            44.0,
+            Stroke::new(1.0, Color32::from_rgba_unmultiplied(148, 163, 184, 70)),
+        );
+        painter.circle_stroke(
+            center,
+            24.0,
+            Stroke::new(0.8, Color32::from_rgba_unmultiplied(148, 163, 184, 45)),
+        );
 
         for sec in &sdf.sectors {
-            let score = if is_alp { sec.alpenglow_fire_score } else { sec.primary_fire_score };
-            let rgb = if is_alp { sec.alpenglow_rgb } else { sec.primary_rgb };
+            let score = if is_alp {
+                sec.alpenglow_fire_score
+            } else {
+                sec.primary_fire_score
+            };
+            let rgb = if is_alp {
+                sec.alpenglow_rgb
+            } else {
+                sec.primary_rgb
+            };
             let r_px = if sec.ring_km < 1.0 {
                 0.0
             } else if sec.ring_km < 50.0 {

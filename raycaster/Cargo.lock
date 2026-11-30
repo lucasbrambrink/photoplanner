@@ -3047,11 +3047,14 @@ dependencies = [
  "egui",
  "egui-wgpu",
  "glam",
+ "image",
  "pollster",
+ "pp-atmosphere",
  "pp-raycast",
  "pp-render",
  "pp-solar",
  "pp-terrain",
+ "pp-trails",
  "pp-weather",
  "wgpu",
 ]
@@ -3080,6 +3083,7 @@ dependencies = [
  "glam",
  "image",
  "pollster",
+ "pp-atmosphere",
  "pp-raycast",
  "pp-solar",
  "pp-terrain",
@@ -3124,6 +3128,7 @@ dependencies = [
  "rusqlite",
  "serde",
  "serde_json",
+ "ureq",
 ]
 
 [[package]]
@@ -3139,10 +3144,12 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "chrono",
+ "image",
  "pp-raycast",
  "pp-solar",
  "pp-terrain",
  "rayon",
+ "rusqlite",
  "serde",
  "serde_json",
  "ureq",

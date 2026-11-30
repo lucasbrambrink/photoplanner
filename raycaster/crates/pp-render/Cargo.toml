@@ -16,4 +16,5 @@ wgpu.workspace = true
 pp-solar = { path = "../pp-solar" }
 pp-terrain = { path = "../pp-terrain" }
 pp-raycast = { path = "../pp-raycast" }
+pp-atmosphere = { path = "../pp-atmosphere" }
 pp-weather = { path = "../pp-weather" }

@@ -46,6 +46,8 @@ pub struct FrameParams {
     pub show_light_rays: bool,
     /// Visual intensity multiplier for the 3D light-ray vector field (`0.2..1.8`, default `1.0`)
     pub light_ray_opacity: f32,
+    /// Draw half-res depth-aware 3D volumetric fluid clouds (`pp-atmosphere` -> `clouds.wgsl`)
+    pub show_volumetric_clouds: bool,
     pub weather: WeatherVisualState,
 }
 
@@ -62,6 +64,7 @@ impl Default for FrameParams {
             show_trails: true,
             show_light_rays: true,
             light_ray_opacity: 1.0,
+            show_volumetric_clouds: true,
             weather: WeatherVisualState::default(),
         }
     }
@@ -98,17 +101,23 @@ pub struct PhotoRenderer {
     terrain_bgl: wgpu::BindGroupLayout,
     trees_bgl: wgpu::BindGroupLayout,
     shadow_cs_bgl: wgpu::BindGroupLayout,
+    cloud_raymarch_bgl: wgpu::BindGroupLayout,
+    cloud_comp_bgl: wgpu::BindGroupLayout,
 
     sky_bg: wgpu::BindGroup,
     terrain_bg: Option<wgpu::BindGroup>,
     trees_bg: Option<wgpu::BindGroup>,
     shadow_cs_bg: Option<wgpu::BindGroup>,
+    cloud_raymarch_bg: wgpu::BindGroup,
+    cloud_comp_bg: wgpu::BindGroup,
 
     shadow_compute_pipeline: wgpu::ComputePipeline,
     sky_pipeline: wgpu::RenderPipeline,
     terrain_pipeline: wgpu::RenderPipeline,
     trees_pipeline: wgpu::RenderPipeline,
     trails_pipeline: wgpu::RenderPipeline,
+    clouds_raymarch_pipeline: wgpu::RenderPipeline,
+    clouds_comp_pipeline: wgpu::RenderPipeline,
     light_rays_pipeline: wgpu::RenderPipeline,
     precip_pipeline: wgpu::RenderPipeline,
 
@@ -129,8 +138,9 @@ pub struct PhotoRenderer {
     light_rays_vert_count: u32,
 
     sampler_linear: wgpu::Sampler,
+    sampler_repeat: wgpu::Sampler,
 
-    // Retained texture views so LUT updates can rebuild terrain bind group cleanly
+    // Retained texture views so LUT/cloud/resize updates can rebuild bind groups cleanly
     height_view: Option<wgpu::TextureView>,
     detail_view: Option<wgpu::TextureView>,
     near_view: Option<wgpu::TextureView>,
@@ -138,6 +148,12 @@ pub struct PhotoRenderer {
     shadow_view: Option<wgpu::TextureView>,
     corridor_lut_view: wgpu::TextureView,
     has_corridor_lut: f32,
+
+    cloud_vol_view: wgpu::TextureView,
+    detail_noise_3d_view: wgpu::TextureView,
+    cloud_domain_m: f32,
+    cloud_z_base_m: f32,
+    cloud_z_top_m: f32,
 
     // Shadow map cache state
     height_res: u32,
@@ -151,20 +167,27 @@ pub struct PhotoRenderer {
     max_elev_m: f32,
     has_imagery: f32,
 
-    // Offscreen render target
+    // Offscreen render targets (full-res color/depth + half-res volumetric cloud buffer)
     pub width: u32,
     pub height: u32,
     color_tex: wgpu::Texture,
     pub color_view: wgpu::TextureView,
     depth_tex: wgpu::Texture,
     depth_view: wgpu::TextureView,
+    cloud_half_tex: wgpu::Texture,
+    cloud_half_view: wgpu::TextureView,
 }
 
-fn create_targets(
-    device: &wgpu::Device,
-    width: u32,
-    height: u32,
-) -> (wgpu::Texture, wgpu::TextureView, wgpu::Texture, wgpu::TextureView) {
+struct RenderTargets {
+    color_tex: wgpu::Texture,
+    color_view: wgpu::TextureView,
+    depth_tex: wgpu::Texture,
+    depth_view: wgpu::TextureView,
+    cloud_half_tex: wgpu::Texture,
+    cloud_half_view: wgpu::TextureView,
+}
+
+fn create_targets(device: &wgpu::Device, width: u32, height: u32) -> RenderTargets {
     let w = width.max(64);
     let h = height.max(64);
     let color_tex = device.create_texture(&wgpu::TextureDescriptor {
@@ -196,11 +219,80 @@ fn create_targets(
         sample_count: 1,
         dimension: wgpu::TextureDimension::D2,
         format: wgpu::TextureFormat::Depth32Float,
-        usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
         view_formats: &[],
     });
     let depth_view = depth_tex.create_view(&wgpu::TextureViewDescriptor::default());
-    (color_tex, color_view, depth_tex, depth_view)
+
+    let cloud_half_tex = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("pp_cloud_half_color"),
+        size: wgpu::Extent3d {
+            width: (w / 2).max(32),
+            height: (h / 2).max(32),
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::Rgba8Unorm,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+        view_formats: &[],
+    });
+    let cloud_half_view = cloud_half_tex.create_view(&wgpu::TextureViewDescriptor::default());
+
+    RenderTargets {
+        color_tex,
+        color_view,
+        depth_tex,
+        depth_view,
+        cloud_half_tex,
+        cloud_half_view,
+    }
+}
+
+fn create_rgba8_3d_texture_view(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    label: &str,
+    bytes: &[u8],
+    nx: u32,
+    ny: u32,
+    nz: u32,
+) -> wgpu::TextureView {
+    let tex = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some(label),
+        size: wgpu::Extent3d {
+            width: nx,
+            height: ny,
+            depth_or_array_layers: nz,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D3,
+        format: wgpu::TextureFormat::Rgba8Unorm,
+        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+        view_formats: &[],
+    });
+    queue.write_texture(
+        wgpu::TexelCopyTextureInfo {
+            texture: &tex,
+            mip_level: 0,
+            origin: wgpu::Origin3d::ZERO,
+            aspect: wgpu::TextureAspect::All,
+        },
+        bytes,
+        wgpu::TexelCopyBufferLayout {
+            offset: 0,
+            bytes_per_row: Some(nx * 4),
+            rows_per_image: Some(ny),
+        },
+        wgpu::Extent3d {
+            width: nx,
+            height: ny,
+            depth_or_array_layers: nz,
+        },
+    );
+    tex.create_view(&wgpu::TextureViewDescriptor::default())
 }
 
 fn create_rgba8_texture_view(
@@ -285,11 +377,45 @@ impl PhotoRenderer {
             label: Some("pp_linear_clamp"),
             address_mode_u: wgpu::AddressMode::ClampToEdge,
             address_mode_v: wgpu::AddressMode::ClampToEdge,
+            address_mode_w: wgpu::AddressMode::ClampToEdge,
             mag_filter: wgpu::FilterMode::Linear,
             min_filter: wgpu::FilterMode::Linear,
             mipmap_filter: wgpu::MipmapFilterMode::Linear,
             ..Default::default()
         });
+
+        let sampler_repeat = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("pp_linear_repeat_3d"),
+            address_mode_u: wgpu::AddressMode::Repeat,
+            address_mode_v: wgpu::AddressMode::Repeat,
+            address_mode_w: wgpu::AddressMode::Repeat,
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            mipmap_filter: wgpu::MipmapFilterMode::Linear,
+            ..Default::default()
+        });
+
+        // Static 64x64x64 procedural Worley/Perlin 3D cloud detail noise volume (uploaded once!)
+        let detail_noise_bytes = pp_atmosphere::generate_detail_noise_volume_64(1337);
+        let detail_noise_3d_view = create_rgba8_3d_texture_view(
+            device,
+            queue,
+            "pp_cloud_detail_3d",
+            &detail_noise_bytes,
+            64,
+            64,
+            64,
+        );
+        // 1x1x1 dummy transparent 3D cloud volume until FluidAtmosphere finishes spinning up
+        let cloud_vol_view = create_rgba8_3d_texture_view(
+            device,
+            queue,
+            "pp_dummy_cloud_vol_3d",
+            &[0, 0, 128, 0],
+            1,
+            1,
+            1,
+        );
 
         // 1x1 dummy corridor LUT until live Tier-2 HRRR LUT arrives
         let corridor_lut_view = create_rgba8_texture_view(
@@ -833,7 +959,197 @@ impl PhotoRenderer {
         });
         let light_rays_vert_count = lr_verts.len() as u32;
 
-        let (color_tex, color_view, depth_tex, depth_view) = create_targets(device, width, height);
+        let targets = create_targets(device, width, height);
+
+        // 5. Half-Res Depth-Aware 3D Volumetric Cloud Raymarch & Composite Pipelines
+        let cloud_raymarch_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("pp_cloud_raymarch_bgl"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D3,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 2,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D3,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 3,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Depth,
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 4,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 5,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 6,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+            ],
+        });
+
+        let cloud_comp_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("pp_cloud_comp_bgl"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+            ],
+        });
+
+        let clouds_mod = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("clouds.wgsl"),
+            source: wgpu::ShaderSource::Wgsl(include_str!("shaders/clouds.wgsl").into()),
+        });
+        let clouds_comp_mod = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("clouds_composite.wgsl"),
+            source: wgpu::ShaderSource::Wgsl(include_str!("shaders/clouds_composite.wgsl").into()),
+        });
+
+        let cloud_rm_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("pp_cloud_rm_pl"),
+            bind_group_layouts: &[Some(&cloud_raymarch_bgl)],
+            immediate_size: 0,
+        });
+        let clouds_raymarch_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("pp_clouds_raymarch_pipeline"),
+            layout: Some(&cloud_rm_pl),
+            vertex: wgpu::VertexState {
+                module: &clouds_mod,
+                entry_point: Some("vs_fullscreen"),
+                buffers: &[],
+                compilation_options: Default::default(),
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &clouds_mod,
+                entry_point: Some("fs_raymarch"),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: target_format,
+                    blend: Some(wgpu::BlendState::REPLACE),
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+                compilation_options: Default::default(),
+            }),
+            primitive: wgpu::PrimitiveState::default(),
+            depth_stencil: None,
+            multisample: Default::default(),
+            multiview_mask: None,
+            cache: None,
+        });
+
+        let cloud_comp_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("pp_cloud_comp_pl"),
+            bind_group_layouts: &[Some(&cloud_comp_bgl)],
+            immediate_size: 0,
+        });
+        let clouds_comp_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("pp_clouds_comp_pipeline"),
+            layout: Some(&cloud_comp_pl),
+            vertex: wgpu::VertexState {
+                module: &clouds_comp_mod,
+                entry_point: Some("vs_fullscreen"),
+                buffers: &[],
+                compilation_options: Default::default(),
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &clouds_comp_mod,
+                entry_point: Some("fs_composite"),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: target_format,
+                    blend: Some(wgpu::BlendState::ALPHA_BLENDING),
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+                compilation_options: Default::default(),
+            }),
+            primitive: wgpu::PrimitiveState::default(),
+            depth_stencil: Some(wgpu::DepthStencilState {
+                format: wgpu::TextureFormat::Depth32Float,
+                depth_write_enabled: Some(false),
+                depth_compare: Some(wgpu::CompareFunction::Always),
+                stencil: Default::default(),
+                bias: Default::default(),
+            }),
+            multisample: Default::default(),
+            multiview_mask: None,
+            cache: None,
+        });
+
+        let cloud_raymarch_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("pp_cloud_raymarch_bg"),
+            layout: &cloud_raymarch_bgl,
+            entries: &[
+                wgpu::BindGroupEntry { binding: 0, resource: uniform_buf.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&cloud_vol_view) },
+                wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(&detail_noise_3d_view) },
+                wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::TextureView(&targets.depth_view) },
+                wgpu::BindGroupEntry { binding: 4, resource: wgpu::BindingResource::TextureView(&corridor_lut_view) },
+                wgpu::BindGroupEntry { binding: 5, resource: wgpu::BindingResource::Sampler(&sampler_linear) },
+                wgpu::BindGroupEntry { binding: 6, resource: wgpu::BindingResource::Sampler(&sampler_repeat) },
+            ],
+        });
+        let cloud_comp_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("pp_cloud_comp_bg"),
+            layout: &cloud_comp_bgl,
+            entries: &[
+                wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&targets.cloud_half_view) },
+                wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::Sampler(&sampler_linear) },
+            ],
+        });
 
         Self {
             uniform_buf,
@@ -841,15 +1157,21 @@ impl PhotoRenderer {
             terrain_bgl,
             trees_bgl,
             shadow_cs_bgl,
+            cloud_raymarch_bgl,
+            cloud_comp_bgl,
             sky_bg,
             terrain_bg: None,
             trees_bg: None,
             shadow_cs_bg: None,
+            cloud_raymarch_bg,
+            cloud_comp_bg,
             shadow_compute_pipeline,
             sky_pipeline,
             terrain_pipeline,
             trees_pipeline,
             trails_pipeline,
+            clouds_raymarch_pipeline,
+            clouds_comp_pipeline,
             light_rays_pipeline,
             precip_pipeline,
             terrain_vb,
@@ -865,6 +1187,7 @@ impl PhotoRenderer {
             light_rays_vb,
             light_rays_vert_count,
             sampler_linear,
+            sampler_repeat,
             height_view: None,
             detail_view: None,
             near_view: None,
@@ -872,6 +1195,11 @@ impl PhotoRenderer {
             shadow_view: None,
             corridor_lut_view,
             has_corridor_lut: 0.0,
+            cloud_vol_view,
+            detail_noise_3d_view,
+            cloud_domain_m: 0.0,
+            cloud_z_base_m: 0.0,
+            cloud_z_top_m: 12_200.0,
             height_res: 1024,
             last_shadow_sun: None,
             shadow_dispatches: 0,
@@ -882,11 +1210,37 @@ impl PhotoRenderer {
             has_imagery: 0.0,
             width: width.max(64),
             height: height.max(64),
-            color_tex,
-            color_view,
-            depth_tex,
-            depth_view,
+            color_tex: targets.color_tex,
+            color_view: targets.color_view,
+            depth_tex: targets.depth_tex,
+            depth_view: targets.depth_view,
+            cloud_half_tex: targets.cloud_half_tex,
+            cloud_half_view: targets.cloud_half_view,
         }
+    }
+
+    fn rebuild_cloud_bind_groups(&mut self, device: &wgpu::Device) {
+        self.cloud_raymarch_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("pp_cloud_raymarch_bg"),
+            layout: &self.cloud_raymarch_bgl,
+            entries: &[
+                wgpu::BindGroupEntry { binding: 0, resource: self.uniform_buf.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&self.cloud_vol_view) },
+                wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(&self.detail_noise_3d_view) },
+                wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::TextureView(&self.depth_view) },
+                wgpu::BindGroupEntry { binding: 4, resource: wgpu::BindingResource::TextureView(&self.corridor_lut_view) },
+                wgpu::BindGroupEntry { binding: 5, resource: wgpu::BindingResource::Sampler(&self.sampler_linear) },
+                wgpu::BindGroupEntry { binding: 6, resource: wgpu::BindingResource::Sampler(&self.sampler_repeat) },
+            ],
+        });
+        self.cloud_comp_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("pp_cloud_comp_bg"),
+            layout: &self.cloud_comp_bgl,
+            entries: &[
+                wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&self.cloud_half_view) },
+                wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::Sampler(&self.sampler_linear) },
+            ],
+        });
     }
 
     pub fn resize(&mut self, device: &wgpu::Device, width: u32, height: u32) -> bool {
@@ -895,14 +1249,48 @@ impl PhotoRenderer {
         if w == self.width && h == self.height {
             return false;
         }
-        let (ct, cv, dt, dv) = create_targets(device, w, h);
+        let targets = create_targets(device, w, h);
         self.width = w;
         self.height = h;
-        self.color_tex = ct;
-        self.color_view = cv;
-        self.depth_tex = dt;
-        self.depth_view = dv;
+        self.color_tex = targets.color_tex;
+        self.color_view = targets.color_view;
+        self.depth_tex = targets.depth_tex;
+        self.depth_view = targets.depth_view;
+        self.cloud_half_tex = targets.cloud_half_tex;
+        self.cloud_half_view = targets.cloud_half_view;
+        self.rebuild_cloud_bind_groups(device);
         true
+    }
+
+    /// Uploads a live 3D `pp-atmosphere::FluidAtmosphere` RGBA8 cloud density volume (`64 x 64 x 48`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn upload_cloud_volume(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        rgba: &[u8],
+        nx: u32,
+        ny: u32,
+        nz: u32,
+        domain_xy_m: f32,
+        z_base_m: f32,
+        z_top_m: f32,
+    ) {
+        if rgba.len() == (nx * ny * nz * 4) as usize {
+            self.cloud_vol_view = create_rgba8_3d_texture_view(
+                device,
+                queue,
+                "pp_fluid_cloud_vol_3d",
+                rgba,
+                nx,
+                ny,
+                nz,
+            );
+            self.cloud_domain_m = domain_xy_m;
+            self.cloud_z_base_m = z_base_m;
+            self.cloud_z_top_m = z_top_m;
+            self.rebuild_cloud_bind_groups(device);
+        }
     }
 
     fn rebuild_terrain_bind_group(&mut self, device: &wgpu::Device) {
@@ -950,6 +1338,7 @@ impl PhotoRenderer {
             );
             self.has_corridor_lut = 1.0;
             self.rebuild_terrain_bind_group(device);
+            self.rebuild_cloud_bind_groups(device);
         }
     }
 
@@ -1132,9 +1521,9 @@ impl PhotoRenderer {
             ],
             ray_params: [
                 if params.show_light_rays { params.light_ray_opacity.clamp(0.0, 2.0) } else { 0.0 },
-                0.0,
-                0.0,
-                0.0,
+                if params.show_volumetric_clouds { self.cloud_domain_m } else { 0.0 },
+                self.cloud_z_base_m,
+                self.cloud_z_top_m,
             ],
         };
         queue.write_buffer(&self.uniform_buf, 0, bytemuck::bytes_of(&uniforms));
@@ -1172,6 +1561,7 @@ impl PhotoRenderer {
             }
         }
 
+        // Pass 1: Opaque Sky, Terrain, Conifer Forest & Ground-Draped Trail Ribbons (populates hardware depth!)
         {
             let mut rpass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("pp_main_pass"),
@@ -1197,7 +1587,7 @@ impl PhotoRenderer {
                 multiview_mask: None,
             });
 
-            // 1. Atmospheric Sky & Clouds
+            // 1. Atmospheric Sky & Distant Cloud Deck
             rpass.set_pipeline(&self.sky_pipeline);
             rpass.set_bind_group(0, &self.sky_bg, &[]);
             rpass.draw(0..3, 0..1);
@@ -1232,22 +1622,84 @@ impl PhotoRenderer {
                     rpass.draw(0..self.trail_vert_count, 0..1);
                 }
             }
+        }
 
-            // 5. 3D Light-Ray Vector Field & Shadow-Boundary Grazing Curtains (100% GPU!)
-            if params.show_light_rays && params.light_ray_opacity > 0.01 && self.light_rays_vert_count > 0 {
+        // Pass 2: Half-Resolution Depth-Aware 3D Volumetric Fluid Cloud Raymarch
+        let render_clouds = params.show_volumetric_clouds && self.cloud_domain_m > 500.0;
+        if render_clouds {
+            let mut cpass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("pp_clouds_half_pass"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &self.cloud_half_view,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+            cpass.set_pipeline(&self.clouds_raymarch_pipeline);
+            cpass.set_bind_group(0, &self.cloud_raymarch_bg, &[]);
+            cpass.draw(0..3, 0..1);
+        }
+
+        // Pass 3: Atmospheric Overlays (Volumetric Cloud Composite -> Light-Ray Vector Field -> Rain/Snow)
+        let render_rays =
+            params.show_light_rays && params.light_ray_opacity > 0.01 && self.light_rays_vert_count > 0;
+        let render_precip =
+            params.show_precip && (w.rain_intensity > 0.03 || w.snow_intensity > 0.03);
+        if render_clouds || render_rays || render_precip {
+            let mut opass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("pp_overlay_pass"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &self.color_view,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Load,
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                    view: &self.depth_view,
+                    depth_ops: Some(wgpu::Operations {
+                        load: wgpu::LoadOp::Load,
+                        store: wgpu::StoreOp::Store,
+                    }),
+                    stencil_ops: None,
+                }),
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+
+            // 5. Bilinear Half-Res 3D Volumetric Cloud Composite
+            if render_clouds {
+                opass.set_pipeline(&self.clouds_comp_pipeline);
+                opass.set_bind_group(0, &self.cloud_comp_bg, &[]);
+                opass.draw(0..3, 0..1);
+            }
+
+            // 6. 3D Light-Ray Vector Field & Shadow-Boundary Grazing Curtains (100% GPU!)
+            if render_rays {
                 if let Some(ref t_bg) = self.terrain_bg {
-                    rpass.set_pipeline(&self.light_rays_pipeline);
-                    rpass.set_bind_group(0, t_bg, &[]);
-                    rpass.set_vertex_buffer(0, self.light_rays_vb.slice(..));
-                    rpass.draw(0..self.light_rays_vert_count, 0..1);
+                    opass.set_pipeline(&self.light_rays_pipeline);
+                    opass.set_bind_group(0, t_bg, &[]);
+                    opass.set_vertex_buffer(0, self.light_rays_vb.slice(..));
+                    opass.draw(0..self.light_rays_vert_count, 0..1);
                 }
             }
 
-            // 6. 3D Rain Streaks / Falling Snowflakes
-            if params.show_precip && (w.rain_intensity > 0.03 || w.snow_intensity > 0.03) {
-                rpass.set_pipeline(&self.precip_pipeline);
-                rpass.set_bind_group(0, &self.sky_bg, &[]);
-                rpass.draw(0..6, 0..PRECIP_PARTICLE_COUNT);
+            // 7. 3D Rain Streaks / Falling Snowflakes
+            if render_precip {
+                opass.set_pipeline(&self.precip_pipeline);
+                opass.set_bind_group(0, &self.sky_bg, &[]);
+                opass.draw(0..6, 0..PRECIP_PARTICLE_COUNT);
             }
         }
 
@@ -1327,7 +1779,79 @@ impl PhotoRenderer {
     }
 }
 
-/// Renders a single scene frame (with optional trail ribbons & CorridorRadiativeLut) directly to PNG.
+/// Initializes and spins up a terrain-aware 3D `pp_atmosphere::FluidAtmosphere` (`64×64×48`)
+/// matched to the active mountain DEM and live `WeatherVisualState` (HRRR/Open-Meteo layers,
+/// coastal marine inversion, and wind shear).
+pub fn build_fluid_cloud_volume(
+    terrain_data: &TerrainSceneData,
+    weather: &WeatherVisualState,
+    sun_az_deg: f32,
+    sun_el_deg: f32,
+) -> (pp_atmosphere::FluidAtmosphere, pp_atmosphere::AtmosphereTelemetry) {
+    let z_base_m = (terrain_data.min_elev_m - 120.0).max(0.0);
+    let z_top_m = (terrain_data.max_elev_m + 9_400.0).max(pp_atmosphere::DEFAULT_Z_TOP_M);
+
+    let has_fog = weather.fog_density > 0.12;
+    let low_pct = (weather.cloud_low * 100.0 + if has_fog { weather.fog_density * 55.0 } else { 0.0 }).clamp(0.0, 100.0);
+    let mid_pct = (weather.cloud_mid * 100.0).clamp(0.0, 100.0);
+    let high_pct = (weather.cloud_high * 100.0).clamp(0.0, 100.0);
+
+    let surface_temp_c = ((weather.snow_line_m - z_base_m) * 0.0065).clamp(-6.0, 26.0);
+    let surface_rh_pct = (44.0 + weather.cloud_low * 38.0 + weather.fog_density * 30.0 + weather.rain_intensity * 24.0)
+        .clamp(28.0, 97.0);
+
+    let inversion_base_m = if has_fog {
+        weather.fog_top_m.max(z_base_m + 180.0)
+    } else {
+        (z_base_m + 650.0).min(terrain_data.max_elev_m + 300.0)
+    };
+    let inversion_strength_k = if has_fog { 7.5 } else { 2.2 };
+
+    let wu = weather.wind_east_ms.clamp(-25.0, 25.0);
+    let wv = weather.wind_north_ms.clamp(-25.0, 25.0);
+
+    let params = pp_atmosphere::AtmosphericParams {
+        z_base_m,
+        z_top_m,
+        domain_xy_m: pp_atmosphere::DEFAULT_DOMAIN_XY_M,
+        surface_temp_c,
+        surface_rh_pct,
+        low_cloud_pct: low_pct,
+        mid_cloud_pct: mid_pct,
+        high_cloud_pct: high_pct,
+        inversion_base_m,
+        inversion_thickness_m: if has_fog { 190.0 } else { 320.0 },
+        inversion_strength_k,
+        wind_sfc_u: wu,
+        wind_sfc_v: wv,
+        wind_850_u: wu * 1.45 + 2.0,
+        wind_850_v: wv * 1.35,
+        wind_500_u: wu * 2.4 + 6.5,
+        wind_500_v: wv * 1.8 + 1.5,
+        wind_250_u: wu * 3.4 + 14.0,
+        wind_250_v: wv * 2.2 + 4.0,
+        convective_cape: if weather.storm_darkening > 0.2 { 780.0 } else { 220.0 },
+        orographic_wave_gain: 1.15,
+        vorticity_confinement: 1.1,
+        cirrus_ice_boost: (0.75 + weather.cloud_high * 0.95).clamp(0.5, 1.8),
+        solar_elevation_deg: sun_el_deg,
+        solar_azimuth_deg: sun_az_deg,
+        seed: ((terrain_data.origin_lat.abs() * 1000.0) as u32)
+            .wrapping_mul(31)
+            .wrapping_add((terrain_data.origin_lon.abs() * 1000.0) as u32),
+    };
+
+    let mut solver = pp_atmosphere::FluidAtmosphere::new(params);
+    let n = terrain_data.height_res as usize;
+    let span = terrain_data.span_m as f32;
+    solver.set_terrain_from_dem_patch(&terrain_data.heights_m, n, n, span, span);
+    solver.initialize_fields_and_spinup(6);
+    solver.pack_rgba_volume();
+    let telemetry = solver.compute_telemetry();
+    (solver, telemetry)
+}
+
+/// Renders a single scene frame (with optional trail ribbons, CorridorRadiativeLut, & 3D Volumetric Clouds) directly to PNG.
 #[allow(clippy::too_many_arguments)]
 pub fn render_headless_png(
     terrain_data: &TerrainSceneData,
@@ -1370,6 +1894,25 @@ pub fn render_headless_png(
     }
     if let Some(lut) = corridor_lut {
         renderer.upload_corridor_lut(&device, &queue, lut);
+    }
+    if params.show_volumetric_clouds {
+        let (solver, _) = build_fluid_cloud_volume(
+            terrain_data,
+            &params.weather,
+            params.sun_azimuth_deg,
+            params.sun_elevation_deg,
+        );
+        renderer.upload_cloud_volume(
+            &device,
+            &queue,
+            &solver.rgba_volume,
+            pp_atmosphere::GRID_NX as u32,
+            pp_atmosphere::GRID_NY as u32,
+            pp_atmosphere::GRID_NZ as u32,
+            solver.params.domain_xy_m,
+            solver.params.z_base_m,
+            solver.params.z_top_m,
+        );
     }
     renderer.render_frame(&device, &queue, camera, params);
     renderer.save_current_frame_png(&device, &queue, out_path)

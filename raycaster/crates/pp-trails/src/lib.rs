@@ -1,3 +1,5 @@
+pub mod overpass;
+
 use anyhow::{Context, Result};
 use pp_raycast::{
     cast_camera_line_of_sight, cast_camera_line_of_sight_batch, compute_horizon_profile,
@@ -10,7 +12,103 @@ use pp_terrain::{meters_per_deg_lon, ElevationSurface, HybridTerrain, METERS_PER
 use rayon::prelude::*;
 use rusqlite::{params, Connection};
 use serde::{Deserialize, Serialize};
-use std::path::Path;
+use std::path::{Path, PathBuf};
+
+/// Light quality category for filtering & color-coding 3D trail ribbons.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum LightCategory {
+    Alpenglow,
+    Split,
+    Backlit,
+    Shadowed,
+}
+
+/// Solitude / crowd tier for Quiet Gems filtering.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum CrowdTier {
+    QuietGem,
+    LowCrowd,
+    Popular,
+}
+
+/// Auto-detects the local TrailBinder SQLite DB (`$PHOTOPLANNER_TRAILS_DB` or
+/// `~/Coding/recreation/recreation/db.sqlite3`), seamlessly falling back to the built-in pack.
+pub fn open_default_recreation_db() -> Result<RecreationDbHarness> {
+    if let Ok(env_p) = std::env::var("PHOTOPLANNER_TRAILS_DB") {
+        let p = PathBuf::from(env_p.trim());
+        if p.exists() {
+            return RecreationDbHarness::open(&p);
+        }
+    }
+    if let Ok(home) = std::env::var("HOME") {
+        let candidate = PathBuf::from(home).join("Coding/recreation/recreation/db.sqlite3");
+        if candidate.exists() {
+            return RecreationDbHarness::open(&candidate);
+        }
+    }
+    RecreationDbHarness::open(Path::new("/nonexistent-photoplanner-fallback"))
+}
+
+/// Classifies a trail vantage's solar illumination geometry relative to the target landmark.
+pub fn classify_light_category(
+    vantage_lat: f64,
+    vantage_lon: f64,
+    target_lat: f64,
+    target_lon: f64,
+    sun_azimuth_deg: f64,
+    sun_elevation_deg: f64,
+) -> LightCategory {
+    if sun_elevation_deg <= 0.2 {
+        return LightCategory::Shadowed;
+    }
+    let d_north = (target_lat - vantage_lat) * METERS_PER_DEG_LAT;
+    let d_east = (target_lon - vantage_lon) * meters_per_deg_lon(vantage_lat);
+    let view_az = d_east.atan2(d_north).to_degrees().rem_euclid(360.0);
+    let mut diff = (sun_azimuth_deg - view_az).rem_euclid(360.0);
+    if diff > 180.0 {
+        diff = 360.0 - diff;
+    }
+    if diff >= 125.0 {
+        LightCategory::Alpenglow // Sun behind camera -> front-lit golden alpenglow
+    } else if diff >= 52.0 {
+        LightCategory::Split // Cross / side-lit sculptural contrast
+    } else {
+        LightCategory::Backlit // Looking toward sun -> rim light / silhouette
+    }
+}
+
+/// Classifies expected solitude tier from trail effort (distance + gain) and hotspot proximity.
+pub fn classify_crowd_tier(distance_miles: f64, gain_feet: f64, near_overcrowded_lot: bool) -> CrowdTier {
+    if near_overcrowded_lot && distance_miles < 2.8 {
+        CrowdTier::Popular
+    } else if distance_miles >= 4.0 || gain_feet >= 1_100.0 {
+        CrowdTier::QuietGem
+    } else if distance_miles >= 2.0 || gain_feet >= 450.0 {
+        CrowdTier::LowCrowd
+    } else {
+        CrowdTier::Popular
+    }
+}
+
+/// Discovers trails near `(lat, lon)` using local `db.sqlite3` / built-in packs first, and
+/// automatically queries cached OSM Overpass when zero local routes exist within `radius_km`.
+pub fn discover_routes_for_location(
+    db: &RecreationDbHarness,
+    lat: f64,
+    lon: f64,
+    radius_km: f64,
+    terrain: Option<&HybridTerrain>,
+    cache_dir: &Path,
+) -> Vec<TrailRouteRecord> {
+    if let Ok(mut local) = db.find_all_routes_near(lat, lon, radius_km, 24.0) {
+        if !local.is_empty() {
+            local.truncate(16);
+            return local;
+        }
+    }
+    overpass::fetch_overpass_trails_near(lat, lon, radius_km * 1000.0, terrain, cache_dir)
+        .unwrap_or_default()
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ScenicLandmark {
