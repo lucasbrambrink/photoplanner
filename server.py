@@ -1537,7 +1537,7 @@ def _compute_terrain_patch_grid(lat: float, lon: float, span_m: float, grid_size
     import numpy as np
 
     span_m = max(4000.0, min(64000.0, float(span_m)))
-    grid_size = max(240, min(768, grid_size))
+    grid_size = max(240, min(1024, grid_size))
     peninsula_coastal = is_sf_peninsula_coord(lat, lon)
 
     m_per_lat = 111_132.92

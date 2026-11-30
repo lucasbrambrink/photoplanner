@@ -464,11 +464,201 @@ def list_flagship_parks() -> list[dict[str, Any]]:
     return out
 
 
+_NON_PRIMARY_TRAIL_TERMS = (
+    "trail connector",
+    "connector",
+    "unnamed trail",
+    "mapped ",
+    "loop a ",
+    "loop b ",
+    "loop c ",
+    "loop d ",
+    "village drive",
+    "stables road",
+    "service road",
+    "access road",
+    "fire road",
+    "parking",
+    "campground",
+    "campsite",
+    "picnic",
+    "sidewalk",
+    "walkway",
+    "boardwalk spur",
+    "driveway",
+    "shuttle",
+    "bike path",
+    "bicycle",
+    "crosswalk",
+    "alley",
+    "amphitheater",
+    "restroom",
+    "dump station",
+)
+
+
+def _is_primary_maintained_trail(
+    name: str,
+    tags: dict[str, Any] | None = None,
+    dist_miles: float = 0.0,
+) -> bool:
+    """
+    Filters strictly to official, named, maintained hiking trails (excluding informal
+    bushwhacks, 'Trail Connector' stubs, campground loops, service/parking roads, and sidewalks).
+    """
+    nm = str(name or "").strip()
+    if not nm or len(nm) < 3:
+        return False
+    low = nm.lower()
+    if any(term in low for term in _NON_PRIMARY_TRAIL_TERMS):
+        return False
+    # Exclude generic numbered roads/streets unless explicitly named as a trail/grade/way
+    if (
+        (low.endswith(" road") or low.endswith(" drive") or low.endswith(" street") or low.endswith(" lane") or low.endswith(" ave") or low.endswith(" blvd"))
+        and "trail" not in low
+        and "old tioga" not in low
+        and "old big oak" not in low
+    ):
+        return False
+
+    if tags:
+        if str(tags.get("informal") or "").lower() in ("yes", "true", "1"):
+            return False
+        if str(tags.get("trail_visibility") or "").lower() in ("bad", "horrible", "no", "intermediate_bad"):
+            return False
+        if str(tags.get("access") or "").lower() in ("no", "private", "discouraged"):
+            return False
+        if str(tags.get("foot") or "").lower() in ("no", "private", "discouraged"):
+            return False
+        if str(tags.get("footway") or "").lower() in ("sidewalk", "crossing", "access_aisle", "traffic_island"):
+            return False
+        if str(tags.get("service") or "").lower() in ("parking_aisle", "driveway", "alley", "emergency_access"):
+            return False
+
+    # Require meaningful trail length (keep iconic short summit/overlook spurs like Sentinel Dome / Taft Point)
+    if dist_miles > 0 and dist_miles < 0.22:
+        iconic_short = ("dome", "point", "overlook", "summit", "falls", "fall", "arch", "bridge", "peak", "rock", "vista")
+        if not any(k in low for k in iconic_short):
+            return False
+    return True
+
+
+def _pt_dist_m(a: list[float], b: list[float]) -> float:
+    dy = (b[0] - a[0]) * M_PER_DEG_LAT
+    dx = (b[1] - a[1]) * meters_per_deg_lon(0.5 * (a[0] + b[0]))
+    return math.hypot(dx, dy)
+
+
+def _split_internal_jumps(
+    coords: list[list[float]],
+    max_jump_m: float = 220.0,
+) -> list[list[list[float]]]:
+    """Splits a polyline anywhere two consecutive vertices jump > `max_jump_m`."""
+    if len(coords) < 2:
+        return []
+    pieces: list[list[list[float]]] = []
+    cur = [coords[0]]
+    for pt in coords[1:]:
+        if _pt_dist_m(cur[-1], pt) > max_jump_m:
+            if len(cur) >= 2:
+                pieces.append(cur)
+            cur = [pt]
+        else:
+            cur.append(pt)
+    if len(cur) >= 2:
+        pieces.append(cur)
+    return pieces
+
+
+def _stitch_and_split_segments(
+    segments: list[list[list[float]]],
+    *,
+    max_stitch_gap_m: float = 85.0,
+    max_internal_jump_m: float = 220.0,
+) -> list[list[list[float]]]:
+    """
+    Properly chains unordered/reversed trail segments by matching endpoints within `max_stitch_gap_m`
+    (reversing segments as needed), while keeping genuinely disconnected components separate
+    so straight-line teleportation slashes can NEVER cross mountains or valleys.
+    """
+    pool: list[list[list[float]]] = []
+    for seg in segments:
+        pool.extend(_split_internal_jumps(seg, max_jump_m=max_internal_jump_m))
+    if not pool:
+        return []
+
+    # Start chains from longest segments first for deterministic, clean main trunks
+    pool.sort(key=len, reverse=True)
+    chains: list[list[list[float]]] = []
+    used = [False] * len(pool)
+
+    for i in range(len(pool)):
+        if used[i]:
+            continue
+        used[i] = True
+        chain = list(pool[i])
+
+        # Greedily extend both ends of `chain` while a matching segment endpoint lies within `max_stitch_gap_m`
+        while True:
+            best_idx = -1
+            best_mode = ""  # "append", "append_rev", "prepend", "prepend_rev"
+            best_dist = max_stitch_gap_m
+            c_start = chain[0]
+            c_end = chain[-1]
+
+            for j in range(len(pool)):
+                if used[j]:
+                    continue
+                seg = pool[j]
+                s_start = seg[0]
+                s_end = seg[-1]
+
+                d1 = _pt_dist_m(c_end, s_start)
+                if d1 <= best_dist:
+                    best_dist, best_idx, best_mode = d1, j, "append"
+                d2 = _pt_dist_m(c_end, s_end)
+                if d2 <= best_dist:
+                    best_dist, best_idx, best_mode = d2, j, "append_rev"
+                d3 = _pt_dist_m(s_end, c_start)
+                if d3 <= best_dist:
+                    best_dist, best_idx, best_mode = d3, j, "prepend"
+                d4 = _pt_dist_m(s_start, c_start)
+                if d4 <= best_dist:
+                    best_dist, best_idx, best_mode = d4, j, "prepend_rev"
+
+            if best_idx < 0:
+                break
+            used[best_idx] = True
+            seg = pool[best_idx]
+            if best_mode == "append":
+                chain.extend(seg[1:] if _pt_dist_m(chain[-1], seg[0]) < 2.0 else seg)
+            elif best_mode == "append_rev":
+                rev = list(reversed(seg))
+                chain.extend(rev[1:] if _pt_dist_m(chain[-1], rev[0]) < 2.0 else rev)
+            elif best_mode == "prepend":
+                head = seg[:-1] if _pt_dist_m(seg[-1], chain[0]) < 2.0 else seg
+                chain = list(head) + chain
+            elif best_mode == "prepend_rev":
+                rev = list(reversed(seg))
+                head = rev[:-1] if _pt_dist_m(rev[-1], chain[0]) < 2.0 else rev
+                chain = list(head) + chain
+
+        if len(chain) >= 2:
+            chains.append(chain)
+
+    return chains
+
+
 def export_yosemite_pack_from_recreation_db(
     db_path: Path | None = None,
     output_path: Path | None = None,
 ) -> list[dict[str, Any]]:
-    """Extracts & normalizes Yosemite trail routes from `recreation.db` into a compact JSON pack."""
+    """
+    Extracts & normalizes primary maintained Yosemite hiking trails from `recreation.db`:
+      - Filters out informal spurs, 900+ 'Trail Connector' stubs, and campground/service roads
+      - Properly stitches unordered/reversed segments & splits disconnected gaps (zero teleportation lines)
+      - Preserves every switchback bend with 1.5 m Ramer-Douglas-Peucker simplification
+    """
     resolved_db = db_path or DEFAULT_RECREATION_DB
     if not resolved_db.exists():
         return []
@@ -491,6 +681,9 @@ def export_yosemite_pack_from_recreation_db(
     by_route: dict[str, dict[str, Any]] = {}
     for row in rows:
         rid = str(row["route_id"])
+        name = str(row["name"] or "").strip()
+        if not _is_primary_maintained_trail(name):
+            continue
         raw_geom = row["geometry"]
         if not raw_geom:
             continue
@@ -509,34 +702,44 @@ def export_yosemite_pack_from_recreation_db(
 
         entry = by_route.get(rid)
         if entry is None:
-            name = str(row["name"] or "Yosemite Trail").strip()
             entry = {
                 "id": rid,
                 "name": name,
                 "distance_miles": round(float(row["total_distance_miles"] or 0.0), 2),
                 "elevation_gain_ft": int(round(float(row["total_elevation_gain_feet"] or 0.0))),
                 "difficulty": str(row["difficulty"] or "Moderate").strip().title(),
-                "coords": [],
+                "segments": [],
             }
             by_route[rid] = entry
-        entry["coords"].extend(coords)
+        entry["segments"].append(coords)
 
     trails: list[dict[str, Any]] = []
     for entry in by_route.values():
-        if len(entry["coords"]) < 2:
-            continue
-        entry["coords"] = _simplify_polyline(entry["coords"], max_pts=900, epsilon_m=1.5)
-        if entry["distance_miles"] <= 0.01:
-            entry["distance_miles"] = _estimate_polyline_miles(entry["coords"])
-        trails.append(_attach_bbox(entry))
-
-    # Prefer named trails first, then longer connectors
-    trails.sort(
-        key=lambda t: (
-            0 if "connector" not in t["name"].lower() else 1,
-            -t["distance_miles"],
+        chains = _stitch_and_split_segments(
+            entry["segments"],
+            max_stitch_gap_m=85.0,
+            max_internal_jump_m=220.0,
         )
-    )
+        for idx, chain in enumerate(chains):
+            simp = _simplify_polyline(chain, max_pts=900, epsilon_m=1.5)
+            chain_mi = _estimate_polyline_miles(simp)
+            if not _is_primary_maintained_trail(entry["name"], dist_miles=chain_mi):
+                continue
+            cid = entry["id"] if len(chains) == 1 else f"{entry['id']}__part{idx + 1}"
+            trails.append(
+                _attach_bbox(
+                    {
+                        "id": cid,
+                        "name": entry["name"],
+                        "distance_miles": chain_mi if len(chains) > 1 or entry["distance_miles"] <= 0.01 else entry["distance_miles"],
+                        "elevation_gain_ft": entry["elevation_gain_ft"],
+                        "difficulty": entry["difficulty"],
+                        "coords": simp,
+                    }
+                )
+            )
+
+    trails.sort(key=lambda t: (-t["distance_miles"], t["name"]))
 
     out_file = output_path or (PARK_PACKS_DIR / "yosemite_trails.json")
     out_file.parent.mkdir(parents=True, exist_ok=True)
@@ -559,11 +762,18 @@ def fetch_osm_trails_overpass(
     timeout_s: float = 16.0,
     max_trails: int = 360,
 ) -> list[dict[str, Any]]:
-    """Fetches real mapped hiking trails & paths from OpenStreetMap Overpass API with mirror fallback."""
+    """
+    Fetches primary, named, maintained hiking trails from OpenStreetMap Overpass API
+    (excluding informal bushwhacks, invisible/unmaintained paths, private access, and sidewalks),
+    and stitches connected same-named ways into clean continuous polylines.
+    """
     query = (
         f"[out:json][timeout:{int(max(8, timeout_s))}];"
         "("
-        f'way["highway"~"^(path|footway|track|bridleway)$"]["access"!~"^(private|no)$"]'
+        f'way["highway"~"^(path|footway|track|bridleway)$"]["name"]'
+        f'["informal"!="yes"]["trail_visibility"!~"^(bad|horrible|no)$"]'
+        f'["footway"!~"^(sidewalk|crossing|access_aisle)$"]'
+        f'["access"!~"^(private|no)$"]["foot"!="no"]'
         f"({min_lat:.4f},{min_lon:.4f},{max_lat:.4f},{max_lon:.4f});"
         ");"
         "out body geom qt;"
@@ -586,7 +796,7 @@ def fetch_osm_trails_overpass(
     if payload is None:
         raise RuntimeError(f"All Overpass endpoints failed: {last_err}")
 
-    trails: list[dict[str, Any]] = []
+    by_name: dict[str, dict[str, Any]] = {}
     for elem in payload.get("elements", []):
         if elem.get("type") != "way":
             continue
@@ -594,50 +804,61 @@ def fetch_osm_trails_overpass(
         if len(geom) < 2:
             continue
         tags = elem.get("tags") or {}
-        name = str(tags.get("name") or "").strip()
-        if not name:
-            # Keep unnamed tracks/paths only if substantial length
-            coords_raw = [[float(g["lat"]), float(g["lon"])] for g in geom]
-            if _estimate_polyline_miles(coords_raw) < 0.25:
-                continue
-            hw = str(tags.get("highway") or "trail").title()
-            name = f"Mapped {hw} #{elem.get('id', '')}"
-        else:
-            coords_raw = [[float(g["lat"]), float(g["lon"])] for g in geom]
-
-        dist_mi = _estimate_polyline_miles(coords_raw)
-        if dist_mi < 0.08:
+        name = str(tags.get("name") or "").strip()[:90]
+        if not _is_primary_maintained_trail(name, tags=tags):
+            continue
+        coords_raw = [[float(g["lat"]), float(g["lon"])] for g in geom]
+        if len(coords_raw) < 2:
             continue
 
         sac = str(tags.get("sac_scale") or "").lower()
-        if "alpine" in sac or "demanding" in sac:
-            diff = "Hard"
-        elif "mountain" in sac or dist_mi >= 2.8:
-            diff = "Moderate"
-        else:
-            diff = "Easy"
+        diff = "Hard" if ("alpine" in sac or "demanding" in sac) else ("Moderate" if "mountain" in sac else "Easy")
+        key = name.lower()
+        bucket = by_name.get(key)
+        if bucket is None:
+            bucket = {
+                "id": f"osm_{elem.get('id')}",
+                "name": name,
+                "difficulty": diff,
+                "surface": str(tags.get("surface") or "natural"),
+                "segments": [],
+            }
+            by_name[key] = bucket
+        elif diff == "Hard" or (diff == "Moderate" and bucket["difficulty"] == "Easy"):
+            bucket["difficulty"] = diff
+        bucket["segments"].append(coords_raw)
 
-        trails.append(
-            _attach_bbox(
-                {
-                    "id": f"osm_{elem.get('id')}",
-                    "name": name[:90],
-                    "distance_miles": dist_mi,
-                    "elevation_gain_ft": int(round(dist_mi * 210)),
-                    "difficulty": diff,
-                    "surface": str(tags.get("surface") or "natural"),
-                    "coords": _simplify_polyline(coords_raw, max_pts=600, epsilon_m=1.5),
-                }
+    trails: list[dict[str, Any]] = []
+    for bucket in by_name.values():
+        chains = _stitch_and_split_segments(
+            bucket["segments"],
+            max_stitch_gap_m=75.0,
+            max_internal_jump_m=220.0,
+        )
+        for idx, chain in enumerate(chains):
+            simp = _simplify_polyline(chain, max_pts=600, epsilon_m=1.5)
+            dist_mi = _estimate_polyline_miles(simp)
+            if not _is_primary_maintained_trail(bucket["name"], dist_miles=dist_mi):
+                continue
+            diff = bucket["difficulty"]
+            if diff == "Easy" and dist_mi >= 2.8:
+                diff = "Moderate"
+            cid = bucket["id"] if len(chains) == 1 else f"{bucket['id']}_p{idx + 1}"
+            trails.append(
+                _attach_bbox(
+                    {
+                        "id": cid,
+                        "name": bucket["name"],
+                        "distance_miles": dist_mi,
+                        "elevation_gain_ft": int(round(dist_mi * 210)),
+                        "difficulty": diff,
+                        "surface": bucket["surface"],
+                        "coords": simp,
+                    }
+                )
             )
-        )
 
-    # Prefer named trails and longer routes first
-    trails.sort(
-        key=lambda t: (
-            0 if not t["name"].startswith("Mapped ") else 1,
-            -t["distance_miles"],
-        )
-    )
+    trails.sort(key=lambda t: (-t["distance_miles"], t["name"]))
     return trails[:max_trails]
 
 

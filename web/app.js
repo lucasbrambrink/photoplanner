@@ -665,8 +665,8 @@ function getArchetypeMeta(id) {
 }
 
 function gridSizeForTerrainSpan(spanM) {
-  if (spanM >= 40000) return 896;
-  return 768;
+  if (spanM >= 40000) return 1024;
+  return 896;
 }
 
 function isPastShootDate(dateStr = state.date) {
@@ -2318,7 +2318,7 @@ function buildTerrainMesh() {
   heightTex.minFilter = THREE.LinearFilter;
   heightTex.needsUpdate = true;
 
-  const meshSegs = Math.min(895, Math.max(1, n - 1));
+  const meshSegs = Math.min(1023, Math.max(1, n - 1));
   state.terrainMeshSegs = meshSegs;
   const geoKey = `${meshSegs}_${spanM}`;
   if (cachedTerrainPlaneKey !== geoKey || !cachedTerrainPlaneGeo) {
