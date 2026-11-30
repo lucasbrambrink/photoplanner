@@ -1,0 +1,164 @@
+//! Orbit + Ground Photographer Viewfinder camera (`16..200 mm` full-frame lens FOV).
+
+use glam::{Mat4, Vec3};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CameraMode {
+    Orbit,
+    Viewfinder,
+}
+
+#[derive(Debug, Clone)]
+pub struct SceneCamera {
+    pub mode: CameraMode,
+    /// Focus point in scene ENU-mapped coordinates: `X = East (m)`, `Y = Up (m ASL)`, `Z = -North (m)`
+    pub target: Vec3,
+    /// Azimuth around target in degrees (`0 = looking from South toward North`, `90 = looking from East`)
+    pub yaw_deg: f32,
+    /// Pitch above horizontal in degrees (`5..82` in orbit mode)
+    pub pitch_deg: f32,
+    /// Distance from target in meters (orbit mode)
+    pub distance_m: f32,
+    /// Full-frame 35mm equivalent lens focal length in mm (Viewfinder mode: 16..200mm)
+    pub focal_length_mm: f32,
+    /// Ground eye position in scene coordinates when in Viewfinder mode
+    pub eye_pos: Vec3,
+    /// Viewfinder look azimuth clockwise from North (degrees) and pitch (degrees)
+    pub look_az_deg: f32,
+    pub look_pitch_deg: f32,
+}
+
+impl Default for SceneCamera {
+    fn default() -> Self {
+        Self {
+            mode: CameraMode::Orbit,
+            target: Vec3::new(0.0, 2100.0, 0.0),
+            yaw_deg: 215.0,
+            pitch_deg: 22.0,
+            distance_m: 6200.0,
+            focal_length_mm: 35.0,
+            eye_pos: Vec3::new(-3200.0, 2250.0, 2600.0),
+            look_az_deg: 50.0,
+            look_pitch_deg: 4.0,
+        }
+    }
+}
+
+impl SceneCamera {
+    pub fn eye_position(&self) -> Vec3 {
+        match self.mode {
+            CameraMode::Orbit => {
+                let yaw = self.yaw_deg.to_radians();
+                let pitch = self.pitch_deg.clamp(3.0, 84.0).to_radians();
+                let horiz = self.distance_m * pitch.cos();
+                let offset = Vec3::new(
+                    horiz * yaw.sin(),
+                    self.distance_m * pitch.sin(),
+                    horiz * yaw.cos(),
+                );
+                self.target + offset
+            }
+            CameraMode::Viewfinder => self.eye_pos,
+        }
+    }
+
+    pub fn forward_dir(&self) -> Vec3 {
+        match self.mode {
+            CameraMode::Orbit => (self.target - self.eye_position()).normalize_or_zero(),
+            CameraMode::Viewfinder => {
+                let az = self.look_az_deg.to_radians();
+                let pitch = self.look_pitch_deg.clamp(-75.0, 75.0).to_radians();
+                // Scene axes: +X = East, +Y = Up, -Z = North
+                Vec3::new(
+                    pitch.cos() * az.sin(),
+                    pitch.sin(),
+                    -pitch.cos() * az.cos(),
+                )
+                .normalize()
+            }
+        }
+    }
+
+    /// Vertical field of view in radians. In Viewfinder mode uses exact 35mm full-frame 24mm sensor height.
+    pub fn vertical_fov_rad(&self) -> f32 {
+        match self.mode {
+            CameraMode::Orbit => 46.0_f32.to_radians(),
+            CameraMode::Viewfinder => {
+                let fl = self.focal_length_mm.clamp(14.0, 400.0);
+                2.0 * (12.0_f32 / fl).atan()
+            }
+        }
+    }
+
+    pub fn view_matrix(&self) -> Mat4 {
+        let eye = self.eye_position();
+        let center = match self.mode {
+            CameraMode::Orbit => self.target,
+            CameraMode::Viewfinder => eye + self.forward_dir() * 1000.0,
+        };
+        let f = (center - eye).normalize();
+        let s = f.cross(Vec3::Y).normalize();
+        let u = s.cross(f);
+        Mat4::from_cols_array(&[
+            s.x, u.x, -f.x, 0.0,
+            s.y, u.y, -f.y, 0.0,
+            s.z, u.z, -f.z, 0.0,
+            -s.dot(eye), -u.dot(eye), f.dot(eye), 1.0,
+        ])
+    }
+
+    pub fn proj_matrix(&self, aspect: f32) -> Mat4 {
+        let fov = self.vertical_fov_rad();
+        let f = 1.0 / (0.5 * fov).tan();
+        let near = 8.0_f32;
+        let far = 180_000.0_f32;
+        let nf = 1.0 / (near - far);
+        // Right-handed perspective mapping depth to wgpu [0, 1] NDC Z
+        Mat4::from_cols_array(&[
+            f / aspect.max(0.1), 0.0, 0.0, 0.0,
+            0.0, f, 0.0, 0.0,
+            0.0, 0.0, far * nf, -1.0,
+            0.0, 0.0, near * far * nf, 0.0,
+        ])
+    }
+
+    pub fn view_proj(&self, aspect: f32) -> Mat4 {
+        self.proj_matrix(aspect) * self.view_matrix()
+    }
+
+    pub fn orbit_drag(&mut self, dx: f32, dy: f32) {
+        match self.mode {
+            CameraMode::Orbit => {
+                self.yaw_deg = (self.yaw_deg - dx * 0.32).rem_euclid(360.0);
+                self.pitch_deg = (self.pitch_deg + dy * 0.25).clamp(4.0, 82.0);
+            }
+            CameraMode::Viewfinder => {
+                self.look_az_deg = (self.look_az_deg + dx * 0.22).rem_euclid(360.0);
+                self.look_pitch_deg = (self.look_pitch_deg - dy * 0.22).clamp(-65.0, 65.0);
+            }
+        }
+    }
+
+    pub fn pan_drag(&mut self, dx: f32, dy: f32) {
+        if self.mode == CameraMode::Orbit {
+            let yaw = self.yaw_deg.to_radians();
+            let right = Vec3::new(yaw.cos(), 0.0, -yaw.sin());
+            let forward_horiz = Vec3::new(-yaw.sin(), 0.0, -yaw.cos());
+            let scale = self.distance_m * 0.0014;
+            self.target += right * (-dx * scale) + forward_horiz * (dy * scale);
+        }
+    }
+
+    pub fn zoom(&mut self, delta: f32) {
+        match self.mode {
+            CameraMode::Orbit => {
+                let factor = (1.0 - delta * 0.0015).clamp(0.75, 1.35);
+                self.distance_m = (self.distance_m * factor).clamp(450.0, 32_000.0);
+            }
+            CameraMode::Viewfinder => {
+                let factor = (1.0 + delta * 0.0012).clamp(0.85, 1.18);
+                self.focal_length_mm = (self.focal_length_mm * factor).clamp(16.0, 200.0);
+            }
+        }
+    }
+}

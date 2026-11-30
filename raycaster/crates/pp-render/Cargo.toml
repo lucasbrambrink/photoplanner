@@ -1,0 +1,19 @@
+[package]
+name = "pp-render"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+bytemuck.workspace = true
+glam.workspace = true
+image.workspace = true
+pollster.workspace = true
+rayon.workspace = true
+serde.workspace = true
+ureq.workspace = true
+wgpu.workspace = true
+pp-solar = { path = "../pp-solar" }
+pp-terrain = { path = "../pp-terrain" }
+pp-raycast = { path = "../pp-raycast" }
+pp-weather = { path = "../pp-weather" }

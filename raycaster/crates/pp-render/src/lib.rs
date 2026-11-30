@@ -1,0 +1,17 @@
+//! Photorealistic Pure-Rust `wgpu` 3D Mountain Terrain, Conifer Forest, Sky,
+//! Deep Shadows, and Rain/Snow Precipitation Engine (`pp-render`).
+
+pub mod camera;
+pub mod imagery;
+pub mod mesh;
+pub mod renderer;
+pub mod terrain_data;
+
+pub use camera::{CameraMode, SceneCamera};
+pub use imagery::{default_imagery_cache_dir, fetch_nested_imagery, NestedImageryAtlases};
+pub use mesh::{build_conifer_mesh, build_warped_terrain_mesh, TerrainVertex, TreeInstance, TreeVertex};
+pub use renderer::{render_headless_png, FrameParams, PhotoRenderer, SurfaceStyle};
+pub use terrain_data::{
+    build_terrain_scene_data, default_srtm_cache_dir, open_terrain_for_location, TerrainSceneData,
+    DEFAULT_TERRAIN_SPAN_M, HEIGHTMAP_RES,
+};

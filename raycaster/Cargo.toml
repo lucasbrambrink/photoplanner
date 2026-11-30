@@ -6,6 +6,9 @@ members = [
     "crates/pp-raycast",
     "crates/pp-trails",
     "crates/pp-atmosphere",
+    "crates/pp-weather",
+    "crates/pp-render",
+    "crates/pp-desktop",
     "crates/pp-wasm",
     "crates/pp-cli",
 ]
@@ -31,3 +34,10 @@ clap = { version = "4.5", features = ["derive"] }
 image = "0.25"
 byteorder = "1.5"
 flate2 = "1.0"
+wgpu = "30.0"
+egui = "0.37"
+egui-wgpu = "0.37"
+eframe = { version = "0.37", default-features = false, features = ["wgpu", "default_fonts", "accesskit"] }
+glam = { version = "0.34", features = ["bytemuck"] }
+bytemuck = { version = "1.25", features = ["derive"] }
+pollster = "1.0"
