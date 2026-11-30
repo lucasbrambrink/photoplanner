@@ -119,7 +119,8 @@ impl TerrainSceneData {
         None
     }
 
-    /// Converts geographic `[lon, lat]` polylines into densely-draped 3D ribbon triangles (25 m spacing)!
+    /// Converts geographic `[lon, lat]` GPS trail polylines into crisp ground-draped 3D ribbons,
+    /// preserving real switchback geometry while guarding against artificial jump segments.
     #[allow(clippy::type_complexity)]
     pub fn build_trail_ribbons(&self, routes: &[(Vec<[f64; 2]>, [f32; 4], f32)]) -> Vec<TrailVertex> {
         let mut verts = Vec::new();
@@ -137,43 +138,62 @@ impl TerrainSceneData {
                 let e1 = (win[1][0] - self.origin_lon) * m_per_lon;
                 let n1 = (win[1][1] - self.origin_lat) * METERS_PER_DEG_LAT;
                 let seg_len = ((e1 - e0).powi(2) + (n1 - n0).powi(2)).sqrt();
-                let steps = (seg_len / 25.0).ceil().clamp(1.0, 200.0) as usize;
-                let start_k = if pts.is_empty() { 0 } else { 1 };
+                if seg_len < 1.5 {
+                    continue;
+                }
+                // Guard against drawing accidental straight-line canyon jumps
+                if seg_len > 220.0 {
+                    // Flush current run and start a clean disconnected sub-segment
+                    emit_ribbon_run(&pts, *color, *half_width_m, &mut verts);
+                    pts.clear();
+                    continue;
+                }
+                let steps = (seg_len / 22.0).ceil().clamp(1.0, 12.0) as usize;
+                let start_k = usize::from(!pts.is_empty());
                 for k in start_k..=steps {
                     let t = k as f64 / steps as f64;
                     let east = e0 + (e1 - e0) * t;
                     let north = n0 + (n1 - n0) * t;
                     if east.abs() <= half * 0.96 && north.abs() <= half * 0.96 {
-                        let elev = self.sample_elev_m(east, north) + 7.5;
+                        let elev = self.sample_elev_m(east, north) + 4.8;
                         pts.push(Vec3::new(east as f32, elev, -north as f32));
+                    } else if !pts.is_empty() {
+                        emit_ribbon_run(&pts, *color, *half_width_m, &mut verts);
+                        pts.clear();
                     }
                 }
             }
-
-            for seg in pts.windows(2) {
-                let a = seg[0];
-                let b = seg[1];
-                let d = b - a;
-                let horiz = Vec3::new(d.x, 0.0, d.z);
-                if horiz.length_squared() < 1.0 {
-                    continue;
-                }
-                let side = Vec3::Y.cross(horiz).normalize() * (*half_width_m);
-                let a0 = a - side;
-                let a1 = a + side;
-                let b0 = b - side;
-                let b1 = b + side;
-                verts.extend_from_slice(&[
-                    TrailVertex { pos: a0.to_array(), color: *color },
-                    TrailVertex { pos: b0.to_array(), color: *color },
-                    TrailVertex { pos: b1.to_array(), color: *color },
-                    TrailVertex { pos: a0.to_array(), color: *color },
-                    TrailVertex { pos: b1.to_array(), color: *color },
-                    TrailVertex { pos: a1.to_array(), color: *color },
-                ]);
-            }
+            emit_ribbon_run(&pts, *color, *half_width_m, &mut verts);
         }
         verts
+    }
+}
+
+fn emit_ribbon_run(pts: &[Vec3], color: [f32; 4], half_width_m: f32, verts: &mut Vec<TrailVertex>) {
+    if pts.len() < 2 {
+        return;
+    }
+    for seg in pts.windows(2) {
+        let a = seg[0];
+        let b = seg[1];
+        let d = b - a;
+        let horiz = Vec3::new(d.x, 0.0, d.z);
+        if horiz.length_squared() < 1.0 {
+            continue;
+        }
+        let side = Vec3::Y.cross(horiz).normalize() * half_width_m;
+        let a0 = a - side;
+        let a1 = a + side;
+        let b0 = b - side;
+        let b1 = b + side;
+        verts.extend_from_slice(&[
+            TrailVertex { pos: a0.to_array(), color },
+            TrailVertex { pos: b0.to_array(), color },
+            TrailVertex { pos: b1.to_array(), color },
+            TrailVertex { pos: a0.to_array(), color },
+            TrailVertex { pos: b1.to_array(), color },
+            TrailVertex { pos: a1.to_array(), color },
+        ]);
     }
 }
 

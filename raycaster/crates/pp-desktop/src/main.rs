@@ -20,8 +20,8 @@ use pp_render::{
     build_fluid_cloud_volume, build_streamed_terrain_scene_data, default_srtm_cache_dir,
     download_offline_region_pack, list_offline_region_packs, open_terrain_for_location,
     render_headless_png, CameraMode, FrameParams, OfflineRegionPackManifest, PhotoRenderer,
-    SceneCamera, SurfaceStyle, TerrainHit, TerrainSceneData, TilePyramidCache,
-    DEFAULT_TERRAIN_SPAN_M,
+    SceneCamera, SurfaceStyle, TerrainHit, TerrainSceneData, TerrariumElevationSurface,
+    TilePyramidCache, DEFAULT_TERRAIN_SPAN_M,
 };
 use pp_solar::solar_position;
 use pp_terrain::{meters_per_deg_lon, HybridTerrain, METERS_PER_DEG_LAT};
@@ -51,9 +51,7 @@ use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
-use trails::{
-    discover_and_enrich_trails, refresh_trail_light_categories, trails_for_landmark, PhotoTrail,
-};
+use trails::{discover_and_enrich_trails, refresh_trail_light_categories, PhotoTrail};
 
 #[derive(Parser, Debug)]
 #[command(
@@ -170,7 +168,7 @@ fn build_trails_geometry(
         .iter()
         .enumerate()
         .map(|(i, t)| {
-            let width = if i == 0 { 16.0 } else { 13.0 };
+            let width = if i == 0 { 10.5 } else { 8.0 };
             (t.coords.clone(), t.ribbon_color(), width)
         })
         .collect();
@@ -394,7 +392,7 @@ fn run_headless_screenshot(cli: &Cli, out_path: &std::path::Path) -> Result<()> 
     let date_str = Utc::now().format("%Y-%m-%d").to_string();
     let (sun_az, sun_el) = compute_sun(lat, lon, &date_str, local_hour, None);
 
-    let tile_cache = TilePyramidCache::default();
+    let tile_cache = Arc::new(TilePyramidCache::default());
     let srtm_dir = default_srtm_cache_dir();
     let terrain_opt = if span_m <= 34_000.0 && !custom_coords {
         Some(open_terrain_for_location(lat, lon, DEFAULT_TERRAIN_SPAN_M, &srtm_dir))
@@ -437,20 +435,23 @@ fn run_headless_screenshot(cli: &Cli, out_path: &std::path::Path) -> Result<()> 
     }
 
     let eval_el = if sun_el < 1.5 { 6.5 } else { sun_el };
-    let mut preset_trails = if custom_coords {
-        Vec::new()
+    let discovered_trails = if cli.show_trails || cli.viewfinder {
+        let surf = TerrariumElevationSurface::new(Arc::clone(&tile_cache), 12);
+        let api_url = configured_api_base_url();
+        discover_and_enrich_trails(
+            lat,
+            lon,
+            sun_az as f64,
+            eval_el as f64,
+            None,
+            &surf,
+            api_url.as_deref(),
+        )
     } else {
-        trails_for_landmark(preset.slug)
+        Vec::new()
     };
-    refresh_trail_light_categories(
-        &mut preset_trails,
-        lat,
-        lon,
-        sun_az as f64,
-        eval_el as f64,
-    );
     if cli.viewfinder {
-        if let Some(first_t) = preset_trails.first() {
+        if let Some(first_t) = discovered_trails.first() {
             stand_camera_at_latlon(
                 &mut camera,
                 &scene_data,
@@ -464,7 +465,7 @@ fn run_headless_screenshot(cli: &Cli, out_path: &std::path::Path) -> Result<()> 
     }
 
     let trail_verts = if cli.show_trails {
-        build_trails_geometry(&scene_data, &preset_trails)
+        build_trails_geometry(&scene_data, &discovered_trails)
     } else {
         Vec::new()
     };
@@ -772,7 +773,7 @@ impl PhotoPlannerApp {
             scene_arc: None,
             cloud_solver: None,
             cloud_telemetry: None,
-            trails: trails_for_landmark(start_preset.slug),
+            trails: Vec::new(),
             clicked_hit: None,
             custom_target: None,
             sightline_report: None,
@@ -834,18 +835,17 @@ impl PhotoPlannerApp {
         self.cloud_telemetry = None;
         self.hud.field_card_status = None;
 
+        self.trails.clear();
         if let Some(p) = preset {
             self.active_slug = p.slug.to_string();
             self.active_name = p.name.to_string();
             self.active_region = p.region.to_string();
             self.local_hour = p.default_sunset_hour;
             self.camera = p.default_camera(p.elev_m as f32);
-            self.trails = trails_for_landmark(p.slug);
         } else {
             self.active_slug = "custom".to_string();
             self.active_name = custom_name.unwrap_or_else(|| format!("{:.3}, {:.3}", lat, lon));
             self.active_region = custom_region.unwrap_or_else(|| "US Tiled Terrain".to_string());
-            self.trails = Vec::new();
         }
 
         self.field_report_summary =
@@ -862,7 +862,6 @@ impl PhotoPlannerApp {
         let date_str = self.date_str.clone();
         let local_hour = self.local_hour.round() as usize;
         let approx_elev = self.center_elev_m as f64;
-        let slug = self.active_slug.clone();
         let (sun_az, sun_el) = compute_sun(lat, lon, &date_str, self.local_hour, None);
 
         // Thread 0: Instant XYZ Tile Pyramid Stream (~250-600ms anywhere in the US!)
@@ -877,6 +876,27 @@ impl PhotoPlannerApp {
                 None,
             ));
             let _ = tx_fast.send(BgMessage::FastTileSceneReady { req_id, scene });
+        });
+
+        // Thread 0b: Real Switchback-Accurate Official Trails (Edge API / TrailDB / USGS Layer 37 / OSM)
+        let tx_tr = self.bg_tx.clone();
+        let tc_tr = Arc::clone(&tile_cache);
+        let api_tr = api_url.clone();
+        std::thread::spawn(move || {
+            let surf = TerrariumElevationSurface::new(tc_tr, 12);
+            let enriched = discover_and_enrich_trails(
+                lat,
+                lon,
+                sun_az as f64,
+                sun_el.max(1.5) as f64,
+                None,
+                &surf,
+                api_tr.as_deref(),
+            );
+            let _ = tx_tr.send(BgMessage::TrailsReady {
+                req_id,
+                trails: enriched,
+            });
         });
 
         // Thread 1: Fast Weather (Edge API server if configured, else Tier-1 direct)
@@ -912,7 +932,7 @@ impl PhotoPlannerApp {
             }
         });
 
-        // Thread 2: 1m USGS 3DEP LiDAR core + HybridTerrain -> Trails + Tier-2 HRRR 3h Bracket + LUT
+        // Thread 2: 1m USGS 3DEP LiDAR core + HybridTerrain -> Tier-2 HRRR 3h Bracket + LUT
         std::thread::spawn(move || {
             let srtm_dir = default_srtm_cache_dir();
             let terrain = Arc::new(open_terrain_for_location(
@@ -933,25 +953,6 @@ impl PhotoPlannerApp {
                 req_id,
                 terrain: Arc::clone(&terrain),
                 scene: Arc::clone(&scene),
-            });
-
-            // Thread 2b: Discover & enrich trails (local TrailDB + curated + cached OSM Overpass)
-            let tx_tr = tx.clone();
-            let terr_tr = Arc::clone(&terrain);
-            std::thread::spawn(move || {
-                let enriched = discover_and_enrich_trails(
-                    &slug,
-                    lat,
-                    lon,
-                    sun_az as f64,
-                    sun_el.max(1.5) as f64,
-                    None,
-                    &terr_tr,
-                );
-                let _ = tx_tr.send(BgMessage::TrailsReady {
-                    req_id,
-                    trails: enriched,
-                });
             });
 
             // If API server already served a full Tier-2 report, no redundant client HRRR parse needed

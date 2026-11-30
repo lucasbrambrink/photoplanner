@@ -15,7 +15,9 @@ use axum::{
 };
 use chrono::Utc;
 use clap::Parser;
-use pp_render::{default_srtm_cache_dir, open_terrain_for_location, TilePyramidCache};
+use pp_render::{
+    default_srtm_cache_dir, open_terrain_for_location, TerrariumElevationSurface, TilePyramidCache,
+};
 use pp_trails::{discover_routes_for_location, open_default_recreation_db};
 use pp_weather::{
     api_client::{parse_hunt_scope_param, FieldReportPayload},
@@ -250,11 +252,20 @@ async fn handle_trails(
 ) -> impl IntoResponse {
     let radius_km = q.radius_km.unwrap_or(10.5).clamp(1.0, 30.0);
     let tcache = st.trails_cache_dir.clone();
+    let tile_cache = Arc::clone(&st.tile_cache);
     let lat = q.lat;
     let lon = q.lon;
     let res = tokio::task::spawn_blocking(move || -> anyhow::Result<_> {
         let db = open_default_recreation_db()?;
-        Ok(discover_routes_for_location(&db, lat, lon, radius_km, None, &tcache))
+        let surf = TerrariumElevationSurface::new(tile_cache, 12);
+        Ok(discover_routes_for_location(
+            &db,
+            lat,
+            lon,
+            radius_km,
+            Some(&surf),
+            &tcache,
+        ))
     })
     .await;
     match res {

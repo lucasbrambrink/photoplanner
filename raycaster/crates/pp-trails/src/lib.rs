@@ -1,4 +1,5 @@
 pub mod overpass;
+pub mod usgs_trails;
 
 use anyhow::{Context, Result};
 use pp_raycast::{
@@ -90,23 +91,45 @@ pub fn classify_crowd_tier(distance_miles: f64, gain_feet: f64, near_overcrowded
     }
 }
 
-/// Discovers trails near `(lat, lon)` using local `db.sqlite3` / built-in packs first, and
-/// automatically queries cached OSM Overpass when zero local routes exist within `radius_km`.
+/// Discovers real, switchback-accurate trails near `(lat, lon)`:
+/// 1. Real external TrailBinder `db.sqlite3` (if installed locally)
+/// 2. Official **USGS The National Map Trails (Layer 37: NPS / USFS / BLM / State Parks)** across all 50 US states
+/// 3. Multi-way stitched **OpenStreetMap Overpass** fallback (international or urban gaps)
 pub fn discover_routes_for_location(
     db: &RecreationDbHarness,
     lat: f64,
     lon: f64,
     radius_km: f64,
-    terrain: Option<&HybridTerrain>,
+    terrain: Option<&dyn ElevationSurface>,
     cache_dir: &Path,
 ) -> Vec<TrailRouteRecord> {
-    if let Ok(mut local) = db.find_all_routes_near(lat, lon, radius_km, 24.0) {
-        if !local.is_empty() {
-            local.truncate(16);
-            return local;
+    if db.is_real_db() {
+        if let Ok(mut local) = db.find_all_routes_near(lat, lon, radius_km, 28.0) {
+            if !local.is_empty() {
+                local.truncate(18);
+                return local;
+            }
         }
     }
-    overpass::fetch_overpass_trails_near(lat, lon, radius_km * 1000.0, terrain, cache_dir)
+
+    if let Ok(usgs) =
+        usgs_trails::fetch_usgs_trails_near(lat, lon, radius_km * 1000.0, terrain, cache_dir)
+    {
+        if !usgs.is_empty() {
+            return usgs;
+        }
+    }
+
+    if let Ok(osm) =
+        overpass::fetch_overpass_trails_near(lat, lon, radius_km * 1000.0, terrain, cache_dir)
+    {
+        if !osm.is_empty() {
+            return osm;
+        }
+    }
+
+    // Last-resort offline fallback only if both USGS & OSM are unreachable
+    db.find_all_routes_near(lat, lon, radius_km, 24.0)
         .unwrap_or_default()
 }
 
@@ -169,15 +192,23 @@ pub struct PhotoHikeItinerary {
 /// Connects to the `recreation` ("TrailBinder") SQLite database (`db.sqlite3`).
 pub struct RecreationDbHarness {
     conn: Connection,
+    is_real_db: bool,
 }
 
 impl RecreationDbHarness {
+    pub fn is_real_db(&self) -> bool {
+        self.is_real_db
+    }
+
     pub fn open(db_path: &Path) -> Result<Self> {
         if db_path.exists() {
             let conn = Connection::open(db_path).with_context(|| {
                 format!("Failed to open recreation DB at {}", db_path.display())
             })?;
-            return Ok(Self { conn });
+            return Ok(Self {
+                conn,
+                is_real_db: true,
+            });
         }
         Self::open_builtin_fallback()
     }
@@ -339,7 +370,10 @@ impl RecreationDbHarness {
             )?;
         }
 
-        Ok(Self { conn })
+        Ok(Self {
+            conn,
+            is_real_db: false,
+        })
     }
 
     /// Lists top scenic landmarks ranked by geotagged photo scores from `web_hikephoto`.
