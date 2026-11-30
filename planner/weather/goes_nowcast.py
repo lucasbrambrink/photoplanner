@@ -1418,6 +1418,17 @@ def fetch_goes_corridor_nowcast(
     return None
 
 
+def _pinning_lead_decay(lead_minutes: float) -> float:
+    """
+    Lead-time decay for orographic stationary-feature pinning (`w_pin`).
+    Preserves strong coastal stratus edge pinning at 0-30 min (`~0.67-1.0`) while
+    releasing smoothly by 60-120 min (`~0.28 -> 0.02`) so stale pinned edges do not
+    fight genuine 1-2h marine-layer advection.
+    """
+    lead_m = max(0.0, float(lead_minutes))
+    return math.exp(-((lead_m / 52.0) ** 1.65))
+
+
 def sample_advected_goes_state(
     goes_data: dict[str, Any],
     q_lat: float,
@@ -1485,7 +1496,7 @@ def sample_advected_goes_state(
             e_stat = _sample_grid_bilinear(euler_grid, bbox, q_lat, q_lon)
             if e_adv > e_stat + 0.025:
                 pin_raw = min(0.92, (e_adv - e_stat - 0.025) / 0.18)
-                w_pin = pin_raw * math.exp(-lead_clamped / 220.0)
+                w_pin = pin_raw * _pinning_lead_decay(lead_clamped)
 
         u_eff = (1.0 - w_pin) * u_raw
         v_eff = (1.0 - w_pin) * v_raw
@@ -1716,7 +1727,7 @@ def sample_advected_goes_grid_64x64(
                 np.minimum(0.92, (e_adv - e_stat - 0.025) / 0.18),
                 0.0,
             )
-            w_pin = (pin_raw * math.exp(-lead_clamped / 220.0)).astype(np.float32)
+            w_pin = (pin_raw * _pinning_lead_decay(lead_clamped)).astype(np.float32)
         else:
             w_pin = np.zeros_like(lat_grid)
 
@@ -1790,6 +1801,16 @@ def sample_advected_goes_grid_64x64(
     else:
         low_top_m = np.full_like(low_cf, 1100.0)
 
+    if "mid_top_m_grid" in goes_data:
+        mid_top_m = _sample_grid_bilinear_array(goes_data["mid_top_m_grid"], bbox, lat_mi, lon_mi)
+    else:
+        mid_top_m = np.full_like(mid_cf, 4800.0)
+
+    if "high_top_m_grid" in goes_data:
+        high_top_m = _sample_grid_bilinear_array(goes_data["high_top_m_grid"], bbox, lat_hi, lon_hi)
+    else:
+        high_top_m = np.full_like(high_cf, 9600.0)
+
     if "tau_grid" in goes_data:
         tau_tot = np.clip(_sample_grid_bilinear_array(goes_data["tau_grid"], bbox, lat_lo, lon_lo), 0.0, 32.0)
     else:
@@ -1801,6 +1822,8 @@ def sample_advected_goes_grid_64x64(
         "mid_cf": mid_cf,
         "high_cf": high_cf,
         "low_top_m": low_top_m,
+        "mid_top_m": mid_top_m,
+        "high_top_m": high_top_m,
         "tau_total": tau_tot,
         "pin_weight_low": pin_lo,
         "pin_weight_high": pin_hi,

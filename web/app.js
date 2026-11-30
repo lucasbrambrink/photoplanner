@@ -5047,7 +5047,7 @@ function updateSunRaysAndShader() {
     hasDaySunBeams &&
       targetWorld &&
       (state.showAtmosphere || weatherDisclosure?.open) &&
-      state.weatherReport?.ray_path_stations?.length === 3
+      (state.weatherReport?.corridor_raycast || state.weatherReport?.ray_path_stations?.length === 3)
   );
   const showNightAstro = Boolean(
     shouldBuildSunBeams &&
@@ -5063,60 +5063,48 @@ function updateSunRaysAndShader() {
     sunBeamsDynamicExtrasGroup.visible = true;
     const lmName = lm?.name || "";
 
-    // F. 3D Weather Corridor Cloud Gates — build meshes ONCE per forecast, update transforms in O(1) while scrubbing!
+    // F. Dynamic Causal 3D Corridor Marker — replaces hardcoded 15/190 km gates with the true dominant
+    // blocker or clear-corridor keyhole from the continuous 0-380 km multi-layer raymarch!
     corridorGatesSubGroup.visible = showCorridorGates;
     if (showCorridorGates) {
-      const stations = state.weatherReport.ray_path_stations;
-      const stFar = stations[0];
-      const stMid = stations[1];
-      const st0 = stations[2];
-      const corridorStaticKey = `${lmName}_${stFar.distance_km}_${stFar.gate_transmittance_pct}_${stMid.distance_km}_${stMid.gate_transmittance_pct}_${st0.cloud_high_pct}_${inv?.fog_top_ft || 0}`;
+      const cr = wr?.corridor_raycast || {};
+      const blkLbl = String(cr.dominant_blocker_label || "clear_corridor");
+      const blkDistKm = Math.round(Number(cr.dominant_blocker_distance_km || 0));
+      const blkAltFt = Math.round(Number(cr.dominant_blocker_altitude_m || 0) * 3.28084);
+      const blkLoss = Math.round(Number(cr.dominant_blocker_loss_pct || 0));
+      const isClear = !blkLbl || blkLbl === "clear_corridor" || blkLbl === "clear" || blkLoss < 8;
+      const directProb = Math.round(Number(wr?.direct_beam_probability_pct ?? wr?.ray_transmittance_pct ?? 0));
+      const kelvinVal = Math.round(Number(wr?.color_temperature_kelvin ?? 2800));
+      const gridTag = wr?.used_nested_grid ? "2D GRID" : "CORRIDOR";
+
+      const corridorStaticKey = `${lmName}_${blkLbl}_${blkDistKm}_${blkAltFt}_${blkLoss}_${directProb}_${kelvinVal}_${inv?.fog_top_ft || 0}`;
 
       if (corridorStaticKey !== _lastCorridorGatesStaticKey || !_cachedCorridorGates) {
         _lastCorridorGatesStaticKey = corridorStaticKey;
         disposeObjectTree(corridorGatesSubGroup);
 
-        const gate18RingGeo = new THREE.RingGeometry(420, 780, 32);
-        const gate18RingMat = new THREE.MeshBasicMaterial({
-          color: 0x38bdf8,
+        const ringHex = isClear ? 0x34d399 : blkLbl === "terrain" ? 0xf59e0b : 0x38bdf8;
+        const borderHex = isClear ? "#34d399" : blkLbl === "terrain" ? "#f59e0b" : "#38bdf8";
+        const textHex = isClear ? "#d1fae5" : blkLbl === "terrain" ? "#fef3c7" : "#e0f2fe";
+
+        const causalRingGeo = new THREE.RingGeometry(480, 860, 32);
+        const causalRingMat = new THREE.MeshBasicMaterial({
+          color: ringHex,
           transparent: true,
-          opacity: 0.22,
+          opacity: 0.24,
           side: THREE.DoubleSide,
           blending: THREE.AdditiveBlending,
           depthWrite: false,
         });
-        const gate18Ring = new THREE.Mesh(gate18RingGeo, gate18RingMat);
-        corridorGatesSubGroup.add(gate18Ring);
+        const causalRing = new THREE.Mesh(causalRingGeo, causalRingMat);
+        corridorGatesSubGroup.add(causalRing);
 
-        const gate18Sprite = makeTextSprite(
-          `${stMid.distance_km}km GATE: ${stMid.cloud_low_pct}%L/${stMid.cloud_mid_pct}%M/${stMid.cloud_high_pct}%H (${stMid.gate_transmittance_pct}% PASS)`,
-          "#0f172a",
-          "#38bdf8",
-          "#e0f2fe"
-        );
-        gate18Sprite.scale.set(235 * (gate18Sprite.userData.aspect || 4.8), 235, 1);
-        corridorGatesSubGroup.add(gate18Sprite);
-
-        const gate75RingGeo = new THREE.RingGeometry(750, 1380, 32);
-        const gate75RingMat = new THREE.MeshBasicMaterial({
-          color: 0xf59e0b,
-          transparent: true,
-          opacity: 0.22,
-          side: THREE.DoubleSide,
-          blending: THREE.AdditiveBlending,
-          depthWrite: false,
-        });
-        const gate75Ring = new THREE.Mesh(gate75RingGeo, gate75RingMat);
-        corridorGatesSubGroup.add(gate75Ring);
-
-        const gate75Sprite = makeTextSprite(
-          `${stFar.distance_km}km ENTRY: ${stFar.cloud_low_pct}%L/${stFar.cloud_mid_pct}%M/${stFar.cloud_high_pct}%H (${stFar.gate_transmittance_pct}% PASS)`,
-          "#0f172a",
-          "#f59e0b",
-          "#fef3c7"
-        );
-        gate75Sprite.scale.set(400 * (gate75Sprite.userData.aspect || 4.8), 400, 1);
-        corridorGatesSubGroup.add(gate75Sprite);
+        const labelText = isClear
+          ? `CLEAR 380km ${gridTag}: ${directProb}% DIRECT · ${kelvinVal} K`
+          : `${blkLbl.toUpperCase()} GATE @ ${blkDistKm} km (${blkAltFt.toLocaleString()} ft) · -${blkLoss}% BEAM`;
+        const causalSprite = makeTextSprite(labelText, "#0f172a", borderHex, textHex);
+        causalSprite.scale.set(270 * (causalSprite.userData.aspect || 4.8), 270, 1);
+        corridorGatesSubGroup.add(causalSprite);
 
         let fogSprite = null;
         if (inv) {
@@ -5131,26 +5119,25 @@ function updateSunRaysAndShader() {
           corridorGatesSubGroup.add(fogSprite);
         }
 
+        // Map real blocker distance [0..380 km] nonlinearly into visible 3D scene distance [7.5 km..22 km]
+        const sceneDistM = isClear
+          ? 14500
+          : Math.round(7500 + 14500 * Math.min(1.0, Math.sqrt(Math.max(0, blkDistKm) / 360.0)));
+
         _cachedCorridorGates = {
-          gate18Ring,
-          gate18Sprite,
-          gate75Ring,
-          gate75Sprite,
+          causalRing,
+          causalSprite,
+          sceneDistM,
           fogSprite,
         };
       }
 
       // Fast O(1) transform update along live solar azimuth/elevation (zero allocations!)
       const cg = _cachedCorridorGates;
-      cg.gate18Ring.position.copy(targetWorld).addScaledVector(sunDirWorld, 10500);
-      cg.gate18Ring.lookAt(targetWorld);
-      cg.gate18Sprite.position.copy(cg.gate18Ring.position);
-      cg.gate18Sprite.position.y += 620;
-
-      cg.gate75Ring.position.copy(targetWorld).addScaledVector(sunDirWorld, 22500);
-      cg.gate75Ring.lookAt(targetWorld);
-      cg.gate75Sprite.position.copy(cg.gate75Ring.position);
-      cg.gate75Sprite.position.y += 1100;
+      cg.causalRing.position.copy(targetWorld).addScaledVector(sunDirWorld, cg.sceneDistM);
+      cg.causalRing.lookAt(targetWorld);
+      cg.causalSprite.position.copy(cg.causalRing.position);
+      cg.causalSprite.position.y += 720;
 
       if (cg.fogSprite) {
         cg.fogSprite.position.set(
@@ -5834,10 +5821,135 @@ function renderWeatherCard(w) {
     }
   }
 
-  // Render SVG 3-Station Atmospheric Ray-Path Cross-Section (Far Entry -> Mid Keyhole -> 0 km)
+  // Render continuous 0–380 km distance-vs-altitude cross-section (fallback to legacy 3-station schematic)
   const svg = document.getElementById("raypath-svg");
+  const crossSec = Array.isArray(w.corridor_cross_section) ? w.corridor_cross_section : [];
   const stations = w.ray_path_stations || [];
-  if (svg && stations.length === 3) {
+  const nowPillEl = document.getElementById("corridor-nowcast-pill");
+  if (nowPillEl) {
+    if (w.used_nested_grid) {
+      const nHrs = Array.isArray(w.hrrr_bracket_hours) ? w.hrrr_bracket_hours.length : 0;
+      nowPillEl.textContent = nHrs > 1 ? `Nested 2D · ${nHrs}h HRRR` : "Nested 2D Grid";
+    } else if (Array.isArray(w.corridor_stations_6) && w.corridor_stations_6.length >= 10) {
+      nowPillEl.textContent = `${w.corridor_stations_6.length}-Gate Backoff`;
+    }
+  }
+
+  if (svg && crossSec.length >= 4) {
+    const padL = 26;
+    const padR = 10;
+    const padT = 12;
+    const padB = 18;
+    const plotW = 360 - padL - padR;
+    const plotH = 116 - padT - padB;
+    const maxDistKm = Math.max(180, Math.min(380, crossSec[crossSec.length - 1].distance_km || 380));
+    const maxAltM = 12500;
+    // Far horizon (maxDistKm) on left -> 0 km target on right (incoming sunlight flows left -> right)
+    const xOf = (dKm) => padL + plotW * (1.0 - Math.max(0, Math.min(maxDistKm, dKm)) / maxDistKm);
+    const yOf = (zM) => padT + plotH * (1.0 - Math.max(0, Math.min(maxAltM, zM)) / maxAltM);
+
+    const colW = Math.max(3.5, (plotW / Math.max(8, crossSec.length - 1)) + 0.9);
+    let cloudLayerRects = "";
+    const terrainPts = [];
+    for (const s of crossSec) {
+      const cx = xOf(s.distance_km);
+      const rx = cx - colW * 0.5;
+      terrainPts.push(`${cx.toFixed(1)},${yOf(s.terrain_asl_m || 0).toFixed(1)}`);
+
+      // High cirrus band (5.8..12.5 km)
+      if ((s.high_cf || 0) > 0.04) {
+        const yTop = yOf(11500);
+        const yBot = yOf(6200);
+        const op = Math.min(0.68, 0.12 + s.high_cf * 0.56).toFixed(2);
+        cloudLayerRects += `<rect x="${rx.toFixed(1)}" y="${yTop.toFixed(1)}" width="${colW.toFixed(1)}" height="${(yBot - yTop).toFixed(1)}" fill="rgba(251,191,36,${op})" />`;
+      }
+      // Mid altocumulus/altostratus band (2.5..5.8 km)
+      if ((s.mid_cf || 0) > 0.04) {
+        const yTop = yOf(5800);
+        const yBot = yOf(2600);
+        const op = Math.min(0.74, 0.14 + s.mid_cf * 0.60).toFixed(2);
+        cloudLayerRects += `<rect x="${rx.toFixed(1)}" y="${yTop.toFixed(1)}" width="${colW.toFixed(1)}" height="${(yBot - yTop).toFixed(1)}" fill="rgba(148,163,184,${op})" />`;
+      }
+      // Low cloud band (1.2..2.5 km)
+      if ((s.low_cf || 0) > 0.04) {
+        const yTop = yOf(2500);
+        const yBot = yOf(Math.max(1200, s.terrain_asl_m || 0));
+        if (yBot > yTop + 0.5) {
+          const op = Math.min(0.72, 0.14 + s.low_cf * 0.58).toFixed(2);
+          cloudLayerRects += `<rect x="${rx.toFixed(1)}" y="${yTop.toFixed(1)}" width="${colW.toFixed(1)}" height="${(yBot - yTop).toFixed(1)}" fill="rgba(56,189,248,${op})" />`;
+        }
+      }
+      // Sharp boundary-layer marine/valley fog deck (terrain -> bl_top_asl_m)
+      if ((s.bl_cf || 0) > 0.04 && (s.bl_top_asl_m || 0) > (s.terrain_asl_m || 0) + 40) {
+        const yTop = yOf(s.bl_top_asl_m);
+        const yBot = yOf(s.terrain_asl_m || 0);
+        const op = Math.min(0.82, 0.22 + s.bl_cf * 0.60).toFixed(2);
+        cloudLayerRects += `<rect x="${rx.toFixed(1)}" y="${yTop.toFixed(1)}" width="${colW.toFixed(1)}" height="${Math.max(1.5, yBot - yTop).toFixed(1)}" fill="rgba(45,212,191,${op})" />`;
+      }
+    }
+
+    // Terrain polygon closed to baseline
+    const baseY = yOf(0).toFixed(1);
+    const terrainPath = `M ${xOf(crossSec[0].distance_km).toFixed(1)} ${baseY} L ${terrainPts.join(" L ")} L ${xOf(crossSec[crossSec.length - 1].distance_km).toFixed(1)} ${baseY} Z`;
+
+    // Refracted solar ray drawn segment-by-segment colored by Rust live spectral beam_rgb
+    let raySegs = "";
+    for (let i = 0; i < crossSec.length - 1; i++) {
+      const a = crossSec[i];
+      const b = crossSec[i + 1];
+      const rgb = Array.isArray(b.beam_rgb) ? b.beam_rgb : [1.0, 0.72, 0.25];
+      const rC = Math.round(Math.min(255, Math.max(90, rgb[0] * 255 + 45)));
+      const gC = Math.round(Math.min(245, Math.max(55, rgb[1] * 235 + 20)));
+      const bC = Math.round(Math.min(220, Math.max(30, rgb[2] * 220)));
+      const op = Math.max(0.28, Math.min(0.98, 0.24 + (b.cumulative_survival ?? 0.5) * 0.76)).toFixed(2);
+      raySegs += `<line x1="${xOf(a.distance_km).toFixed(1)}" y1="${yOf(a.ray_altitude_asl_m).toFixed(1)}" x2="${xOf(b.distance_km).toFixed(1)}" y2="${yOf(b.ray_altitude_asl_m).toFixed(1)}" stroke="rgba(${rC},${gC},${bC},${op})" stroke-width="2.4" stroke-linecap="round" />`;
+    }
+
+    // Dominant causal blocker pin (if any)
+    let blockerPin = "";
+    const cr = w.corridor_raycast || {};
+    const blkLbl = String(cr.dominant_blocker_label || "");
+    const blkDist = Number(cr.dominant_blocker_distance_km || 0);
+    const blkAlt = Number(cr.dominant_blocker_altitude_m || 0);
+    const blkLoss = Math.round(Number(cr.dominant_blocker_loss_pct || 0));
+    if (blkLbl && blkLbl !== "clear_corridor" && blkLbl !== "clear" && blkLoss >= 8 && blkDist <= maxDistKm) {
+      const bx = xOf(blkDist);
+      const by = yOf(blkAlt);
+      const anchor = bx < 110 ? "start" : bx > 270 ? "end" : "middle";
+      const tx = bx < 110 ? bx + 5 : bx > 270 ? bx - 5 : bx;
+      blockerPin = `
+        <line x1="${bx.toFixed(1)}" y1="${padT}" x2="${bx.toFixed(1)}" y2="${baseY}" stroke="rgba(248,113,113,0.45)" stroke-width="0.9" stroke-dasharray="2,2" />
+        <circle cx="${bx.toFixed(1)}" cy="${by.toFixed(1)}" r="3.6" fill="#f87171" stroke="#0f172a" stroke-width="1" />
+        <text x="${tx.toFixed(1)}" y="${Math.max(padT + 8, by - 6).toFixed(1)}" fill="#fecaca" font-size="6.8" font-weight="700" text-anchor="${anchor}">${blkLbl.toUpperCase()} @ ${Math.round(blkDist)}km (-${blkLoss}%)</text>
+      `;
+    }
+
+    const lmShort = escapeHtmlText((state.landmark || "Target").length > 13 ? `${state.landmark.slice(0, 12)}…` : (state.landmark || "Target"));
+    svg.innerHTML = `
+      <rect x="${padL}" y="${padT}" width="${plotW}" height="${plotH}" fill="rgba(15,23,42,0.58)" rx="4" />
+      <!-- Altitude reference lines (4 km / 8 km / 12 km ASL) -->
+      <line x1="${padL}" y1="${yOf(4000).toFixed(1)}" x2="${360 - padR}" y2="${yOf(4000).toFixed(1)}" stroke="rgba(148,163,184,0.18)" stroke-width="0.6" stroke-dasharray="2,2" />
+      <line x1="${padL}" y1="${yOf(8000).toFixed(1)}" x2="${360 - padR}" y2="${yOf(8000).toFixed(1)}" stroke="rgba(148,163,184,0.18)" stroke-width="0.6" stroke-dasharray="2,2" />
+      <text x="${padL - 3}" y="${(yOf(12000) + 3).toFixed(1)}" fill="#64748b" font-size="6.2" text-anchor="end">12k</text>
+      <text x="${padL - 3}" y="${(yOf(8000) + 2).toFixed(1)}" fill="#64748b" font-size="6.2" text-anchor="end">8km</text>
+      <text x="${padL - 3}" y="${(yOf(4000) + 2).toFixed(1)}" fill="#64748b" font-size="6.2" text-anchor="end">4km</text>
+      <text x="${padL - 3}" y="${baseY}" fill="#64748b" font-size="6.2" text-anchor="end">0</text>
+      <!-- Continuous multi-layer cloud density slabs -->
+      ${cloudLayerRects}
+      <!-- True SRTM/1m terrain silhouette -->
+      <path d="${terrainPath}" fill="rgba(15,23,42,0.92)" stroke="#64748b" stroke-width="1" />
+      <!-- Curved refracted solar ray -->
+      ${raySegs}
+      <circle cx="${xOf(0).toFixed(1)}" cy="${yOf(crossSec[0].ray_altitude_asl_m).toFixed(1)}" r="3.4" fill="#f97316" stroke="#fff7ed" stroke-width="0.8" />
+      ${blockerPin}
+      <!-- Distance ticks & legend -->
+      <text x="${padL + 2}" y="112" fill="#94a3b8" font-size="6.6" font-weight="700">${Math.round(maxDistKm)} km</text>
+      <text x="${xOf(maxDistKm * 0.66).toFixed(1)}" y="112" fill="#64748b" font-size="6.4" text-anchor="middle">${Math.round(maxDistKm * 0.66)} km</text>
+      <text x="${xOf(maxDistKm * 0.33).toFixed(1)}" y="112" fill="#64748b" font-size="6.4" text-anchor="middle">${Math.round(maxDistKm * 0.33)} km</text>
+      <text x="${360 - padR}" y="112" fill="#fde68a" font-size="6.8" font-weight="700" text-anchor="end">0 km ${lmShort}</text>
+      <text x="${padL + 3}" y="9" fill="#94a3b8" font-size="5.8">■ Fog  <tspan fill="#38bdf8">■ Low</tspan>  <tspan fill="#cbd5e1">■ Mid</tspan>  <tspan fill="#fbbf24">■ High Cirrus</tspan></text>
+    `;
+  } else if (svg && stations.length === 3) {
     const [stFar, stMid, st0] = stations;
     svg.innerHTML = `
       <defs>
@@ -5846,47 +5958,20 @@ function renderWeatherCard(w) {
           <stop offset="55%" stop-color="#fbbf24" stop-opacity="0.9" />
           <stop offset="100%" stop-color="#f97316" stop-opacity="0.95" />
         </linearGradient>
-        <linearGradient id="cirrusGrad" x1="0" y1="0" x2="1" y2="0">
-          <stop offset="0%" stop-color="#fbbf24" stop-opacity="0.22" />
-          <stop offset="100%" stop-color="#ea580c" stop-opacity="0.58" />
-        </linearGradient>
       </defs>
-
-      <!-- High Cirrus Alpenglow Reflector Canvas (>20,000 ft) -->
-      <rect x="210" y="7" width="138" height="12" rx="6" fill="url(#cirrusGrad)" stroke="#f59e0b" stroke-width="0.8" stroke-dasharray="3,2" />
-      <text x="279" y="16" fill="#fde68a" font-size="7.5" font-weight="700" text-anchor="middle">
-        0km High Cirrus Canvas (${st0.cloud_high_pct}%)
-      </text>
-
-      <!-- Mid/Low Cloud Decks at Far Entry & Mid Keyhole Ridge -->
-      <rect x="6" y="24" width="106" height="12" rx="6" fill="rgba(148,163,184,0.25)" stroke="#64748b" stroke-width="0.8" />
-      <text x="59" y="32.5" fill="#cbd5e1" font-size="6.6" text-anchor="middle">${stFar.distance_km}km Deck (${stFar.cloud_low_pct}%L/${stFar.cloud_mid_pct}%M)</text>
-
-      <rect x="122" y="31" width="92" height="12" rx="6" fill="rgba(56,189,248,0.18)" stroke="#38bdf8" stroke-width="0.8" />
-      <text x="168" y="39.5" fill="#bae6fd" font-size="6.6" text-anchor="middle">${stMid.distance_km}km Cap (${stMid.cloud_low_pct}%L/${stMid.cloud_mid_pct}%M)</text>
-
-      <!-- Terrain Silhouette: Far Foothills -> Mid Keyhole Ridge -> 0 km Target -->
-      <path d="M 8 84 L 8 72 L 65 70 L 125 66 L 158 49 L 172 56 L 188 47 L 235 74 L 296 74 L 316 34 L 335 34 L 348 84 Z"
+      <path d="M 8 100 L 8 84 L 125 78 L 172 68 L 235 88 L 316 44 L 348 100 Z"
             fill="rgba(30,41,59,0.88)" stroke="#64748b" stroke-width="1.2" />
-
-      <!-- Incoming Solar Ray Shaft from Far Entry -> Mid Keyhole -> 0 km Target Face -->
-      <line x1="16" y1="42" x2="172" y2="52" stroke="url(#beamGrad)" stroke-width="3.2" />
-      <line x1="172" y1="52" x2="316" y2="41" stroke="url(#beamGrad)" stroke-width="3.2" />
-      <!-- Reflected Alpenglow Rays up onto Overhead High Cirrus Canvas -->
-      <line x1="316" y1="41" x2="275" y2="19" stroke="#fb923c" stroke-width="1.3" stroke-dasharray="2,2" />
-
-      <!-- Station Markers -->
-      <circle cx="24" cy="42" r="4" fill="#fde047" />
-      <circle cx="172" cy="52" r="4" fill="#38bdf8" />
-      <circle cx="316" cy="41" r="4.5" fill="#f97316" />
-
-      <text x="14" y="81" fill="#94a3b8" font-size="7" font-weight="700">${stFar.distance_km} km Entry</text>
-      <text x="168" y="81" fill="#94a3b8" font-size="7" font-weight="700" text-anchor="middle">${stMid.distance_km} km Keyhole</text>
-      <text x="352" y="81" fill="#fde68a" font-size="7" font-weight="700" text-anchor="end">0 km ${escapeHtmlText((state.landmark || "Target").length > 14 ? `${state.landmark.slice(0, 13)}…` : (state.landmark || "Target"))}</text>
+      <line x1="16" y1="50" x2="172" y2="62" stroke="url(#beamGrad)" stroke-width="3" />
+      <line x1="172" y1="62" x2="316" y2="48" stroke="url(#beamGrad)" stroke-width="3" />
+      <text x="14" y="109" fill="#94a3b8" font-size="7" font-weight="700">${stFar.distance_km} km Entry</text>
+      <text x="168" y="109" fill="#94a3b8" font-size="7" font-weight="700" text-anchor="middle">${stMid.distance_km} km Gate</text>
+      <text x="352" y="109" fill="#fde68a" font-size="7" font-weight="700" text-anchor="end">0 km Target</text>
     `;
+  }
 
-    // Render 3-Column Station Cards
-    const gridEl = document.getElementById("raypath-stations-grid");
+  // Render Station Summary Cards
+  const gridEl = document.getElementById("raypath-stations-grid");
+  if (gridEl && stations.length === 3) {
     gridEl.innerHTML = stations
       .map((st, idx) => {
         const badgeText =
@@ -5907,6 +5992,68 @@ function renderWeatherCard(w) {
         `;
       })
       .join("");
+  }
+
+  // Render Directional Sky-Dome Fire Compass (Primary vs Post-Sunset / Pre-Sunrise Alpenglow)
+  const domeCardEl = document.getElementById("skydome-fire-card");
+  const domeSvgEl = document.getElementById("skydome-compass-svg");
+  const domePillEl = document.getElementById("skydome-best-pill");
+  const dome = w.sky_dome_fire;
+  if (domeCardEl && domeSvgEl && dome && Array.isArray(dome.sectors) && dome.sectors.length > 0) {
+    domeCardEl.hidden = false;
+    if (domePillEl) {
+      domePillEl.textContent = `Best Burn: ${dome.alpenglow_best_direction || dome.best_direction} (${Math.round(dome.alpenglow_best_score ?? dome.best_fire_score ?? 0)}/100)`;
+    }
+    const polarXY = (cx, cy, r, azDeg) => {
+      const rad = ((azDeg - 90) * Math.PI) / 180;
+      return [cx + r * Math.cos(rad), cy + r * Math.sin(rad)];
+    };
+    const wedgePath = (cx, cy, rIn, rOut, az0, az1) => {
+      const [x0, y0] = polarXY(cx, cy, rOut, az0);
+      const [x1, y1] = polarXY(cx, cy, rOut, az1);
+      const [x2, y2] = polarXY(cx, cy, rIn, az1);
+      const [x3, y3] = polarXY(cx, cy, rIn, az0);
+      return `M ${x0.toFixed(1)} ${y0.toFixed(1)} A ${rOut} ${rOut} 0 0 1 ${x1.toFixed(1)} ${y1.toFixed(1)} L ${x2.toFixed(1)} ${y2.toFixed(1)} A ${rIn} ${rIn} 0 0 0 ${x3.toFixed(1)} ${y3.toFixed(1)} Z`;
+    };
+    const sectorFill = (rgb, score) => {
+      const s = Math.max(0, Math.min(100, Number(score || 0))) / 100;
+      if (s < 0.08) return "rgba(30,41,59,0.55)";
+      const rC = Math.round(Math.min(255, 165 + (rgb?.[0] ?? 0.9) * 90));
+      const gC = Math.round(Math.min(220, 48 + (rgb?.[1] ?? 0.45) * 145));
+      const bC = Math.round(Math.min(180, 32 + (rgb?.[2] ?? 0.25) * 95));
+      return `rgba(${rC},${gC},${bC},${(0.22 + s * 0.74).toFixed(2)})`;
+    };
+    const renderDial = (cx, cy, title, isAlpenglow) => {
+      let out = `<text x="${cx}" y="11" fill="#cbd5e1" font-size="7.2" font-weight="700" text-anchor="middle">${title}</text>`;
+      for (const sec of dome.sectors) {
+        const sc = isAlpenglow ? sec.alpenglow_fire_score : sec.primary_fire_score;
+        const rgb = isAlpenglow ? sec.alpenglow_rgb : sec.primary_rgb;
+        const fill = sectorFill(rgb, sc);
+        if (sec.ring_km === 0) {
+          out += `<circle cx="${cx}" cy="${cy}" r="12" fill="${fill}" stroke="rgba(148,163,184,0.35)" stroke-width="0.7"><title>Overhead: ${Math.round(sc)}/100 (${sec.dominant_band})</title></circle>`;
+        } else {
+          const rIn = sec.ring_km <= 40 ? 12 : 24;
+          const rOut = sec.ring_km <= 40 ? 24 : 36;
+          const d = wedgePath(cx, cy, rIn, rOut, sec.azimuth_deg - 22.5, sec.azimuth_deg + 22.5);
+          out += `<path d="${d}" fill="${fill}" stroke="rgba(15,23,42,0.75)" stroke-width="0.7"><title>${sec.sector} ${sec.ring_km}km: ${Math.round(sc)}/100 (${sec.dominant_band})</title></path>`;
+        }
+      }
+      // Sun bearing dot on outer rim
+      const [sx, sy] = polarXY(cx, cy, 40, w.sun_azimuth_deg || 270);
+      out += `<circle cx="${sx.toFixed(1)}" cy="${sy.toFixed(1)}" r="2.8" fill="#fde047" stroke="#0f172a" stroke-width="0.7" />`;
+      out += `<text x="${cx}" y="${cy - 39}" fill="#94a3b8" font-size="6.4" text-anchor="middle">N</text>`;
+      out += `<text x="${cx + 42}" y="${cy + 2.5}" fill="#94a3b8" font-size="6.4" text-anchor="middle">E</text>`;
+      out += `<text x="${cx}" y="${cy + 45}" fill="#94a3b8" font-size="6.4" text-anchor="middle">S</text>`;
+      out += `<text x="${cx - 42}" y="${cy + 2.5}" fill="#94a3b8" font-size="6.4" text-anchor="middle">W</text>`;
+      return out;
+    };
+    const elLbl = Number(dome.alpenglow_eval_el_deg ?? -1.8).toFixed(1);
+    domeSvgEl.innerHTML =
+      renderDial(92, 60, `Golden Hour (${Number(w.sun_elevation_deg || 0).toFixed(1)}°)`, false) +
+      renderDial(268, 60, `Alpenglow (${elLbl}°)`, true) +
+      `<text x="180" y="108" fill="#64748b" font-size="6" text-anchor="middle">Inner: 0–30 km · Outer: 80 km · Yellow dot: Sun Az</text>`;
+  } else if (domeCardEl) {
+    domeCardEl.hidden = true;
   }
 
   document.getElementById("val-lcl-base").textContent =

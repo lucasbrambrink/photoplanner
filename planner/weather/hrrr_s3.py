@@ -55,7 +55,13 @@ _HRRR_DX_M = 3000.0
 BL_PRESSURE_LEVELS_MB: tuple[int, ...] = (
     1000, 975, 950, 925, 900, 875, 850, 800, 750, 700
 )
-UPPER_PRESSURE_LEVELS_MB: tuple[int, ...] = (500, 300, 250)
+# Mid & upper-tropospheric levels resolving 3.4..12.5 km altocumulus, altostratus, and jet-stream cirrus
+UPPER_PRESSURE_LEVELS_MB: tuple[int, ...] = (600, 500, 400, 350, 300, 250)
+
+# Canonical 9 stretched free-tropospheric altitude slab edges (1.2 km -> 12.5 km ASL) shared with Rust `corridor.rs`
+FREE_TROPO_LAYER_EDGES_M: tuple[float, ...] = (
+    1200.0, 1800.0, 2500.0, 3400.0, 4500.0, 5800.0, 7200.0, 8800.0, 10500.0, 12500.0
+)
 
 _MEM_TILE_CACHE: dict[str, tuple[float, dict[str, np.ndarray], dict[str, Any]]] = {}
 _MEM_LOCK = threading.Lock()
@@ -505,11 +511,13 @@ def _build_wanted_prs_map() -> dict[str, str]:
     for p in (850, 700, 500, 300, 250):
         m[f"UGRD:{p} mb"] = f"u_{p}"
         m[f"VGRD:{p} mb"] = f"v_{p}"
-    for p in (500, 300):
+    for p in UPPER_PRESSURE_LEVELS_MB:
         m[f"HGT:{p} mb"] = f"z_{p}"
         m[f"TMP:{p} mb"] = f"t_{p}"
         m[f"RH:{p} mb"] = f"rh_{p}"
         m[f"CIMIXR:{p} mb"] = f"cimr_{p}"
+    for p in (600, 500):
+        m[f"CLMR:{p} mb"] = f"clmr_{p}"
     return m
 
 
@@ -550,14 +558,16 @@ def tile_box_for_corridor(
     lon: float,
     coords_meta: list[tuple[str, float, float, float, float | None]],
 ) -> tuple[int, int, int, int]:
-    """Returns quantized 128-cell HRRR Lambert `(i0, i1, j0, j1)` crop bounds covering `coords_meta`."""
-    ij_pts: list[tuple[float, float]] = [hrrr_latlon_to_ij(lat, lon)]
+    """Returns quantized 128-cell HRRR Lambert `(i0, i1, j0, j1)` crop bounds covering `coords_meta` and the full +/-380 km nested grid."""
+    fi0, fj0 = hrrr_latlon_to_ij(lat, lon)
+    ij_pts: list[tuple[float, float]] = [(fi0, fj0)]
     for _, plat, plon, _, _ in coords_meta:
         ij_pts.append(hrrr_latlon_to_ij(plat, plon))
-    min_i = max(0, int(math.floor(min(p[0] for p in ij_pts))) - 36)
-    max_i = min(HRRR_NX, int(math.ceil(max(p[0] for p in ij_pts))) + 36)
-    min_j = max(0, int(math.floor(min(p[1] for p in ij_pts))) - 36)
-    max_j = min(HRRR_NY, int(math.ceil(max(p[1] for p in ij_pts))) + 36)
+    # Guarantee full 360-degree coverage for the +/-380 km far-field 128x128 hybrid grid (~128 HRRR 3 km cells)
+    min_i = max(0, min(int(math.floor(min(p[0] for p in ij_pts))) - 36, int(math.floor(fi0)) - 130))
+    max_i = min(HRRR_NX, max(int(math.ceil(max(p[0] for p in ij_pts))) + 36, int(math.ceil(fi0)) + 130))
+    min_j = max(0, min(int(math.floor(min(p[1] for p in ij_pts))) - 36, int(math.floor(fj0)) - 130))
+    max_j = min(HRRR_NY, max(int(math.ceil(max(p[1] for p in ij_pts))) + 36, int(math.ceil(fj0)) + 130))
     return (
         max(0, (min_i // 128) * 128),
         min(HRRR_NX, ((max_i + 127) // 128) * 128),
@@ -595,8 +605,8 @@ def _fetch_and_crop_cycle_tile(
 
     # Fast disk check before acquiring cycle download lock
     HRRR_CACHE_DIR.mkdir(parents=True, exist_ok=True)
-    npz_path = HRRR_CACHE_DIR / f"tile_v1_{tile_id}.npz"
-    meta_path = HRRR_CACHE_DIR / f"tile_v1_{tile_id}.json"
+    npz_path = HRRR_CACHE_DIR / f"tile_v2_{tile_id}.npz"
+    meta_path = HRRR_CACHE_DIR / f"tile_v2_{tile_id}.json"
     if npz_path.exists() and meta_path.exists():
         try:
             meta = json.loads(meta_path.read_text(encoding="utf-8"))
@@ -635,7 +645,7 @@ def _fetch_and_crop_cycle_tile(
             if bx == req_box:
                 continue
             bx_id = f"{cycle_key}_i{bx[0]}_{bx[1]}_j{bx[2]}_{bx[3]}"
-            if not (HRRR_CACHE_DIR / f"tile_v1_{bx_id}.npz").exists():
+            if not (HRRR_CACHE_DIR / f"tile_v2_{bx_id}.npz").exists():
                 target_boxes.append(bx)
 
         t0 = time.perf_counter()
@@ -720,8 +730,8 @@ def _fetch_and_crop_cycle_tile(
             if bx == req_box:
                 req_meta = bx_meta
             try:
-                np.savez(HRRR_CACHE_DIR / f"tile_v1_{bx_id}.npz", **per_box_fields[bx])
-                (HRRR_CACHE_DIR / f"tile_v1_{bx_id}.json").write_text(json.dumps(bx_meta), encoding="utf-8")
+                np.savez(HRRR_CACHE_DIR / f"tile_v2_{bx_id}.npz", **per_box_fields[bx])
+                (HRRR_CACHE_DIR / f"tile_v2_{bx_id}.json").write_text(json.dumps(bx_meta), encoding="utf-8")
             except Exception:
                 pass
 
@@ -1102,21 +1112,8 @@ def fetch_hrrr_s3_corridor(
     if not cands:
         return None
 
-    # Compute Lambert `(i, j)` bounding box covering all `coords_meta` + 100 km local halo
-    ij_pts: list[tuple[float, float]] = [hrrr_latlon_to_ij(lat, lon)]
-    for _, plat, plon, _, _ in coords_meta:
-        ij_pts.append(hrrr_latlon_to_ij(plat, plon))
-
-    min_i = max(0, int(math.floor(min(p[0] for p in ij_pts))) - 36)
-    max_i = min(HRRR_NX, int(math.ceil(max(p[0] for p in ij_pts))) + 36)
-    min_j = max(0, int(math.floor(min(p[1] for p in ij_pts))) - 36)
-    max_j = min(HRRR_NY, int(math.ceil(max(p[1] for p in ij_pts))) + 36)
-
-    # Quantize tile bounds to multiples of 128 grid cells (`384 km`) so all azimuths & nearby landmarks share `.npz` tiles!
-    tile_i0 = max(0, (min_i // 128) * 128)
-    tile_i1 = min(HRRR_NX, ((max_i + 127) // 128) * 128)
-    tile_j0 = max(0, (min_j // 128) * 128)
-    tile_j1 = min(HRRR_NY, ((max_j + 127) // 128) * 128)
+    # Quantized 128-cell Lambert bounding box covering coords_meta AND full +/-380 km nested grid
+    tile_i0, tile_i1, tile_j0, tile_j1 = tile_box_for_corridor(lat, lon, coords_meta)
 
     arrs: dict[str, np.ndarray] | None = None
     meta: dict[str, Any] | None = None
@@ -1179,6 +1176,30 @@ def fetch_hrrr_s3_corridor(
         default_lid_m=default_lid_m,
         default_base_m=default_base_m,
     )
+    hybrid_near_64 = _extract_hrrr_hybrid_grid(
+        arrs,
+        tile_i0,
+        tile_j0,
+        lat,
+        lon,
+        is_coastal=is_coastal,
+        default_lid_m=default_lid_m,
+        default_base_m=default_base_m,
+        grid_size=64,
+        span_m=120_000.0,
+    )
+    hybrid_far_128 = _extract_hrrr_hybrid_grid(
+        arrs,
+        tile_i0,
+        tile_j0,
+        lat,
+        lon,
+        is_coastal=is_coastal,
+        default_lid_m=default_lid_m,
+        default_base_m=default_base_m,
+        grid_size=128,
+        span_m=760_000.0,
+    )
 
     return {
         "ok": True,
@@ -1192,6 +1213,8 @@ def fetch_hrrr_s3_corridor(
         "stations": stations,
         "marine_ref": marine_ref,
         "spatial_64x64": spatial_64x64,
+        "hybrid_near_64": hybrid_near_64,
+        "hybrid_far_128": hybrid_far_128,
     }
 
 
@@ -1347,6 +1370,251 @@ def _extract_hrrr_spatial_grid_64x64(
         "fog_base_m": base_est,
         "sfc_elev_m": sfc_m.astype(np.float32),
         "tau_total": tau_tot,
+    }
+
+
+def _sundqvist_rh_cf(rh_pct: np.ndarray, rh_crit_pct: float) -> np.ndarray:
+    """Vectorized Sundqvist critical-RH fractional cloud cover proxy in `[0, 1]`."""
+    denom = max(1.0, 100.0 - rh_crit_pct)
+    frac = np.clip((100.0 - rh_pct) / denom, 0.0, 1.0)
+    return np.clip(1.0 - np.sqrt(frac), 0.0, 1.0).astype(np.float32)
+
+
+def _extract_hrrr_hybrid_grid(
+    arrs: dict[str, np.ndarray],
+    tile_i0: int,
+    tile_j0: int,
+    lat: float,
+    lon: float,
+    *,
+    is_coastal: bool,
+    default_lid_m: float,
+    default_base_m: float,
+    grid_size: int = 128,
+    span_m: float = 760_000.0,
+) -> dict[str, Any]:
+    """
+    Extracts a hybrid vertical-column 2D atmospheric grid (`grid_size x grid_size` covering `span_m`)
+    directly from native 3 km NOAA HRRR GRIB2 fields:
+    - Sharp boundary-layer fog/stratus band (`bl_cf`, `bl_base_m`, `bl_top_m`, `bl_tau`)
+    - 9 stretched free-tropospheric altitude slabs (`FREE_TROPO_LAYER_EDGES_M`: `1.2..12.5 km` ASL)
+      with per-slab cloud fraction `layers_cf[9, N, N]` and vertical optical depth `layers_tau[9, N, N]`
+      anchored conservatively to `CLMR`/`CIMIXR`/`RH` across `850..250 mb` + `LCDC`/`MCDC`/`HCDC`/`TCOLW`/`TCOLI`.
+    - Surface elevation `sfc_elev_m`, HRRR-Smoke `aod_550`, and boundary-layer inversion strength `inv_strength_k`.
+    Row 0 = South (`-span/2`), Col 0 = West (`-span/2`).
+    """
+    half_km = (span_m * 0.5) / 1000.0
+    m_per_lat = 111.13292
+    m_per_lon = max(22.0, 111.41284 * math.cos(math.radians(lat)))
+
+    u_1d = (np.arange(grid_size, dtype=np.float32) + 0.5) / float(grid_size) - 0.5
+    east_km_1d = u_1d * (2.0 * half_km)
+    north_km_1d = u_1d * (2.0 * half_km)
+    east_grid, north_grid = np.meshgrid(east_km_1d, north_km_1d, indexing="xy")
+
+    lat_grid = lat + north_grid / m_per_lat
+    lon_grid = lon + east_grid / m_per_lon
+    fi_abs, fj_abs = hrrr_latlon_grid_to_ij(lat_grid, lon_grid)
+    fi_loc = fi_abs - float(tile_i0)
+    fj_loc = fj_abs - float(tile_j0)
+
+    def _s(key: str, default: float = 0.0) -> np.ndarray:
+        return _sample_tile_bilinear_grid(arrs.get(key), fi_loc, fj_loc, default)
+
+    sfc_m = np.maximum(0.0, _s("sfc_hgt", 0.0))
+    lcdc = np.clip(_s("lcdc", 0.0), 0.0, 100.0) / 100.0
+    tcdc_bl = np.clip(_s("tcdc_bl", 0.0), 0.0, 100.0) / 100.0
+    mcdc = np.clip(_s("mcdc", 0.0), 0.0, 100.0) / 100.0
+    hcdc = np.clip(_s("hcdc", 0.0), 0.0, 100.0) / 100.0
+    tcolw = np.maximum(0.0, _s("tcolw", 0.0))
+    tcoli = np.maximum(0.0, _s("tcoli", 0.0))
+    hpbl = np.clip(_s("hpbl", 450.0), 80.0, 2600.0)
+    aod_550 = np.clip(_s("aotk", 0.07), 0.02, 2.0)
+
+    t2m_k = _s("t2m_k", 287.0)
+    t925_k = _s("t_925", t2m_k - 3.5)
+    t850_k = _s("t_850", t2m_k - 7.5)
+    inv_strength_k = np.clip(np.maximum(t925_k, t850_k) - t2m_k, 0.0, 15.0).astype(np.float32)
+
+    clmr_975 = np.maximum(0.0, _s("clmr_975", 0.0)) * 1000.0
+    clmr_950 = np.maximum(0.0, _s("clmr_950", 0.0)) * 1000.0
+    clmr_925 = np.maximum(0.0, _s("clmr_925", 0.0)) * 1000.0
+    clmr_bl = np.maximum(np.maximum(clmr_975, clmr_950), clmr_925)
+
+    cbase_raw = _s("cbase_asl", float("nan"))
+    ctop_raw = _s("ctop_asl", float("nan"))
+
+    # 1. Sharp boundary-layer fog/stratus band (coastal marine lid & valley inversions)
+    low_tot = np.maximum(lcdc, tcdc_bl)
+    is_mar_cell = is_coastal & (sfc_m < 900.0)
+    bl_stratus_w = np.where(
+        tcdc_bl >= 0.08,
+        np.clip((tcdc_bl + clmr_bl * 1.8) / np.maximum(0.12, lcdc + 0.04), 0.25, 1.0),
+        np.where(is_mar_cell, 0.78, 0.34),
+    )
+    bl_cf_raw = np.clip(low_tot * bl_stratus_w, 0.0, 1.0)
+
+    bl_top_m = np.where(
+        np.isfinite(ctop_raw) & (ctop_raw > 140.0) & (ctop_raw < 2350.0),
+        0.55 * ctop_raw + 0.45 * default_lid_m,
+        np.where(
+            is_mar_cell,
+            default_lid_m,
+            np.clip(sfc_m + hpbl * 0.85, 220.0, 2600.0),
+        ),
+    ).astype(np.float32)
+    bl_top_m = np.clip(bl_top_m, np.maximum(140.0, sfc_m + 60.0), 3400.0)
+
+    bl_base_m = np.where(
+        np.isfinite(cbase_raw) & (cbase_raw >= 30.0) & (cbase_raw < bl_top_m - 65.0),
+        0.60 * cbase_raw + 0.40 * default_base_m,
+        np.where(
+            is_mar_cell,
+            np.clip(default_base_m, 40.0, np.maximum(75.0, bl_top_m - 110.0)),
+            np.clip(sfc_m + 35.0, 35.0, np.maximum(70.0, bl_top_m - 110.0)),
+        ),
+    ).astype(np.float32)
+
+    ridge_clear = np.clip((bl_top_m + 55.0 - sfc_m) / 125.0, 0.0, 1.0)
+    bl_cf = np.where(is_coastal, bl_cf_raw * ridge_clear, bl_cf_raw).astype(np.float32)
+
+    # 2. Sample pressure-level cloud liquid/ice mixing ratios (g/kg) & RH (%) across 850..250 mb
+    clmr_850 = np.maximum(0.0, _s("clmr_850", 0.0)) * 1000.0
+    clmr_800 = np.maximum(0.0, _s("clmr_800", 0.0)) * 1000.0
+    clmr_750 = np.maximum(0.0, _s("clmr_750", 0.0)) * 1000.0
+    clmr_700 = np.maximum(0.0, _s("clmr_700", 0.0)) * 1000.0
+    clmr_600 = np.maximum(0.0, _s("clmr_600", 0.0)) * 1000.0
+    clmr_500 = np.maximum(0.0, _s("clmr_500", 0.0)) * 1000.0
+
+    cimr_600 = np.maximum(0.0, _s("cimr_600", 0.0)) * 1000.0
+    cimr_500 = np.maximum(0.0, _s("cimr_500", 0.0)) * 1000.0
+    cimr_400 = np.maximum(0.0, _s("cimr_400", 0.0)) * 1000.0
+    cimr_350 = np.maximum(0.0, _s("cimr_350", 0.0)) * 1000.0
+    cimr_300 = np.maximum(0.0, _s("cimr_300", 0.0)) * 1000.0
+    cimr_250 = np.maximum(0.0, _s("cimr_250", 0.0)) * 1000.0
+
+    rh_850 = np.clip(_s("rh_850", 40.0), 0.0, 100.0)
+    rh_800 = np.clip(_s("rh_800", rh_850 * 0.92), 0.0, 100.0)
+    rh_750 = np.clip(_s("rh_750", rh_800 * 0.92), 0.0, 100.0)
+    rh_700 = np.clip(_s("rh_700", 35.0), 0.0, 100.0)
+    rh_500 = np.clip(_s("rh_500", 30.0), 0.0, 100.0)
+    rh_300 = np.clip(_s("rh_300", 25.0), 0.0, 100.0)
+    # Graceful interpolation if 600 / 400 / 350 / 250 mb are absent in a cached v1/mock dict
+    rh_600 = np.clip(_s("rh_600", float("nan")), 0.0, 100.0)
+    rh_600 = np.where(np.isfinite(rh_600), rh_600, 0.55 * rh_700 + 0.45 * rh_500)
+    rh_400 = np.clip(_s("rh_400", float("nan")), 0.0, 100.0)
+    rh_400 = np.where(np.isfinite(rh_400), rh_400, 0.55 * rh_500 + 0.45 * rh_300)
+    rh_350 = np.clip(_s("rh_350", float("nan")), 0.0, 100.0)
+    rh_350 = np.where(np.isfinite(rh_350), rh_350, 0.30 * rh_500 + 0.70 * rh_300)
+    rh_250 = np.clip(_s("rh_250", float("nan")), 0.0, 100.0)
+    rh_250 = np.where(np.isfinite(rh_250), rh_250, 0.80 * rh_300)
+
+    # Raw physical condensate + RH scores for each of the 9 stretched free-troposphere slabs (1.2..12.5 km)
+    s0 = np.maximum(_sundqvist_rh_cf(rh_850, 79.0), np.clip(clmr_850 / 0.08, 0.0, 1.0))
+    s1 = np.maximum(
+        _sundqvist_rh_cf(np.maximum(rh_800, rh_750), 78.0),
+        np.clip(np.maximum(clmr_800, clmr_750) / 0.08, 0.0, 1.0),
+    )
+    s2 = np.maximum(_sundqvist_rh_cf(rh_700, 76.0), np.clip(clmr_700 / 0.07, 0.0, 1.0))
+    s3 = np.maximum(_sundqvist_rh_cf(rh_600, 74.0), np.clip((clmr_600 + cimr_600) / 0.06, 0.0, 1.0))
+    s4 = np.maximum(_sundqvist_rh_cf(rh_500, 72.0), np.clip((clmr_500 + cimr_500) / 0.05, 0.0, 1.0))
+    s5 = np.maximum(_sundqvist_rh_cf(rh_400, 70.0), np.clip(cimr_400 / 0.035, 0.0, 1.0))
+    s6 = np.maximum(_sundqvist_rh_cf(rh_350, 68.0), np.clip(cimr_350 / 0.025, 0.0, 1.0))
+    s7 = np.maximum(_sundqvist_rh_cf(rh_300, 66.0), np.clip(cimr_300 / 0.020, 0.0, 1.0))
+    s8 = np.maximum(_sundqvist_rh_cf(rh_250, 66.0), np.clip(cimr_250 / 0.018, 0.0, 1.0))
+
+    # Anchor slab groups conservatively to HRRR's column-integrated LCDC / MCDC / HCDC so thin layers
+    # between pressure levels are never dropped while resolved vertical placement comes from CLMR/CIMIXR/RH!
+    def _anchor_group(
+        deck_cf: np.ndarray,
+        scores: list[np.ndarray],
+        fallback_weights: list[float],
+    ) -> list[np.ndarray]:
+        stack = np.stack(scores, axis=0)  # (K, N, N)
+        peak = np.max(stack, axis=0)
+        out: list[np.ndarray] = []
+        for k_i, sc in enumerate(scores):
+            rel = np.where(peak > 0.05, sc / np.maximum(peak, 0.05), fallback_weights[k_i])
+            out.append(np.clip(deck_cf * rel, 0.0, 1.0).astype(np.float32))
+        return out
+
+    # Residual elevated low cloud above the BL lid (`1.2..2.5 km`)
+    # Avoid double-counting sub-lid marine stratus already placed in `bl_cf`
+    bl_covers_low = np.where(bl_top_m <= 1350.0, bl_cf * 0.82, bl_cf * 0.92)
+    low_free_cf = np.clip(np.maximum(lcdc - bl_covers_low, np.minimum(lcdc, np.maximum(s0, s1))), 0.0, 1.0)
+    # Zero out slabs lying physically below the local terrain surface
+    low_slabs = _anchor_group(low_free_cf, [s0, s1], [0.85, 0.45])
+    mid_slabs = _anchor_group(mcdc, [s2, s3, s4], [0.55, 0.95, 0.70])
+    high_slabs = _anchor_group(hcdc, [s5, s6, s7, s8], [0.35, 0.65, 1.00, 0.55])
+
+    layers_cf = np.stack(low_slabs + mid_slabs + high_slabs, axis=0).astype(np.float32)  # (9, N, N)
+    for k_idx in range(9):
+        slab_top = FREE_TROPO_LAYER_EDGES_M[k_idx + 1]
+        layers_cf[k_idx] = np.where(sfc_m < slab_top - 80.0, layers_cf[k_idx], 0.0)
+
+    # 3. Apportion physical liquid (TCOLW) & ice (TCOLI) vertical optical depth across BL + 9 slabs
+    tau_liq_budget = np.clip(145.0 * tcolw, 0.0, 34.0)
+    tau_ice_budget = np.clip(36.0 * tcoli, 0.0, 14.0)
+
+    # Liquid weight across BL + slabs 0..4 (`1.2..5.8 km`)
+    w_liq_bl = bl_cf * (0.85 + 2.0 * np.clip(clmr_bl / 0.12, 0.0, 1.5))
+    w_liq_slabs = [
+        layers_cf[0] * (0.7 + 1.8 * np.clip(clmr_850 / 0.10, 0.0, 1.5)),
+        layers_cf[1] * (0.7 + 1.8 * np.clip(np.maximum(clmr_800, clmr_750) / 0.10, 0.0, 1.5)),
+        layers_cf[2] * (0.65 + 1.5 * np.clip(clmr_700 / 0.08, 0.0, 1.5)),
+        layers_cf[3] * (0.55 + 1.2 * np.clip(clmr_600 / 0.07, 0.0, 1.5)),
+        layers_cf[4] * (0.40 + 1.0 * np.clip(clmr_500 / 0.06, 0.0, 1.5)),
+    ]
+    sum_w_liq = w_liq_bl + sum(w_liq_slabs) + 1e-4
+
+    # Ice weight across slabs 3..8 (`3.4..12.5 km`)
+    w_ice_slabs = [
+        layers_cf[3] * (0.20 + 1.2 * np.clip(cimr_600 / 0.04, 0.0, 1.5)),
+        layers_cf[4] * (0.45 + 1.5 * np.clip(cimr_500 / 0.04, 0.0, 1.5)),
+        layers_cf[5] * (0.75 + 1.8 * np.clip(cimr_400 / 0.03, 0.0, 1.5)),
+        layers_cf[6] * (0.90 + 2.0 * np.clip(cimr_350 / 0.025, 0.0, 1.5)),
+        layers_cf[7] * (1.00 + 2.2 * np.clip(cimr_300 / 0.02, 0.0, 1.5)),
+        layers_cf[8] * (0.70 + 1.8 * np.clip(cimr_250 / 0.02, 0.0, 1.5)),
+    ]
+    sum_w_ice = sum(w_ice_slabs) + 1e-4
+
+    # When HRRR TCOLW is near zero despite positive cloud cover, fall back to standard cloud optical depth floor
+    bl_thick_m = np.maximum(80.0, bl_top_m - bl_base_m)
+    bl_tau_floor = bl_cf * np.minimum(18.0, 0.022 * bl_thick_m)
+    bl_tau = np.where(
+        tau_liq_budget >= 0.4,
+        np.maximum(bl_cf * 0.8, tau_liq_budget * (w_liq_bl / sum_w_liq)),
+        bl_tau_floor,
+    )
+    bl_tau = np.clip(bl_tau, 0.0, 30.0).astype(np.float32)
+
+    layers_tau = np.zeros((9, grid_size, grid_size), dtype=np.float32)
+    liq_floors = (6.5, 6.0, 5.0, 4.2, 3.2)
+    for k_i in range(5):
+        t_from_lwp = tau_liq_budget * (w_liq_slabs[k_i] / sum_w_liq)
+        t_floor = layers_cf[k_i] * liq_floors[k_i]
+        layers_tau[k_i] = np.where(tau_liq_budget >= 0.35, np.maximum(layers_cf[k_i] * 0.45, t_from_lwp), t_floor)
+    ice_floors = (1.6, 1.5, 1.25, 1.05, 0.90, 0.70)
+    for j_i, k_i in enumerate((3, 4, 5, 6, 7, 8)):
+        t_from_iwp = tau_ice_budget * (w_ice_slabs[j_i] / sum_w_ice)
+        t_floor = layers_cf[k_i] * ice_floors[j_i]
+        t_ice = np.where(tau_ice_budget >= 0.12, np.maximum(layers_cf[k_i] * 0.18, t_from_iwp), t_floor)
+        layers_tau[k_i] = np.clip(layers_tau[k_i] + t_ice, 0.0, 25.0)
+
+    return {
+        "grid_size": grid_size,
+        "span_m": float(span_m),
+        "origin_lat": float(lat),
+        "origin_lon": float(lon),
+        "bl_cf": bl_cf,
+        "bl_base_m": bl_base_m,
+        "bl_top_m": bl_top_m,
+        "bl_tau": bl_tau,
+        "sfc_elev_m": sfc_m.astype(np.float32),
+        "aod_550": aod_550.astype(np.float32),
+        "inv_strength_k": inv_strength_k,
+        "layers_cf": layers_cf,
+        "layers_tau": layers_tau,
     }
 
 

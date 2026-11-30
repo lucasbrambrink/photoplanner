@@ -550,5 +550,201 @@ class TestHrrrS3FallbackBundle(unittest.TestCase):
         self.assertEqual(snd["cloud_low_pct"], 0)
 
 
+class TestNested2DCorridorPipeline(unittest.TestCase):
+    def test_goes_pinning_lead_decay_preserves_30m_and_releases_by_2h(self) -> None:
+        from planner.weather.goes_nowcast import _pinning_lead_decay
+
+        d0 = _pinning_lead_decay(0.0)
+        d15 = _pinning_lead_decay(15.0)
+        d30 = _pinning_lead_decay(30.0)
+        d60 = _pinning_lead_decay(60.0)
+        d120 = _pinning_lead_decay(120.0)
+        self.assertAlmostEqual(d0, 1.0, places=4)
+        self.assertGreater(d15, 0.80)
+        self.assertGreater(d30, 0.62)
+        self.assertLess(d60, 0.35)
+        self.assertLess(d120, 0.05)
+
+    def test_13_station_backoff_and_partition_indices(self) -> None:
+        from planner.weather.nwp_corridor import (
+            CORRIDOR_DISTANCES_KM,
+            build_corridor_coords_meta,
+            partition_corridor_indices,
+        )
+
+        self.assertGreaterEqual(len(CORRIDOR_DISTANCES_KM), 12)
+        self.assertEqual(CORRIDOR_DISTANCES_KM[0], 0.0)
+        self.assertGreaterEqual(CORRIDOR_DISTANCES_KM[-1], 350.0)
+        self.assertEqual(CORRIDOR_DISTANCES_KM, sorted(CORRIDOR_DISTANCES_KM))
+
+        coords = build_corridor_coords_meta(37.7459, -119.5332, 252.0, 72.0)
+        parts = partition_corridor_indices(coords)
+        self.assertEqual(len(parts["primary"]), len(CORRIDOR_DISTANCES_KM))
+        self.assertEqual(len(parts["transect_5"]), 5)
+        self.assertEqual(parts["transect_5"][2], 0)
+        self.assertGreaterEqual(len(parts["meso"]), 8)
+
+    def test_hrrr_upper_levels_and_hybrid_vertical_placement(self) -> None:
+        from planner.weather.hrrr_s3 import (
+            UPPER_PRESSURE_LEVELS_MB,
+            _extract_hrrr_hybrid_grid,
+            hrrr_latlon_to_ij,
+        )
+
+        for lvl in (600, 500, 400, 350, 300, 250):
+            self.assertIn(lvl, UPPER_PRESSURE_LEVELS_MB)
+
+        lat, lon = 37.8, -122.5
+        fi, fj = hrrr_latlon_to_ij(lat, lon)
+        tile_i0 = max(0, int(fi) - 64)
+        tile_j0 = max(0, int(fj) - 64)
+        ny, nx = 128, 128
+        # Synthesize a tile with a sharp 600 mb mid-level altocumulus layer + 300 mb cirrus
+        arrs = {
+            "sfc_hgt": np.zeros((ny, nx), dtype=np.float32),
+            "lcdc": np.zeros((ny, nx), dtype=np.float32),
+            "tcdc_bl": np.zeros((ny, nx), dtype=np.float32),
+            "mcdc": np.full((ny, nx), 82.0, dtype=np.float32),
+            "hcdc": np.full((ny, nx), 60.0, dtype=np.float32),
+            "tcolw": np.full((ny, nx), 0.08, dtype=np.float32),
+            "tcoli": np.full((ny, nx), 0.04, dtype=np.float32),
+            "hpbl": np.full((ny, nx), 450.0, dtype=np.float32),
+            "aotk": np.full((ny, nx), 0.09, dtype=np.float32),
+            "t2m_k": np.full((ny, nx), 287.0, dtype=np.float32),
+            "t_925": np.full((ny, nx), 285.0, dtype=np.float32),
+            "t_850": np.full((ny, nx), 281.0, dtype=np.float32),
+            "rh_700": np.full((ny, nx), 25.0, dtype=np.float32),
+            "rh_600": np.full((ny, nx), 97.0, dtype=np.float32),
+            "clmr_600": np.full((ny, nx), 0.00012, dtype=np.float32),
+            "rh_500": np.full((ny, nx), 22.0, dtype=np.float32),
+            "rh_400": np.full((ny, nx), 20.0, dtype=np.float32),
+            "rh_350": np.full((ny, nx), 20.0, dtype=np.float32),
+            "rh_300": np.full((ny, nx), 94.0, dtype=np.float32),
+            "cimr_300": np.full((ny, nx), 0.00004, dtype=np.float32),
+            "rh_250": np.full((ny, nx), 18.0, dtype=np.float32),
+        }
+        g = _extract_hrrr_hybrid_grid(
+            arrs, tile_i0, tile_j0, lat, lon,
+            is_coastal=True, default_lid_m=520.0, default_base_m=180.0,
+            grid_size=32, span_m=120_000.0,
+        )
+        self.assertEqual(g["layers_cf"].shape, (9, 32, 32))
+        self.assertEqual(g["layers_tau"].shape, (9, 32, 32))
+        # Slab 3 (3.4..4.5 km = 600 mb) should dominate mid-level slabs (2, 3, 4)
+        self.assertGreater(float(np.mean(g["layers_cf"][3])), 0.75)
+        self.assertLess(float(np.mean(g["layers_cf"][2])), 0.25)
+        # Slab 7 (8.8..10.5 km = 300 mb) should dominate high-level slabs (5, 6, 7, 8)
+        self.assertGreater(float(np.mean(g["layers_cf"][7])), 0.50)
+        self.assertLess(float(np.mean(g["layers_cf"][5])), 0.20)
+
+    def test_under_cirrus_bl_protection_and_python_to_rust_e2e(self) -> None:
+        from planner.weather.corridor_solver import (
+            RUST_BIN,
+            _build_nested_atmospheric_grid_wire,
+            _invoke_rust_corridor_raycast,
+        )
+
+        # Build a synthetic HRRR near+far grid with coastal fog + localized West mid-wall + East cirrus
+        def _mk_grid(n: int, span_m: float) -> dict:
+            u = (np.arange(n, dtype=np.float32) + 0.5) / float(n) - 0.5
+            ax_km = u * (span_m / 1000.0)
+            ex, ny_g = np.meshgrid(ax_km, ax_km, indexing="xy")
+            layers_cf = np.zeros((9, n, n), dtype=np.float32)
+            layers_tau = np.zeros((9, n, n), dtype=np.float32)
+            # West storm wall at 120..220 km due West in slab 3 (3.4..4.5 km)
+            wall = (ex <= -120.0) & (ex >= -220.0) & (np.abs(ny_g) <= 55.0)
+            layers_cf[3] = np.where(wall, 0.96, 0.0)
+            layers_tau[3] = np.where(wall, 12.0, 0.0)
+            # East cirrus canvas at 20..110 km East in slab 7 (8.8..10.5 km)
+            east_ci = (ex >= 20.0) & (ex <= 110.0) & (np.abs(ny_g) <= 110.0)
+            layers_cf[7] = np.where(east_ci, 0.55, 0.0)
+            layers_tau[7] = np.where(east_ci, 1.0, 0.0)
+            return {
+                "grid_size": n,
+                "span_m": span_m,
+                "origin_lat": 37.8,
+                "origin_lon": -122.5,
+                "bl_cf": np.full((n, n), 0.80, dtype=np.float32),
+                "bl_base_m": np.full((n, n), 120.0, dtype=np.float32),
+                "bl_top_m": np.full((n, n), 460.0, dtype=np.float32),
+                "bl_tau": np.full((n, n), 8.0, dtype=np.float32),
+                "sfc_elev_m": np.zeros((n, n), dtype=np.float32),
+                "aod_550": np.full((n, n), 0.07, dtype=np.float32),
+                "inv_strength_k": np.full((n, n), 5.0, dtype=np.float32),
+                "layers_cf": layers_cf,
+                "layers_tau": layers_tau,
+            }
+
+        h_near = _mk_grid(64, 120_000.0)
+        h_far = _mk_grid(128, 760_000.0)
+        st0 = {
+            "wind_850_uv_ms": (4.0, 0.0),
+            "wind_500_uv_ms": (12.0, 0.0),
+            "wind_250_uv_ms": (28.0, 0.0),
+            "rust_station": {"surface_elevation_m": 0.0, "aod_550nm": 0.07},
+        }
+        # Fake GOES with thick 95% cirrus shielding 0% low cloud -> HRRR BL stratus must survive!
+        g_n = 32
+        goes_shielded = {
+            "bbox": (-127.0, 34.0, -118.0, 41.5),
+            "history_span_minutes": 0.0,
+            "motion_u_ms": 0.0,
+            "motion_v_ms": 0.0,
+            "motion_confidence": 0.0,
+            "low_cf_grid": np.zeros((g_n, g_n), dtype=np.float32),
+            "fog_cf_grid": np.zeros((g_n, g_n), dtype=np.float32),
+            "mid_cf_grid": np.zeros((g_n, g_n), dtype=np.float32),
+            "high_cf_grid": np.full((g_n, g_n), 0.95, dtype=np.float32),
+        }
+        wire_shielded = _build_nested_atmospheric_grid_wire(
+            hrrr_near=h_near, hrrr_far=h_far, goes_data=goes_shielded,
+            center_lat=37.8, center_lon=-122.5, st0=st0, is_coastal=True,
+            lead_minutes=30.0, w_nowcast=0.85, raob_obs=None, station_obs=None,
+        )
+        assert wire_shielded is not None
+        import base64
+        bl_bytes = np.frombuffer(base64.b64decode(wire_shielded["near"]["bl_rgba_b64"]), dtype=np.uint8).reshape(64, 64, 4)
+        mean_bl_cf = float(np.mean(bl_bytes[:, :, 0])) / 255.0
+        self.assertGreater(
+            mean_bl_cf, 0.65,
+            f"Under thick GOES cirrus shield, HRRR coastal BL stratus (0.80) must be preserved! Got {mean_bl_cf:.2f}",
+        )
+
+        # End-to-end Python -> Rust release binary verification with pure HRRR nested grid
+        if RUST_BIN.exists():
+            wire_clean = _build_nested_atmospheric_grid_wire(
+                hrrr_near=h_near, hrrr_far=h_far, goes_data=None,
+                center_lat=37.8, center_lon=-122.5, st0=st0, is_coastal=True,
+                lead_minutes=0.0, w_nowcast=0.0, raob_obs=None, station_obs=None,
+            )
+            corr = {
+                "azimuth_center_deg": 270.0,
+                "max_corridor_km": 380.0,
+                "stations": [{
+                    "distance_km": 0.0, "azimuth_deg": 270.0, "lat": 37.8, "lon": -122.5,
+                    "surface_elevation_m": 50.0, "surface_temp_c": 14.0, "surface_pressure_hpa": 1013.0,
+                    "lapse_rate_k_km": 6.5, "inversion_base_asl_m": 120.0, "inversion_top_asl_m": 460.0,
+                    "inversion_strength_k": 5.0, "boundary_layer_top_asl_m": 600.0,
+                    "aod_550nm": 0.07, "angstrom_exponent": 1.25, "aerosol_scale_height_m": 1500.0,
+                    "ozone_du": 300.0, "cloud_bands": [],
+                }],
+                "nested_grid": wire_clean,
+            }
+            out = _invoke_rust_corridor_raycast(
+                37.8, -122.5, 650.0, 270.0, 0.85,
+                {"corridor": corr, "hourly_evals": []},
+                skip_lut=True,
+            )
+            pr = out["primary_ray"]
+            self.assertTrue(pr.get("used_nested_grid"))
+            self.assertGreaterEqual(len(pr.get("cross_section") or []), 15)
+            # Ray at 270° / 0.85° from 650 m clears 460 m fog and slams into the 120..220 km West mid wall!
+            self.assertLess(pr["direct_beam_probability"], 0.30)
+            dome = out.get("sky_dome_fire") or {}
+            self.assertTrue(dome.get("used_nested_grid"))
+            self.assertEqual(len(dome.get("sectors") or []), 17)
+            self.assertIn("E", dome.get("alpenglow_best_direction", ""))
+
+
 if __name__ == "__main__":
     unittest.main()

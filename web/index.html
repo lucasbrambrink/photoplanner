@@ -673,18 +673,26 @@
 
               <div class="diagram-card">
                 <div class="diagram-head">
-                  <span id="raypath-azimuth-label">Solar Corridor</span>
+                  <span id="raypath-azimuth-label">Solar Corridor Cross-Section (0–380 km)</span>
                   <span id="raypath-trans-pill">--%</span>
                 </div>
-                <svg id="raypath-svg" class="raypath-svg" viewBox="0 0 360 92" preserveAspectRatio="none"></svg>
+                <svg id="raypath-svg" class="raypath-svg" viewBox="0 0 360 116" preserveAspectRatio="none"></svg>
               </div>
 
               <div class="raypath-stations-grid" id="raypath-stations-grid"></div>
 
+              <div class="diagram-card" id="skydome-fire-card" hidden>
+                <div class="diagram-head">
+                  <span>Directional Sky-Dome Fire</span>
+                  <span id="skydome-best-pill">--</span>
+                </div>
+                <svg id="skydome-compass-svg" class="raypath-svg" viewBox="0 0 360 112" preserveAspectRatio="xMidYMid meet"></svg>
+              </div>
+
               <div class="diagram-card">
                 <div class="diagram-head">
                   <span>Radiative &amp; Inversion Metrics</span>
-                  <span id="corridor-nowcast-pill">6-Station</span>
+                  <span id="corridor-nowcast-pill">Nested 2D Grid</span>
                 </div>
                 <div class="mini-stats-grid">
                   <div class="mini-stat"><span>Direct Beam</span><strong id="val-direct-beam-prob">--%</strong></div>

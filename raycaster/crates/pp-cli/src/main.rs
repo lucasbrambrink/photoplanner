@@ -4,7 +4,8 @@ use clap::{Parser, Subcommand};
 use pp_raycast::{
     compute_corridor_radiative_lut, compute_horizon_profile, compute_shadow_and_light_map,
     compute_terrain_patch_elevations, detect_light_notches, evaluate_corridor_ray,
-    evaluate_overhead_cloud_canvas, gpu_backend_info, AtmosphericCorridorState,
+    evaluate_overhead_cloud_canvas, evaluate_sky_dome_fire, gpu_backend_info,
+    AtmosphericCorridorState,
 };
 use pp_solar::solar_position;
 use pp_terrain::{
@@ -484,6 +485,8 @@ fn execute_corridor_raycast_on_terrain(
     );
     let overhead_canvas =
         evaluate_overhead_cloud_canvas(terrain, &corridor, lat, lon, sun_az_deg, sun_el_deg);
+    let sky_dome_fire =
+        evaluate_sky_dome_fire(terrain, &corridor, lat, lon, sun_az_deg, sun_el_deg);
     let lut_opt = if skip_lut {
         None
     } else {
@@ -575,6 +578,7 @@ fn execute_corridor_raycast_on_terrain(
         "srtm_tiles_loaded": terrain.far_srtm.tiles.len(),
         "primary_ray": primary_ray,
         "overhead_canvas": overhead_canvas,
+        "sky_dome_fire": sky_dome_fire,
         "corridor_lut": corridor_lut_json,
         "hourly_results": hourly_outputs,
     })

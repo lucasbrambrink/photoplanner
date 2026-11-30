@@ -187,6 +187,254 @@ fn default_ozone_du() -> f64 {
     300.0
 }
 
+/// Canonical 9 stretched free-tropospheric altitude slab edges (`1.2 km -> 12.5 km` ASL)
+/// shared bit-for-bit with Python `hrrr_s3.FREE_TROPO_LAYER_EDGES_M`.
+pub const FREE_TROPO_LAYERS: usize = 9;
+pub const FREE_TROPO_LAYER_EDGES_M: [f64; 10] = [
+    1200.0, 1800.0, 2500.0, 3400.0, 4500.0, 5800.0, 7200.0, 8800.0, 10500.0, 12500.0,
+];
+const FREE_TROPO_ICE_FRAC: [f64; 9] = [0.0, 0.05, 0.12, 0.25, 0.45, 0.72, 0.90, 0.98, 1.0];
+const FREE_TROPO_ASPECT: [f64; 9] = [0.30, 0.32, 0.22, 0.18, 0.15, 0.12, 0.09, 0.08, 0.07];
+const FREE_TROPO_CELL_KM: [f64; 9] = [3.5, 4.2, 6.2, 7.8, 9.2, 11.0, 13.0, 14.0, 15.0];
+
+/// Zero-dependency standard Base64 decoder for compact binary atmospheric grids.
+pub fn decode_base64_bytes(input: &str) -> Vec<u8> {
+    let mut out = Vec::with_capacity((input.len() * 3) / 4);
+    let mut buf: u32 = 0;
+    let mut bits: u32 = 0;
+    for b in input.bytes() {
+        let val = match b {
+            b'A'..=b'Z' => b - b'A',
+            b'a'..=b'z' => b - b'a' + 26,
+            b'0'..=b'9' => b - b'0' + 52,
+            b'+' => 62,
+            b'/' => 63,
+            b'=' | b'\n' | b'\r' | b' ' | b'\t' => continue,
+            _ => continue,
+        };
+        buf = (buf << 6) | (val as u32);
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push(((buf >> bits) & 0xff) as u8);
+        }
+    }
+    out
+}
+
+/// Compact 2D hybrid-column atmospheric grid (`N x N`, Row 0 = South, Col 0 = West):
+/// - `bl_rgba_b64`: `N*N*4` bytes `[bl_cf/1, bl_base/3000m, bl_top/3500m, bl_tau/30]`
+/// - `sfc_rgba_b64`: `N*N*4` bytes `[sfc_elev/4500m, aod_550/2, inv_strength/15K, resolved_conf/1]`
+/// - `layers_cf_b64`: `9*N*N` bytes (layer-major) cloud fraction `[0..1]` per free-troposphere slab
+/// - `layers_tau_b64`: `9*N*N` bytes (layer-major) vertical optical depth `25 * (u8/255)^2` per slab
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HybridGrid2D {
+    pub grid_size: usize,
+    pub span_m: f64,
+    pub origin_lat: f64,
+    pub origin_lon: f64,
+    pub bl_rgba_b64: String,
+    pub sfc_rgba_b64: String,
+    pub layers_cf_b64: String,
+    pub layers_tau_b64: String,
+}
+
+/// Nested 2D multi-layer atmospheric grid (`near` ~2 km/px @ +/-60 km + `far` ~6 km/px @ +/-380 km).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct NestedAtmosphericGrid {
+    #[serde(default)]
+    pub near: Option<HybridGrid2D>,
+    #[serde(default)]
+    pub far: Option<HybridGrid2D>,
+}
+
+#[derive(Debug, Clone)]
+struct DecodedGrid2D {
+    grid_size: usize,
+    span_m: f64,
+    bl_rgba: Vec<u8>,
+    sfc_rgba: Vec<u8>,
+    layers_cf: Vec<u8>,
+    layers_tau: Vec<u8>,
+}
+
+#[derive(Debug, Clone)]
+struct DecodedNestedGrid {
+    near: Option<DecodedGrid2D>,
+    far: Option<DecodedGrid2D>,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct SampledHybridColumn {
+    bl_cf: f64,
+    bl_base_m: f64,
+    bl_top_m: f64,
+    bl_tau: f64,
+    sfc_elev_m: f64,
+    aod_550: f64,
+    inv_strength_k: f64,
+    resolved_conf: f64,
+    layers_cf: [f64; FREE_TROPO_LAYERS],
+    layers_tau: [f64; FREE_TROPO_LAYERS],
+}
+
+impl DecodedGrid2D {
+    fn from_wire(w: &HybridGrid2D) -> Option<Self> {
+        let n = w.grid_size;
+        if n < 2 || w.span_m <= 1000.0 {
+            return None;
+        }
+        let n2 = n * n;
+        let bl_rgba = decode_base64_bytes(&w.bl_rgba_b64);
+        let sfc_rgba = decode_base64_bytes(&w.sfc_rgba_b64);
+        let layers_cf = decode_base64_bytes(&w.layers_cf_b64);
+        let layers_tau = decode_base64_bytes(&w.layers_tau_b64);
+        if bl_rgba.len() != n2 * 4
+            || sfc_rgba.len() != n2 * 4
+            || layers_cf.len() != n2 * FREE_TROPO_LAYERS
+            || layers_tau.len() != n2 * FREE_TROPO_LAYERS
+        {
+            return None;
+        }
+        Some(Self {
+            grid_size: n,
+            span_m: w.span_m,
+            bl_rgba,
+            sfc_rgba,
+            layers_cf,
+            layers_tau,
+        })
+    }
+
+    #[inline]
+    fn sample(&self, east_m: f64, north_m: f64) -> SampledHybridColumn {
+        let n = self.grid_size;
+        let n_f = n as f64;
+        let half = 0.5 * self.span_m;
+        // Cell centers lie at u = (i + 0.5) / N - 0.5 => continuous index fx = ((x + half) / span) * N - 0.5
+        let fx = (((east_m + half) / self.span_m) * n_f - 0.5).clamp(0.0, n_f - 1.0001);
+        let fy = (((north_m + half) / self.span_m) * n_f - 0.5).clamp(0.0, n_f - 1.0001);
+        let i0 = fx.floor() as usize;
+        let j0 = fy.floor() as usize;
+        let i1 = (i0 + 1).min(n - 1);
+        let j1 = (j0 + 1).min(n - 1);
+        let tx = fx - i0 as f64;
+        let ty = fy - j0 as f64;
+
+        let w00 = (1.0 - tx) * (1.0 - ty);
+        let w10 = tx * (1.0 - ty);
+        let w01 = (1.0 - tx) * ty;
+        let w11 = tx * ty;
+
+        let p00 = j0 * n + i0;
+        let p10 = j0 * n + i1;
+        let p01 = j1 * n + i0;
+        let p11 = j1 * n + i1;
+
+        let bilerp4 = |buf: &[u8], ch: usize| -> f64 {
+            let v00 = buf[p00 * 4 + ch] as f64;
+            let v10 = buf[p10 * 4 + ch] as f64;
+            let v01 = buf[p01 * 4 + ch] as f64;
+            let v11 = buf[p11 * 4 + ch] as f64;
+            (w00 * v00 + w10 * v10 + w01 * v01 + w11 * v11) / 255.0
+        };
+
+        let bl_cf = bilerp4(&self.bl_rgba, 0);
+        let bl_base_m = bilerp4(&self.bl_rgba, 1) * 3000.0;
+        let bl_top_m = (bilerp4(&self.bl_rgba, 2) * 3500.0).max(bl_base_m + 60.0);
+        let bl_tau = bilerp4(&self.bl_rgba, 3) * 30.0;
+
+        let sfc_elev_m = bilerp4(&self.sfc_rgba, 0) * 4500.0;
+        let aod_550 = (bilerp4(&self.sfc_rgba, 1) * 2.0).clamp(0.01, 2.5);
+        let inv_strength_k = bilerp4(&self.sfc_rgba, 2) * 15.0;
+        let resolved_conf = bilerp4(&self.sfc_rgba, 3);
+
+        let n2 = n * n;
+        let mut layers_cf = [0.0_f64; FREE_TROPO_LAYERS];
+        let mut layers_tau = [0.0_f64; FREE_TROPO_LAYERS];
+        for k in 0..FREE_TROPO_LAYERS {
+            let base = k * n2;
+            let c00 = self.layers_cf[base + p00] as f64;
+            let c10 = self.layers_cf[base + p10] as f64;
+            let c01 = self.layers_cf[base + p01] as f64;
+            let c11 = self.layers_cf[base + p11] as f64;
+            layers_cf[k] = ((w00 * c00 + w10 * c10 + w01 * c01 + w11 * c11) / 255.0).clamp(0.0, 1.0);
+
+            let t00 = (self.layers_tau[base + p00] as f64) / 255.0;
+            let t10 = (self.layers_tau[base + p10] as f64) / 255.0;
+            let t01 = (self.layers_tau[base + p01] as f64) / 255.0;
+            let t11 = (self.layers_tau[base + p11] as f64) / 255.0;
+            let tau_val =
+                25.0 * (w00 * t00 * t00 + w10 * t10 * t10 + w01 * t01 * t01 + w11 * t11 * t11);
+            layers_tau[k] = tau_val.clamp(0.0, 25.0);
+        }
+
+        SampledHybridColumn {
+            bl_cf,
+            bl_base_m,
+            bl_top_m,
+            bl_tau,
+            sfc_elev_m,
+            aod_550,
+            inv_strength_k,
+            resolved_conf,
+            layers_cf,
+            layers_tau,
+        }
+    }
+}
+
+impl DecodedNestedGrid {
+    fn from_wire(w: &NestedAtmosphericGrid) -> Option<Self> {
+        let near = w.near.as_ref().and_then(DecodedGrid2D::from_wire);
+        let far = w.far.as_ref().and_then(DecodedGrid2D::from_wire);
+        if near.is_none() && far.is_none() {
+            return None;
+        }
+        Some(Self { near, far })
+    }
+
+    #[inline]
+    fn sample(&self, east_m: f64, north_m: f64) -> SampledHybridColumn {
+        match (&self.near, &self.far) {
+            (Some(near), Some(far)) => {
+                let half_near = 0.5 * near.span_m;
+                let edge_dist = half_near - east_m.abs().max(north_m.abs());
+                if edge_dist >= 5_000.0 {
+                    near.sample(east_m, north_m)
+                } else if edge_dist <= 0.0 {
+                    far.sample(east_m, north_m)
+                } else {
+                    let a = (edge_dist / 5_000.0).clamp(0.0, 1.0);
+                    let cn = near.sample(east_m, north_m);
+                    let cf = far.sample(east_m, north_m);
+                    let mut l_cf = [0.0_f64; FREE_TROPO_LAYERS];
+                    let mut l_tau = [0.0_f64; FREE_TROPO_LAYERS];
+                    for k in 0..FREE_TROPO_LAYERS {
+                        l_cf[k] = a * cn.layers_cf[k] + (1.0 - a) * cf.layers_cf[k];
+                        l_tau[k] = a * cn.layers_tau[k] + (1.0 - a) * cf.layers_tau[k];
+                    }
+                    SampledHybridColumn {
+                        bl_cf: a * cn.bl_cf + (1.0 - a) * cf.bl_cf,
+                        bl_base_m: a * cn.bl_base_m + (1.0 - a) * cf.bl_base_m,
+                        bl_top_m: a * cn.bl_top_m + (1.0 - a) * cf.bl_top_m,
+                        bl_tau: a * cn.bl_tau + (1.0 - a) * cf.bl_tau,
+                        sfc_elev_m: a * cn.sfc_elev_m + (1.0 - a) * cf.sfc_elev_m,
+                        aod_550: a * cn.aod_550 + (1.0 - a) * cf.aod_550,
+                        inv_strength_k: a * cn.inv_strength_k + (1.0 - a) * cf.inv_strength_k,
+                        resolved_conf: a * cn.resolved_conf + (1.0 - a) * cf.resolved_conf,
+                        layers_cf: l_cf,
+                        layers_tau: l_tau,
+                    }
+                }
+            }
+            (Some(near), None) => near.sample(east_m, north_m),
+            (None, Some(far)) => far.sample(east_m, north_m),
+            (None, None) => unreachable!(),
+        }
+    }
+}
+
 /// Complete `0–380 km` atmospheric corridor state around a target landmark.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AtmosphericCorridorState {
@@ -197,6 +445,9 @@ pub struct AtmosphericCorridorState {
     pub max_corridor_km: f64,
     /// Ordered or multi-sector stations from `0 km` out to `320–380 km`.
     pub stations: Vec<CorridorStationProfile>,
+    /// Optional nested 2D multi-layer grid (`±60 km @ ~2 km/px` + `±380 km @ ~6 km/px`) from HRRR + GOES.
+    #[serde(default)]
+    pub nested_grid: Option<NestedAtmosphericGrid>,
 }
 
 fn default_max_corridor_km() -> f64 {
@@ -244,6 +495,7 @@ impl AtmosphericCorridorState {
                 ozone_du: 300.0,
                 cloud_bands: Vec::new(),
             }],
+            nested_grid: None,
         }
     }
 
@@ -274,8 +526,13 @@ impl AtmosphericCorridorState {
             let az_w = (1.0 - dist_sector_blend)
                 + dist_sector_blend * (-(d_az * d_az) / (2.0 * 58.0 * 58.0)).exp().max(0.04);
 
-            // Piecewise-tight distance Gaussian kernel adapting to log-spaced station spacing
-            let sigma_km = (10.0 + 0.28 * distance_km).max(8.0);
+            // Piecewise-tight distance Gaussian kernel adapting to station spacing
+            // (tighter when 12+ backoff stations are provided vs legacy 6-station grid)
+            let sigma_km = if n >= 12 {
+                (6.0 + 0.14 * distance_km).max(5.5)
+            } else {
+                (10.0 + 0.28 * distance_km).max(8.0)
+            };
             let dd = distance_km - st.distance_km;
             let dist_w = (-(dd * dd) / (2.0 * sigma_km * sigma_km)).exp() + 1e-6;
 
@@ -406,6 +663,22 @@ pub struct CorridorBlockerAttribution {
     pub summary: String,
 }
 
+/// Continuous 10 km-increment distance-vs-altitude cross-section slice along the `0–380 km` solar ray.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CorridorCrossSectionSample {
+    pub distance_km: f64,
+    pub ray_altitude_asl_m: f64,
+    pub terrain_asl_m: f64,
+    pub bl_top_asl_m: f64,
+    pub bl_cf: f64,
+    pub low_cf: f64,
+    pub mid_cf: f64,
+    pub high_cf: f64,
+    pub ray_cloud_cf: f64,
+    pub cumulative_survival: f64,
+    pub beam_rgb: [f32; 3],
+}
+
 /// Full radiative & stochastic diagnostic for a single Sun-to-Target ray (`0–380 km`).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CorridorRayResult {
@@ -440,6 +713,12 @@ pub struct CorridorRayResult {
     pub total_aerosol_od_550: f64,
     pub dominant_blocker: Option<CorridorBlockerAttribution>,
     pub segments: Vec<CorridorRaySegmentDiag>,
+    /// True when this ray was integrated through the nested 2D multi-layer grid (`near 2 km + far 6 km`).
+    #[serde(default)]
+    pub used_nested_grid: bool,
+    /// Continuous ~10 km resolution cross-section (`0..380 km`) along the refracted ray.
+    #[serde(default)]
+    pub cross_section: Vec<CorridorCrossSectionSample>,
 }
 
 /// Illumination of local overhead cloud decks (`low`, `mid`, `high`) traced independently along the `0–380 km` corridor.
@@ -460,6 +739,34 @@ pub struct OverheadCanvasReport {
     pub decks: Vec<OverheadDeckGlow>,
     pub composite_canvas_score: f64,
     pub dominant_glow_band: String,
+}
+
+/// Directional sky-dome cloud fire score at one `(compass_sector, ring_km)` patch of the sky.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SkyDomeSectorGlow {
+    pub sector: String,
+    pub azimuth_deg: f64,
+    pub ring_km: f64,
+    pub dominant_band: String,
+    pub deck_altitude_asl_m: f64,
+    pub cloud_fraction: f64,
+    pub primary_fire_score: f64,
+    pub alpenglow_fire_score: f64,
+    pub primary_rgb: [f32; 3],
+    pub alpenglow_rgb: [f32; 3],
+    pub alpenglow_kelvin: f64,
+}
+
+/// Multi-sector (`8 azimuths x 2 rings [30, 80 km] + 0 km zenith`) directional sky-dome fire forecast.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SkyDomeFireReport {
+    pub sectors: Vec<SkyDomeSectorGlow>,
+    pub best_direction: String,
+    pub best_fire_score: f64,
+    pub alpenglow_best_direction: String,
+    pub alpenglow_best_score: f64,
+    pub alpenglow_eval_el_deg: f64,
+    pub used_nested_grid: bool,
 }
 
 /// Compact 2D `(azimuth_bins x altitude_bins)` Look-Up Table (`RGBA8`) consumed by WebGL2 shaders:
@@ -731,8 +1038,13 @@ pub fn cast_far_field_multi_alt_horizon(
 }
 
 /// Core internal integrator for atmospheric + cloud optical transport along `[start_dist_m, max_dist_m]`.
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
 fn integrate_atmospheric_corridor_range(
     corridor: &AtmosphericCorridorState,
+    decoded_grid: Option<&DecodedNestedGrid>,
+    ray_offset_east_m: f64,
+    ray_offset_north_m: f64,
+    terrain_origin: Option<(&HybridTerrain, f64, f64)>,
     origin_asl_m: f64,
     ray_azimuth_deg: f64,
     ray_elevation_deg: f64,
@@ -750,9 +1062,14 @@ fn integrate_atmospheric_corridor_range(
     f64,      // aerosol_od_550
     Option<CorridorBlockerAttribution>,
     Vec<CorridorRaySegmentDiag>,
+    Vec<CorridorCrossSectionSample>,
 ) {
     let n_stations = corridor.stations.len();
     let mut weights = vec![0.0_f64; n_stations.max(1)];
+
+    let az_rad = ray_azimuth_deg.to_radians();
+    let dir_east = az_rad.sin();
+    let dir_north = az_rad.cos();
 
     let alpha0_rad = ray_elevation_deg.clamp(-5.0, 89.5).to_radians();
     let tan_alpha0 = alpha0_rad.tan();
@@ -789,6 +1106,18 @@ fn integrate_atmospheric_corridor_range(
     let mut seg_hazard = [0.0_f64; 6];
     let mut seg_aer_od = [0.0_f64; 6];
     let mut seg_under_fog_margin_m = [f64::NEG_INFINITY; 6];
+
+    // Continuous 10 km cross-section sampling (`0, 10, 20, ..., 380 km`) when diagnostics requested
+    let mut cross_section: Vec<CorridorCrossSectionSample> = if collect_diagnostics {
+        Vec::with_capacity(40)
+    } else {
+        Vec::new()
+    };
+    let mut next_cs_km = 0.0_f64;
+    let m_per_lat = METERS_PER_DEG_LAT;
+    let m_per_lon_origin = terrain_origin
+        .map(|(_, olat, _)| meters_per_deg_lon(olat).max(1.0))
+        .unwrap_or(111_000.0);
 
     // Extend molecular Rayleigh + stratospheric Chappuis ozone (15-42 km ASL) past the tropospheric
     // cloud corridor `max_dist_m` until the curved-Earth ray exits `z_ray_m > 45_000 m`.
@@ -856,7 +1185,27 @@ fn integrate_atmospheric_corridor_range(
 
         let s_km = s_mid_m * 0.001;
         corridor.station_weights(s_km.min(max_dist_m * 0.001), ray_azimuth_deg, &mut weights);
-        let st = corridor.interpolate_continuous(&weights);
+        let mut st = corridor.interpolate_continuous(&weights);
+
+        let sampled_col = if in_weather_corridor {
+            decoded_grid.map(|g| {
+                let em = ray_offset_east_m + s_mid_m * dir_east;
+                let nm = ray_offset_north_m + s_mid_m * dir_north;
+                g.sample(em, nm)
+            })
+        } else {
+            None
+        };
+
+        if let Some(col) = sampled_col {
+            st.surface_elevation_m = col.sfc_elev_m;
+            st.aod_550nm = col.aod_550;
+            if col.inv_strength_k > 0.3 {
+                st.inversion_strength_k = col.inv_strength_k;
+                st.inversion_base_asl_m = col.bl_base_m;
+                st.inversion_top_asl_m = col.bl_top_m;
+            }
+        }
 
         // 1. Rayleigh molecular scattering (barometric AGL density profile — avoids double-counting
         //    station elevation already embedded in `st.surface_pressure_hpa`)
@@ -934,39 +1283,91 @@ fn integrate_atmospheric_corridor_range(
 
         // 4. Altitude-exact 3D stochastic cloud-chord & grazing turret side-wall hazard
         let mut step_hazard = 0.0_f64;
-        for (st_idx, station) in corridor.stations.iter().enumerate() {
-            let w_st = weights[st_idx];
-            if w_st < 0.02 {
-                continue;
-            }
-            for band in &station.cloud_bands {
-                let c = band.cloud_fraction.clamp(0.0, 0.992);
-                if c <= 0.005 || band.top_asl_m <= band.base_asl_m + 10.0 {
-                    continue;
+        let mut step_ray_cloud_cf = 0.0_f64;
+
+        if let Some(col) = sampled_col {
+            // 4A. Nested 2D Hybrid-Column Cloud Integration (sharp BL fog/stratus + 9 free-tropo slabs)
+            let resolved_porosity_scale = 1.0 + 0.35 * col.resolved_conf;
+
+            // Boundary-layer fog/stratus band
+            let bl_c = col.bl_cf.clamp(0.0, 0.992);
+            if bl_c > 0.005 && col.bl_top_m > col.bl_base_m + 10.0 {
+                if z_ray_m >= col.bl_base_m && z_ray_m <= col.bl_top_m {
+                    step_ray_cloud_cf = step_ray_cloud_cf.max(bl_c);
+                    let h_band = (col.bl_top_m - col.bl_base_m).max(80.0);
+                    let base_cell_km = if bl_c > 0.65 { 14.0 } else { 5.5 };
+                    let cell_d_m = ((base_cell_km * 1000.0) * resolved_porosity_scale)
+                        .min((h_band / 0.06).max(250.0));
+                    let neg_ln_clear = -(1.0 - bl_c).max(0.012).ln();
+                    let du_vert = (dz_step_m / h_band) * neg_ln_clear;
+                    let du_grazing = (step_horiz_m / cell_d_m) * neg_ln_clear * (1.0 - 0.50 * bl_c);
+                    let d_lambda = (du_vert * du_vert + du_grazing * du_grazing).sqrt();
+
+                    let tau_core_vert = if col.bl_tau > 0.0 {
+                        (col.bl_tau / bl_c.max(0.12)).clamp(0.15, 90.0)
+                    } else {
+                        (h_band * 0.014 * (0.35 + 0.65 * bl_c)).clamp(0.15, 90.0)
+                    };
+                    let local_slant = (ds_path_m / dz_step_m.max(1e-3)).min(6.5);
+                    let eff_band_frac = (dz_step_m / h_band) * local_slant;
+                    let d_uncond_tau = bl_c * tau_core_vert * eff_band_frac * 0.26;
+
+                    step_hazard += d_lambda;
+                    sum_uncond_cloudy_tau += d_uncond_tau;
+                    let loss_weight = d_lambda * (1.0 - (-tau_core_vert * 0.45).exp());
+                    if loss_weight > worst_cloud_score {
+                        worst_cloud_score = loss_weight;
+                        worst_cloud_blocker = Some(("fog".to_string(), s_km, z_ray_m, loss_weight));
+                    }
+                } else if collect_diagnostics && bl_c > 0.25 && z_ray_m > col.bl_top_m {
+                    let margin = z_ray_m - col.bl_top_m;
+                    for (si, &(lo, hi)) in seg_bounds_km.iter().enumerate() {
+                        if s_km >= lo && s_km < hi && margin > seg_under_fog_margin_m[si] {
+                            seg_under_fog_margin_m[si] = margin;
+                        }
+                    }
                 }
-                if z_ray_m >= band.base_asl_m && z_ray_m <= band.top_asl_m {
-                    let h_band = (band.top_asl_m - band.base_asl_m).max(80.0);
-                    let cell_d_m = (band.characteristic_cell_km.max(0.25) * 1000.0)
-                        .min((h_band / band.aspect_ratio_h_over_d.max(0.03)).max(250.0));
+            }
+
+            // Active free-tropospheric altitude slab (`1.2..12.5 km` ASL)
+            if z_ray_m >= FREE_TROPO_LAYER_EDGES_M[0]
+                && z_ray_m < FREE_TROPO_LAYER_EDGES_M[FREE_TROPO_LAYERS]
+            {
+                let mut slab_k = 0usize;
+                while slab_k + 1 < FREE_TROPO_LAYERS
+                    && z_ray_m >= FREE_TROPO_LAYER_EDGES_M[slab_k + 1]
+                {
+                    slab_k += 1;
+                }
+                let c = col.layers_cf[slab_k].clamp(0.0, 0.992);
+                if c > 0.005 {
+                    step_ray_cloud_cf = step_ray_cloud_cf.max(c);
+                    let h_band = (FREE_TROPO_LAYER_EDGES_M[slab_k + 1]
+                        - FREE_TROPO_LAYER_EDGES_M[slab_k])
+                        .max(120.0);
+                    let ice = FREE_TROPO_ICE_FRAC[slab_k];
+                    let aspect = FREE_TROPO_ASPECT[slab_k];
+                    let cell_d_m = ((FREE_TROPO_CELL_KM[slab_k] * 1000.0) * resolved_porosity_scale)
+                        .min((h_band / aspect.max(0.03)).max(350.0));
 
                     let neg_ln_clear = -(1.0 - c).max(0.012).ln();
                     let du_vert = (dz_step_m / h_band) * neg_ln_clear;
-                    let du_grazing =
-                        (step_horiz_m / cell_d_m) * neg_ln_clear * (1.0 - 0.50 * c);
-                    let d_lambda = w_st * (du_vert * du_vert + du_grazing * du_grazing).sqrt();
+                    let du_grazing = (step_horiz_m / cell_d_m) * neg_ln_clear * (1.0 - 0.50 * c);
+                    let d_lambda = (du_vert * du_vert + du_grazing * du_grazing).sqrt();
 
-                    // Delta-Eddington + circumsolar forward-scattering (< 3° aureole) & Cahalan 3D
-                    // filament channeling: hexagonal ice cirrus (`g ≈ 0.85`, `COD ~ 0.5-1.2`)
-                    // transmits strong forward golden-hour light whereas opaque anvil/stratus extinguishes it.
-                    let delta_eddington_factor =
-                        0.26 * (1.0 - band.ice_fraction) + 0.14 * band.ice_fraction;
-                    let max_slant_airmass =
-                        6.5 * (1.0 - band.ice_fraction) + 3.2 * band.ice_fraction;
+                    let delta_eddington_factor = 0.26 * (1.0 - ice) + 0.14 * ice;
+                    let max_slant_airmass = 6.5 * (1.0 - ice) + 3.2 * ice;
                     let local_slant = (ds_path_m / dz_step_m.max(1e-3)).min(max_slant_airmass);
                     let eff_band_frac = (dz_step_m / h_band) * local_slant;
-                    let tau_core_vert = band.in_cloud_vertical_tau();
+                    let grid_tau = col.layers_tau[slab_k];
+                    let tau_core_vert = if grid_tau > 0.0 {
+                        (grid_tau / c.max(0.12)).clamp(0.08, 95.0)
+                    } else {
+                        let beta_vis = (1.0 - ice) * 0.012 + ice * 0.0011;
+                        (h_band * beta_vis * (0.35 + 0.65 * c)).clamp(0.10, 95.0)
+                    };
                     let d_uncond_tau =
-                        w_st * c * tau_core_vert * eff_band_frac * delta_eddington_factor;
+                        c * tau_core_vert * eff_band_frac * delta_eddington_factor;
 
                     step_hazard += d_lambda;
                     sum_uncond_cloudy_tau += d_uncond_tau;
@@ -974,17 +1375,73 @@ fn integrate_atmospheric_corridor_range(
                     let loss_weight = d_lambda * (1.0 - (-tau_core_vert * 0.45).exp());
                     if loss_weight > worst_cloud_score {
                         worst_cloud_score = loss_weight;
-                        worst_cloud_blocker = Some((band.label.clone(), s_km, z_ray_m, loss_weight));
+                        let lbl = if slab_k <= 1 {
+                            "low"
+                        } else if slab_k <= 4 {
+                            "mid"
+                        } else {
+                            "high"
+                        };
+                        worst_cloud_blocker = Some((lbl.to_string(), s_km, z_ray_m, loss_weight));
                     }
-                } else if collect_diagnostics
-                    && (band.label == "fog" || band.label == "low")
-                    && c > 0.25
-                    && z_ray_m > band.top_asl_m
-                {
-                    let margin = z_ray_m - band.top_asl_m;
-                    for (si, &(lo, hi)) in seg_bounds_km.iter().enumerate() {
-                        if s_km >= lo && s_km < hi && margin > seg_under_fog_margin_m[si] {
-                            seg_under_fog_margin_m[si] = margin;
+                }
+            }
+        } else {
+            // 4B. Station-based Fallback (13-station >48h / non-CONUS or legacy station profiles)
+            for (st_idx, station) in corridor.stations.iter().enumerate() {
+                let w_st = weights[st_idx];
+                if w_st < 0.02 {
+                    continue;
+                }
+                for band in &station.cloud_bands {
+                    let c = band.cloud_fraction.clamp(0.0, 0.992);
+                    if c <= 0.005 || band.top_asl_m <= band.base_asl_m + 10.0 {
+                        continue;
+                    }
+                    if z_ray_m >= band.base_asl_m && z_ray_m <= band.top_asl_m {
+                        step_ray_cloud_cf = (step_ray_cloud_cf + w_st * c).min(1.0);
+                        let h_band = (band.top_asl_m - band.base_asl_m).max(80.0);
+                        let cell_d_m = (band.characteristic_cell_km.max(0.25) * 1000.0)
+                            .min((h_band / band.aspect_ratio_h_over_d.max(0.03)).max(250.0));
+
+                        let neg_ln_clear = -(1.0 - c).max(0.012).ln();
+                        let du_vert = (dz_step_m / h_band) * neg_ln_clear;
+                        let du_grazing =
+                            (step_horiz_m / cell_d_m) * neg_ln_clear * (1.0 - 0.50 * c);
+                        let d_lambda = w_st * (du_vert * du_vert + du_grazing * du_grazing).sqrt();
+
+                        // Delta-Eddington + circumsolar forward-scattering (< 3° aureole) & Cahalan 3D
+                        // filament channeling: hexagonal ice cirrus (`g ≈ 0.85`, `COD ~ 0.5-1.2`)
+                        // transmits strong forward golden-hour light whereas opaque anvil/stratus extinguishes it.
+                        let delta_eddington_factor =
+                            0.26 * (1.0 - band.ice_fraction) + 0.14 * band.ice_fraction;
+                        let max_slant_airmass =
+                            6.5 * (1.0 - band.ice_fraction) + 3.2 * band.ice_fraction;
+                        let local_slant = (ds_path_m / dz_step_m.max(1e-3)).min(max_slant_airmass);
+                        let eff_band_frac = (dz_step_m / h_band) * local_slant;
+                        let tau_core_vert = band.in_cloud_vertical_tau();
+                        let d_uncond_tau =
+                            w_st * c * tau_core_vert * eff_band_frac * delta_eddington_factor;
+
+                        step_hazard += d_lambda;
+                        sum_uncond_cloudy_tau += d_uncond_tau;
+
+                        let loss_weight = d_lambda * (1.0 - (-tau_core_vert * 0.45).exp());
+                        if loss_weight > worst_cloud_score {
+                            worst_cloud_score = loss_weight;
+                            worst_cloud_blocker =
+                                Some((band.label.clone(), s_km, z_ray_m, loss_weight));
+                        }
+                    } else if collect_diagnostics
+                        && (band.label == "fog" || band.label == "low")
+                        && c > 0.25
+                        && z_ray_m > band.top_asl_m
+                    {
+                        let margin = z_ray_m - band.top_asl_m;
+                        for (si, &(lo, hi)) in seg_bounds_km.iter().enumerate() {
+                            if s_km >= lo && s_km < hi && margin > seg_under_fog_margin_m[si] {
+                                seg_under_fog_margin_m[si] = margin;
+                            }
                         }
                     }
                 }
@@ -1002,6 +1459,87 @@ fn integrate_atmospheric_corridor_range(
                     seg_aer_od[si] += d_aer_550;
                     break;
                 }
+            }
+
+            if s_km >= next_cs_km && next_cs_km <= max_dist_m * 0.001 + 0.1 {
+                let terr_z = if let Some((terr, olat, olon)) = terrain_origin {
+                    let qlat = olat + (ray_offset_north_m + s_mid_m * dir_north) / m_per_lat;
+                    let qlon = olon + (ray_offset_east_m + s_mid_m * dir_east) / m_per_lon_origin;
+                    if s_mid_m < 5_000.0 {
+                        terr.elevation_m(qlat, qlon)
+                    } else {
+                        terr.far_srtm.elevation_m(qlat, qlon)
+                    }
+                } else {
+                    st.surface_elevation_m
+                };
+
+                let (bl_top, bl_cf_v, low_cf_v, mid_cf_v, high_cf_v) = if let Some(col) = sampled_col
+                {
+                    let lo = col.layers_cf[0].max(col.layers_cf[1]).max(col.bl_cf);
+                    let mi = col.layers_cf[2]
+                        .max(col.layers_cf[3])
+                        .max(col.layers_cf[4]);
+                    let hi = col.layers_cf[5]
+                        .max(col.layers_cf[6])
+                        .max(col.layers_cf[7])
+                        .max(col.layers_cf[8]);
+                    (col.bl_top_m, col.bl_cf, lo, mi, hi)
+                } else {
+                    let mut bl_t = st.inversion_top_asl_m;
+                    let mut bl_c = 0.0_f64;
+                    let mut lo_c = 0.0_f64;
+                    let mut mi_c = 0.0_f64;
+                    let mut hi_c = 0.0_f64;
+                    for (si_idx, station) in corridor.stations.iter().enumerate() {
+                        let w_s = weights[si_idx];
+                        if w_s < 0.02 {
+                            continue;
+                        }
+                        for b in &station.cloud_bands {
+                            let cf = b.cloud_fraction.clamp(0.0, 1.0);
+                            if b.label == "fog" {
+                                bl_c += w_s * cf;
+                                bl_t = bl_t.max(b.top_asl_m);
+                            } else if b.label == "low" || b.base_asl_m < 3_000.0 {
+                                lo_c += w_s * cf;
+                            } else if b.label == "mid" || b.base_asl_m < 6_800.0 {
+                                mi_c += w_s * cf;
+                            } else {
+                                hi_c += w_s * cf;
+                            }
+                        }
+                    }
+                    (bl_t, bl_c.min(1.0), lo_c.max(bl_c).min(1.0), mi_c.min(1.0), hi_c.min(1.0))
+                };
+
+                let cum_p = (-sum_cloud_hazard).exp().clamp(0.0, 1.0);
+                let cum_t_cloud = if cum_p < 0.998 && sum_uncond_cloudy_tau > 0.0 {
+                    let mt = (sum_uncond_cloudy_tau / (1.0 - cum_p).max(0.01)).clamp(0.05, 40.0);
+                    cum_p + (1.0 - cum_p) * (-mt).exp()
+                } else {
+                    cum_p
+                };
+                let mut cur_spec = [0.0_f64; 6];
+                for b in 0..6 {
+                    cur_spec[b] = (-tau_mol_aer[b]).exp().clamp(0.0, 1.0) * cum_t_cloud;
+                }
+                let (cur_rgb, _, _, _) = spectral6_to_rgb_and_kelvin(&cur_spec);
+
+                cross_section.push(CorridorCrossSectionSample {
+                    distance_km: (s_km * 10.0).round() / 10.0,
+                    ray_altitude_asl_m: z_ray_m.round(),
+                    terrain_asl_m: terr_z.max(0.0).round(),
+                    bl_top_asl_m: bl_top.round(),
+                    bl_cf: (bl_cf_v * 1000.0).round() / 1000.0,
+                    low_cf: (low_cf_v * 1000.0).round() / 1000.0,
+                    mid_cf: (mid_cf_v * 1000.0).round() / 1000.0,
+                    high_cf: (high_cf_v * 1000.0).round() / 1000.0,
+                    ray_cloud_cf: (step_ray_cloud_cf * 1000.0).round() / 1000.0,
+                    cumulative_survival: (cum_p * 1000.0).round() / 1000.0,
+                    beam_rgb: cur_rgb,
+                });
+                next_cs_km = (s_km / 10.0).floor() * 10.0 + 10.0;
             }
         }
     }
@@ -1107,18 +1645,23 @@ fn integrate_atmospheric_corridor_range(
         tau_aerosol_550,
         blocker_attr,
         segments,
+        cross_section,
     )
 }
 
-/// Evaluates the full `0–380 km` Sun-to-Target corridor ray from `(origin_lat, origin_lon, origin_asl_m)`.
-pub fn evaluate_corridor_ray(
+#[allow(clippy::too_many_arguments)]
+fn evaluate_corridor_ray_with_decoded(
     terrain: &HybridTerrain,
     corridor: &AtmosphericCorridorState,
+    decoded_grid: Option<&DecodedNestedGrid>,
+    ray_offset_east_m: f64,
+    ray_offset_north_m: f64,
     origin_lat: f64,
     origin_lon: f64,
     origin_asl_m: f64,
     sun_azimuth_deg: f64,
     sun_elevation_deg: f64,
+    collect_diagnostics: bool,
 ) -> CorridorRayResult {
     let ground_asl_m = terrain.elevation_m(origin_lat, origin_lon);
     let origin_asl_m = origin_asl_m.max(ground_asl_m + 1.8);
@@ -1162,15 +1705,24 @@ pub fn evaluate_corridor_ray(
         aerosol_od,
         atmo_blocker,
         segments,
+        cross_section,
     ) = integrate_atmospheric_corridor_range(
         corridor,
+        decoded_grid,
+        ray_offset_east_m,
+        ray_offset_north_m,
+        if collect_diagnostics {
+            Some((terrain, origin_lat, origin_lon))
+        } else {
+            None
+        },
         origin_asl_m,
         sun_azimuth_deg,
         sun_elevation_deg,
         refraction_k,
         0.0,
         max_corridor_m,
-        true,
+        collect_diagnostics,
     );
 
     let (clear_rgb, clear_photopic, _, _) = spectral6_to_rgb_and_kelvin(&clear_sky_trans);
@@ -1230,7 +1782,61 @@ pub fn evaluate_corridor_ray(
         total_aerosol_od_550: (aerosol_od * 1000.0).round() / 1000.0,
         dominant_blocker,
         segments,
+        used_nested_grid: decoded_grid.is_some(),
+        cross_section,
     }
+}
+
+/// Evaluates the full `0–380 km` Sun-to-Target corridor ray from `(origin_lat, origin_lon, origin_asl_m)`.
+pub fn evaluate_corridor_ray(
+    terrain: &HybridTerrain,
+    corridor: &AtmosphericCorridorState,
+    origin_lat: f64,
+    origin_lon: f64,
+    origin_asl_m: f64,
+    sun_azimuth_deg: f64,
+    sun_elevation_deg: f64,
+) -> CorridorRayResult {
+    let decoded = corridor
+        .nested_grid
+        .as_ref()
+        .and_then(DecodedNestedGrid::from_wire);
+    evaluate_corridor_ray_with_decoded(
+        terrain,
+        corridor,
+        decoded.as_ref(),
+        0.0,
+        0.0,
+        origin_lat,
+        origin_lon,
+        origin_asl_m,
+        sun_azimuth_deg,
+        sun_elevation_deg,
+        true,
+    )
+}
+
+#[inline]
+fn score_cloud_deck_glow(
+    local_frac: f64,
+    sun_elevation_deg: f64,
+    ray: &CorridorRayResult,
+) -> f64 {
+    let coverage_bell = if local_frac < 0.03 {
+        0.0
+    } else if local_frac <= 0.55 {
+        (local_frac / 0.55).powf(0.75)
+    } else {
+        (1.0 - (local_frac - 0.55) / 0.65).clamp(0.28, 1.0)
+    };
+    let warmth_factor = (1.0 + 0.35 * ((4200.0 - ray.beam_color_kelvin) / 2000.0).clamp(0.0, 1.0)
+        + 0.22 * ray.chappuis_rose_index)
+        .min(1.45);
+    let red_warm_beam = (ray.expected_beam_rgb[0] as f64).max(ray.transmittance_expected);
+    let twilight_sky_ref =
+        0.055 + 0.42 * ((sun_elevation_deg + 2.5) / 8.5).clamp(0.0, 1.0).powi(2);
+    let beam_contrast = (red_warm_beam / twilight_sky_ref).clamp(0.0, 1.0);
+    (72.0 * coverage_bell * beam_contrast * warmth_factor).clamp(0.0, 100.0)
 }
 
 /// Evaluates whether local overhead `low`, `mid`, and `high` cloud decks above `(origin_lat, origin_lon)`
@@ -1243,9 +1849,15 @@ pub fn evaluate_overhead_cloud_canvas(
     sun_azimuth_deg: f64,
     sun_elevation_deg: f64,
 ) -> OverheadCanvasReport {
+    let decoded = corridor
+        .nested_grid
+        .as_ref()
+        .and_then(DecodedNestedGrid::from_wire);
     let ground_z = terrain.elevation_m(origin_lat, origin_lon);
     let mut weights = vec![0.0_f64; corridor.stations.len().max(1)];
     corridor.station_weights(0.0, sun_azimuth_deg, &mut weights);
+
+    let origin_col = decoded.as_ref().map(|g| g.sample(0.0, 0.0));
 
     // Extract representative local cloud bases & fractions for low / mid / high
     let targets = [
@@ -1259,76 +1871,79 @@ pub fn evaluate_overhead_cloud_canvas(
     let mut best_band = "none".to_string();
 
     for (name, default_base_m) in targets {
-        let mut frac_sum = 0.0_f64;
-        let mut base_sum = 0.0_f64;
-        let mut w_sum = 0.0_f64;
-
-        for (i, st) in corridor.stations.iter().enumerate() {
-            let w = weights[i];
-            if w < 0.05 {
-                continue;
-            }
-            for b in &st.cloud_bands {
-                let matches = match name {
-                    "low" => b.label == "low" || (b.base_asl_m < 3_400.0 && b.label != "fog"),
-                    "mid" => b.label == "mid" || (b.base_asl_m >= 3_400.0 && b.base_asl_m < 6_800.0),
-                    _ => b.label == "high" || b.base_asl_m >= 6_800.0,
-                };
-                if matches {
-                    frac_sum += w * b.cloud_fraction.clamp(0.0, 1.0);
-                    base_sum += w * b.base_asl_m;
-                    w_sum += w;
+        let (local_frac, deck_z) = if let Some(col) = origin_col {
+            let range = match name {
+                "low" => 0..2,
+                "mid" => 2..5,
+                _ => 5..9,
+            };
+            let mut max_cf = 0.0_f64;
+            let mut base_z = default_base_m;
+            for k in range {
+                if col.layers_cf[k] > max_cf {
+                    max_cf = col.layers_cf[k];
+                    base_z = FREE_TROPO_LAYER_EDGES_M[k];
                 }
             }
-        }
+            (max_cf.clamp(0.0, 1.0), base_z.max(ground_z + 150.0))
+        } else {
+            let mut frac_sum = 0.0_f64;
+            let mut base_sum = 0.0_f64;
+            let mut w_sum = 0.0_f64;
 
-        let local_frac = if w_sum > 0.0 {
-            (frac_sum / w_sum).clamp(0.0, 1.0)
-        } else {
-            0.0
+            for (i, st) in corridor.stations.iter().enumerate() {
+                let w = weights[i];
+                if w < 0.05 {
+                    continue;
+                }
+                for b in &st.cloud_bands {
+                    let matches = match name {
+                        "low" => b.label == "low" || (b.base_asl_m < 3_400.0 && b.label != "fog"),
+                        "mid" => {
+                            b.label == "mid" || (b.base_asl_m >= 3_400.0 && b.base_asl_m < 6_800.0)
+                        }
+                        _ => b.label == "high" || b.base_asl_m >= 6_800.0,
+                    };
+                    if matches {
+                        frac_sum += w * b.cloud_fraction.clamp(0.0, 1.0);
+                        base_sum += w * b.base_asl_m;
+                        w_sum += w;
+                    }
+                }
+            }
+
+            let lf = if w_sum > 0.0 {
+                (frac_sum / w_sum).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            let dz = if w_sum > 0.0 {
+                (base_sum / w_sum).max(ground_z + 150.0)
+            } else {
+                default_base_m
+            };
+            (lf, dz)
         };
-        let deck_z = if w_sum > 0.0 {
-            (base_sum / w_sum).max(ground_z + 150.0)
-        } else {
-            default_base_m
-        };
+
         // Illuminate the cloud deck's underside from just below `base_asl_m` so the ray
         // does not march horizontally through the target deck's own interior above the viewer.
         let underside_ray_z = (deck_z - 40.0).max(ground_z + 30.0);
 
-        let ray = evaluate_corridor_ray(
+        let ray = evaluate_corridor_ray_with_decoded(
             terrain,
             corridor,
+            decoded.as_ref(),
+            0.0,
+            0.0,
             origin_lat,
             origin_lon,
             underside_ray_z,
             sun_azimuth_deg,
             sun_elevation_deg,
+            false,
         );
 
-        // Ideal canvas score peaks when local cloud cover is 25%..75% (textured canvas without sealing sky)
-        // AND the distant corridor delivers warm/crimson direct rays onto the underside of the deck!
-        let coverage_bell = if local_frac < 0.03 {
-            0.0
-        } else if local_frac <= 0.55 {
-            (local_frac / 0.55).powf(0.75)
-        } else {
-            (1.0 - (local_frac - 0.55) / 0.65).clamp(0.28, 1.0)
-        };
-
-        // Warmth bonus for golden/rose hues (< 3800 K or high Chappuis index)
-        let warmth_factor = (1.0 + 0.35 * ((4200.0 - ray.beam_color_kelvin) / 2000.0).clamp(0.0, 1.0)
-            + 0.22 * ray.chappuis_rose_index)
-            .min(1.45);
-
-        // Against a darkening civil-twilight sky (sun_el < +2°), red-channel crimson beam radiance
-        // produces intense visual contrast on high cloud bases even when 550nm photopic lux is low.
-        let red_warm_beam = (ray.expected_beam_rgb[0] as f64).max(ray.transmittance_expected);
-        let twilight_sky_ref = 0.055
-            + 0.42 * ((sun_elevation_deg + 2.5) / 8.5).clamp(0.0, 1.0).powi(2);
-        let beam_contrast = (red_warm_beam / twilight_sky_ref).clamp(0.0, 1.0);
-
-        let glow_score = (72.0 * coverage_bell * beam_contrast * warmth_factor).clamp(0.0, 100.0);
+        let glow_score = score_cloud_deck_glow(local_frac, sun_elevation_deg, &ray);
 
         if glow_score > best_score {
             best_score = glow_score;
@@ -1361,6 +1976,183 @@ pub fn evaluate_overhead_cloud_canvas(
     }
 }
 
+/// Evaluates directional sky-dome cloud fire across 8 compass azimuths × 2 range rings (`30 km`, `80 km`)
+/// plus `0 km` overhead zenith, at both the primary sun elevation and post-sunset alpenglow (`-1.8°`).
+pub fn evaluate_sky_dome_fire(
+    terrain: &HybridTerrain,
+    corridor: &AtmosphericCorridorState,
+    origin_lat: f64,
+    origin_lon: f64,
+    sun_azimuth_deg: f64,
+    sun_elevation_deg: f64,
+) -> SkyDomeFireReport {
+    let decoded = corridor
+        .nested_grid
+        .as_ref()
+        .and_then(DecodedNestedGrid::from_wire);
+    let m_per_lat = METERS_PER_DEG_LAT;
+    let m_per_lon = meters_per_deg_lon(origin_lat).max(1.0);
+    let alpenglow_el_deg = if sun_elevation_deg > -0.5 {
+        -1.8
+    } else {
+        sun_elevation_deg.clamp(-3.5, -0.5)
+    };
+
+    let compass: [(&str, f64); 8] = [
+        ("N", 0.0),
+        ("NE", 45.0),
+        ("E", 90.0),
+        ("SE", 135.0),
+        ("S", 180.0),
+        ("SW", 225.0),
+        ("W", 270.0),
+        ("NW", 315.0),
+    ];
+
+    let mut targets: Vec<(&str, f64, f64)> = Vec::with_capacity(17);
+    targets.push(("ZENITH", sun_azimuth_deg, 0.0));
+    for &(lbl, az) in &compass {
+        targets.push((lbl, az, 30.0));
+        targets.push((lbl, az, 80.0));
+    }
+
+    let sectors: Vec<SkyDomeSectorGlow> = targets
+        .into_par_iter()
+        .map(|(sec_lbl, sec_az, ring_km)| {
+            let rad = sec_az.to_radians();
+            let east_m = ring_km * 1000.0 * rad.sin();
+            let north_m = ring_km * 1000.0 * rad.cos();
+            let p_lat = origin_lat + north_m / m_per_lat;
+            let p_lon = origin_lon + east_m / m_per_lon;
+            let ground_z = terrain.elevation_m(p_lat, p_lon);
+
+            // Identify dominant mid/high cloud canvas at `(east_m, north_m)`
+            let (dom_band, deck_z, cf) = if let Some(ref g) = decoded {
+                let col = g.sample(east_m, north_m);
+                let mut best_k = 7usize;
+                let mut best_cf = 0.0_f64;
+                // Prefer mid/high canvases (slabs 2..9 = 2.5..12.5 km) that catch vivid underlit fire
+                for k in 2..FREE_TROPO_LAYERS {
+                    // Slight preference for high cirrus (slabs 5..8) when fractions are comparable
+                    let rank_val = col.layers_cf[k] * if k >= 5 { 1.12 } else { 1.0 };
+                    if rank_val > best_cf {
+                        best_cf = col.layers_cf[k];
+                        best_k = k;
+                    }
+                }
+                let lbl = if best_k >= 5 { "high" } else { "mid" };
+                let z_base = FREE_TROPO_LAYER_EDGES_M[best_k].max(ground_z + 400.0);
+                (lbl.to_string(), z_base, best_cf.clamp(0.0, 1.0))
+            } else {
+                let mut weights = vec![0.0_f64; corridor.stations.len().max(1)];
+                corridor.station_weights(ring_km, sec_az, &mut weights);
+                let mut hi_cf = 0.0;
+                let mut hi_z = 8_600.0;
+                let mut mi_cf = 0.0;
+                let mut mi_z = 4_600.0;
+                for (i, st) in corridor.stations.iter().enumerate() {
+                    let w = weights[i];
+                    if w < 0.03 {
+                        continue;
+                    }
+                    for b in &st.cloud_bands {
+                        if b.label == "high" || b.base_asl_m >= 6_800.0 {
+                            hi_cf += w * b.cloud_fraction;
+                            hi_z = b.base_asl_m;
+                        } else if b.label == "mid" || b.base_asl_m >= 3_400.0 {
+                            mi_cf += w * b.cloud_fraction;
+                            mi_z = b.base_asl_m;
+                        }
+                    }
+                }
+                if hi_cf * 1.12 >= mi_cf {
+                    ("high".to_string(), hi_z.max(ground_z + 400.0), hi_cf.clamp(0.0, 1.0))
+                } else {
+                    ("mid".to_string(), mi_z.max(ground_z + 400.0), mi_cf.clamp(0.0, 1.0))
+                }
+            };
+
+            let underside_z = (deck_z - 40.0).max(ground_z + 80.0);
+            let r_prim = evaluate_corridor_ray_with_decoded(
+                terrain,
+                corridor,
+                decoded.as_ref(),
+                east_m,
+                north_m,
+                p_lat,
+                p_lon,
+                underside_z,
+                sun_azimuth_deg,
+                sun_elevation_deg,
+                false,
+            );
+            let r_alp = evaluate_corridor_ray_with_decoded(
+                terrain,
+                corridor,
+                decoded.as_ref(),
+                east_m,
+                north_m,
+                p_lat,
+                p_lon,
+                underside_z,
+                sun_azimuth_deg,
+                alpenglow_el_deg,
+                false,
+            );
+
+            let s_prim = score_cloud_deck_glow(cf, sun_elevation_deg, &r_prim);
+            let s_alp = score_cloud_deck_glow(cf, alpenglow_el_deg, &r_alp);
+
+            SkyDomeSectorGlow {
+                sector: sec_lbl.to_string(),
+                azimuth_deg: sec_az,
+                ring_km,
+                dominant_band: dom_band,
+                deck_altitude_asl_m: deck_z.round(),
+                cloud_fraction: (cf * 1000.0).round() / 1000.0,
+                primary_fire_score: (s_prim * 10.0).round() / 10.0,
+                alpenglow_fire_score: (s_alp * 10.0).round() / 10.0,
+                primary_rgb: r_prim.expected_beam_rgb,
+                alpenglow_rgb: r_alp.expected_beam_rgb,
+                alpenglow_kelvin: r_alp.beam_color_kelvin,
+            }
+        })
+        .collect();
+
+    let mut best_dir = "ZENITH".to_string();
+    let mut best_s = 0.0_f64;
+    let mut alp_dir = "ZENITH".to_string();
+    let mut alp_s = 0.0_f64;
+    for s in &sectors {
+        if s.primary_fire_score > best_s {
+            best_s = s.primary_fire_score;
+            best_dir = if s.ring_km > 0.0 {
+                format!("{} ({:.0} km)", s.sector, s.ring_km)
+            } else {
+                "Overhead".to_string()
+            };
+        }
+        if s.alpenglow_fire_score > alp_s {
+            alp_s = s.alpenglow_fire_score;
+            alp_dir = if s.ring_km > 0.0 {
+                format!("{} ({:.0} km)", s.sector, s.ring_km)
+            } else {
+                "Overhead".to_string()
+            };
+        }
+    }
+
+    SkyDomeFireReport {
+        sectors,
+        best_direction: best_dir,
+        best_fire_score: (best_s * 10.0).round() / 10.0,
+        alpenglow_best_direction: alp_dir,
+        alpenglow_best_score: (alp_s * 10.0).round() / 10.0,
+        alpenglow_eval_el_deg: alpenglow_el_deg,
+        used_nested_grid: decoded.is_some(),
+    }
+}
+
 /// CPU (`rayon`) generator for the `az_bins x alt_bins` `CorridorRadiativeLut` (`4.6 km -> 380 km`).
 pub fn compute_corridor_radiative_lut_cpu(
     terrain: &HybridTerrain,
@@ -1378,6 +2170,11 @@ pub fn compute_corridor_radiative_lut_cpu(
     let max_corridor_m = corridor.max_corridor_km.clamp(40.0, 420.0) * 1000.0;
     // Clamp radiative angle floor slightly (-2.6°) so upper-altitude cloud bins receive true twilight transmittance
     let lut_el_deg = sun_elevation_deg.clamp(-2.8, 89.0);
+
+    let decoded_grid = corridor
+        .nested_grid
+        .as_ref()
+        .and_then(DecodedNestedGrid::from_wire);
 
     let altitudes: Vec<f64> = (0..alt_bins)
         .map(|iv| CorridorRadiativeLut::bin_to_altitude_m(iv, alt_bins))
@@ -1406,16 +2203,21 @@ pub fn compute_corridor_radiative_lut_cpu(
             let mut col = Vec::with_capacity(alt_bins);
             for iv in 0..alt_bins {
                 let z_asl = altitudes[iv];
-                let (_, expected_trans, _, _, _, _, _, _, _) = integrate_atmospheric_corridor_range(
-                    corridor,
-                    z_asl,
-                    az_deg,
-                    lut_el_deg,
-                    k_ref,
-                    start_dist_m,
-                    max_corridor_m,
-                    false,
-                );
+                let (_, expected_trans, _, _, _, _, _, _, _, _) =
+                    integrate_atmospheric_corridor_range(
+                        corridor,
+                        decoded_grid.as_ref(),
+                        0.0,
+                        0.0,
+                        None,
+                        z_asl,
+                        az_deg,
+                        lut_el_deg,
+                        k_ref,
+                        start_dist_m,
+                        max_corridor_m,
+                        false,
+                    );
                 let (rgb, _, _, _) = spectral6_to_rgb_and_kelvin(&expected_trans);
                 col.push([
                     (rgb[0].clamp(0.0, 1.0) * 255.0).round() as u8,
@@ -1449,8 +2251,9 @@ pub fn compute_corridor_radiative_lut_cpu(
     }
 }
 
-/// Computes the `CorridorRadiativeLut` (`180 x 32` RGBA8) on Apple Silicon Metal GPU when available,
-/// falling back automatically to multi-core `rayon` CPU execution.
+/// Computes the `CorridorRadiativeLut` (`180 x 32` RGBA8).
+/// Routes nested 2D-grid states through the parallel `rayon` CPU integrator for exact
+/// Linux <-> macOS parity, while keeping Apple Silicon Metal GPU active for station-only fallback.
 pub fn compute_corridor_radiative_lut(
     terrain: &HybridTerrain,
     corridor: &AtmosphericCorridorState,
@@ -1462,16 +2265,18 @@ pub fn compute_corridor_radiative_lut(
 ) -> CorridorRadiativeLut {
     #[cfg(target_os = "macos")]
     {
-        if let Some(lut) = crate::gpu_metal::dispatch_corridor_lut_gpu(
-            terrain,
-            corridor,
-            origin_lat,
-            origin_lon,
-            sun_elevation_deg,
-            az_bins,
-            alt_bins,
-        ) {
-            return lut;
+        if corridor.nested_grid.is_none() {
+            if let Some(lut) = crate::gpu_metal::dispatch_corridor_lut_gpu(
+                terrain,
+                corridor,
+                origin_lat,
+                origin_lon,
+                sun_elevation_deg,
+                az_bins,
+                alt_bins,
+            ) {
+                return lut;
+            }
         }
     }
     compute_corridor_radiative_lut_cpu(
@@ -1554,6 +2359,7 @@ mod tests {
                     }],
                 },
             ],
+            nested_grid: None,
         };
 
         let hd_res = evaluate_corridor_ray(&terrain, &state, 37.7459, -119.5332, 2693.0, 252.0, 0.6);
@@ -1663,6 +2469,7 @@ mod tests {
                     ice_fraction: 0.2,
                 }],
             }],
+            nested_grid: None,
         };
 
         let cum_res = evaluate_corridor_ray(&terrain, &make_mid_state(1.1, 1.2), 37.7459, -119.5332, 2693.0, 252.0, 1.2);
@@ -1738,6 +2545,7 @@ mod tests {
                 ozone_du: 300.0,
                 cloud_bands: vec![],
             }],
+            nested_grid: None,
         };
 
         let res = evaluate_corridor_ray(&terrain, &state, 37.7, -119.5, elev_m, 270.0, 89.0);
@@ -1778,6 +2586,7 @@ mod tests {
                 ozone_du: 300.0,
                 cloud_bands: vec![],
             }],
+            nested_grid: None,
         };
 
         let res = evaluate_corridor_ray(&terrain, &state, 37.8, -122.5, 0.0, 270.0, 89.0);
@@ -1874,5 +2683,130 @@ mod tests {
             assert!(v >= prev - 1e-12, "Visibility decreased at el={}: {} < {}", el, v, prev);
             prev = v;
         }
+    }
+
+    fn encode_b64_test(bytes: &[u8]) -> String {
+        const TABLE: &[u8; 64] =
+            b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        let mut out = String::with_capacity((bytes.len() + 2) / 3 * 4);
+        let mut i = 0;
+        while i + 3 <= bytes.len() {
+            let n = ((bytes[i] as u32) << 16) | ((bytes[i + 1] as u32) << 8) | (bytes[i + 2] as u32);
+            out.push(TABLE[((n >> 18) & 0x3f) as usize] as char);
+            out.push(TABLE[((n >> 12) & 0x3f) as usize] as char);
+            out.push(TABLE[((n >> 6) & 0x3f) as usize] as char);
+            out.push(TABLE[(n & 0x3f) as usize] as char);
+            i += 3;
+        }
+        let rem = bytes.len() - i;
+        if rem == 1 {
+            let n = (bytes[i] as u32) << 16;
+            out.push(TABLE[((n >> 18) & 0x3f) as usize] as char);
+            out.push(TABLE[((n >> 12) & 0x3f) as usize] as char);
+            out.push('=');
+            out.push('=');
+        } else if rem == 2 {
+            let n = ((bytes[i] as u32) << 16) | ((bytes[i + 1] as u32) << 8);
+            out.push(TABLE[((n >> 18) & 0x3f) as usize] as char);
+            out.push(TABLE[((n >> 12) & 0x3f) as usize] as char);
+            out.push(TABLE[((n >> 6) & 0x3f) as usize] as char);
+            out.push('=');
+        }
+        out
+    }
+
+    #[test]
+    fn test_nested_2d_grid_azimuth_isolation_cross_section_and_sky_dome() {
+        let terrain = flat_sea_terrain();
+        let n: usize = 32;
+        let span_m = 760_000.0;
+        let n2 = n * n;
+
+        let mut bl_rgba = vec![0u8; n2 * 4];
+        let mut sfc_rgba = vec![0u8; n2 * 4];
+        let mut layers_cf = vec![0u8; n2 * FREE_TROPO_LAYERS];
+        let mut layers_tau = vec![0u8; n2 * FREE_TROPO_LAYERS];
+
+        for row in 0..n {
+            let north_km = (((row as f64) + 0.5) / (n as f64) - 0.5) * 760.0;
+            for col in 0..n {
+                let east_km = (((col as f64) + 0.5) / (n as f64) - 0.5) * 760.0;
+                let p = row * n + col;
+                // Surface metadata: 0m elev, 0.06 AOD, 0 K inv, 1.0 resolved confidence
+                sfc_rgba[p * 4] = 0;
+                sfc_rgba[p * 4 + 1] = ((0.06 / 2.0) * 255.0) as u8;
+                sfc_rgba[p * 4 + 2] = 0;
+                sfc_rgba[p * 4 + 3] = 255;
+
+                // Place a sharp mid-level storm wall (`slab 3: 3.4..4.5 km`) ONLY due West (`east_km in -220..-120, |north_km| < 50`)
+                if (-220.0..=-120.0).contains(&east_km) && north_km.abs() < 50.0 {
+                    layers_cf[3 * n2 + p] = 245; // ~96% cloud cover
+                    layers_tau[3 * n2 + p] = 180; // thick opaque mid deck
+                }
+                // Place high cirrus canvas (`slab 7: 8.8..10.5 km`) ONLY in the East sky (`east_km in 10..120`)
+                if (10.0..=120.0).contains(&east_km) && north_km.abs() < 120.0 {
+                    layers_cf[7 * n2 + p] = 135; // ~53% ideal cirrus canvas
+                    layers_tau[7 * n2 + p] = 52; // ~1.0 thin cirrus optical depth
+                }
+                bl_rgba[p * 4 + 2] = 30;
+            }
+        }
+
+        let far_wire = HybridGrid2D {
+            grid_size: n,
+            span_m,
+            origin_lat: 37.8,
+            origin_lon: -122.5,
+            bl_rgba_b64: encode_b64_test(&bl_rgba),
+            sfc_rgba_b64: encode_b64_test(&sfc_rgba),
+            layers_cf_b64: encode_b64_test(&layers_cf),
+            layers_tau_b64: encode_b64_test(&layers_tau),
+        };
+
+        let mut state = AtmosphericCorridorState::clear_standard(37.8, -122.5, 50.0, 270.0);
+        state.nested_grid = Some(NestedAtmosphericGrid {
+            near: None,
+            far: Some(far_wire),
+        });
+
+        // Due West (270°) at 1.0° elevation hits z_ray(160 km) ≈ 4.5 km -> squarely blocked by the localized west wall!
+        let r_west = evaluate_corridor_ray(&terrain, &state, 37.8, -122.5, 50.0, 270.0, 0.9);
+        // Southwest (225°) at 0.9° elevation misses the narrow west wall cleanly!
+        let r_sw = evaluate_corridor_ray(&terrain, &state, 37.8, -122.5, 50.0, 225.0, 0.9);
+
+        assert!(r_west.used_nested_grid, "Expected ray to use nested 2D grid");
+        assert!(
+            r_west.direct_beam_probability < 0.25 && r_sw.direct_beam_probability > 0.90,
+            "Localized 2D cloud wall at 270° must block West ({:.3}) without smearing into 225° SW ({:.3})",
+            r_west.direct_beam_probability,
+            r_sw.direct_beam_probability
+        );
+        assert!(
+            r_west.cross_section.len() >= 15,
+            "Expected dense ~10 km continuous cross-section samples, got {}",
+            r_west.cross_section.len()
+        );
+
+        // Directional sky-dome fire at sunset (sun_az = 270°, sun_el = 0.5°):
+        // Eastern cirrus (80 km E, 8.8 km ASL) should show significantly higher alpenglow fire than Western clear sky!
+        let dome = evaluate_sky_dome_fire(&terrain, &state, 37.8, -122.5, 270.0, 0.5);
+        assert!(dome.used_nested_grid);
+        assert_eq!(dome.sectors.len(), 17);
+        let east_80 = dome
+            .sectors
+            .iter()
+            .find(|s| s.sector == "E" && (s.ring_km - 80.0).abs() < 1.0)
+            .unwrap();
+        let west_80 = dome
+            .sectors
+            .iter()
+            .find(|s| s.sector == "W" && (s.ring_km - 80.0).abs() < 1.0)
+            .unwrap();
+        assert!(
+            east_80.alpenglow_fire_score > west_80.alpenglow_fire_score + 20.0,
+            "Eastern cirrus canvas must ignite far brighter than clear West sky: E={:.1} vs W={:.1}",
+            east_80.alpenglow_fire_score,
+            west_80.alpenglow_fire_score
+        );
     }
 }

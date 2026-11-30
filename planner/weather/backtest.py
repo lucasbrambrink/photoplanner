@@ -714,7 +714,10 @@ def _evaluate_corridor_nowcast_event(
     r_mi = (ens0_mi + 5.0) / (float(st0_raw["cloud_mid_pct"]) + 5.0)
     r_hi = (ens0_hi + 5.0) / (float(st0_raw["cloud_high_pct"]) + 5.0)
 
-    for idx_pt in range(6):
+    from .nwp_corridor import partition_corridor_indices
+
+    primary_indices = partition_corridor_indices(coords_meta)["primary"]
+    for idx_pt in primary_indices:
         _, plat, plon, pdist_km, paz_deg = coords_meta[idx_pt]
         snd = extract_hour_sounding(
             point_docs[idx_pt],
@@ -824,10 +827,10 @@ def _evaluate_corridor_nowcast_event(
         }
         brier: dict[str, list[float]] = {k: [] for k in errs}
 
-        for idx_pt in range(6):
+        for pos_i, idx_pt in enumerate(primary_indices):
             _, plat, plon, _, _ = coords_meta[idx_pt]
-            snd = nwp_stations[idx_pt]
-            t_s = truth_samples[idx_pt]
+            snd = nwp_stations[pos_i]
+            t_s = truth_samples[pos_i]
             w850 = tuple(snd["wind_850_uv_ms"])
             w500 = tuple(snd["wind_500_uv_ms"])
             w250 = tuple(snd["wind_250_uv_ms"])

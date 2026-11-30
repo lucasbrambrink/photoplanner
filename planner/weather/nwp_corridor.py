@@ -44,10 +44,12 @@ _LAST_REQ_TS = 0.0
 _HOST_429_COOLDOWN_UNTIL: dict[str, float] = {}
 _HOST_429_COOLDOWN_SECONDS = 75.0
 
-# 6 log-spaced distances (km) along the primary 0-380 km solar corridor
-CORRIDOR_DISTANCES_KM: list[float] = [0.0, 15.0, 45.0, 100.0, 190.0, 320.0]
-# 3 conjugate-sector distances (km) along the opposite sunrise/sunset bearing
-CONJUGATE_DISTANCES_KM: list[float] = [18.0, 75.0, 190.0]
+# 13 sensibly backed-off distances (km) along the primary 0-380 km solar corridor (for >48h / non-CONUS NWP fallback)
+CORRIDOR_DISTANCES_KM: list[float] = [
+    0.0, 10.0, 22.0, 38.0, 58.0, 82.0, 110.0, 142.0, 178.0, 218.0, 262.0, 310.0, 365.0
+]
+# 4 conjugate-sector distances (km) along the opposite sunrise/sunset bearing
+CONJUGATE_DISTANCES_KM: list[float] = [18.0, 65.0, 145.0, 260.0]
 
 PRESSURE_SOUNDING_VARS = (
     "temperature_2m,relative_humidity_2m,dew_point_2m,surface_pressure,"
@@ -941,6 +943,40 @@ def build_corridor_coords_meta(
     return coords
 
 
+def partition_corridor_indices(
+    coords_meta: list[tuple[str, float, float, float, float | None]],
+) -> dict[str, list[int]]:
+    """
+    Partitions `coords_meta` into `primary`, `conjugate`, `transect`, and `meso` index lists
+    by canonical station name prefix, with graceful positional fallback for legacy/mock bundles.
+    """
+    primary = [i for i, c in enumerate(coords_meta) if str(c[0]).startswith("corr_")]
+    conjugate = [i for i, c in enumerate(coords_meta) if str(c[0]).startswith("conj_")]
+    transect_raw = [i for i, c in enumerate(coords_meta) if str(c[0]).startswith("transect_")]
+    meso = [i for i, c in enumerate(coords_meta) if str(c[0]).startswith("meso_")]
+
+    if not primary:
+        n = len(coords_meta)
+        primary = list(range(min(6, n)))
+        conjugate = list(range(6, min(9, n)))
+        transect_raw = list(range(9, min(13, n)))
+        meso = list(range(13, n))
+
+    # Canonical 5-point W-to-E transect: [-11km, -5.5km, 0km, +5.5km, +11km]
+    if len(transect_raw) >= 4:
+        transect_5 = [transect_raw[0], transect_raw[1], primary[0], transect_raw[2], transect_raw[3]]
+    else:
+        transect_5 = [primary[0]] * 5
+
+    return {
+        "primary": primary,
+        "conjugate": conjugate,
+        "corridor_all": primary + conjugate,
+        "transect_5": transect_5,
+        "meso": meso,
+    }
+
+
 def fetch_24h_corridor_and_models(
     lat: float,
     lon: float,
@@ -973,7 +1009,7 @@ def fetch_24h_corridor_and_models(
 
     lead_tag = f":prev_v4_{eff_lead_days}" if eff_lead_days > 0 else ""
     cache_key = (
-        f"nwp24_v2:{lat:.3f}:{lon:.3f}:{req_date.isoformat()}:"
+        f"nwp24_v3:{lat:.3f}:{lon:.3f}:{req_date.isoformat()}:"
         f"{primary_az_deg:.0f}:{conjugate_az_deg:.0f}{lead_tag}"
     )
     now_mono = time.monotonic()
@@ -1094,8 +1130,10 @@ def fetch_24h_corridor_and_models(
             return None
 
     def _fetch_air_quality() -> list[dict[str, Any]] | None:
-        # Query CAMS at target (0 km) and mid-corridor (100 km)
-        lat100, lon100 = coords[3][1], coords[3][2]
+        # Query CAMS at target (0 km) and mid-corridor (~100 km)
+        parts = partition_corridor_indices(coords)
+        idx_100 = min(parts["primary"], key=lambda idx: abs(float(coords[idx][3]) - 100.0))
+        lat100, lon100 = coords[idx_100][1], coords[idx_100][2]
         url = _open_meteo_url(
             "air-quality-api",
             f"/v1/air-quality?latitude={lat:.4f},{lat100:.4f}&longitude={lon:.4f},{lon100:.4f}"
@@ -1435,7 +1473,8 @@ def build_nwp_bundle_from_hrrr_s3(
     # HRRR-Smoke 550 nm AOD across the 24 hours
     aod_0km_24h: list[float] = []
     aod_100km_24h: list[float] = []
-    idx_100 = min(3, len(coords_meta) - 1)
+    parts_fb = partition_corridor_indices(coords_meta)
+    idx_100 = min(parts_fb["primary"], key=lambda idx: abs(float(coords_meta[idx][3]) - 100.0))
     has_smoke_aod = False
     for hr in range(24):
         a0 = _interp_station_field(0, hr, "aotk_550nm", 0.065)

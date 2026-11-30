@@ -35,6 +35,7 @@ from .goes_nowcast import (
     sample_advected_goes_state,
 )
 from .hrrr_s3 import (
+    FREE_TROPO_LAYER_EDGES_M,
     apply_hrrr_column_to_sounding,
     fetch_hrrr_s3_corridor,
     is_in_hrrr_conus,
@@ -47,6 +48,7 @@ from .nwp_corridor import (
     fetch_24h_corridor_and_models,
     local_tz_for_lon,
     offset_lat_lon_km,
+    partition_corridor_indices,
 )
 from .calibration import load_calibration_bundle
 from .light_archetypes import ARCHETYPE_CATALOG, compute_light_archetypes
@@ -523,11 +525,15 @@ def _blend_nowcast_into_station(
 
         # Differentiate layer blend weights: pinned boundary-layer stratus persists longer
         # than fast-moving upper-tropospheric cirrus (`25-45 m/s` jet advection).
-        # Under an optically thick upper shield without a co-located ceilometer, attenuate spaceborne low-cloud weight
-        # so occluded `0%` satellite retrievals never wipe out genuine NWP/RAOB boundary-layer stratus.
+        # Under an optically thick upper shield without a co-located ceilometer, strongly attenuate
+        # spaceborne low-cloud weight so occluded `0%` satellite IR retrievals never erase genuine
+        # HRRR/RAOB boundary-layer stratus.
         pin_boost = 0.12 * float(adv.get("pin_weight_low", 0.0))
-        occ_atten = (1.0 - 0.72 * upper_shield * (1.0 - w_asos_used)) if is_space_occluded else 1.0
-        w_low_eff = min(0.96, w_nowcast * (1.06 + pin_boost) * max(0.22, occ_atten))
+        has_strong_bl_prior = bool(st.get("hrrr_native_s3") or st.get("raob_assimilated"))
+        occ_floor = 0.08 if has_strong_bl_prior else 0.18
+        occ_slope = 0.88 if has_strong_bl_prior else 0.78
+        occ_atten = (1.0 - occ_slope * upper_shield * (1.0 - w_asos_used)) if is_space_occluded else 1.0
+        w_low_eff = min(0.96, w_nowcast * (1.06 + pin_boost) * max(occ_floor, occ_atten))
         w_mid_eff = min(0.94, w_nowcast * 0.96)
         w_hi_eff = min(0.92, w_nowcast * 0.88)
 
@@ -1508,6 +1514,314 @@ def _build_64x64_multilayer_cloud_field(
     }
 
 
+def _interpolate_hrrr_bracket_dict(
+    hrrr_by_hr: dict[int, dict[str, Any]],
+    target_hr: int,
+) -> tuple[dict[str, Any] | None, dict[str, Any] | None, float]:
+    """
+    Finds the bracketing HRRR S3 cycle dicts `(left_doc, right_doc, alpha)` for `target_hr`.
+    Returns `(doc, None, 0.0)` for exact matches or nearest edge within `<= 3h`,
+    `(left, right, alpha)` for linear temporal interpolation between fetched bracket hours,
+    or `(None, None, 0.0)` when no HRRR hour lies within `3h`.
+    """
+    if not hrrr_by_hr:
+        return None, None, 0.0
+    if target_hr in hrrr_by_hr:
+        return hrrr_by_hr[target_hr], None, 0.0
+    hrs = sorted(hrrr_by_hr.keys())
+    lo = [h for h in hrs if h < target_hr]
+    hi = [h for h in hrs if h > target_hr]
+    if lo and hi:
+        h0, h1 = lo[-1], hi[0]
+        if (h1 - h0) <= 4:
+            alpha = float(target_hr - h0) / float(h1 - h0)
+            return hrrr_by_hr[h0], hrrr_by_hr[h1], alpha
+    nearest = min(hrs, key=lambda h: abs(h - target_hr))
+    if abs(nearest - target_hr) <= 3:
+        return hrrr_by_hr[nearest], None, 0.0
+    return None, None, 0.0
+
+
+def _blend_hrrr_station_pair(
+    st_a: dict[str, Any],
+    st_b: dict[str, Any],
+    alpha: float,
+) -> dict[str, Any]:
+    """Linearly interpolates two native HRRR column station dicts by `alpha in [0, 1]`."""
+    out = dict(st_a)
+    inv_a = 1.0 - alpha
+    for k, va in st_a.items():
+        vb = st_b.get(k)
+        if isinstance(va, (int, float)) and isinstance(vb, (int, float)):
+            if math.isfinite(va) and math.isfinite(vb):
+                out[k] = inv_a * float(va) + alpha * float(vb)
+    return out
+
+
+def _blend_hrrr_hybrid_pair(
+    g_a: dict[str, Any] | None,
+    g_b: dict[str, Any] | None,
+    alpha: float,
+) -> dict[str, Any] | None:
+    """Linearly interpolates two HRRR hybrid 2D grids (`hybrid_near_64` or `hybrid_far_128`)."""
+    if g_a is None:
+        return g_b
+    if g_b is None or alpha <= 1e-4:
+        return g_a
+    if alpha >= 1.0 - 1e-4:
+        return g_b
+    inv_a = 1.0 - alpha
+    out: dict[str, Any] = {
+        "grid_size": g_a["grid_size"],
+        "span_m": g_a["span_m"],
+        "origin_lat": g_a["origin_lat"],
+        "origin_lon": g_a["origin_lon"],
+    }
+    for key in (
+        "bl_cf", "bl_base_m", "bl_top_m", "bl_tau",
+        "sfc_elev_m", "aod_550", "inv_strength_k",
+        "layers_cf", "layers_tau",
+    ):
+        out[key] = (inv_a * np.asarray(g_a[key], dtype=np.float32) + alpha * np.asarray(g_b[key], dtype=np.float32)).astype(np.float32)
+    return out
+
+
+def _fuse_single_hybrid_grid_to_wire(
+    *,
+    hrrr_grid: dict[str, Any] | None,
+    goes_data: dict[str, Any] | None,
+    center_lat: float,
+    center_lon: float,
+    st0: dict[str, Any],
+    is_coastal: bool,
+    lead_minutes: float,
+    w_nowcast: float,
+    raob_obs: dict[str, Any] | None,
+    station_obs: dict[str, Any] | None,
+    grid_size: int,
+    span_m: float,
+) -> dict[str, Any] | None:
+    """
+    Fuses native 3 km HRRR hybrid vertical columns (`BL` + `9` stretched free-tropo slabs `1.2..12.5 km`)
+    with advected GOES-18/19 2 km/6 km multi-layer grids, RAOB balloon lid, and ASOS ceilometer,
+    then packs into compact Base64 `HybridGrid2D` buffers for Rust `corridor.rs`.
+    """
+    has_hrrr = isinstance(hrrr_grid, dict) and "layers_cf" in hrrr_grid
+    has_goes = goes_data is not None and w_nowcast > 0.03
+    if not has_hrrr and not has_goes:
+        return None
+
+    n = int(grid_size)
+    if has_hrrr:
+        bl_cf = np.array(hrrr_grid["bl_cf"], dtype=np.float32, copy=True)
+        bl_base_m = np.array(hrrr_grid["bl_base_m"], dtype=np.float32, copy=True)
+        bl_top_m = np.array(hrrr_grid["bl_top_m"], dtype=np.float32, copy=True)
+        bl_tau = np.array(hrrr_grid["bl_tau"], dtype=np.float32, copy=True)
+        sfc_elev_m = np.array(hrrr_grid["sfc_elev_m"], dtype=np.float32, copy=True)
+        aod_550 = np.array(hrrr_grid["aod_550"], dtype=np.float32, copy=True)
+        inv_strength_k = np.array(hrrr_grid["inv_strength_k"], dtype=np.float32, copy=True)
+        layers_cf = np.array(hrrr_grid["layers_cf"], dtype=np.float32, copy=True)
+        layers_tau = np.array(hrrr_grid["layers_tau"], dtype=np.float32, copy=True)
+        resolved_conf = np.full((n, n), 0.85, dtype=np.float32)
+    else:
+        # GOES-only nested grid fallback (when HRRR is unavailable)
+        rs0 = st0.get("rust_station") or {}
+        sfc0 = float(rs0.get("surface_elevation_m", 0.0 if is_coastal else 800.0))
+        lid0 = float(st0.get("inv_top_asl_m", 650.0 if is_coastal else sfc0 + 800.0))
+        base0 = float(st0.get("stratus_base_asl_m") or max(45.0, lid0 - 280.0))
+        bl_cf = np.zeros((n, n), dtype=np.float32)
+        bl_base_m = np.full((n, n), base0, dtype=np.float32)
+        bl_top_m = np.full((n, n), lid0, dtype=np.float32)
+        bl_tau = np.zeros((n, n), dtype=np.float32)
+        sfc_elev_m = np.full((n, n), sfc0, dtype=np.float32)
+        aod_550 = np.full((n, n), float(rs0.get("aod_550nm", 0.07)), dtype=np.float32)
+        inv_strength_k = np.full((n, n), float(st0.get("inv_jump_k", 0.0)), dtype=np.float32)
+        layers_cf = np.zeros((9, n, n), dtype=np.float32)
+        layers_tau = np.zeros((9, n, n), dtype=np.float32)
+        resolved_conf = np.full((n, n), 0.60, dtype=np.float32)
+
+    if has_goes:
+        g_sp = sample_advected_goes_grid_64x64(
+            goes_data,
+            center_lat,
+            center_lon,
+            lead_minutes,
+            tuple(st0["wind_850_uv_ms"]),
+            tuple(st0["wind_500_uv_ms"]),
+            tuple(st0["wind_250_uv_ms"]),
+            grid_size=n,
+            span_m=span_m,
+        )
+        g_fog = np.clip(g_sp["fog_cf"], 0.0, 1.0)
+        g_low = np.clip(g_sp["low_cf"], 0.0, 1.0)
+        g_mid = np.clip(g_sp["mid_cf"], 0.0, 1.0)
+        g_hi = np.clip(g_sp["high_cf"], 0.0, 1.0)
+        g_low_top = g_sp["low_top_m"]
+        g_mid_top = g_sp.get("mid_top_m", np.full_like(g_mid, 4800.0))
+        g_hi_top = g_sp.get("high_top_m", np.full_like(g_hi, 9600.0))
+        g_tau = np.clip(g_sp["tau_total"], 0.0, 32.0)
+
+        # Strengthened under-cirrus protection: when upper cirrus/mid shields GOES IR (`up_shield > 0.22`)
+        # and GOES reports low < 38%, sharply suppress GOES low/BL weight so HRRR + RAOB carry the boundary layer!
+        up_shield = np.clip((g_hi * 100.0 + 75.0 * g_mid - 45.0) / 40.0, 0.0, 1.0)
+        occ_mask = (up_shield > 0.22) & (g_low < 0.38)
+        occ_slope = 0.88 if has_hrrr else 0.65
+        occ_atten = np.where(occ_mask, np.maximum(0.08, 1.0 - occ_slope * up_shield), 1.0)
+
+        w_bl = np.clip(w_nowcast * (1.02 + 0.10 * g_sp["pin_weight_low"]) * occ_atten, 0.0, 0.94) if has_hrrr else np.full((n, n), 1.0, dtype=np.float32)
+        w_mi = min(0.92, w_nowcast * 0.94) if has_hrrr else 1.0
+        w_hi = min(0.90, w_nowcast * 0.88) if has_hrrr else 1.0
+
+        bl_cf = (1.0 - w_bl) * bl_cf + w_bl * g_fog
+        has_g_ltop = (g_low >= 0.12) & (g_low_top > 130.0) & (g_low_top < 2600.0)
+        bl_top_m = np.where(has_g_ltop, (1.0 - 0.35 * w_bl) * bl_top_m + (0.35 * w_bl) * g_low_top, bl_top_m)
+        bl_tau = (1.0 - 0.55 * w_bl) * bl_tau + (0.55 * w_bl) * np.minimum(26.0, g_tau * np.where(g_fog > 0.05, 0.72, 0.0))
+
+        # Distribute GOES low/mid/high fractional updates onto the 9 stretched free-tropo slabs
+        # anchored to GOES cloud-top altitude (`g_mid_top`, `g_hi_top`) when HRRR has a weak profile!
+        slab_mids = np.array(
+            [0.5 * (FREE_TROPO_LAYER_EDGES_M[k] + FREE_TROPO_LAYER_EDGES_M[k + 1]) for k in range(9)],
+            dtype=np.float32,
+        )
+
+        # Low free-tropo slabs (0..1: 1.2..2.5 km)
+        g_low_free = np.clip(g_low - g_fog * 0.72, 0.0, 1.0)
+        h_low_peak = np.maximum(layers_cf[0], layers_cf[1])
+        for k in (0, 1):
+            rel = np.where(h_low_peak > 0.05, layers_cf[k] / np.maximum(h_low_peak, 0.05), 0.85 if k == 0 else 0.45)
+            layers_cf[k] = np.clip((1.0 - w_bl) * layers_cf[k] + w_bl * (g_low_free * rel), 0.0, 1.0)
+
+        # Mid slabs (2..4: 2.5..5.8 km) guided by GOES ACHA `g_mid_top` Gaussian altitude kernel
+        h_mid_peak = np.maximum(layers_cf[2], np.maximum(layers_cf[3], layers_cf[4]))
+        mid_alt_w = [np.exp(-0.5 * ((slab_mids[k] - np.clip(g_mid_top, 2600.0, 5600.0)) / 1150.0) ** 2) for k in (2, 3, 4)]
+        mid_alt_max = np.maximum(mid_alt_w[0], np.maximum(mid_alt_w[1], mid_alt_w[2])) + 1e-4
+        for j_i, k in enumerate((2, 3, 4)):
+            g_rel = mid_alt_w[j_i] / mid_alt_max
+            h_rel = np.where(h_mid_peak > 0.05, layers_cf[k] / np.maximum(h_mid_peak, 0.05), g_rel)
+            comb_rel = 0.55 * h_rel + 0.45 * g_rel
+            layers_cf[k] = np.clip((1.0 - w_mi) * layers_cf[k] + w_mi * (g_mid * comb_rel), 0.0, 1.0)
+            layers_tau[k] = np.clip((1.0 - 0.45 * w_mi) * layers_tau[k] + (0.45 * w_mi) * (g_mid * comb_rel * 4.5), 0.0, 25.0)
+
+        # High slabs (5..8: 5.8..12.5 km) guided by GOES ACHA `g_hi_top` (parallax-rectified!)
+        h_hi_peak = np.max(layers_cf[5:9], axis=0)
+        hi_alt_w = [np.exp(-0.5 * ((slab_mids[k] - np.clip(g_hi_top, 6400.0, 11800.0)) / 1450.0) ** 2) for k in (5, 6, 7, 8)]
+        hi_alt_max = np.maximum(np.maximum(hi_alt_w[0], hi_alt_w[1]), np.maximum(hi_alt_w[2], hi_alt_w[3])) + 1e-4
+        for j_i, k in enumerate((5, 6, 7, 8)):
+            g_rel = hi_alt_w[j_i] / hi_alt_max
+            h_rel = np.where(h_hi_peak > 0.05, layers_cf[k] / np.maximum(h_hi_peak, 0.05), g_rel)
+            comb_rel = 0.45 * h_rel + 0.55 * g_rel
+            layers_cf[k] = np.clip((1.0 - w_hi) * layers_cf[k] + w_hi * (g_hi * comb_rel), 0.0, 1.0)
+            # Preserve realistic thin-cirrus COD (0.4..2.4) without inflating cirrus opacity
+            g_ci_tau = np.minimum(3.5, np.maximum(0.25 * g_hi, g_tau * 0.25)) * comb_rel
+            layers_tau[k] = np.clip((1.0 - 0.50 * w_hi) * layers_tau[k] + (0.50 * w_hi) * g_ci_tau, 0.0, 25.0)
+
+        resolved_conf = np.clip(np.maximum(resolved_conf, 0.65 + 0.35 * w_nowcast), 0.0, 1.0)
+
+    # Anchor RAOB balloon inversion lid & ASOS laser ceilometer base into the boundary-layer field
+    if st0.get("raob_assimilated") and st0.get("raob_lid_asl_m") is not None:
+        r_lid = float(st0["raob_lid_asl_m"])
+        marine_mask = sfc_elev_m < 420.0
+        bl_top_m = np.where(marine_mask, 0.25 * bl_top_m + 0.75 * r_lid, bl_top_m)
+
+    if station_obs is not None and station_obs.get("fog_base_asl_m") is not None:
+        ceil_b = float(station_obs["fog_base_asl_m"])
+        u_1d = (np.arange(n, dtype=np.float32) + 0.5) / float(n) - 0.5
+        ax_km = u_1d * (span_m / 1000.0)
+        ex_g, ny_g = np.meshgrid(ax_km, ax_km, indexing="xy")
+        d_km = np.hypot(ex_g, ny_g)
+        w_ceil = (0.70 * np.exp(-d_km / 28.0)).astype(np.float32)
+        bl_base_m = (1.0 - w_ceil) * bl_base_m + w_ceil * ceil_b
+
+    if is_coastal:
+        ridge_clear = np.clip((bl_top_m + 50.0 - sfc_elev_m) / 130.0, 0.0, 1.0)
+        bl_cf = bl_cf * ridge_clear
+
+    bl_top_m = np.clip(bl_top_m, 140.0, 3450.0)
+    bl_base_m = np.clip(np.minimum(bl_base_m, bl_top_m - 70.0), 25.0, 2950.0)
+    bl_cf = np.clip(bl_cf, 0.0, 1.0)
+    bl_tau = np.clip(bl_tau, 0.0, 30.0)
+    sfc_elev_m = np.clip(sfc_elev_m, 0.0, 4500.0)
+    aod_550 = np.clip(aod_550, 0.01, 2.0)
+    inv_strength_k = np.clip(inv_strength_k, 0.0, 15.0)
+    layers_cf = np.clip(layers_cf, 0.0, 1.0)
+    layers_tau = np.clip(layers_tau, 0.0, 25.0)
+
+    bl_u8 = np.empty((n, n, 4), dtype=np.uint8)
+    bl_u8[:, :, 0] = np.clip(np.rint(bl_cf * 255.0), 0, 255).astype(np.uint8)
+    bl_u8[:, :, 1] = np.clip(np.rint((bl_base_m / 3000.0) * 255.0), 0, 255).astype(np.uint8)
+    bl_u8[:, :, 2] = np.clip(np.rint((bl_top_m / 3500.0) * 255.0), 0, 255).astype(np.uint8)
+    bl_u8[:, :, 3] = np.clip(np.rint((bl_tau / 30.0) * 255.0), 0, 255).astype(np.uint8)
+
+    sfc_u8 = np.empty((n, n, 4), dtype=np.uint8)
+    sfc_u8[:, :, 0] = np.clip(np.rint((sfc_elev_m / 4500.0) * 255.0), 0, 255).astype(np.uint8)
+    sfc_u8[:, :, 1] = np.clip(np.rint((aod_550 / 2.0) * 255.0), 0, 255).astype(np.uint8)
+    sfc_u8[:, :, 2] = np.clip(np.rint((inv_strength_k / 15.0) * 255.0), 0, 255).astype(np.uint8)
+    sfc_u8[:, :, 3] = np.clip(np.rint(resolved_conf * 255.0), 0, 255).astype(np.uint8)
+
+    l_cf_u8 = np.clip(np.rint(layers_cf * 255.0), 0, 255).astype(np.uint8)
+    # Nonlinear sqrt quantization matching Rust `25.0 * (u8 / 255.0)^2` for sub-0.04 cirrus precision
+    l_tau_u8 = np.clip(np.rint(np.sqrt(np.clip(layers_tau / 25.0, 0.0, 1.0)) * 255.0), 0, 255).astype(np.uint8)
+
+    return {
+        "grid_size": n,
+        "span_m": float(span_m),
+        "origin_lat": round(float(center_lat), 5),
+        "origin_lon": round(float(center_lon), 5),
+        "bl_rgba_b64": base64.b64encode(bl_u8.tobytes()).decode("ascii"),
+        "sfc_rgba_b64": base64.b64encode(sfc_u8.tobytes()).decode("ascii"),
+        "layers_cf_b64": base64.b64encode(l_cf_u8.tobytes()).decode("ascii"),
+        "layers_tau_b64": base64.b64encode(l_tau_u8.tobytes()).decode("ascii"),
+    }
+
+
+def _build_nested_atmospheric_grid_wire(
+    *,
+    hrrr_near: dict[str, Any] | None,
+    hrrr_far: dict[str, Any] | None,
+    goes_data: dict[str, Any] | None,
+    center_lat: float,
+    center_lon: float,
+    st0: dict[str, Any],
+    is_coastal: bool,
+    lead_minutes: float,
+    w_nowcast: float,
+    raob_obs: dict[str, Any] | None,
+    station_obs: dict[str, Any] | None,
+) -> dict[str, Any] | None:
+    """Builds the nested 2D multi-layer grid (`near` 64x64 @ +/-60 km + `far` 128x128 @ +/-380 km) for Rust."""
+    near_wire = _fuse_single_hybrid_grid_to_wire(
+        hrrr_grid=hrrr_near,
+        goes_data=goes_data,
+        center_lat=center_lat,
+        center_lon=center_lon,
+        st0=st0,
+        is_coastal=is_coastal,
+        lead_minutes=lead_minutes,
+        w_nowcast=w_nowcast,
+        raob_obs=raob_obs,
+        station_obs=station_obs,
+        grid_size=64,
+        span_m=120_000.0,
+    )
+    far_wire = _fuse_single_hybrid_grid_to_wire(
+        hrrr_grid=hrrr_far,
+        goes_data=goes_data,
+        center_lat=center_lat,
+        center_lon=center_lon,
+        st0=st0,
+        is_coastal=is_coastal,
+        lead_minutes=lead_minutes,
+        w_nowcast=w_nowcast,
+        raob_obs=raob_obs,
+        station_obs=station_obs,
+        grid_size=128,
+        span_m=760_000.0,
+    )
+    if near_wire is None and far_wire is None:
+        return None
+    return {"near": near_wire, "far": far_wire}
+
+
 def _invoke_rust_corridor_raycast(
     lat: float,
     lon: float,
@@ -1718,9 +2032,22 @@ def solve_weather_and_corridor(
         )
     )
 
+    # Build concurrent HRRR S3 target hours: primary event + 3-hour golden-hour bracket (`t-1h, t, t+1h`)
+    # + conjugate sunrise/sunset hour (live mode); historical replay fetches primary hour to keep batch benchmarks fast.
+    hrrr_target_hours: list[int] = [primary_hr_idx]
+    if should_query_hrrr_s3 and replay_mode == "auto":
+        for cand_h in (primary_hr_idx - 1, primary_hr_idx + 1, conjugate_hr_idx):
+            if 0 <= cand_h <= 23 and cand_h not in hrrr_target_hours:
+                cand_dt_utc = dt.datetime(
+                    req_date.year, req_date.month, req_date.day, cand_h, 0, tzinfo=tz_obj
+                ).astimezone(dt.timezone.utc)
+                cand_lead_hr = (cand_dt_utc - now_utc).total_seconds() / 3600.0
+                if -6.0 <= cand_lead_hr <= 48.5:
+                    hrrr_target_hours.append(cand_h)
+
     # Fetch 24h NWP soundings (+ optional Previous-Runs hindcasts), native 3 km NOAA HRRR S3 GRIB2
-    # soundings (`wrfsfcf` + `wrfprsf`), METAR/ASOS surface obs, 3-frame GOES-18/19 S3 L2, and RAOB concurrently!
-    with ThreadPoolExecutor(max_workers=5) as pool:
+    # bracket (`wrfsfcf` + `wrfprsf`), METAR/ASOS surface obs, 3-frame GOES-18/19 S3 L2, and RAOB concurrently!
+    with ThreadPoolExecutor(max_workers=8) as pool:
         f_nwp = pool.submit(
             fetch_24h_corridor_and_models,
             lat,
@@ -1731,21 +2058,27 @@ def solve_weather_and_corridor(
             is_coastal,
             hindcast_lead_days,
         )
-        f_hrrr_s3 = (
-            pool.submit(
-                fetch_hrrr_s3_corridor,
-                lat,
-                lon,
-                pre_coords_meta,
-                target_utc,
-                now_utc,
-                is_coastal,
-                replay_mode,
-                hindcast_lead_days,
-            )
-            if should_query_hrrr_s3
-            else None
-        )
+        f_hrrr_map: dict[int, Any] = {}
+        if should_query_hrrr_s3:
+            for h_req in hrrr_target_hours:
+                h_dt_utc = (
+                    target_utc
+                    if h_req == primary_hr_idx
+                    else dt.datetime(
+                        req_date.year, req_date.month, req_date.day, h_req, 0, tzinfo=tz_obj
+                    ).astimezone(dt.timezone.utc)
+                )
+                f_hrrr_map[h_req] = pool.submit(
+                    fetch_hrrr_s3_corridor,
+                    lat,
+                    lon,
+                    pre_coords_meta,
+                    h_dt_utc,
+                    now_utc,
+                    is_coastal,
+                    replay_mode,
+                    hindcast_lead_days,
+                )
         f_obs = (
             pool.submit(
                 fetch_nearest_station_observation,
@@ -1783,7 +2116,15 @@ def solve_weather_and_corridor(
             else None
         )
         nwp_bundle = f_nwp.result()
-        hrrr_s3_data = f_hrrr_s3.result() if f_hrrr_s3 else None
+        hrrr_s3_by_hr: dict[int, dict[str, Any]] = {}
+        for h_req, fut_h in f_hrrr_map.items():
+            try:
+                res_h = fut_h.result()
+                if res_h and res_h.get("ok"):
+                    hrrr_s3_by_hr[h_req] = res_h
+            except Exception:
+                pass
+        hrrr_s3_data = hrrr_s3_by_hr.get(primary_hr_idx)
         station_obs = f_obs.result() if f_obs else None
         goes_data = f_goes.result() if f_goes else None
         raob_obs = f_raob.result() if f_raob else None
@@ -2145,6 +2486,17 @@ def solve_weather_and_corridor(
         s_copy["rust_station"]["cloud_bands"] = kept_bands
         return s_copy
 
+    coord_parts = partition_corridor_indices(coords_meta)
+    corridor_eval_indices = coord_parts["corridor_all"]
+    primary_idx_set = set(coord_parts["primary"])
+
+    # Filter HRRR bracket docs to those matching `coords_meta` length for station blending
+    valid_hrrr_by_hr: dict[int, dict[str, Any]] = {
+        h_k: h_doc
+        for h_k, h_doc in hrrr_s3_by_hr.items()
+        if len(h_doc.get("stations") or []) >= len(coords_meta)
+    }
+
     hourly_soundings_0km: list[dict[str, Any]] = []
     hourly_corridor_states: list[dict[str, Any]] = []
     hourly_eval_inputs: list[dict[str, Any]] = []
@@ -2171,12 +2523,36 @@ def solve_weather_and_corridor(
         else:
             w_hr_now = 0.0
 
-        hr_dist_from_primary = abs(hr - primary_hr_idx)
-        w_hrrr_hr = (
-            hrrr_hr_weights[hr_dist_from_primary]
-            if (use_hrrr_s3_sounding and hrrr_s3_data is not None and hr_dist_from_primary <= 3)
-            else 0.0
+        h_left, h_right, h_alpha = (
+            _interpolate_hrrr_bracket_dict(valid_hrrr_by_hr, hr)
+            if use_hrrr_s3_sounding
+            else (None, None, 0.0)
         )
+        if h_left is not None and h_right is not None:
+            w_hrrr_hr = 1.0
+        elif h_left is not None:
+            nearest_h_dist = min(abs(hr - hk) for hk in valid_hrrr_by_hr.keys())
+            w_hrrr_hr = hrrr_hr_weights[nearest_h_dist] if nearest_h_dist <= 3 else 0.0
+        else:
+            w_hrrr_hr = 0.0
+
+        def _hrrr_st_for(idx_p: int) -> dict[str, Any] | None:
+            if h_left is None or w_hrrr_hr <= 0.0:
+                return None
+            if h_right is not None:
+                return _blend_hrrr_station_pair(h_left["stations"][idx_p], h_right["stations"][idx_p], h_alpha)
+            return h_left["stations"][idx_p]
+
+        def _hrrr_marine_ref() -> dict[str, Any] | None:
+            if h_left is None or w_hrrr_hr <= 0.0:
+                return None
+            mr_l = h_left.get("marine_ref")
+            if h_right is not None:
+                mr_r = h_right.get("marine_ref")
+                if mr_l is not None and mr_r is not None:
+                    return _blend_hrrr_station_pair(mr_l, mr_r, h_alpha)
+                return mr_l or mr_r
+            return mr_l
 
         base0_hr = extract_hour_sounding(
             point_docs[0],
@@ -2190,11 +2566,12 @@ def solve_weather_and_corridor(
             ozone_du=nwp_bundle["ozone_du_24h"][ahr],
             is_coastal=is_coastal,
         )
-        if w_hrrr_hr > 0.0 and hrrr_s3_data is not None:
+        h_st0 = _hrrr_st_for(0)
+        if w_hrrr_hr > 0.0 and h_st0 is not None:
             base0_hr = apply_hrrr_column_to_sounding(
                 base0_hr,
-                hrrr_s3_data["stations"][0],
-                marine_ref=hrrr_s3_data.get("marine_ref"),
+                h_st0,
+                marine_ref=_hrrr_marine_ref(),
                 is_coastal=is_coastal,
                 target_elev_m=target_elev_m,
                 blend_weight=w_hrrr_hr,
@@ -2207,7 +2584,7 @@ def solve_weather_and_corridor(
         rust_stations_hr: list[dict[str, Any]] = []
         st_primary_list_hr: list[dict[str, Any]] = []
 
-        for idx_pt in range(9):
+        for idx_pt in corridor_eval_indices:
             _, plat, plon, pdist_km, paz_deg = coords_meta[idx_pt]
             aod_interp = (
                 nwp_bundle["aod_0km_24h"][ahr]
@@ -2230,11 +2607,12 @@ def solve_weather_and_corridor(
                     ozone_du=nwp_bundle["ozone_du_24h"][ahr],
                     is_coastal=pt_is_coastal,
                 )
-                if w_hrrr_hr > 0.0 and hrrr_s3_data is not None:
+                h_st_pt = _hrrr_st_for(idx_pt)
+                if w_hrrr_hr > 0.0 and h_st_pt is not None:
                     snd = apply_hrrr_column_to_sounding(
                         snd,
-                        hrrr_s3_data["stations"][idx_pt],
-                        marine_ref=hrrr_s3_data.get("marine_ref") if (pt_is_coastal and pdist_km <= 60.0) else None,
+                        h_st_pt,
+                        marine_ref=_hrrr_marine_ref() if (pt_is_coastal and pdist_km <= 60.0) else None,
                         is_coastal=pt_is_coastal,
                         blend_weight=w_hrrr_hr,
                     )
@@ -2249,18 +2627,62 @@ def solve_weather_and_corridor(
                 is_coastal_loc=pt_is_coastal,
             )
             rust_stations_hr.append(snd["rust_station"])
-            if idx_pt < 6:
+            if idx_pt in primary_idx_set:
                 st_primary_list_hr.append(snd)
 
         hourly_soundings_0km.append(st_primary_list_hr[0])
         if hr == primary_hr_idx:
             primary_corridor_stations_ui = st_primary_list_hr
 
-        corr_state_hr = {
+        # Attach native nested 2D hybrid-column grid (`64x64 @ +/-60 km` + `128x128 @ +/-380 km`)
+        # for primary golden-hour/twilight bracket (`|hr - primary| <= 2`), conjugate sunrise/sunset,
+        # or whenever GOES nowcasting is active!
+        should_attach_nested = (
+            abs(hr - primary_hr_idx) <= 2
+            or hr == conjugate_hr_idx
+            or w_hr_now > 0.05
+        )
+        nested_wire_hr: dict[str, Any] | None = None
+        if should_attach_nested:
+            h_near_hr = (
+                _blend_hrrr_hybrid_pair(
+                    h_left.get("hybrid_near_64") if h_left else None,
+                    h_right.get("hybrid_near_64") if h_right else None,
+                    h_alpha,
+                )
+                if (w_hrrr_hr >= 0.50 and h_left is not None)
+                else None
+            )
+            h_far_hr = (
+                _blend_hrrr_hybrid_pair(
+                    h_left.get("hybrid_far_128") if h_left else None,
+                    h_right.get("hybrid_far_128") if h_right else None,
+                    h_alpha,
+                )
+                if (w_hrrr_hr >= 0.50 and h_left is not None)
+                else None
+            )
+            nested_wire_hr = _build_nested_atmospheric_grid_wire(
+                hrrr_near=h_near_hr,
+                hrrr_far=h_far_hr,
+                goes_data=goes_data if w_hr_now > 0.03 else None,
+                center_lat=lat,
+                center_lon=lon,
+                st0=st_primary_list_hr[0],
+                is_coastal=is_coastal,
+                lead_minutes=max(0.0, hr_lead_hr * 60.0),
+                w_nowcast=w_hr_now,
+                raob_obs=raob_obs,
+                station_obs=station_obs,
+            )
+
+        corr_state_hr: dict[str, Any] = {
             "azimuth_center_deg": round(sun_az_deg, 2),
             "max_corridor_km": 380.0,
             "stations": rust_stations_hr,
         }
+        if nested_wire_hr is not None:
+            corr_state_hr["nested_grid"] = nested_wire_hr
         hourly_corridor_states.append(corr_state_hr)
 
         if hr == conjugate_hr_idx:
@@ -2328,6 +2750,7 @@ def solve_weather_and_corridor(
 
     primary_ray = rust_out["primary_ray"]
     overhead_canvas = rust_out["overhead_canvas"]
+    sky_dome_fire = rust_out.get("sky_dome_fire")
     corridor_lut = rust_out["corridor_lut"]
     corridor_lut["has_weather"] = True
     hourly_rust_results = rust_out.get("hourly_results") or []
@@ -2590,12 +3013,16 @@ def solve_weather_and_corridor(
         if (is_coastal and summit_clearance_ft > 110)
         else int(st0["cloud_low_pct"])
     )
+    far_wall_stations = [
+        s for s in primary_corridor_stations_ui
+        if float((s.get("rust_station") or {}).get("distance_km", 0.0)) >= 95.0
+    ] or primary_corridor_stations_ui[min(3, len(primary_corridor_stations_ui) - 1):]
     far_deep_wall = (
         sum(
             0.60 * float(s["cloud_mid_pct"]) + 0.35 * max(0.0, float(s["cloud_high_pct"]) - 88.0)
-            for s in primary_corridor_stations_ui[3:6]
+            for s in far_wall_stations
         )
-        / max(1, len(primary_corridor_stations_ui[3:6]))
+        / max(1, len(far_wall_stations))
     )
     if overhead_hi_pct >= 28 and observer_low_obscuration < 65:
         sky_view_vis = max(0.0, 1.0 - observer_low_obscuration / 75.0)
@@ -2716,23 +3143,23 @@ def solve_weather_and_corridor(
             }
         )
 
-    st_far = corridor_stations_6[4]
-    st_mid = corridor_stations_6[1]
     st_near = corridor_stations_6[0]
+    st_mid = min(corridor_stations_6[1:], key=lambda s: abs(float(s["distance_km"]) - 15.0)) if len(corridor_stations_6) > 1 else st_near
+    st_far = min(corridor_stations_6[1:], key=lambda s: abs(float(s["distance_km"]) - 190.0)) if len(corridor_stations_6) > 1 else st_near
     ray_path_stations = [
         {
             **st_far,
             "id": "entry_190km",
-            "name": "Far-Corridor Entry (190 km)",
-            "region": "Offshore Pacific Limb (190 km)" if (is_coastal and is_sunset) else f"{_compass_cardinal(sun_az_deg)} Upper Corridor (190 km)",
-            "role": "190 km Curved-Earth Gate",
+            "name": f"Far-Corridor Entry ({st_far['distance_km']} km)",
+            "region": f"Offshore Pacific Limb ({st_far['distance_km']} km)" if (is_coastal and is_sunset) else f"{_compass_cardinal(sun_az_deg)} Upper Corridor ({st_far['distance_km']} km)",
+            "role": f"{st_far['distance_km']} km Curved-Earth Gate",
         },
         {
             **st_mid,
             "id": "notch_15km",
-            "name": "Keyhole / Offshore Gate (15 km)",
-            "region": "Gulf of the Farallones (15 km)" if (is_coastal and is_sunset) else f"{_compass_cardinal(sun_az_deg)} Ridge Gate (15 km)",
-            "role": "15 km Keyhole Gate",
+            "name": f"Keyhole / Offshore Gate ({st_mid['distance_km']} km)",
+            "region": f"Gulf of the Farallones ({st_mid['distance_km']} km)" if (is_coastal and is_sunset) else f"{_compass_cardinal(sun_az_deg)} Ridge Gate ({st_mid['distance_km']} km)",
+            "role": f"{st_mid['distance_km']} km Keyhole Gate",
         },
         {
             **st_near,
@@ -2744,7 +3171,7 @@ def solve_weather_and_corridor(
         },
     ]
 
-    transect_indices = [9, 10, 0, 11, 12]
+    transect_indices = coord_parts["transect_5"]
     transect_labels_coastal = ["11km W Offshore", "5.5km W Coast", "0km Ridge/Peak", "5.5km E Slope", "11km E SF Bay"]
     transect_labels_alpine = ["11km W Gorge", "5.5km W Valley", "0km Monolith", "5.5km E Rim", "11km E Crest"]
     transect_west_to_east: list[dict[str, Any]] = []
@@ -3611,7 +4038,16 @@ def solve_weather_and_corridor(
         "atmospheric_layers": atmospheric_layers,
         "ray_path_stations": ray_path_stations,
         "corridor_stations_6": corridor_stations_6,
-        "corridor_raycast": corridor_raycast_summary,
+        "corridor_cross_section": primary_ray.get("cross_section") or [],
+        "sky_dome_fire": sky_dome_fire,
+        "used_nested_grid": bool(primary_ray.get("used_nested_grid")),
+        "hrrr_bracket_hours": sorted(valid_hrrr_by_hr.keys()),
+        "corridor_raycast": {
+            **corridor_raycast_summary,
+            "used_nested_grid": bool(primary_ray.get("used_nested_grid")),
+            "hrrr_bracket_hours": sorted(valid_hrrr_by_hr.keys()),
+            "cross_section_count": len(primary_ray.get("cross_section") or []),
+        },
         "corridor_lut": corridor_lut,
         "sunset_corridor_lut": sunset_corridor_lut,
         "sunrise_corridor_lut": sunrise_corridor_lut,
