@@ -1645,7 +1645,7 @@ def run_terrain_patch_binary(lat: float, lon: float, span_m: float, grid_size: i
     Packet layout: `[u32_le header_len][UTF-8 JSON header padded to 4B][IEEE-754 float32 LE grid]`.
     """
     span_m = max(4000.0, min(64000.0, float(span_m)))
-    grid_size = max(240, min(768, grid_size))
+    grid_size = max(240, min(1024, grid_size))
     bin_key = f"terrain_3dep_bin_v6:{lat:.4f}:{lon:.4f}:{span_m:.0f}:{grid_size}"
     if bin_key in _CACHE:
         return _CACHE[bin_key]
@@ -1666,7 +1666,7 @@ def run_terrain_patch(lat: float, lon: float, span_m: float, grid_size: int) -> 
     scene (wide-area 3DEP base raster + `2,400m` ultra-fine landmark core + any overlapping `1m` LiDAR tiles).
     """
     span_m = max(4000.0, min(64000.0, float(span_m)))
-    grid_size = max(240, min(768, grid_size))
+    grid_size = max(240, min(1024, grid_size))
     cache_key = f"terrain_3dep_v5:{lat:.4f}:{lon:.4f}:{span_m:.0f}:{grid_size}"
     if cache_key in _CACHE:
         return _CACHE[cache_key]

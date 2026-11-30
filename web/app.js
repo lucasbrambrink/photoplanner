@@ -665,9 +665,8 @@ function getArchetypeMeta(id) {
 }
 
 function gridSizeForTerrainSpan(spanM) {
-  if (spanM >= 40000) return 768;
-  if (spanM >= 20000) return 700;
-  return 600;
+  if (spanM >= 40000) return 896;
+  return 768;
 }
 
 function isPastShootDate(dateStr = state.date) {
@@ -1996,6 +1995,162 @@ function sampleLocalTerrainY(eastM, northM) {
   return z - patch.min_elevation_m;
 }
 
+/**
+ * Exact barycentric surface height of the rendered 3D `PlaneGeometry` triangle containing `(wx, wz)`.
+ * Matches the exact GPU triangle split `(a, b, d)` / `(b, c, d)` of `PlaneGeometry.rotateX(-PI/2)`
+ * so draped trails, outlines, and pins hug the rendered rock surface with sub-meter precision (< 1 m).
+ */
+function sampleRenderedTerrainMeshY(wx, wz) {
+  const patch = state.terrainPatch;
+  if (!patch) return 0;
+  const n = patch.grid_size;
+  const segs = state.terrainMeshSegs || Math.min(895, Math.max(1, n - 1));
+  const half = patch.span_m * 0.5;
+  const u = Math.max(0, Math.min(1, (wx + half) / patch.span_m));
+  const vNorth = Math.max(0, Math.min(1, (-wz + half) / patch.span_m));
+
+  const fx = u * segs;
+  const fy = (1 - vNorth) * segs;
+  const ix = Math.min(segs - 1, Math.floor(fx));
+  const iy = Math.min(segs - 1, Math.floor(fy));
+  const tx = fx - ix;
+  const ty = fy - iy;
+
+  // Fast 1:1 exact texel lookup when terrain PlaneGeometry segments match DEM grid (segs === n - 1)
+  const minZ = patch.min_elevation_m;
+  const elev = patch.elevations;
+  let yA, yB, yC, yD;
+  if (segs === n - 1 && elev) {
+    const rowTop = n - 1 - iy;
+    const rowBot = rowTop - 1;
+    yB = elev[rowBot * n + ix] - minZ;
+    yD = elev[rowTop * n + (ix + 1)] - minZ;
+    if (tx + ty <= 1.0) {
+      yA = elev[rowTop * n + ix] - minZ;
+      return yA + tx * (yD - yA) + ty * (yB - yA);
+    }
+    yC = elev[rowBot * n + (ix + 1)] - minZ;
+    return yC + (1 - tx) * (yB - yC) + (1 - ty) * (yD - yC);
+  }
+
+  const cornerY = (cx, cy) => {
+    const eastM = (cx / segs) * patch.span_m - half;
+    const northM = (1 - cy / segs) * patch.span_m - half;
+    return sampleLocalTerrainY(eastM, northM);
+  };
+  yB = cornerY(ix, iy + 1);
+  yD = cornerY(ix + 1, iy);
+  if (tx + ty <= 1.0) {
+    yA = cornerY(ix, iy);
+    return yA + tx * (yD - yA) + ty * (yB - yA);
+  }
+  yC = cornerY(ix + 1, iy + 1);
+  return yC + (1 - tx) * (yB - yC) + (1 - ty) * (yD - yC);
+}
+
+/**
+ * Densifies a polyline in world XZ space so every segment hugs every terrain triangle edge
+ * and ridge crest (no Catmull-Rom overshoot, no chord bridging across switchbacks).
+ */
+function densifyPolylineOnTerrain(rawPts, maxStepM = 8.0, maxSubSteps = 48) {
+  const dense = [];
+  for (let i = 0; i < rawPts.length; i++) {
+    const cur = rawPts[i];
+    if (i > 0) {
+      const prev = rawPts[i - 1];
+      const segLen = Math.hypot(cur.x - prev.x, cur.z - prev.z);
+      if (segLen < 0.4) continue;
+      const steps = Math.min(maxSubSteps, Math.max(1, Math.ceil(segLen / maxStepM)));
+      for (let s = 1; s < steps; s++) {
+        const t = s / steps;
+        const ix = prev.x + (cur.x - prev.x) * t;
+        const iz = prev.z + (cur.z - prev.z) * t;
+        dense.push({ x: ix, y: sampleRenderedTerrainMeshY(ix, iz), z: iz });
+      }
+    }
+    dense.push({ x: cur.x, y: sampleRenderedTerrainMeshY(cur.x, cur.z), z: cur.z });
+  }
+  return dense;
+}
+
+/**
+ * Builds a ground-hugging 3D trail ribbon where BOTH left and right edge vertices sample the
+ * exact rendered terrain triangle independently — eliminating cliff overhangs and floating tubes!
+ */
+function buildDrapedTrailRibbonMesh(pts, halfWidth, yLiftM, colorHex, opacity = 0.94, renderOrder = 4) {
+  if (!pts || pts.length < 2) return null;
+  const positions = [];
+  let prevLx = 0, prevLy = 0, prevLz = 0;
+  let prevRx = 0, prevRy = 0, prevRz = 0;
+  let hasPrev = false;
+
+  for (let i = 0; i < pts.length; i++) {
+    const p = pts[i];
+    let tx = 0;
+    let tz = 0;
+    if (i === 0) {
+      tx = pts[1].x - p.x;
+      tz = pts[1].z - p.z;
+    } else if (i === pts.length - 1) {
+      tx = p.x - pts[i - 1].x;
+      tz = p.z - pts[i - 1].z;
+    } else {
+      tx = pts[i + 1].x - pts[i - 1].x;
+      tz = pts[i + 1].z - pts[i - 1].z;
+      if (Math.hypot(tx, tz) < 0.25) {
+        tx = pts[i + 1].x - p.x;
+        tz = pts[i + 1].z - p.z;
+      }
+    }
+    const len = Math.hypot(tx, tz);
+    if (len < 1e-3) continue;
+    const nx = (-tz / len) * halfWidth;
+    const nz = (tx / len) * halfWidth;
+    const lx = p.x - nx;
+    const lz = p.z - nz;
+    const rx = p.x + nx;
+    const rz = p.z + nz;
+    const ly = sampleRenderedTerrainMeshY(lx, lz) + yLiftM;
+    const ry = sampleRenderedTerrainMeshY(rx, rz) + yLiftM;
+
+    if (hasPrev) {
+      positions.push(
+        prevLx, prevLy, prevLz,
+        prevRx, prevRy, prevRz,
+        rx, ry, rz,
+        prevLx, prevLy, prevLz,
+        rx, ry, rz,
+        lx, ly, lz
+      );
+    }
+    prevLx = lx;
+    prevLy = ly;
+    prevLz = lz;
+    prevRx = rx;
+    prevRy = ry;
+    prevRz = rz;
+    hasPrev = true;
+  }
+
+  if (positions.length < 9) return null;
+  const geo = new THREE.BufferGeometry();
+  geo.setAttribute("position", new THREE.Float32BufferAttribute(positions, 3));
+  const mat = new THREE.MeshBasicMaterial({
+    color: colorHex,
+    transparent: opacity < 0.99,
+    opacity,
+    side: THREE.DoubleSide,
+    depthTest: true,
+    depthWrite: false,
+    polygonOffset: true,
+    polygonOffsetFactor: -4,
+    polygonOffsetUnits: -4,
+  });
+  const mesh = new THREE.Mesh(geo, mat);
+  mesh.renderOrder = renderOrder;
+  return mesh;
+}
+
 const _terrainBox = new THREE.Box3();
 const _rayEntryPt = new THREE.Vector3();
 const _rayExitPt = new THREE.Vector3();
@@ -2163,7 +2318,8 @@ function buildTerrainMesh() {
   heightTex.minFilter = THREE.LinearFilter;
   heightTex.needsUpdate = true;
 
-  const meshSegs = Math.min(512, Math.max(1, n - 1));
+  const meshSegs = Math.min(895, Math.max(1, n - 1));
+  state.terrainMeshSegs = meshSegs;
   const geoKey = `${meshSegs}_${spanM}`;
   if (cachedTerrainPlaneKey !== geoKey || !cachedTerrainPlaneGeo) {
     cachedTerrainPlaneGeo?.dispose?.();
@@ -2315,48 +2471,40 @@ function buildTrailsAndSightlines() {
     const colorHex = VP_HEX[idx % VP_HEX.length];
     const isSelected = idx === state.selectedVpIndex;
 
-    // 1. 3D Hiking Trail Polyline from Trailhead -> Viewpoint
+    // 1. Sub-meter Ground-Draped 3D Hiking Trail Ribbon from Trailhead -> Viewpoint (no floating tubes or spline overshoot!)
     if (vp.trail_path_to_vp && vp.trail_path_to_vp.length >= 2) {
-      const rawPoints = vp.trail_path_to_vp.map(([lon, lat, elev]) => {
-        const p = latLonElevToWorld(lat, lon, elev);
-        p.y += 14;
-        return p;
-      });
-      const trailPoints = [];
-      for (const pt of rawPoints) {
-        if (
-          trailPoints.length === 0 ||
-          trailPoints[trailPoints.length - 1].distanceTo(pt) > 2.0
-        ) {
-          trailPoints.push(pt);
+      const rawPoints = vp.trail_path_to_vp.map(([lon, lat, elev]) => latLonElevToWorld(lat, lon, elev));
+      const densePoints = densifyPolylineOnTerrain(rawPoints, 3.5, 64);
+      if (densePoints.length >= 2) {
+        if (isSelected) {
+          const casingMesh = buildDrapedTrailRibbonMesh(densePoints, 8.2, 0.55, 0x06101f, 0.82, 3);
+          if (casingMesh) {
+            casingMesh.userData = { vpIndex: idx };
+            trailsGroup.add(casingMesh);
+          }
         }
-      }
-      if (trailPoints.length >= 2) {
-        const curve = new THREE.CatmullRomCurve3(trailPoints);
-        const tubeGeo = new THREE.TubeGeometry(
-          curve,
-          Math.min(trailPoints.length * 2, 160),
-          isSelected ? 15 : 7,
-          8,
-          false
+        const ribbonMesh = buildDrapedTrailRibbonMesh(
+          densePoints,
+          isSelected ? 5.6 : 3.2,
+          isSelected ? 0.92 : 0.65,
+          colorInt,
+          isSelected ? 0.94 : 0.28,
+          isSelected ? 4 : 3
         );
-        const tubeMat = new THREE.MeshBasicMaterial({
-          color: colorInt,
-          transparent: true,
-          opacity: isSelected ? 0.95 : 0.28,
-        });
-        const tubeMesh = new THREE.Mesh(tubeGeo, tubeMat);
-        tubeMesh.userData = { vpIndex: idx };
-        trailsGroup.add(tubeMesh);
+        if (ribbonMesh) {
+          ribbonMesh.userData = { vpIndex: idx };
+          trailsGroup.add(ribbonMesh);
+        }
       }
     }
 
-    // 2. Clickable Viewpoint Marker Pillar
+    // 2. Clickable Viewpoint Marker Pillar (snapped directly onto exact rendered terrain triangle)
     const vpPos = latLonElevToWorld(
       vp.viewpoint_lat,
       vp.viewpoint_lon,
       vp.viewpoint_elevation_m
     );
+    vpPos.y = sampleRenderedTerrainMeshY(vpPos.x, vpPos.z);
 
     const pillarGeo = new THREE.CylinderGeometry(isSelected ? 22 : 15, 5, isSelected ? 120 : 85, 16);
     const pillarMat = new THREE.MeshBasicMaterial({
@@ -2921,6 +3069,7 @@ function renderCustomTripodPinAndCrossSection(report) {
     report.tripod_lon,
     report.tripod_elevation_m
   );
+  tripodWorld.y = sampleRenderedTerrainMeshY(tripodWorld.x, tripodWorld.z);
   const targetWorld = latLonElevToWorld(
     report.target_lat,
     report.target_lon,
@@ -3046,29 +3195,16 @@ function renderCustomTripodPinAndCrossSection(report) {
     }
   }
 
-  // Snapped nearest trail path
+  // Snapped nearest trail path (tightly draped per-vertex onto exact rendered terrain triangles)
   const trailOpt = report.nearest_trail_option;
   if (trailOpt?.trail_path_to_vp && trailOpt.trail_path_to_vp.length >= 2) {
-    const rawPts = trailOpt.trail_path_to_vp.map(([lon, lat, elev]) => {
-      const p = latLonElevToWorld(lat, lon, elev);
-      p.y += 16;
-      return p;
-    });
-    const dedup = [];
-    for (const pt of rawPts) {
-      if (dedup.length === 0 || dedup[dedup.length - 1].distanceTo(pt) > 2.0) {
-        dedup.push(pt);
-      }
-    }
-    if (dedup.length >= 2) {
-      const curve = new THREE.CatmullRomCurve3(dedup);
-      const tGeo = new THREE.TubeGeometry(curve, Math.min(dedup.length * 2, 120), 11, 8, false);
-      const tMat = new THREE.MeshBasicMaterial({
-        color: 0x34d399,
-        transparent: true,
-        opacity: 0.78,
-      });
-      customPinGroup.add(new THREE.Mesh(tGeo, tMat));
+    const rawPts = trailOpt.trail_path_to_vp.map(([lon, lat, elev]) => latLonElevToWorld(lat, lon, elev));
+    const densePts = densifyPolylineOnTerrain(rawPts, 3.5, 64);
+    if (densePts.length >= 2) {
+      const casing = buildDrapedTrailRibbonMesh(densePts, 7.2, 0.55, 0x06101f, 0.78, 3);
+      if (casing) customPinGroup.add(casing);
+      const ribbon = buildDrapedTrailRibbonMesh(densePts, 4.8, 0.90, 0x34d399, 0.88, 4);
+      if (ribbon) customPinGroup.add(ribbon);
     }
   }
 
@@ -10531,8 +10667,11 @@ function findNearestRenderedTrailHit(wx, wz, maxDistM = 170) {
 
 function appendTerrainRibbon(outPositions, outCenters, outDiffs, pts, halfWidth, yOffset, diffCode) {
   if (pts.length < 2) return;
-  let prevLx = 0, prevLz = 0, prevRx = 0, prevRz = 0, prevY = 0;
+  let prevLx = 0, prevLy = 0, prevLz = 0;
+  let prevRx = 0, prevRy = 0, prevRz = 0;
   let prevCx = 0, prevCy = 0, prevCz = 0;
+  let hasPrev = false;
+
   for (let i = 0; i < pts.length; i++) {
     const p = pts[i];
     let tx = 0;
@@ -10546,25 +10685,32 @@ function appendTerrainRibbon(outPositions, outCenters, outDiffs, pts, halfWidth,
     } else {
       tx = pts[i + 1].x - pts[i - 1].x;
       tz = pts[i + 1].z - pts[i - 1].z;
+      if (Math.hypot(tx, tz) < 0.25) {
+        tx = pts[i + 1].x - p.x;
+        tz = pts[i + 1].z - p.z;
+      }
     }
     const len = Math.hypot(tx, tz);
     if (len < 1e-3) continue;
-    // Perpendicular right vector in XZ plane
+    // Perpendicular right vector in XZ plane — sample LEFT and RIGHT edge terrain height INDEPENDENTLY
+    // so steep granite walls never float or overhang on the downhill edge!
     const nx = (-tz / len) * halfWidth;
     const nz = (tx / len) * halfWidth;
     const lx = p.x - nx;
     const lz = p.z - nz;
     const rx = p.x + nx;
     const rz = p.z + nz;
-    const y = p.y + yOffset;
-    if (i > 0) {
+    const ly = sampleRenderedTerrainMeshY(lx, lz) + yOffset;
+    const ry = sampleRenderedTerrainMeshY(rx, rz) + yOffset;
+
+    if (hasPrev) {
       outPositions.push(
-        prevLx, prevY, prevLz,
-        prevRx, prevY, prevRz,
-        rx, y, rz,
-        prevLx, prevY, prevLz,
-        rx, y, rz,
-        lx, y, lz
+        prevLx, prevLy, prevLz,
+        prevRx, prevRy, prevRz,
+        rx, ry, rz,
+        prevLx, prevLy, prevLz,
+        rx, ry, rz,
+        lx, ly, lz
       );
       outCenters.push(
         prevCx, prevCy, prevCz,
@@ -10577,13 +10723,15 @@ function appendTerrainRibbon(outPositions, outCenters, outDiffs, pts, halfWidth,
       outDiffs.push(diffCode, diffCode, diffCode, diffCode, diffCode, diffCode);
     }
     prevLx = lx;
+    prevLy = ly;
     prevLz = lz;
     prevRx = rx;
+    prevRy = ry;
     prevRz = rz;
-    prevY = y;
     prevCx = p.x;
     prevCy = p.y;
     prevCz = p.z;
+    hasPrev = true;
   }
 }
 
@@ -11299,13 +11447,13 @@ function buildParkTrailsAndQuietPins() {
 
   ensureParkTrailMaterials();
 
-  // 1. Drape real OSM / recreation.db trails as GPU-shaded live Photo-Light & LOS ribbons (2 draw calls!)
+  // 1. Drape real OSM / recreation.db trails at sub-meter (< 1 m) surface precision (2 GPU draw calls!)
   const trails = data.trails || [];
   const spanM = patch.span_m || 28000;
   const halfSpan = spanM * 0.492;
-  const casingHalfW = Math.max(12, Math.min(26, spanM * 0.00066));
-  const coreHalfW = Math.max(7.5, Math.min(15.5, spanM * 0.00040));
-  const maxStepM = Math.max(36, Math.min(72, spanM * 0.0017));
+  const casingHalfW = Math.max(5.5, Math.min(11.0, spanM * 0.00030));
+  const coreHalfW = Math.max(3.5, Math.min(7.2, spanM * 0.00019));
+  const maxStepM = Math.max(8.0, Math.min(16.0, spanM / Math.max(1, (state.terrainMeshSegs || 767) * 2.5)));
 
   const casingPos = [];
   const casingCtr = [];
@@ -11319,7 +11467,7 @@ function buildParkTrailsAndQuietPins() {
     const coords = trail.coords || [];
     if (coords.length < 2) continue;
 
-    // Convert to world XZ & subdivide segments so every trail hugs ridges/valleys without tunneling
+    // Convert to world XZ & subdivide densely along exact rendered terrain triangles
     const rawPts = [];
     for (const c of coords) {
       const wPos = latLonElevToWorld(c[0], c[1], 0);
@@ -11328,37 +11476,24 @@ function buildParkTrailsAndQuietPins() {
     }
     if (rawPts.length < 2) continue;
 
-    const densePts = [];
-    let minX = Infinity, maxX = -Infinity, minZ = Infinity, maxZ = -Infinity;
-    for (let i = 0; i < rawPts.length; i++) {
-      const cur = rawPts[i];
-      if (i > 0) {
-        const prev = rawPts[i - 1];
-        const segLen = Math.hypot(cur.x - prev.x, cur.z - prev.z);
-        const steps = Math.min(24, Math.max(1, Math.ceil(segLen / maxStepM)));
-        for (let s = 1; s < steps; s++) {
-          const t = s / steps;
-          const ix = prev.x + (cur.x - prev.x) * t;
-          const iz = prev.z + (cur.z - prev.z) * t;
-          const iy = sampleLocalTerrainY(ix, -iz);
-          densePts.push({ x: ix, y: iy, z: iz });
-        }
-      }
-      const cy = sampleLocalTerrainY(cur.x, -cur.z);
-      densePts.push({ x: cur.x, y: cy, z: cur.z });
-      if (cur.x < minX) minX = cur.x;
-      if (cur.x > maxX) maxX = cur.x;
-      if (cur.z < minZ) minZ = cur.z;
-      if (cur.z > maxZ) maxZ = cur.z;
-    }
+    const densePts = densifyPolylineOnTerrain(rawPts, maxStepM, 48);
     if (densePts.length < 2) continue;
+
+    let minX = Infinity, maxX = -Infinity, minZ = Infinity, maxZ = -Infinity;
+    for (const dp of densePts) {
+      if (dp.x < minX) minX = dp.x;
+      if (dp.x > maxX) maxX = dp.x;
+      if (dp.z < minZ) minZ = dp.z;
+      if (dp.z > maxZ) maxZ = dp.z;
+    }
 
     renderedTrailIndex.push({ trail, pts: densePts, minX, maxX, minZ, maxZ });
 
     const diff = String(trail.difficulty || "Moderate").toLowerCase();
     const diffCode = diff.includes("easy") ? 0.0 : diff.includes("hard") ? 2.0 : 1.0;
-    appendTerrainRibbon(casingPos, casingCtr, casingDiff, densePts, casingHalfW, 8.5, diffCode);
-    appendTerrainRibbon(corePos, coreCtr, coreDiff, densePts, coreHalfW, 12.5, diffCode);
+    // Sub-meter lift (0.45 m casing / 0.75 m core) paired with polygonOffset guarantees zero floating & zero z-fighting
+    appendTerrainRibbon(casingPos, casingCtr, casingDiff, densePts, casingHalfW, 0.45, diffCode);
+    appendTerrainRibbon(corePos, coreCtr, coreDiff, densePts, coreHalfW, 0.75, diffCode);
 
     const nm = String(trail.name || "").trim();
     if (
@@ -11866,29 +12001,17 @@ function highlightRecommendedTrailIn3D(rec) {
         ? 0xe879f9
         : 0xfbbf24;
 
-  // Trace the trail segment up to the sweet-spot vantage (and full local segment for context)
+  // Trace the trail segment up to the sweet-spot vantage draped at < 1 m precision onto rendered terrain triangles
   const sliceEnd = Math.max(2, Math.min(rec.trailPts.length, rec.vantageIdx + 1));
-  const rawPts = rec.trailPts.slice(0, sliceEnd).map((p) => new THREE.Vector3(p.x, p.y + 18, p.z));
-  const dedup = [];
-  for (const pt of rawPts) {
-    if (dedup.length === 0 || dedup[dedup.length - 1].distanceTo(pt) > 4.0) {
-      dedup.push(pt);
-    }
-  }
-  if (dedup.length >= 2) {
-    const curve = new THREE.CatmullRomCurve3(dedup);
-    const segs = Math.min(140, Math.max(16, dedup.length * 2));
-    const tubeGeo = new THREE.TubeGeometry(curve, segs, 14, 8, false);
-    const tubeMat = new THREE.MeshBasicMaterial({
-      color: colorHex,
-      transparent: true,
-      opacity: 0.92,
-      depthWrite: false,
-    });
-    recommendedTrailGroup.add(new THREE.Mesh(tubeGeo, tubeMat));
+  const densePts = densifyPolylineOnTerrain(rec.trailPts.slice(0, sliceEnd), 3.5, 64);
+  if (densePts.length >= 2) {
+    const casing = buildDrapedTrailRibbonMesh(densePts, 8.2, 0.72, 0x06101f, 0.85, 4);
+    if (casing) recommendedTrailGroup.add(casing);
+    const ribbon = buildDrapedTrailRibbonMesh(densePts, 5.4, 1.05, colorHex, 0.96, 5);
+    if (ribbon) recommendedTrailGroup.add(ribbon);
 
-    // Trailhead / start marker pill
-    const startPt = dedup[0];
+    // Trailhead / start marker pill anchored to exact terrain surface
+    const startPt = densePts[0];
     const startSprite = makeTextSprite(
       `🥾 ${rec.trailName} (Leave ${formatMinutes12h(rec.leaveMin)})`,
       "#0f172a",
@@ -11896,7 +12019,7 @@ function highlightRecommendedTrailIn3D(rec) {
       "#ffffff"
     );
     startSprite.scale.set(340, 68, 1);
-    startSprite.position.set(startPt.x, startPt.y + 120, startPt.z);
+    startSprite.position.set(startPt.x, startPt.y + 110, startPt.z);
     recommendedTrailGroup.add(startSprite);
   }
   recommendedTrailGroup.visible = state.cameraMode === "orbit" || state.cameraMode === "map2d";

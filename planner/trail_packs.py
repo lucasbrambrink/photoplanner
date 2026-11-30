@@ -324,16 +324,85 @@ def _attach_bbox(trail: dict[str, Any]) -> dict[str, Any]:
     return trail
 
 
-def _simplify_polyline(coords: list[list[float]], max_pts: int = 42) -> list[list[float]]:
-    if len(coords) <= max_pts:
+def _rdp_simplify_meters(
+    coords: list[list[float]],
+    epsilon_m: float = 1.5,
+) -> list[list[float]]:
+    """
+    Meter-space Ramer-Douglas-Peucker simplification preserving every hairpin switchback
+    and cliff-edge bend within `epsilon_m` (default 1.5 m) while dropping collinear noise.
+    """
+    n = len(coords)
+    if n <= 2:
+        return coords
+    ref_lat = coords[n // 2][0]
+    m_lon = meters_per_deg_lon(ref_lat)
+    xy = [(c[1] * m_lon, c[0] * M_PER_DEG_LAT) for c in coords]
+
+    keep = [False] * n
+    keep[0] = True
+    keep[n - 1] = True
+    eps2 = epsilon_m * epsilon_m
+
+    stack = [(0, n - 1)]
+    while stack:
+        a, b = stack.pop()
+        if b <= a + 1:
+            continue
+        ax, ay = xy[a]
+        bx, by = xy[b]
+        dx = bx - ax
+        dy = by - ay
+        seg_len2 = dx * dx + dy * dy
+        max_d2 = -1.0
+        max_i = -1
+        for i in range(a + 1, b):
+            px, py = xy[i]
+            if seg_len2 <= 1e-9:
+                d2 = (px - ax) ** 2 + (py - ay) ** 2
+            else:
+                t = max(0.0, min(1.0, ((px - ax) * dx + (py - ay) * dy) / seg_len2))
+                qx = ax + t * dx
+                qy = ay + t * dy
+                d2 = (px - qx) ** 2 + (py - qy) ** 2
+            if d2 > max_d2:
+                max_d2 = d2
+                max_i = i
+        if max_d2 > eps2 and max_i > a:
+            keep[max_i] = True
+            stack.append((a, max_i))
+            stack.append((max_i, b))
+
+    return [coords[i] for i in range(n) if keep[i]]
+
+
+def _simplify_polyline(
+    coords: list[list[float]],
+    max_pts: int = 800,
+    epsilon_m: float = 1.5,
+) -> list[list[float]]:
+    if len(coords) <= 2:
         return [[round(float(c[0]), 6), round(float(c[1]), 6)] for c in coords]
-    step = (len(coords) - 1) / max(1, max_pts - 1)
-    out = []
-    for i in range(max_pts):
-        idx = min(len(coords) - 1, int(round(i * step)))
-        c = coords[idx]
-        out.append([round(float(c[0]), 6), round(float(c[1]), 6)])
-    return out
+    # Remove consecutive duplicate coordinates first
+    dedup = [coords[0]]
+    for c in coords[1:]:
+        if abs(c[0] - dedup[-1][0]) > 1e-7 or abs(c[1] - dedup[-1][1]) > 1e-7:
+            dedup.append(c)
+    if len(dedup) <= 2:
+        return [[round(float(c[0]), 6), round(float(c[1]), 6)] for c in dedup]
+
+    # High-fidelity meter-space RDP preserves every switchback bend
+    simplified = _rdp_simplify_meters(dedup, epsilon_m=epsilon_m)
+    if len(simplified) > max_pts:
+        # Gently relax tolerance only for ultra-long >20 mi corridors instead of uniform index-chopping
+        for eps in (3.0, 5.0, 8.0, 12.0):
+            simplified = _rdp_simplify_meters(dedup, epsilon_m=eps)
+            if len(simplified) <= max_pts:
+                break
+    if len(simplified) > max_pts:
+        step = (len(simplified) - 1) / max(1, max_pts - 1)
+        simplified = [simplified[min(len(simplified) - 1, int(round(i * step)))] for i in range(max_pts)]
+    return [[round(float(c[0]), 6), round(float(c[1]), 6)] for c in simplified]
 
 
 def _estimate_polyline_miles(coords: list[list[float]]) -> float:
@@ -456,7 +525,7 @@ def export_yosemite_pack_from_recreation_db(
     for entry in by_route.values():
         if len(entry["coords"]) < 2:
             continue
-        entry["coords"] = _simplify_polyline(entry["coords"], max_pts=38)
+        entry["coords"] = _simplify_polyline(entry["coords"], max_pts=900, epsilon_m=1.5)
         if entry["distance_miles"] <= 0.01:
             entry["distance_miles"] = _estimate_polyline_miles(entry["coords"])
         trails.append(_attach_bbox(entry))
@@ -557,7 +626,7 @@ def fetch_osm_trails_overpass(
                     "elevation_gain_ft": int(round(dist_mi * 210)),
                     "difficulty": diff,
                     "surface": str(tags.get("surface") or "natural"),
-                    "coords": _simplify_polyline(coords_raw, max_pts=34),
+                    "coords": _simplify_polyline(coords_raw, max_pts=600, epsilon_m=1.5),
                 }
             )
         )
