@@ -44,8 +44,9 @@ pub use open_meteo::{
     OpenMeteoCorridorBundle, TroposphericLevel, CORRIDOR_BACKOFF_KM, TROPOSPHERIC_PRESSURE_HPA,
 };
 pub use troposphere::{
-    CorridorGateSummary, TroposphericCorridorSlab, CANONICAL_LIGHT_GATES_KM, SLAB_ALT_BINS,
-    SLAB_DIST_BINS, SLAB_MAX_ALT_M, SLAB_MAX_DIST_KM,
+    score_day_light_window, CorridorGateSummary, DayLightWindow, LightPhase, LightWindowInputs,
+    TroposphericCorridorSlab, CANONICAL_LIGHT_GATES_KM, SLAB_ALT_BINS, SLAB_DIST_BINS,
+    SLAB_MAX_ALT_M, SLAB_MAX_DIST_KM,
 };
 pub use verdict::{
     synthesize_verdict, ActionableVerdict, ConfidenceTier, HazardBadge, HazardSeverity, PrecipKind,
@@ -72,6 +73,9 @@ pub struct WeatherReport {
     pub hourly: Vec<HourlySurfacePoint>,
     #[serde(default)]
     pub daily_outlook: Vec<DailyForecastDay>,
+    /// 7-day Sunrise & Sunset light-tracing windows (`14 windows`) scored with `70 km` horizon gates + NWS fusion!
+    #[serde(default)]
+    pub seven_day_light_windows: Vec<DayLightWindow>,
     pub consensus: ModelConsensus,
     pub nws: Option<NwsForecastSummary>,
     pub corridor_ray: Option<CorridorRayResult>,
@@ -122,6 +126,42 @@ impl WeatherReport {
         }
         let idx = local_hour.min(self.tropospheric_hourly.len().saturating_sub(1));
         &self.tropospheric_hourly[idx]
+    }
+
+    /// Returns the top `n` highest-scoring Sunrise/Sunset light windows across the next 7 days.
+    pub fn top_light_windows(&self, n: usize) -> Vec<DayLightWindow> {
+        let mut sorted = self.seven_day_light_windows.clone();
+        sorted.sort_by(|a, b| {
+            b.light_score
+                .cmp(&a.light_score)
+                .then_with(|| a.date_str.cmp(&b.date_str))
+        });
+        sorted.truncate(n);
+        sorted
+    }
+
+    /// Returns all 7-day light windows matching `phase` (`Sunrise` or `Sunset`), ranked best-first.
+    pub fn best_light_windows_for_phase(&self, phase: LightPhase) -> Vec<DayLightWindow> {
+        let mut list: Vec<DayLightWindow> = self
+            .seven_day_light_windows
+            .iter()
+            .filter(|w| w.phase == phase)
+            .cloned()
+            .collect();
+        list.sort_by(|a, b| {
+            b.light_score
+                .cmp(&a.light_score)
+                .then_with(|| a.date_str.cmp(&b.date_str))
+        });
+        list
+    }
+
+    /// Returns the best photographic light window (`Sunrise` or `Sunset`) on a specific `date_str`.
+    pub fn best_window_for_date(&self, date_str: &str) -> Option<&DayLightWindow> {
+        self.seven_day_light_windows
+            .iter()
+            .filter(|w| w.date_str == date_str)
+            .max_by_key(|w| w.light_score)
     }
 }
 
@@ -251,6 +291,7 @@ impl WeatherEngine {
                             spread_cloud_pct: 12.0,
                         },
                         daily_outlook: Vec::new(),
+                        seven_day_light_windows: Vec::new(),
                     }
                 } else {
                     return Err(om_err);
@@ -259,10 +300,11 @@ impl WeatherEngine {
         };
 
         // Fuse official NOAA NWS hourly + 12h period forecasts into Open-Meteo for US locations
-        // so rain/snow probabilities, weather codes, and cloud decks match weather.gov accurately!
+        // so rain/snow probabilities, weather codes, cloud decks, and 7-day light windows match weather.gov!
         if let Some(ref nws) = nws_res {
             fuse_nws_into_hourly(&mut om.target_hourly, nws, target_elev_m);
             fuse_nws_into_daily(&mut om.daily_outlook, nws);
+            fuse_nws_into_light_windows(&mut om.seven_day_light_windows, nws);
         }
 
         let exact_utc = Utc.from_utc_datetime(&naive.and_hms_opt(0, 0, 0).unwrap())
@@ -356,6 +398,7 @@ impl WeatherEngine {
             surface,
             hourly: om.target_hourly,
             daily_outlook: om.daily_outlook,
+            seven_day_light_windows: om.seven_day_light_windows,
             consensus: om.consensus,
             nws: nws_res,
             corridor_ray,
@@ -632,6 +675,61 @@ pub fn fuse_nws_into_daily(daily: &mut [DailyForecastDay], nws: &NwsForecastSumm
     }
 }
 
+/// Fuses official NOAA NWS hourly + 12-hour period forecasts into the 7-day Sunrise/Sunset
+/// light-tracing windows so active US rain/snow storms are never recommended as prime golden-hour days.
+pub fn fuse_nws_into_light_windows(windows: &mut [DayLightWindow], nws: &NwsForecastSummary) {
+    for w in windows.iter_mut() {
+        let peak_h = (w.peak_hour_local.round() as u32).min(23);
+        let prefix = format!("{}T{:02}", w.date_str, peak_h);
+
+        let matched = nws
+            .hourly_periods
+            .iter()
+            .find(|h| h.start_time_iso.starts_with(&prefix))
+            .map(|h| (h.precip_prob_pct, h.short_forecast.as_str(), Some(h.temperature_f)))
+            .or_else(|| {
+                nws.periods
+                    .iter()
+                    .find(|p| p.start_time_iso.starts_with(&w.date_str) && p.is_daytime)
+                    .map(|p| (p.precip_prob_pct, p.short_forecast.as_str(), Some(p.temperature_f)))
+            });
+
+        let Some((pop_opt, fc, temp_f_opt)) = matched else {
+            continue;
+        };
+        if let Some(tf) = temp_f_opt {
+            w.temp_f = (0.45 * w.temp_f + 0.55 * tf as f32).round();
+        }
+        let nws_pop = pop_opt.unwrap_or(0.0) as f32;
+        w.precip_prob_pct = w.precip_prob_pct.max(nws_pop.round());
+        let fc_low = fc.to_lowercase();
+        let is_storm = fc_low.contains("thunder") || fc_low.contains("t-storm");
+        let is_snow = fc_low.contains("snow") || fc_low.contains("flurr") || fc_low.contains("wintry");
+        let is_rain = fc_low.contains("rain") || fc_low.contains("shower") || fc_low.contains("drizzle");
+
+        if (is_storm || is_snow || is_rain) && nws_pop >= 50.0 {
+            let cap = if nws_pop >= 70.0 { 22 } else { 32 };
+            w.light_score = w.light_score.min(cap);
+            w.is_bust = true;
+            w.horizon_gate_open_pct = w.horizon_gate_open_pct.min(25.0);
+            w.phenomenon = if is_snow {
+                "Snowstorm Bust".to_string()
+            } else {
+                "Rainstorm Bust".to_string()
+            };
+            w.causal_reason = format!(
+                "NOAA NWS: {} ({:.0}% precip) · storm ceiling blocks direct golden light",
+                fc, nws_pop
+            );
+        } else if (fc_low.contains("cloudy") || fc_low.contains("overcast"))
+            && !fc_low.contains("partly")
+            && !fc_low.contains("mostly sunny")
+        {
+            w.light_score = w.light_score.min(48);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -708,5 +806,37 @@ mod tests {
             v.headline
         );
         assert!(v.visual_state.rain_intensity > 0.25 || v.visual_state.snow_intensity > 0.25);
+
+        // Also verify 7-day light window NWS fusion downgrades falsely optimistic rainy day!
+        let mut windows = vec![score_day_light_window(
+            "2026-11-30",
+            "Today",
+            LightPhase::Sunset,
+            LightWindowInputs {
+                peak_hour_local: 16.25,
+                window_start_h: 15.85,
+                window_end_h: 16.75,
+                local_low_pct: 25.0,
+                local_mid_pct: 30.0,
+                local_high_pct: 45.0,
+                gate_low_pct: 15.0,
+                gate_mid_pct: 20.0,
+                gate_high_pct: 30.0,
+                gate_precip_mm: 0.0,
+                precip_prob_pct: 15.0,
+                precip_mm_hr: 0.0,
+                snowfall_cm_hr: 0.0,
+                prior_3h_precip_prob_pct: 10.0,
+                prior_3h_precip_mm: 0.0,
+                temp_c: 8.0,
+                wind_kmh: 10.0,
+                visibility_m: 24000.0,
+            },
+        )];
+        assert!(windows[0].light_score >= 70);
+        fuse_nws_into_light_windows(&mut windows, &nws);
+        assert!(windows[0].is_bust);
+        assert!(windows[0].light_score <= 22);
+        assert!(windows[0].phenomenon.contains("Rain"));
     }
 }

@@ -54,8 +54,8 @@ use std::sync::{Arc, Mutex};
 use std::time::Instant;
 use trails::{
     build_shaded_trail_inputs, compute_trail_visibilities, discover_and_enrich_trails,
-    inspect_clicked_spot, refresh_trail_light_categories, snap_click_to_nearest_trail, PhotoTrail,
-    SpotInspectionReport,
+    inspect_clicked_spot, recommend_hidden_gem_spots, refresh_trail_light_categories,
+    snap_click_to_nearest_trail, HiddenGemRecommendation, PhotoTrail, SpotInspectionReport,
 };
 
 #[derive(Parser, Debug)]
@@ -91,6 +91,9 @@ struct Cli {
     /// Render from ground viewfinder (classic vantage) with 50mm lens
     #[arg(long)]
     viewfinder: bool,
+    /// Render viewfinder directly from Top-3 Hidden Gem #1, #2, or #3 discovered on real trails!
+    #[arg(long)]
+    gem: Option<usize>,
     /// Draw 3D color-coded trail ribbons in screenshot
     #[arg(long)]
     show_trails: bool,
@@ -246,11 +249,32 @@ fn stand_camera_at_latlon(
     let east = (vantage_lon - scene.origin_lon) * m_per_lon;
     let north = (vantage_lat - scene.origin_lat) * METERS_PER_DEG_LAT;
     let ground_z = scene.sample_elev_m(east, north);
-    let eye = Vec3::new(east as f32, ground_z + 18.0, -north as f32);
 
     let t_east = (target_lon - scene.origin_lon) * m_per_lon;
     let t_north = (target_lat - scene.origin_lat) * METERS_PER_DEG_LAT;
     let t_z = scene.sample_elev_m(t_east, t_north);
+
+    // On steep cliffside switchbacks (like Four Mile Trail), check immediate foreground 25m & 50m
+    // along the viewing ray and step slightly clear of the vertical rock lip so the frame is clean!
+    let de = t_east - east;
+    let dn = t_north - north;
+    let dist_h = de.hypot(dn).max(1.0);
+    let ux = de / dist_h;
+    let un = dn / dist_h;
+    let z_side_l = scene.sample_elev_m(east - un * 18.0, north + ux * 18.0);
+    let z_side_r = scene.sample_elev_m(east + un * 18.0, north - ux * 18.0);
+    let z_ahead = scene.sample_elev_m(east + ux * 28.0, north + un * 28.0);
+    let steep_cliff = (z_side_l - ground_z).abs().max((z_side_r - ground_z).abs()) > 8.0;
+    let step_fwd = if steep_cliff { 24.0 } else { 0.0 };
+    let eye_e = east + ux * step_fwd;
+    let eye_n = north + un * step_fwd;
+    let eye_ground = scene.sample_elev_m(eye_e, eye_n);
+    let eye_y = eye_ground
+        .max(ground_z)
+        .max(z_ahead - 4.0)
+        + if steep_cliff { 26.0 } else { 18.0 };
+
+    let eye = Vec3::new(eye_e as f32, eye_y, -eye_n as f32);
     let target = Vec3::new(t_east as f32, t_z - 35.0, -t_north as f32);
 
     let dir = (target - eye).normalize_or_zero();
@@ -358,6 +382,66 @@ fn run_live_benchmark(cli: &Cli) -> Result<()> {
         rep2.hrrr_cycle,
         rep2.corridor_lut.is_some()
     );
+
+    println!("[BENCH] Top 7-Day Best Light Windows (70 km Horizon Gates + NWS Fusion):");
+    for w in rep2.top_light_windows(5) {
+        let hh = w.peak_hour_local.floor() as u32 % 24;
+        let mm = ((w.peak_hour_local - w.peak_hour_local.floor()) * 60.0).round() as u32 % 60;
+        println!(
+            "  · {} ({}) {} {:02}:{:02} | {}/100 {} | {}",
+            w.day_label,
+            w.date_str,
+            w.phase.label(),
+            hh,
+            mm,
+            w.light_score,
+            w.phenomenon,
+            w.causal_reason
+        );
+    }
+
+    let surf = TerrariumElevationSurface::new(Arc::new(TilePyramidCache::default()), 12);
+    let mut bench_trails = discover_and_enrich_trails(
+        lat,
+        lon,
+        rep2.sun_azimuth_deg,
+        rep2.sun_elevation_deg.max(2.0),
+        None,
+        &surf,
+        configured_api_base_url().as_deref(),
+    );
+    compute_trail_visibilities(&mut bench_trails, &scene, lat, lon);
+    let gems = recommend_hidden_gem_spots(
+        &bench_trails,
+        &scene,
+        lat,
+        lon,
+        preset.name,
+        &date_str,
+        Some(&rep2),
+    );
+    println!(
+        "[BENCH] Top {} Hidden Gem Photo Spots (from {} discovered trails):",
+        gems.len(),
+        bench_trails.len()
+    );
+    for g in &gems {
+        println!(
+            "  #{} {} ({}) | {}/100 | {} · {} {} | {} | {} | {}",
+            g.rank,
+            g.trail_name,
+            g.spot_label,
+            g.overall_score,
+            g.best_day_label,
+            g.best_phase.label(),
+            g.best_window_str,
+            g.recommended_focal_mm,
+            g.leave_trailhead_str,
+            g.phenomenon
+        );
+        println!("     Why: {}", g.why_hidden_gem);
+        println!("     Sky: {}", g.forecast_reason);
+    }
 
     let tc = Instant::now();
     let (solver, tel) = build_fluid_cloud_volume(&scene, &rep2.verdict.visual_state, 240.0, 6.5);
@@ -501,7 +585,7 @@ fn run_headless_screenshot(cli: &Cli, out_path: &std::path::Path) -> Result<()> 
     }
 
     let eval_el = if sun_el < 1.5 { 6.5 } else { sun_el };
-    let mut discovered_trails = if cli.show_trails || cli.viewfinder {
+    let mut discovered_trails = if cli.show_trails || cli.viewfinder || cli.gem.is_some() {
         let surf = TerrariumElevationSurface::new(Arc::clone(&tile_cache), 12);
         let api_url = configured_api_base_url();
         discover_and_enrich_trails(
@@ -519,7 +603,39 @@ fn run_headless_screenshot(cli: &Cli, out_path: &std::path::Path) -> Result<()> 
     if !discovered_trails.is_empty() {
         compute_trail_visibilities(&mut discovered_trails, &scene_data, lat, lon);
     }
-    if cli.viewfinder {
+    if let Some(gem_rank) = cli.gem {
+        let gems = recommend_hidden_gem_spots(
+            &discovered_trails,
+            &scene_data,
+            lat,
+            lon,
+            preset.name,
+            &date_str,
+            None,
+        );
+        let idx = gem_rank.saturating_sub(1);
+        if let Some(gem) = gems.get(idx) {
+            println!(
+                "[GEM #{}] Framing {} from {} ({}) · Lens {:.0}mm · {} ({:.0}% LOS)",
+                gem.rank,
+                gem.target_name,
+                gem.trail_name,
+                gem.spot_label,
+                gem.focal_mm_numeric,
+                gem.lighting_label,
+                gem.visibility_fraction * 100.0
+            );
+            stand_camera_at_latlon(
+                &mut camera,
+                &scene_data,
+                gem.lat,
+                gem.lon,
+                lat,
+                lon,
+                gem.focal_mm_numeric,
+            );
+        }
+    } else if cli.viewfinder {
         if let Some(first_t) = discovered_trails.first() {
             stand_camera_at_latlon(
                 &mut camera,
@@ -753,6 +869,7 @@ struct PhotoPlannerApp {
     active_corridor_slab: Option<TroposphericCorridorSlab>,
 
     trails: Vec<PhotoTrail>,
+    hidden_gems: Vec<HiddenGemRecommendation>,
     clicked_hit: Option<TerrainHit>,
     custom_target: Option<(f64, f64, String)>,
     sightline_report: Option<CustomTripodAnalysisReport>,
@@ -888,6 +1005,7 @@ impl PhotoPlannerApp {
             cloud_telemetry: None,
             active_corridor_slab: None,
             trails: Vec::new(),
+            hidden_gems: Vec::new(),
             clicked_hit: None,
             custom_target: None,
             sightline_report: None,
@@ -960,6 +1078,29 @@ impl PhotoPlannerApp {
             .direct_transmittance
     }
 
+    /// Recomputes the Top 3 Hidden Gem Photo Spots from real discovered trails, 3D terrain LOS,
+    /// and the 7-day tropospheric horizon-gate light forecast (<1.5 ms, called only when data changes).
+    fn refresh_hidden_gems(&mut self) {
+        let Some(ref scene) = self.scene_arc else {
+            self.hidden_gems.clear();
+            return;
+        };
+        if self.trails.is_empty() {
+            self.hidden_gems.clear();
+            return;
+        }
+        let (t_lat, t_lon, t_name) = self.active_target_coords();
+        self.hidden_gems = recommend_hidden_gem_spots(
+            &self.trails,
+            scene,
+            t_lat,
+            t_lon,
+            &t_name,
+            &self.date_str,
+            self.weather_report.as_ref(),
+        );
+    }
+
     /// Recomputes (when requested) per-vertex 3D subject visibility along every trail and uploads
     /// per-vertex spectrum-shaded & visibility-saturated ribbons to the GPU.
     fn rebuild_shaded_trails(&mut self, recompute_visibility: bool) {
@@ -971,6 +1112,7 @@ impl PhotoPlannerApp {
         let (sun_az, sun_el) = compute_sun(self.lat, self.lon, &self.date_str, self.local_hour, utc_off);
         if recompute_visibility && !self.trails.is_empty() {
             compute_trail_visibilities(&mut self.trails, &scene, t_lat, t_lon);
+            self.refresh_hidden_gems();
         }
         refresh_trail_light_categories(&mut self.trails, t_lat, t_lon, sun_az as f64, sun_el as f64);
         let trans = self.current_sky_transmittance();
@@ -1055,6 +1197,7 @@ impl PhotoPlannerApp {
         self.last_interaction = Instant::now();
 
         self.trails.clear();
+        self.hidden_gems.clear();
         if !self.user_scrubbed_time {
             let (_, golden_ss) = self.golden_hours_cached(None);
             self.local_hour = golden_ss;
@@ -1804,6 +1947,7 @@ impl PhotoPlannerApp {
                     self.render_gen = self.render_gen.wrapping_add(1);
                     if !self.trails.is_empty() {
                         self.rebuild_shaded_trails(false);
+                        self.refresh_hidden_gems();
                     }
                     if self.clicked_hit.is_some() {
                         self.refresh_spot_inspection(None);
@@ -2259,8 +2403,8 @@ impl eframe::App for PhotoPlannerApp {
                         }
                     }
 
-                    // Project clicked trail/ridge marker & live sightline ray directly onto 3D viewport!
-                    if let (Some(ref spot), Some(ref sc)) = (&self.spot_inspection, &self.scene_arc) {
+                    // Project Top-3 Hidden Gem badges (#1, #2, #3) & clicked spot sightline onto 3D viewport!
+                    if let Some(ref sc) = self.scene_arc {
                         let vp = self.camera.view_proj(aspect);
                         let project_latlon = |la: f64, lo: f64, lift_m: f32| -> Option<egui::Pos2> {
                             let m_per_lon = meters_per_deg_lon(sc.origin_lat).max(100.0);
@@ -2280,62 +2424,103 @@ impl eframe::App for PhotoPlannerApp {
                                 rect.top() + (0.5 - ndc.y * 0.5) * rect.height(),
                             ))
                         };
-                        let (t_lat, t_lon, _) = self.active_target_coords();
                         let painter = ui.painter_at(rect);
-                        let col = if spot.is_visible {
-                            egui::Color32::from_rgb(52, 211, 153)
-                        } else {
-                            egui::Color32::from_rgb(248, 113, 113)
-                        };
-                        if let Some(p_spot) = project_latlon(spot.lat, spot.lon, 22.0) {
-                            if let Some(p_tgt) = project_latlon(t_lat, t_lon, 25.0) {
-                                painter.line_segment(
-                                    [p_spot, p_tgt],
-                                    egui::Stroke::new(
-                                        1.6,
-                                        egui::Color32::from_rgba_unmultiplied(
-                                            col.r(),
-                                            col.g(),
-                                            col.b(),
-                                            175,
-                                        ),
-                                    ),
-                                );
-                                painter.circle_stroke(
-                                    p_tgt,
-                                    6.0,
-                                    egui::Stroke::new(1.5, egui::Color32::from_rgb(253, 224, 71)),
-                                );
+
+                        // Subtle golden #1 / #2 / #3 Hidden Gem pins on the 3D terrain (Orbit & 2D Map)
+                        if self.show_trails && is_map_or_orbit && !self.hidden_gems.is_empty() {
+                            for gem in self.hidden_gems.iter().take(3) {
+                                if let Some(p_gem) = project_latlon(gem.lat, gem.lon, 30.0) {
+                                    let badge_bg = egui::Color32::from_rgba_unmultiplied(15, 23, 42, 220);
+                                    let gold = egui::Color32::from_rgb(253, 224, 71);
+                                    painter.circle_filled(p_gem, 10.0, badge_bg);
+                                    painter.circle_stroke(p_gem, 10.0, egui::Stroke::new(1.6, gold));
+                                    painter.text(
+                                        p_gem,
+                                        egui::Align2::CENTER_CENTER,
+                                        format!("{}", gem.rank),
+                                        egui::FontId::proportional(10.5),
+                                        gold,
+                                    );
+                                    let lbl = format!("#{} {}", gem.rank, gem.trail_name);
+                                    let galley = painter.layout_no_wrap(
+                                        lbl,
+                                        egui::FontId::proportional(10.0),
+                                        egui::Color32::from_rgb(254, 249, 195),
+                                    );
+                                    let bpos = egui::Pos2::new(p_gem.x + 13.0, p_gem.y - 7.0);
+                                    let brect = egui::Rect::from_min_size(
+                                        egui::Pos2::new(bpos.x - 4.0, bpos.y - 1.5),
+                                        egui::Vec2::new(galley.size().x + 8.0, galley.size().y + 3.0),
+                                    );
+                                    painter.rect(
+                                        brect,
+                                        egui::CornerRadius::same(5),
+                                        egui::Color32::from_rgba_unmultiplied(11, 17, 29, 195),
+                                        egui::Stroke::new(0.8, egui::Color32::from_rgba_unmultiplied(253, 224, 71, 140)),
+                                        egui::StrokeKind::Inside,
+                                    );
+                                    painter.galley(bpos, galley, egui::Color32::WHITE);
+                                }
                             }
-                            painter.circle_filled(p_spot, 5.5, col);
-                            painter.circle_stroke(
-                                p_spot,
-                                9.5,
-                                egui::Stroke::new(1.8, egui::Color32::WHITE),
-                            );
-                            let tag = spot
-                                .trail_snap
-                                .as_ref()
-                                .map(|s| format!("{} (mi {:.1})", s.trail_name, s.distance_from_trailhead_mi))
-                                .unwrap_or_else(|| format!("{:.0} ft Spot", spot.elev_m * 3.28084));
-                            let galley = painter.layout_no_wrap(
-                                tag,
-                                egui::FontId::proportional(11.0),
-                                egui::Color32::WHITE,
-                            );
-                            let box_pos = egui::Pos2::new(p_spot.x + 12.0, p_spot.y - 11.0);
-                            let box_rect = egui::Rect::from_min_size(
-                                egui::Pos2::new(box_pos.x - 5.0, box_pos.y - 2.0),
-                                egui::Vec2::new(galley.size().x + 10.0, galley.size().y + 4.0),
-                            );
-                            painter.rect(
-                                box_rect,
-                                egui::CornerRadius::same(6),
-                                egui::Color32::from_rgba_unmultiplied(11, 17, 29, 215),
-                                egui::Stroke::new(1.0, col),
-                                egui::StrokeKind::Inside,
-                            );
-                            painter.galley(box_pos, galley, egui::Color32::WHITE);
+                        }
+
+                        if let Some(ref spot) = self.spot_inspection {
+                            let (t_lat, t_lon, _) = self.active_target_coords();
+                            let col = if spot.is_visible {
+                                egui::Color32::from_rgb(52, 211, 153)
+                            } else {
+                                egui::Color32::from_rgb(248, 113, 113)
+                            };
+                            if let Some(p_spot) = project_latlon(spot.lat, spot.lon, 22.0) {
+                                if let Some(p_tgt) = project_latlon(t_lat, t_lon, 25.0) {
+                                    painter.line_segment(
+                                        [p_spot, p_tgt],
+                                        egui::Stroke::new(
+                                            1.6,
+                                            egui::Color32::from_rgba_unmultiplied(
+                                                col.r(),
+                                                col.g(),
+                                                col.b(),
+                                                175,
+                                            ),
+                                        ),
+                                    );
+                                    painter.circle_stroke(
+                                        p_tgt,
+                                        6.0,
+                                        egui::Stroke::new(1.5, egui::Color32::from_rgb(253, 224, 71)),
+                                    );
+                                }
+                                painter.circle_filled(p_spot, 5.5, col);
+                                painter.circle_stroke(
+                                    p_spot,
+                                    9.5,
+                                    egui::Stroke::new(1.8, egui::Color32::WHITE),
+                                );
+                                let tag = spot
+                                    .trail_snap
+                                    .as_ref()
+                                    .map(|s| format!("{} (mi {:.1})", s.trail_name, s.distance_from_trailhead_mi))
+                                    .unwrap_or_else(|| format!("{:.0} ft Spot", spot.elev_m * 3.28084));
+                                let galley = painter.layout_no_wrap(
+                                    tag,
+                                    egui::FontId::proportional(11.0),
+                                    egui::Color32::WHITE,
+                                );
+                                let box_pos = egui::Pos2::new(p_spot.x + 12.0, p_spot.y - 11.0);
+                                let box_rect = egui::Rect::from_min_size(
+                                    egui::Pos2::new(box_pos.x - 5.0, box_pos.y - 2.0),
+                                    egui::Vec2::new(galley.size().x + 10.0, galley.size().y + 4.0),
+                                );
+                                painter.rect(
+                                    box_rect,
+                                    egui::CornerRadius::same(6),
+                                    egui::Color32::from_rgba_unmultiplied(11, 17, 29, 215),
+                                    egui::Stroke::new(1.0, col),
+                                    egui::StrokeKind::Inside,
+                                );
+                                painter.galley(box_pos, galley, egui::Color32::WHITE);
+                            }
                         }
                     }
 
@@ -2456,6 +2641,7 @@ impl eframe::App for PhotoPlannerApp {
             active_visual,
             corridor_slab: self.active_corridor_slab.as_ref(),
             trails: &self.trails,
+            hidden_gems: &self.hidden_gems,
             trails_loading: self.trails_loading,
             clicked_hit: self.clicked_hit,
             spot_inspection: self.spot_inspection.as_ref(),
@@ -2510,6 +2696,56 @@ impl eframe::App for PhotoPlannerApp {
             self.start_location_load(la, lo, None, Some(name), Some(region));
         } else if actions.sync_weather_here {
             self.start_location_load(self.lat, self.lon, None, None, Some("Panned Area".to_string()));
+        } else if let Some(gem) = actions.preview_hidden_gem {
+            self.local_hour = gem.peak_hour;
+            self.user_scrubbed_time = true;
+            let date_changed = gem.best_date_str != self.date_str;
+            if date_changed {
+                self.date_str = gem.best_date_str.clone();
+                self.astro_report = None;
+                self.start_weather_only_load();
+            }
+            if let Some(sc) = self.scene_arc.clone() {
+                let (t_lat, t_lon, _) = self.active_target_coords();
+                stand_camera_at_latlon(
+                    &mut self.camera,
+                    &sc,
+                    gem.lat,
+                    gem.lon,
+                    t_lat,
+                    t_lon,
+                    gem.focal_mm_numeric,
+                );
+                let m_per_lon = meters_per_deg_lon(sc.origin_lat).max(100.0);
+                let east = ((gem.lon - sc.origin_lon) * m_per_lon) as f32;
+                let north = ((gem.lat - sc.origin_lat) * METERS_PER_DEG_LAT) as f32;
+                let snap = snap_click_to_nearest_trail(&self.trails, gem.lat, gem.lon, 150.0, &sc);
+                self.clicked_hit = Some(TerrainHit {
+                    east_m: east,
+                    north_m: north,
+                    elev_m: gem.elev_m,
+                    lat: gem.lat,
+                    lon: gem.lon,
+                    slope_deg: 12.0,
+                });
+                self.refresh_spot_inspection(snap);
+            }
+            if !self.trails.is_empty() {
+                self.last_trail_recolor_hour = gem.peak_hour;
+                self.rebuild_shaded_trails(false);
+            }
+        } else if let Some((new_date, target_h)) = actions.jump_date_hour {
+            self.local_hour = target_h;
+            self.user_scrubbed_time = true;
+            if new_date != self.date_str {
+                self.date_str = new_date;
+                self.astro_report = None;
+                self.refresh_spot_inspection(None);
+                self.start_weather_only_load();
+            } else if !self.trails.is_empty() {
+                self.last_trail_recolor_hour = target_h;
+                self.rebuild_shaded_trails(false);
+            }
         } else if let Some(new_date) = actions.switch_date {
             if new_date != self.date_str {
                 self.date_str = new_date;

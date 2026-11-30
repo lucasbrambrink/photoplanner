@@ -591,6 +591,16 @@ impl PhotoRenderer {
                     },
                     count: None,
                 },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 9,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D3,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
             ],
         });
 
@@ -1333,6 +1343,7 @@ impl PhotoRenderer {
             self.cloud_z_base_m = z_base_m;
             self.cloud_z_top_m = z_top_m;
             self.rebuild_cloud_bind_groups(device);
+            self.rebuild_terrain_bind_group(device);
         }
     }
 
@@ -1357,6 +1368,7 @@ impl PhotoRenderer {
                     wgpu::BindGroupEntry { binding: 6, resource: wgpu::BindingResource::TextureView(sv) },
                     wgpu::BindGroupEntry { binding: 7, resource: wgpu::BindingResource::TextureView(&self.corridor_lut_view) },
                     wgpu::BindGroupEntry { binding: 8, resource: wgpu::BindingResource::TextureView(&self.corridor_slab_view) },
+                    wgpu::BindGroupEntry { binding: 9, resource: wgpu::BindingResource::TextureView(&self.cloud_vol_view) },
                 ],
             }));
         }

@@ -4,8 +4,11 @@
 //! profiles across 13 backoff distances (`0..365 km`) in a single batched HTTP request (~250ms).
 
 use crate::cache;
+use crate::troposphere::{score_day_light_window, DayLightWindow, LightPhase, LightWindowInputs};
 use anyhow::{anyhow, Result};
+use chrono::{NaiveDate, TimeZone, Utc};
 use pp_raycast::{CloudLayerBand, CorridorStationProfile};
+use pp_solar::solar_position;
 use pp_terrain::{meters_per_deg_lon, METERS_PER_DEG_LAT};
 use serde::{Deserialize, Serialize};
 use std::path::Path;
@@ -96,6 +99,9 @@ pub struct OpenMeteoCorridorBundle {
     pub consensus: ModelConsensus,
     #[serde(default)]
     pub daily_outlook: Vec<DailyForecastDay>,
+    /// Real 7-day Sunrise & Sunset light-tracing windows (`14 windows`) scored with `70 km` horizon light gates!
+    #[serde(default)]
+    pub seven_day_light_windows: Vec<DayLightWindow>,
 }
 
 fn http_agent() -> ureq::Agent {
@@ -363,9 +369,156 @@ fn parse_tropospheric_hourly(
     out
 }
 
+/// Estimates the exact sunrise and sunset azimuths (`deg` clockwise from True North) for `(lat, lon, date_str)`
+/// so we can place the 7-day `70 km` horizon light gates directly along the true solar sunrise & sunset corridors.
+fn estimate_sunrise_sunset_azimuths(lat: f64, lon: f64, date_str: &str) -> (f64, f64) {
+    let naive = NaiveDate::parse_from_str(date_str, "%Y-%m-%d")
+        .unwrap_or_else(|_| Utc::now().date_naive());
+    let approx_off_h = (lon / 15.0).round() as i64;
+    let base_utc = Utc.from_utc_datetime(&naive.and_hms_opt(0, 0, 0).unwrap());
+
+    let mut sr_az = 95.0;
+    let mut best_sr_diff = f64::INFINITY;
+    for q in (4 * 4)..=(10 * 4) {
+        let h_mins = q * 15;
+        let dt = base_utc + chrono::Duration::minutes(h_mins - approx_off_h * 60);
+        let sp = solar_position(lat, lon, dt);
+        let diff = (sp.apparent_elevation_deg - 1.5).abs();
+        if diff < best_sr_diff {
+            best_sr_diff = diff;
+            sr_az = sp.azimuth_deg;
+        }
+    }
+
+    let mut ss_az = 265.0;
+    let mut best_ss_diff = f64::INFINITY;
+    for q in (14 * 4)..=(22 * 4) {
+        let h_mins = q * 15;
+        let dt = base_utc + chrono::Duration::minutes(h_mins - approx_off_h * 60);
+        let sp = solar_position(lat, lon, dt);
+        let diff = (sp.apparent_elevation_deg - 1.5).abs();
+        if diff < best_ss_diff {
+            best_ss_diff = diff;
+            ss_az = sp.azimuth_deg;
+        }
+    }
+    (sr_az, ss_az)
+}
+
+fn parse_iso_hour_f32(iso: &str, fallback: f32) -> f32 {
+    if let Some(tpart) = iso.split('T').nth(1) {
+        let hh = tpart.get(0..2).and_then(|s| s.parse::<f32>().ok());
+        let mm = tpart.get(3..5).and_then(|s| s.parse::<f32>().ok());
+        if let (Some(h), Some(m)) = (hh, mm) {
+            return (h + m / 60.0).clamp(0.0, 23.95);
+        }
+    }
+    fallback
+}
+
+fn format_day_label(date_str: &str, day_idx: usize) -> String {
+    if day_idx == 0 {
+        return "Today".to_string();
+    }
+    if day_idx == 1 {
+        return "Tomorrow".to_string();
+    }
+    NaiveDate::parse_from_str(date_str, "%Y-%m-%d")
+        .map(|d| d.format("%a %b %-d").to_string())
+        .unwrap_or_else(|_| date_str.get(5..10).unwrap_or(date_str).to_string())
+}
+
+fn parse_seven_day_light_windows(
+    daily_outlook: &[DailyForecastDay],
+    origin_hourly: Option<&serde_json::Value>,
+    sr_gate_hourly: Option<&serde_json::Value>,
+    ss_gate_hourly: Option<&serde_json::Value>,
+) -> Vec<DayLightWindow> {
+    let Some(oh) = origin_hourly else {
+        return Vec::new();
+    };
+    let n_hours = oh
+        .get("time")
+        .and_then(|v| v.as_array())
+        .map(|a| a.len())
+        .unwrap_or(0);
+    if n_hours < 24 {
+        return Vec::new();
+    }
+
+    let sample_blended = |obj: &serde_json::Value, key: &str, idx0: usize, idx1: usize, def: f64| -> f32 {
+        let a = arr_f64(obj, key, idx0.min(n_hours - 1), def);
+        let b = arr_f64(obj, key, idx1.min(n_hours - 1), def);
+        (0.68 * a + 0.32 * b) as f32
+    };
+
+    let mut out = Vec::with_capacity(daily_outlook.len() * 2);
+    for (day_idx, day) in daily_outlook.iter().enumerate() {
+        let base_h = day_idx * 24;
+        if base_h >= n_hours {
+            break;
+        }
+        let day_lbl = format_day_label(&day.date_str, day_idx);
+
+        let sr_h = parse_iso_hour_f32(&day.sunrise_iso, 6.75);
+        let ss_h = parse_iso_hour_f32(&day.sunset_iso, 17.25);
+
+        for (phase, event_h, gate_opt) in [
+            (LightPhase::Sunrise, sr_h, sr_gate_hourly.or(origin_hourly)),
+            (LightPhase::Sunset, ss_h, ss_gate_hourly.or(origin_hourly)),
+        ] {
+            let (peak_h, win_start, win_end) = match phase {
+                LightPhase::Sunrise => (
+                    (event_h + 0.15).clamp(4.0, 10.5),
+                    (event_h - 0.25).clamp(3.5, 10.0),
+                    (event_h + 0.55).clamp(4.5, 11.2),
+                ),
+                LightPhase::Sunset => (
+                    (event_h - 0.30).clamp(14.0, 22.0),
+                    (event_h - 0.65).clamp(13.5, 21.5),
+                    (event_h + 0.20).clamp(14.5, 22.5),
+                ),
+            };
+            let h_off = (peak_h.round() as usize).min(23);
+            let h_adj = match phase {
+                LightPhase::Sunrise => (h_off + 1).min(23),
+                LightPhase::Sunset => h_off.saturating_sub(1),
+            };
+            let idx0 = (base_h + h_off).min(n_hours - 1);
+            let idx1 = (base_h + h_adj).min(n_hours - 1);
+            let prior_idx = idx0.saturating_sub(3);
+
+            let gh = gate_opt.unwrap_or(oh);
+            let inp = LightWindowInputs {
+                peak_hour_local: (peak_h * 20.0).round() / 20.0,
+                window_start_h: (win_start * 20.0).round() / 20.0,
+                window_end_h: (win_end * 20.0).round() / 20.0,
+                local_low_pct: sample_blended(oh, "cloud_cover_low", idx0, idx1, 20.0),
+                local_mid_pct: sample_blended(oh, "cloud_cover_mid", idx0, idx1, 20.0),
+                local_high_pct: sample_blended(oh, "cloud_cover_high", idx0, idx1, 20.0),
+                gate_low_pct: sample_blended(gh, "cloud_cover_low", idx0, idx1, 20.0),
+                gate_mid_pct: sample_blended(gh, "cloud_cover_mid", idx0, idx1, 20.0),
+                gate_high_pct: sample_blended(gh, "cloud_cover_high", idx0, idx1, 20.0),
+                gate_precip_mm: sample_blended(gh, "precipitation", idx0, idx1, 0.0),
+                precip_prob_pct: sample_blended(oh, "precipitation_probability", idx0, idx1, 0.0),
+                precip_mm_hr: sample_blended(oh, "precipitation", idx0, idx1, 0.0),
+                snowfall_cm_hr: sample_blended(oh, "snowfall", idx0, idx1, 0.0),
+                prior_3h_precip_prob_pct: arr_f64(oh, "precipitation_probability", prior_idx, 0.0)
+                    as f32,
+                prior_3h_precip_mm: arr_f64(oh, "precipitation", prior_idx, 0.0) as f32,
+                temp_c: sample_blended(oh, "temperature_2m", idx0, idx1, 8.0),
+                wind_kmh: sample_blended(oh, "wind_speed_10m", idx0, idx1, 10.0),
+                visibility_m: sample_blended(oh, "visibility", idx0, idx1, 24000.0),
+            };
+            out.push(score_day_light_window(&day.date_str, &day_lbl, phase, inp));
+        }
+    }
+    out
+}
+
 /// Fetches the 16-station corridor (`0, 1, 2, 5, 10 .. 100 .. 365 km`), 8-level tropospheric
 /// isobaric soundings (`925..250 hPa`), full surface precip/snow/wind/WMO-code hourly series,
-/// and multi-model consensus spread in parallel (~280–480 ms live, <2 ms cached).
+/// 7-day sunrise/sunset `70 km` horizon light-gate windows, and multi-model consensus spread in parallel!
 pub fn fetch_open_meteo_corridor(
     lat: f64,
     lon: f64,
@@ -375,7 +528,7 @@ pub fn fetch_open_meteo_corridor(
     cache_dir: &Path,
 ) -> Result<OpenMeteoCorridorBundle> {
     let key = format!(
-        "om_v3_{:.2}_{:.2}_{:.0}_{}_{}",
+        "om_v4_{:.2}_{:.2}_{:.0}_{}_{}",
         lat, lon, sun_az_deg, date_str, target_hour_local
     );
     if let Some(cached) = cache::get_json::<OpenMeteoCorridorBundle>(cache_dir, &key, 1200) {
@@ -457,10 +610,19 @@ pub fn fetch_open_meteo_corridor(
         base, lat, lon, date_str, date_str, key_q
     );
 
-    // Parallel 7-day daily forecast outlook
-    let daily_url = format!(
-        "{}?latitude={:.4}&longitude={:.4}&daily=weather_code,temperature_2m_max,temperature_2m_min,precipitation_probability_max,precipitation_sum,snowfall_sum,wind_gusts_10m_max,sunrise,sunset&forecast_days=7&timezone=auto{}",
-        base, lat, lon, key_q
+    // Parallel 7-day 3-point batched daily + 168h sunrise/sunset 70 km horizon light-gate query!
+    let (sr_az, ss_az) = estimate_sunrise_sunset_azimuths(lat, lon, date_str);
+    let (sr_lat, sr_lon) = destination_latlon(lat, lon, sr_az, 70.0);
+    let (ss_lat, ss_lon) = destination_latlon(lat, lon, ss_az, 70.0);
+    let daily_vars = "weather_code,temperature_2m_max,temperature_2m_min,precipitation_probability_max,precipitation_sum,snowfall_sum,wind_gusts_10m_max,sunrise,sunset";
+    let weekly_hourly_vars = "cloud_cover_low,cloud_cover_mid,cloud_cover_high,precipitation_probability,precipitation,snowfall,temperature_2m,wind_speed_10m,visibility";
+    let daily_3pt_url = format!(
+        "{}?latitude={:.4},{:.4},{:.4}&longitude={:.4},{:.4},{:.4}&daily={}&hourly={}&forecast_days=7&timezone=auto{}",
+        base, lat, sr_lat, ss_lat, lon, sr_lon, ss_lon, daily_vars, weekly_hourly_vars, key_q
+    );
+    let daily_fallback_url = format!(
+        "{}?latitude={:.4}&longitude={:.4}&daily={}&hourly={}&forecast_days=7&timezone=auto{}",
+        base, lat, lon, daily_vars, weekly_hourly_vars, key_q
     );
 
     let agent = http_agent();
@@ -506,10 +668,17 @@ pub fn fetch_open_meteo_corridor(
                 },
                 || {
                     agent
-                        .get(&daily_url)
+                        .get(&daily_3pt_url)
                         .call()
                         .ok()
                         .and_then(|r| r.into_json::<serde_json::Value>().ok())
+                        .or_else(|| {
+                            agent
+                                .get(&daily_fallback_url)
+                                .call()
+                                .ok()
+                                .and_then(|r| r.into_json::<serde_json::Value>().ok())
+                        })
                 },
             )
         },
@@ -645,44 +814,58 @@ pub fn fetch_open_meteo_corridor(
     let spread_cloud_pct = (max_c - min_c).max(0.0);
 
     let mut daily_outlook = Vec::new();
+    let mut seven_day_light_windows = Vec::new();
     if let Some(dj) = daily_res {
-        if let Some(d_obj) = dj.get("daily") {
-            if let Some(d_times) = d_obj.get("time").and_then(|v| v.as_array()) {
-                for (i, d_val) in d_times.iter().enumerate() {
-                    let d_str = d_val.as_str().unwrap_or("").to_string();
-                    let sunrise_iso = d_obj
-                        .get("sunrise")
-                        .and_then(|v| v.as_array())
-                        .and_then(|a| a.get(i))
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("")
-                        .to_string();
-                    let sunset_iso = d_obj
-                        .get("sunset")
-                        .and_then(|v| v.as_array())
-                        .and_then(|a| a.get(i))
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("")
-                        .to_string();
-                    daily_outlook.push(DailyForecastDay {
-                        date_str: d_str,
-                        weather_code: arr_i32(d_obj, "weather_code", i, 0),
-                        temp_max_c: arr_f64(d_obj, "temperature_2m_max", i, 12.0),
-                        temp_min_c: arr_f64(d_obj, "temperature_2m_min", i, 2.0),
-                        precip_prob_max_pct: arr_f64(
-                            d_obj,
-                            "precipitation_probability_max",
-                            i,
-                            0.0,
-                        ),
-                        precip_sum_mm: arr_f64(d_obj, "precipitation_sum", i, 0.0),
-                        snowfall_sum_cm: arr_f64(d_obj, "snowfall_sum", i, 0.0),
-                        wind_gust_max_kmh: arr_f64(d_obj, "wind_gusts_10m_max", i, 15.0),
-                        sunrise_iso,
-                        sunset_iso,
-                    });
+        let d_items: Vec<&serde_json::Value> = if let Some(arr) = dj.as_array() {
+            arr.iter().collect()
+        } else {
+            vec![&dj]
+        };
+        if let Some(d0) = d_items.first() {
+            if let Some(d_obj) = d0.get("daily") {
+                if let Some(d_times) = d_obj.get("time").and_then(|v| v.as_array()) {
+                    for (i, d_val) in d_times.iter().enumerate() {
+                        let d_str = d_val.as_str().unwrap_or("").to_string();
+                        let sunrise_iso = d_obj
+                            .get("sunrise")
+                            .and_then(|v| v.as_array())
+                            .and_then(|a| a.get(i))
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("")
+                            .to_string();
+                        let sunset_iso = d_obj
+                            .get("sunset")
+                            .and_then(|v| v.as_array())
+                            .and_then(|a| a.get(i))
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("")
+                            .to_string();
+                        daily_outlook.push(DailyForecastDay {
+                            date_str: d_str,
+                            weather_code: arr_i32(d_obj, "weather_code", i, 0),
+                            temp_max_c: arr_f64(d_obj, "temperature_2m_max", i, 12.0),
+                            temp_min_c: arr_f64(d_obj, "temperature_2m_min", i, 2.0),
+                            precip_prob_max_pct: arr_f64(
+                                d_obj,
+                                "precipitation_probability_max",
+                                i,
+                                0.0,
+                            ),
+                            precip_sum_mm: arr_f64(d_obj, "precipitation_sum", i, 0.0),
+                            snowfall_sum_cm: arr_f64(d_obj, "snowfall_sum", i, 0.0),
+                            wind_gust_max_kmh: arr_f64(d_obj, "wind_gusts_10m_max", i, 15.0),
+                            sunrise_iso,
+                            sunset_iso,
+                        });
+                    }
                 }
             }
+            seven_day_light_windows = parse_seven_day_light_windows(
+                &daily_outlook,
+                d0.get("hourly"),
+                d_items.get(1).and_then(|v| v.get("hourly")),
+                d_items.get(2).and_then(|v| v.get("hourly")),
+            );
         }
     }
 
@@ -702,6 +885,7 @@ pub fn fetch_open_meteo_corridor(
             spread_cloud_pct,
         },
         daily_outlook,
+        seven_day_light_windows,
     };
     cache::put_json(cache_dir, &key, &bundle);
     Ok(bundle)

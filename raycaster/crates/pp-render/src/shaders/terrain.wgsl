@@ -31,6 +31,7 @@ struct SceneUniforms {
 @group(0) @binding(6) var t_shadow: texture_2d<f32>;
 @group(0) @binding(7) var t_corridor_lut: texture_2d<f32>;
 @group(0) @binding(8) var t_corridor_slab: texture_2d<f32>;
+@group(0) @binding(9) var t_cloud_vol: texture_3d<f32>;
 
 struct VsIn {
     @location(0) uv: vec2<f32>,
@@ -230,28 +231,63 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     }
 
     // Reconstruct gate-filtered solar beam passing through 100 km -> ... -> 2 km -> 1 km tropospheric gates!
+    var gate_survival = beam_trans;
+    var gate_warmth = golden * 0.55;
     if (u.cloud_params.z > 0.5) {
         let sun_horiz = normalize(sun_dir.xz + vec2<f32>(1e-5, 0.0));
         let along_sun_km = max(dot(in.world_pos.xz, sun_horiz), 0.0) * 0.001;
         let slab_u = sqrt(clamp(along_sun_km / max(u.cloud_params.w, 40.0), 0.0, 1.0));
         let slab_v = clamp(z / 13000.0, 0.0, 1.0);
         let slab_s = textureSample(t_corridor_slab, s_linear, vec2<f32>(slab_u, slab_v));
-        beam_trans = mix(beam_trans, slab_s.b, 0.58);
-        let warm_tint = mix(vec3<f32>(1.0), vec3<f32>(1.18, 0.78, 0.48), slab_s.a * golden);
-        beam_tint = mix(beam_tint, beam_tint * warm_tint, 0.55);
+        gate_survival = slab_s.b;
+        gate_warmth = slab_s.a;
+        beam_trans = mix(beam_trans, slab_s.b, 0.62);
+        let warm_tint = mix(vec3<f32>(1.0), vec3<f32>(1.24, 0.74, 0.44), slab_s.a * golden);
+        beam_tint = mix(beam_tint, beam_tint * warm_tint, 0.58);
     }
 
-    // Subtle overhead cloud shadows cast along sun_dir onto terrain ridges & valleys
+    // Physical 3D cloud shadows: cast a 3-step ray from this terrain fragment along `sun_dir`
+    // directly through the real 3D Navier-Stokes `t_cloud_vol` fluid clouds, seamlessly blending
+    // into synoptic cloud breakup beyond the near-field fluid core!
     let cloud_cov = max(u.weather_b.x, u.weather_b.y * 0.85);
     var cloud_shadow = 1.0;
-    if (cloud_cov > 0.12 && sun_dir.y > 0.04) {
+    if (cloud_cov > 0.10 && sun_dir.y > 0.03) {
+        let dom_xy = u.ray_params.y;
+        let z_b = u.ray_params.z;
+        let z_t = max(u.ray_params.w, z_b + 1200.0);
+        var vol_od = 0.0;
+        var vol_hits = 0.0;
+        if (dom_xy > 500.0) {
+            let half_dom = dom_xy * 0.5;
+            let cloud_base = max(u.cloud_params.x, z + 260.0);
+            let t_base = clamp((cloud_base - z) / max(sun_dir.y, 0.10), 120.0, 14000.0);
+            for (var cs = 0; cs < 3; cs = cs + 1) {
+                let t_c = t_base + f32(cs) * 1450.0;
+                let cp = in.world_pos + sun_dir * t_c;
+                let ux = (cp.x + half_dom) / dom_xy;
+                let uy = (-cp.z + half_dom) / dom_xy;
+                if (ux > 0.01 && ux < 0.99 && uy > 0.01 && uy < 0.99 && cp.y > z_b && cp.y < z_t) {
+                    let zeta = clamp((cp.y - z_b) / (z_t - z_b), 0.0, 1.0);
+                    let disc = 0.26 * 0.26 + 4.0 * 0.74 * zeta;
+                    let sz = clamp((-0.26 + sqrt(disc)) / (2.0 * 0.74), 0.0, 1.0);
+                    let vs = textureSampleLevel(t_cloud_vol, s_linear, vec3<f32>(ux, uy, sz), 0.0);
+                    vol_od += vs.r * 0.88 + vs.g * 0.34;
+                    vol_hits += 1.0;
+                }
+            }
+        }
+        let vol_shadow = exp(-vol_od * 1.15);
+
         let cloud_h = max(u.cloud_params.x, z + 350.0);
         let proj_d = clamp((cloud_h - z) / max(sun_dir.y, 0.14), 0.0, 14000.0);
         let drift_xz = vec2<f32>(u.wind_storm.x, -u.wind_storm.y) * (u.camera_pos.w * 2.2);
         let c_xz = in.world_pos.xz + sun_dir.xz * proj_d + drift_xz;
         let cn = fbm3(c_xz * 0.00018);
         let mask = smoothstep(0.72 - cloud_cov * 0.52, 0.92 - cloud_cov * 0.35, cn);
-        cloud_shadow = mix(1.0, 0.38, mask * clamp(cloud_cov * 1.15, 0.0, 0.92));
+        let proc_shadow = mix(1.0, 0.38, mask * clamp(cloud_cov * 1.15, 0.0, 0.92));
+
+        let vol_w = clamp(vol_hits / 3.0, 0.0, 1.0);
+        cloud_shadow = mix(proc_shadow, mix(proc_shadow, vol_shadow, 0.72), vol_w);
     }
 
     let sh_sample = textureSample(t_shadow, s_linear, in.uv);
@@ -260,10 +296,10 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let ndotl = max(dot(N, sun_dir), 0.0);
     let direct_vis = terrain_shadow * cloud_shadow * smoothstep(0.0, 0.055, ndotl);
 
-    let sun_color_base = mix(vec3<f32>(1.0, 0.96, 0.88), vec3<f32>(1.0, 0.54, 0.20), golden * 0.86);
-    let direct_strength = (2.65 + 0.45 * golden) * (0.22 + 0.78 * beam_trans) * (1.0 - storm * 0.78) * day_fac;
+    let sun_color_base = mix(vec3<f32>(1.0, 0.96, 0.88), vec3<f32>(1.0, 0.52, 0.18), golden * 0.88);
+    let direct_strength = (2.68 + 0.48 * golden) * (0.20 + 0.80 * beam_trans) * (1.0 - storm * 0.78) * day_fac;
     // Subtle golden ridge-grazing warmth right along shadow terminators
-    let direct_light = sun_color_base * beam_tint * (ndotl + grazing_edge * 0.12 * golden) * direct_vis * direct_strength;
+    let direct_light = sun_color_base * beam_tint * (ndotl + grazing_edge * 0.14 * golden) * direct_vis * direct_strength;
 
     // GGX specular sheen (glossy wet granite during rain, subtle snow sparkle)
     let view_dir = normalize(u.camera_pos.xyz - in.world_pos);
@@ -274,10 +310,16 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let spec_int = mix(mix(0.03, 0.38, wetness), 0.16, snow_mask);
     let specular = sun_color_base * pow(ndoth, spec_pow) * spec_int * direct_vis * direct_strength * 0.65;
 
-    // Deep, bold, sculptural cool-indigo shadow umbra
+    // Deep, bold, sculptural cool-indigo shadow umbra + warm horizon-gate alpenglow sky bounce!
     let shadow_depth = clamp(u.render_flags.y, 0.6, 1.6);
-    let umbra_tint = mix(
+    let alpenglow_bounce = smoothstep(0.32, 0.88, gate_survival) * golden * (1.0 - storm * 0.88) * (0.35 + 0.65 * u.wind_storm.w);
+    let clear_umbra = mix(
         vec3<f32>(0.11, 0.18, 0.36),
+        vec3<f32>(0.34, 0.22, 0.26),
+        alpenglow_bounce * (0.45 + 0.35 * snow_mask + 0.20 * rel_z),
+    );
+    let umbra_tint = mix(
+        clear_umbra,
         vec3<f32>(0.16, 0.19, 0.24),
         storm * 0.78,
     );
@@ -289,7 +331,8 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
 
     let in_shadow = 1.0 - direct_vis;
     let umbra_scale = mix(1.0, 0.56, in_shadow * (1.0 - storm * 0.72) * day_fac);
-    color *= mix(vec3<f32>(1.0), vec3<f32>(0.80, 0.89, 1.12) * umbra_scale, in_shadow * 0.86);
+    let shadow_tint = mix(vec3<f32>(0.80, 0.89, 1.12), vec3<f32>(0.92, 0.86, 1.04), alpenglow_bounce * 0.48 * gate_warmth);
+    color *= mix(vec3<f32>(1.0), shadow_tint * umbra_scale, in_shadow * 0.86);
 
     // 6. Ocean Water Surface Shading
     if (is_ocean > 0.01) {

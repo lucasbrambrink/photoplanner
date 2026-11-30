@@ -89,6 +89,37 @@ pub fn render_field_card_html(
             })
             .unwrap_or_default();
 
+        let windows_html = {
+            let top = rep.top_light_windows(5);
+            if top.is_empty() {
+                String::new()
+            } else {
+                let rows: String = top
+                    .iter()
+                    .map(|w| {
+                        let hh = w.peak_hour_local.floor() as u32 % 24;
+                        let mm = ((w.peak_hour_local - w.peak_hour_local.floor()) * 60.0).round() as u32 % 60;
+                        format!(
+                            "<tr><td><strong>{}</strong> ({})</td><td>{} {:02}:{:02}</td><td><strong>{}/100</strong></td><td>{}</td><td>{}</td></tr>",
+                            escape_html(&w.day_label),
+                            escape_html(&w.date_str),
+                            w.phase.label(),
+                            hh,
+                            mm,
+                            w.light_score,
+                            escape_html(&w.phenomenon),
+                            escape_html(&w.causal_reason),
+                        )
+                    })
+                    .collect();
+                format!(
+                    "<h3>Best Light Windows (Next 7 Days · 70 km Horizon Gates)</h3>\
+                     <table><thead><tr><th>Day</th><th>Window</th><th>Score</th><th>Phenomenon</th><th>Light-Gate Forecast</th></tr></thead><tbody>{}</tbody></table>",
+                    rows
+                )
+            }
+        };
+
         format!(
             "<div class='card'>\
              <h2>{} {} <span class='badge'>{}</span></h2>\
@@ -96,7 +127,7 @@ pub fn render_field_card_html(
              <p>{}</p>\
              <div class='hazards'>{}</div>\
              <p class='meta'>Direct Light Odds: P10 {:.0}% · Expected {:.0}% · P90 {:.0}%</p>\
-             {}</div>",
+             {}{}</div>",
             escape_html(&v.icon),
             escape_html(&v.headline),
             escape_html(v.confidence.short_label()),
@@ -106,6 +137,7 @@ pub fn render_field_card_html(
             v.light_p10_pct,
             v.light_p50_pct,
             v.light_p90_pct,
+            windows_html,
             if nws_html.is_empty() {
                 String::new()
             } else {

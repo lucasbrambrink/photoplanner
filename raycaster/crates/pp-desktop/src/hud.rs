@@ -14,7 +14,7 @@ use crate::icons::{
     weather_icon_from_wmo, UiIcon,
 };
 use crate::landmarks::{LandmarkPreset, PRESET_LANDMARKS};
-use crate::trails::{PhotoTrail, SpotInspectionReport};
+use crate::trails::{HiddenGemRecommendation, PhotoTrail, SpotInspectionReport};
 use egui::{Align2, Color32, CornerRadius, Frame, Margin, Pos2, Rect, Stroke, Vec2};
 use pp_atmosphere::AtmosphereTelemetry;
 use pp_raycast::{CorridorCrossSectionSample, SkyDomeFireReport};
@@ -26,8 +26,8 @@ use pp_weather::{
     geocode::PlaceSearchResult,
     hunt::{HuntPhase, HuntRegion, HuntScope, RegionalHuntReport},
     webcams::{LoadedWebcamFrame, WebcamCandidate},
-    ActionableVerdict, ConfidenceTier, HazardSeverity, PrecipKind, TroposphericCorridorSlab,
-    WeatherReport, WeatherVisualState,
+    ActionableVerdict, ConfidenceTier, HazardSeverity, LightPhase, PrecipKind,
+    TroposphericCorridorSlab, WeatherReport, WeatherVisualState,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -227,6 +227,8 @@ pub struct HudActions {
     pub switch_preset: Option<&'static LandmarkPreset>,
     pub switch_custom: Option<(f64, f64, Option<String>)>,
     pub switch_date: Option<String>,
+    pub jump_date_hour: Option<(String, f32)>,
+    pub preview_hidden_gem: Option<HiddenGemRecommendation>,
     pub step_day: i32,
     pub refresh_weather: bool,
     pub jump_hour: Option<f32>,
@@ -275,6 +277,7 @@ pub struct HudContext<'a> {
     pub active_visual: WeatherVisualState,
     pub corridor_slab: Option<&'a TroposphericCorridorSlab>,
     pub trails: &'a [PhotoTrail],
+    pub hidden_gems: &'a [HiddenGemRecommendation],
     pub trails_loading: bool,
     pub clicked_hit: Option<TerrainHit>,
     pub spot_inspection: Option<&'a SpotInspectionReport>,
@@ -1721,11 +1724,119 @@ fn draw_brief_tab(
                 }
             }
 
-            // Clickable 7-Day Multi-Day Forecast Strip
-            if !rep.daily_outlook.is_empty() {
+            // TOP 3 HIDDEN GEM SHOTS (Lesser-Known Trails + Exact Best Day & Time!)
+            if !hc.hidden_gems.is_empty() {
+                ui.add_space(7.0);
+                draw_hidden_gems_section(ui, hc.hidden_gems, actions);
+            } else if hc.trails_loading {
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    ui.spinner();
+                    ui.label(
+                        egui::RichText::new("Scanning lesser-known trails for Top 3 Hidden Gems...")
+                            .size(10.5)
+                            .color(Color32::from_rgb(148, 163, 184)),
+                    );
+                });
+            }
+
+            // BEST LIGHT WINDOWS OVER THE NEXT 7 DAYS (70 km Horizon-Gate Light Tracing!)
+            let top_windows = rep.top_light_windows(4);
+            if !top_windows.is_empty() {
                 ui.add_space(7.0);
                 ui.label(
-                    egui::RichText::new("7-DAY FORECAST (click any day)")
+                    egui::RichText::new("BEST LIGHT WINDOWS — NEXT 7 DAYS (click to jump)")
+                        .strong()
+                        .size(10.0)
+                        .color(Color32::from_rgb(253, 224, 71)),
+                );
+                ui.add_space(2.5);
+                for w in &top_windows {
+                    let phase_ic = match w.phase {
+                        LightPhase::Sunrise => UiIcon::Sunrise,
+                        LightPhase::Sunset => UiIcon::Sunset,
+                    };
+                    let sc_col = if w.light_score >= 78 {
+                        Color32::from_rgb(52, 211, 153)
+                    } else if w.light_score >= 55 {
+                        Color32::from_rgb(251, 191, 36)
+                    } else {
+                        Color32::from_rgb(148, 163, 184)
+                    };
+                    let active = w.date_str == hc.date_str
+                        && (*hc.local_hour - w.peak_hour_local).abs() < 0.75;
+                    let fill = if active {
+                        Color32::from_rgba_unmultiplied(245, 158, 11, 30)
+                    } else {
+                        Color32::from_rgba_unmultiplied(15, 23, 42, 185)
+                    };
+                    let stroke = if active {
+                        Stroke::new(1.0, Color32::from_rgb(251, 191, 36))
+                    } else {
+                        Stroke::new(0.8, Color32::from_rgba_unmultiplied(148, 163, 184, 42))
+                    };
+                    let row = Frame::NONE
+                        .fill(fill)
+                        .stroke(stroke)
+                        .corner_radius(CornerRadius::same(7))
+                        .inner_margin(Margin::symmetric(7, 4))
+                        .show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 4.5;
+                                draw_icon(ui, phase_ic, 12.0);
+                                ui.label(
+                                    egui::RichText::new(format!(
+                                        "{} · {} {}",
+                                        w.day_label,
+                                        w.phase.label(),
+                                        fmt_hour_hhmm(w.peak_hour_local)
+                                    ))
+                                    .strong()
+                                    .size(10.8)
+                                    .color(Color32::from_rgb(248, 250, 252)),
+                                );
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        ui.label(
+                                            egui::RichText::new(format!("{}/100", w.light_score))
+                                                .strong()
+                                                .size(10.5)
+                                                .color(sc_col),
+                                        );
+                                        ui.label(
+                                            egui::RichText::new(&w.phenomenon)
+                                                .size(9.8)
+                                                .color(Color32::from_rgb(254, 240, 138)),
+                                        );
+                                    },
+                                );
+                            });
+                            ui.label(
+                                egui::RichText::new(&w.causal_reason)
+                                    .size(9.5)
+                                    .color(Color32::from_rgb(148, 163, 184)),
+                            );
+                        })
+                        .response
+                        .interact(egui::Sense::click())
+                        .on_hover_text(format!(
+                            "Click to jump 3D lighting & weather to {} at {}",
+                            w.date_str,
+                            fmt_hour_hhmm(w.peak_hour_local)
+                        ));
+                    if row.clicked() {
+                        actions.jump_date_hour = Some((w.date_str.clone(), w.peak_hour_local));
+                    }
+                    ui.add_space(2.5);
+                }
+            }
+
+            // Clickable 7-Day Multi-Day Forecast Strip
+            if !rep.daily_outlook.is_empty() {
+                ui.add_space(6.0);
+                ui.label(
+                    egui::RichText::new("7-DAY OUTLOOK (click any day)")
                         .strong()
                         .size(10.0)
                         .color(Color32::from_rgb(148, 163, 184)),
@@ -1739,14 +1850,30 @@ fn draw_brief_tab(
                         let hi_f = (day.temp_max_c * 1.8 + 32.0).round() as i32;
                         let lo_f = (day.temp_min_c * 1.8 + 32.0).round() as i32;
                         let active = day.date_str == hc.date_str;
-                        let precip_tag = if day.precip_prob_max_pct >= 25.0 {
+                        let best_w = rep.best_window_for_date(&day.date_str);
+                        let light_tag = if let Some(bw) = best_w {
+                            format!(" · {}", bw.light_score)
+                        } else if day.precip_prob_max_pct >= 25.0 {
                             format!(" {:.0}%", day.precip_prob_max_pct)
                         } else {
                             String::new()
                         };
-                        let chip = format!("{} {}/{}°{}", short_d, hi_f, lo_f, precip_tag);
-                        if icon_pill_button(ui, ic, &chip, active)
-                            .on_hover_text(format!(
+                        let chip = format!("{} {}/{}°{}", short_d, hi_f, lo_f, light_tag);
+                        let hover = if let Some(bw) = best_w {
+                            format!(
+                                "{} · High {}°F / Low {}°F · Precip {:.0}%\nBest light: {} {} ({}/100 — {})\n{}",
+                                day.date_str,
+                                hi_f,
+                                lo_f,
+                                day.precip_prob_max_pct,
+                                bw.phase.label(),
+                                fmt_hour_hhmm(bw.peak_hour_local),
+                                bw.light_score,
+                                bw.phenomenon,
+                                bw.causal_reason,
+                            )
+                        } else {
+                            format!(
                                 "{} · High {}°F / Low {}°F · Precip {:.0}% ({:.1} mm) · Gust {:.0} mph",
                                 day.date_str,
                                 hi_f,
@@ -1754,7 +1881,10 @@ fn draw_brief_tab(
                                 day.precip_prob_max_pct,
                                 day.precip_sum_mm,
                                 day.wind_gust_max_kmh * 0.621371
-                            ))
+                            )
+                        };
+                        if icon_pill_button(ui, ic, &chip, active)
+                            .on_hover_text(hover)
                             .clicked()
                         {
                             actions.switch_date = Some(day.date_str.clone());
@@ -1906,6 +2036,186 @@ fn draw_brief_tab(
     }
 }
 
+fn draw_hidden_gems_section(
+    ui: &mut egui::Ui,
+    gems: &[HiddenGemRecommendation],
+    actions: &mut HudActions,
+) {
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 4.5;
+        draw_icon(ui, UiIcon::Sparkle, 12.5);
+        ui.label(
+            egui::RichText::new("TOP 3 HIDDEN GEM SHOTS (LESSER-KNOWN SPOTS)")
+                .strong()
+                .size(10.0)
+                .color(Color32::from_rgb(253, 224, 71)),
+        );
+    });
+    ui.add_space(3.0);
+
+    for gem in gems.iter().take(3) {
+        let light_col = Color32::from_rgb(
+            gem.lighting_rgb[0],
+            gem.lighting_rgb[1],
+            gem.lighting_rgb[2],
+        );
+        let phase_ic = match gem.best_phase {
+            LightPhase::Sunrise => UiIcon::Sunrise,
+            LightPhase::Sunset => UiIcon::Sunset,
+        };
+        let crowd_badge = match gem.crowd_tier {
+            CrowdTier::QuietGem => ("Quiet Gem", Color32::from_rgb(52, 211, 153)),
+            CrowdTier::LowCrowd => ("Low Crowd", Color32::from_rgb(56, 189, 248)),
+            CrowdTier::Popular => ("Scenic", Color32::from_rgb(203, 213, 225)),
+        };
+        let sc_col = if gem.overall_score >= 82 {
+            Color32::from_rgb(52, 211, 153)
+        } else if gem.overall_score >= 65 {
+            Color32::from_rgb(251, 191, 36)
+        } else {
+            Color32::from_rgb(203, 213, 225)
+        };
+
+        Frame::NONE
+            .fill(Color32::from_rgba_unmultiplied(18, 28, 46, 205))
+            .stroke(Stroke::new(
+                0.9,
+                Color32::from_rgba_unmultiplied(251, 191, 36, 78),
+            ))
+            .corner_radius(CornerRadius::same(8))
+            .inner_margin(Margin::symmetric(8, 6))
+            .show(ui, |ui| {
+                ui.spacing_mut().item_spacing.y = 2.5;
+                // Row 1: #Rank badge + Trail Name + Overall Score + Preview Shot button
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 5.0;
+                    Frame::NONE
+                        .fill(Color32::from_rgba_unmultiplied(245, 158, 11, 52))
+                        .stroke(Stroke::new(0.8, Color32::from_rgb(251, 191, 36)))
+                        .corner_radius(CornerRadius::same(5))
+                        .inner_margin(Margin::symmetric(4, 1))
+                        .show(ui, |ui| {
+                            ui.label(
+                                egui::RichText::new(format!("#{}", gem.rank))
+                                    .strong()
+                                    .size(10.0)
+                                    .color(Color32::from_rgb(254, 240, 138)),
+                            );
+                        });
+                    ui.label(
+                        egui::RichText::new(&gem.trail_name)
+                            .strong()
+                            .size(11.5)
+                            .color(Color32::from_rgb(248, 250, 252)),
+                    );
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if pill_button(ui, "Preview", true)
+                            .on_hover_text(format!(
+                                "Jump to {} at {} and preview {} from {} ({})",
+                                gem.best_date_str,
+                                fmt_hour_hhmm(gem.peak_hour),
+                                gem.target_name,
+                                gem.trail_name,
+                                gem.recommended_focal_mm
+                            ))
+                            .clicked()
+                        {
+                            actions.preview_hidden_gem = Some(gem.clone());
+                        }
+                        ui.label(
+                            egui::RichText::new(format!("{}/100", gem.overall_score))
+                                .strong()
+                                .size(10.5)
+                                .color(sc_col),
+                        );
+                    });
+                });
+
+                // Row 2: EXACT BEST DAY + EXACT TIME WINDOW + Phenomenon
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 4.0;
+                    draw_icon(ui, phase_ic, 12.0);
+                    ui.label(
+                        egui::RichText::new(format!(
+                            "{} · {} {} · {}",
+                            gem.best_day_label,
+                            gem.best_phase.label(),
+                            gem.best_window_str,
+                            gem.phenomenon
+                        ))
+                        .strong()
+                        .size(10.5)
+                        .color(Color32::from_rgb(254, 240, 138)),
+                    );
+                });
+
+                // Row 3: Spot specs (Solitude + Milepost + Lens + Departure Time)
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = Vec2::new(5.0, 2.0);
+                    ui.label(
+                        egui::RichText::new(crowd_badge.0)
+                            .strong()
+                            .size(9.8)
+                            .color(crowd_badge.1),
+                    );
+                    ui.label(
+                        egui::RichText::new(format!(
+                            "· {} · {} · {}",
+                            gem.spot_label, gem.recommended_focal_mm, gem.leave_trailhead_str
+                        ))
+                        .size(9.8)
+                        .color(Color32::from_rgb(203, 213, 225)),
+                    );
+                });
+
+                // Row 4: Lighting spectrum + Causal 70 km Horizon Gate Forecast Reason
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = Vec2::new(4.0, 1.5);
+                    let (dr, _) = ui.allocate_exact_size(Vec2::splat(7.5), egui::Sense::hover());
+                    ui.painter().circle_filled(dr.center(), 3.6, light_col);
+                    ui.label(
+                        egui::RichText::new(format!(
+                            "{} ({:.0}% LOS) · {}",
+                            gem.lighting_label,
+                            gem.visibility_fraction * 100.0,
+                            gem.forecast_reason
+                        ))
+                        .size(9.5)
+                        .color(Color32::from_rgb(148, 163, 184)),
+                    );
+                });
+
+                // Row 5: Alternate Good Days (clickable chips!)
+                if !gem.alternate_days.is_empty() {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing = Vec2::new(4.0, 2.0);
+                        ui.label(
+                            egui::RichText::new("Backup days:")
+                                .size(9.3)
+                                .color(Color32::from_rgb(148, 163, 184)),
+                        );
+                        for (alt_lbl, alt_date, alt_time, alt_sc) in &gem.alternate_days {
+                            let chip = format!("{} {} ({})", alt_lbl, alt_time, alt_sc);
+                            if pill_button(ui, &chip, false)
+                                .on_hover_text(format!(
+                                    "Preview this hidden gem on {} at {}",
+                                    alt_date, alt_time
+                                ))
+                                .clicked()
+                            {
+                                let mut alt_gem = gem.clone();
+                                alt_gem.best_date_str = alt_date.clone();
+                                alt_gem.best_day_label = alt_lbl.clone();
+                                actions.preview_hidden_gem = Some(alt_gem);
+                            }
+                        }
+                    });
+                }
+            });
+        ui.add_space(3.5);
+    }
+}
+
 fn draw_trail_spectrum_legend(ui: &mut egui::Ui) {
     Frame::NONE
         .fill(Color32::from_rgba_unmultiplied(15, 23, 42, 185))
@@ -2018,6 +2328,13 @@ fn draw_trails_tab(
             ui.spinner();
         }
     });
+
+    if !hc.hidden_gems.is_empty() {
+        ui.collapsing("Top 3 Hidden Gem Shots (Best Day & Time)", |ui| {
+            draw_hidden_gems_section(ui, hc.hidden_gems, actions);
+        });
+        ui.add_space(2.0);
+    }
 
     draw_trail_spectrum_legend(ui);
     ui.add_space(3.0);

@@ -12,7 +12,7 @@ use pp_trails::{
     usgs_trails::{compute_smoothed_elevation_gain_m, fetch_trails_from_edge_api},
     CrowdTier, LightCategory, TrailRouteRecord,
 };
-use pp_weather::WeatherReport;
+use pp_weather::{DayLightWindow, LightPhase, WeatherReport};
 use std::path::PathBuf;
 
 #[derive(Debug, Clone)]
@@ -936,9 +936,583 @@ pub fn refresh_trail_light_categories(
     }
 }
 
+/// Curated "Hidden Gem" lesser-known photography vantage point paired with the exact best day(s)
+/// and exact golden-hour time window from the 7-day tropospheric horizon-gate light forecast!
+#[derive(Debug, Clone)]
+#[allow(dead_code)]
+pub struct HiddenGemRecommendation {
+    pub rank: u8,
+    pub trail_name: String,
+    pub spot_label: String,
+    pub lat: f64,
+    pub lon: f64,
+    pub elev_m: f32,
+    pub target_name: String,
+    pub crowd_tier: CrowdTier,
+    pub distance_from_trailhead_mi: f32,
+    pub gain_to_spot_ft: u32,
+    pub hike_minutes_one_way: u32,
+    pub headlamp_needed: bool,
+    pub visibility_fraction: f32,
+    pub distance_to_subject_mi: f64,
+    pub recommended_focal_mm: String,
+    pub focal_mm_numeric: f32,
+    pub lighting_label: String,
+    pub lighting_rgb: [u8; 3],
+    pub best_date_str: String,
+    pub best_day_label: String,
+    pub best_phase: LightPhase,
+    pub best_window_str: String,
+    pub peak_hour: f32,
+    pub leave_trailhead_str: String,
+    pub overall_score: u8,
+    pub light_forecast_score: u8,
+    pub horizon_gate_open_pct: f32,
+    pub phenomenon: String,
+    pub why_hidden_gem: String,
+    pub forecast_reason: String,
+    /// Up to 2 runner-up days `(day_label, date_str, peak_time_str, light_score)` for the same phase
+    pub alternate_days: Vec<(String, String, String, u8)>,
+}
+
+fn is_generic_connector_name(name: &str) -> bool {
+    let n = name.to_lowercase();
+    n.contains("backcountry connector")
+        || n.contains("unnamed")
+        || n.starts_with("connector #")
+        || n.starts_with("spur #")
+        || n.starts_with("trail #")
+}
+
+fn is_famous_crowded_corridor(name: &str) -> bool {
+    let n = name.to_lowercase();
+    n.contains("valley loop")
+        || n.contains("mist trail")
+        || n.contains("tunnel view")
+        || n.contains("lower yosemite")
+        || n.contains("mirror lake")
+        || n.contains("cook's meadow")
+        || n.contains("bridalveil fall")
+        || n.contains("glacier point road")
+        || n.contains("jenny lake loop")
+        || n.contains("angels landing")
+        || n.contains("emerald pools")
+        || n.contains("skyline trail")
+}
+
+fn recommend_focal_for_distance(dist_mi: f64) -> (&'static str, f32) {
+    if dist_mi < 0.75 {
+        ("16–24mm", 20.0)
+    } else if dist_mi < 1.6 {
+        ("24–35mm", 28.0)
+    } else if dist_mi < 3.0 {
+        ("35–50mm", 45.0)
+    } else if dist_mi < 5.2 {
+        ("70–105mm", 85.0)
+    } else {
+        ("135–200mm", 150.0)
+    }
+}
+
+fn fallback_solar_window_for_phase(
+    lat: f64,
+    lon: f64,
+    date_str: &str,
+    utc_off_s: i32,
+    phase: LightPhase,
+) -> (f32, f32, f32, f32, f32) {
+    let naive = NaiveDate::parse_from_str(date_str, "%Y-%m-%d")
+        .unwrap_or_else(|_| Utc::now().date_naive());
+    let base_utc = Utc.from_utc_datetime(&naive.and_hms_opt(0, 0, 0).unwrap());
+
+    let (start_q, end_q) = match phase {
+        LightPhase::Sunrise => (4 * 4, 10 * 4),
+        LightPhase::Sunset => (14 * 4, 22 * 4),
+    };
+    let mut best_h = match phase {
+        LightPhase::Sunrise => 7.0_f32,
+        LightPhase::Sunset => 16.5_f32,
+    };
+    let mut best_az = match phase {
+        LightPhase::Sunrise => 100.0_f32,
+        LightPhase::Sunset => 260.0_f32,
+    };
+    let mut best_el = 3.0_f32;
+    let mut best_diff = f64::INFINITY;
+    for q in start_q..=end_q {
+        let h = q as f32 * 0.25;
+        let dt = base_utc + chrono::Duration::seconds((h as f64 * 3600.0) as i64 - utc_off_s as i64);
+        let sp = solar_position(lat, lon, dt);
+        let d = (sp.apparent_elevation_deg - 3.0).abs();
+        if d < best_diff {
+            best_diff = d;
+            best_h = h;
+            best_az = sp.azimuth_deg as f32;
+            best_el = sp.apparent_elevation_deg as f32;
+        }
+    }
+    let (w_s, w_e) = match phase {
+        LightPhase::Sunrise => ((best_h - 0.35).max(4.0), (best_h + 0.45).min(11.0)),
+        LightPhase::Sunset => ((best_h - 0.45).max(13.5), (best_h + 0.35).min(22.5)),
+    };
+    (best_h, w_s, w_e, best_az, best_el)
+}
+
+/// Automatically curates the **Top 3 Lesser-Known / Hidden Gem Photography Spots** around the active
+/// target by combining:
+/// 1. Real 3D terrain line-of-sight (`vertex_visibility`) across all discovered trails
+/// 2. Solitude / Crowd-tier weighting (`QuietGem` & `LowCrowd` strongly preferred over crowded overlooks)
+/// 3. Both Sunrise & Sunset 3D solar-shadow geometry (`scene.is_point_sunlit`) & view-to-sun angle
+/// 4. The 7-day `70 km` tropospheric horizon-gate light forecast (`weather.seven_day_light_windows`)
+///    so every hidden gem tells you **the exact best day(s), exact minute window, and trailhead departure time**!
+#[allow(clippy::too_many_arguments)]
+pub fn recommend_hidden_gem_spots(
+    trails: &[PhotoTrail],
+    scene: &TerrainSceneData,
+    target_lat: f64,
+    target_lon: f64,
+    target_name: &str,
+    date_str: &str,
+    weather: Option<&WeatherReport>,
+) -> Vec<HiddenGemRecommendation> {
+    if trails.is_empty() {
+        return Vec::new();
+    }
+
+    let utc_off_s = weather
+        .map(|w| w.utc_offset_seconds)
+        .unwrap_or_else(|| ((target_lon / 15.0).round() as i32) * 3600);
+    let m_per_lon = meters_per_deg_lon(scene.origin_lat).max(100.0);
+    let target_elev_m = scene.sample_elev_m(
+        (target_lon - scene.origin_lon) * m_per_lon,
+        (target_lat - scene.origin_lat) * METERS_PER_DEG_LAT,
+    );
+
+    let sr_windows: Vec<DayLightWindow> = weather
+        .map(|w| w.best_light_windows_for_phase(LightPhase::Sunrise))
+        .unwrap_or_default();
+    let ss_windows: Vec<DayLightWindow> = weather
+        .map(|w| w.best_light_windows_for_phase(LightPhase::Sunset))
+        .unwrap_or_default();
+
+    let eval_solar_at = |d_str: &str, h_local: f32| -> (f32, f32) {
+        let naive = NaiveDate::parse_from_str(d_str, "%Y-%m-%d")
+            .unwrap_or_else(|_| Utc::now().date_naive());
+        let dt = Utc.from_utc_datetime(&naive.and_hms_opt(0, 0, 0).unwrap())
+            + chrono::Duration::seconds((h_local as f64 * 3600.0).round() as i64 - utc_off_s as i64);
+        let sp = solar_position(target_lat, target_lon, dt);
+        (sp.azimuth_deg as f32, sp.apparent_elevation_deg as f32)
+    };
+
+    // Pre-compute Sunrise & Sunset solar vectors + 3D subject illumination once
+    let (sr_date, sr_day_lbl, sr_peak, sr_ws, sr_we, sr_az, sr_el, sr_fc_opt) =
+        if let Some(best) = sr_windows.first() {
+            let (az, el) = eval_solar_at(&best.date_str, best.peak_hour_local);
+            (
+                best.date_str.clone(),
+                best.day_label.clone(),
+                best.peak_hour_local,
+                best.window_start_h,
+                best.window_end_h,
+                az,
+                el.max(1.5),
+                Some(best.clone()),
+            )
+        } else {
+            let (pk, ws, we, az, el) =
+                fallback_solar_window_for_phase(target_lat, target_lon, date_str, utc_off_s, LightPhase::Sunrise);
+            (date_str.to_string(), "Today".to_string(), pk, ws, we, az, el.max(1.5), None)
+        };
+
+    let (ss_date, ss_day_lbl, ss_peak, ss_ws, ss_we, ss_az, ss_el, ss_fc_opt) =
+        if let Some(best) = ss_windows.first() {
+            let (az, el) = eval_solar_at(&best.date_str, best.peak_hour_local);
+            (
+                best.date_str.clone(),
+                best.day_label.clone(),
+                best.peak_hour_local,
+                best.window_start_h,
+                best.window_end_h,
+                az,
+                el.max(1.5),
+                Some(best.clone()),
+            )
+        } else {
+            let (pk, ws, we, az, el) =
+                fallback_solar_window_for_phase(target_lat, target_lon, date_str, utc_off_s, LightPhase::Sunset);
+            (date_str.to_string(), "Today".to_string(), pk, ws, we, az, el.max(1.5), None)
+        };
+
+    let sr_sunlit = scene.is_point_sunlit(target_lat, target_lon, sr_az, sr_el);
+    let ss_sunlit = scene.is_point_sunlit(target_lat, target_lon, ss_az, ss_el);
+
+    struct Candidate {
+        rec: HiddenGemRecommendation,
+        sort_score: f32,
+        view_az_deg: f32,
+    }
+
+    let mut candidates: Vec<Candidate> = Vec::new();
+
+    for tr in trails {
+        if tr.coords.len() < 2 {
+            continue;
+        }
+        // Scan every vertex along this trail, tracking cumulative distance & gain from trailhead
+        let mut cum_m = 0.0_f64;
+        let mut cum_gain_m = 0.0_f64;
+        let mut prev_z: Option<f32> = None;
+
+        let mut best_for_trail: Option<Candidate> = None;
+
+        for (i, c) in tr.coords.iter().enumerate() {
+            let lon = c[0];
+            let lat = c[1];
+            let east = (lon - scene.origin_lon) * m_per_lon;
+            let north = (lat - scene.origin_lat) * METERS_PER_DEG_LAT;
+            let z = scene.sample_elev_m(east, north);
+
+            if i > 0 {
+                let p = tr.coords[i - 1];
+                cum_m += haversine_m(p[1], p[0], lat, lon);
+                if let Some(pz) = prev_z {
+                    if z > pz + 1.5 {
+                        cum_gain_m += (z - pz) as f64;
+                    }
+                }
+            }
+            prev_z = Some(z);
+
+            let vis = tr
+                .vertex_visibility
+                .get(i)
+                .copied()
+                .unwrap_or(tr.max_visibility);
+            if vis < 0.42 {
+                continue;
+            }
+
+            let dist_to_subj_m = haversine_m(lat, lon, target_lat, target_lon);
+            let dist_to_subj_mi = dist_to_subj_m / 1609.344;
+            if !(0.22..=11.0).contains(&dist_to_subj_mi) {
+                continue;
+            }
+
+            // Distance composition score: peaks at 0.8..4.8 mi dramatic mountain framing
+            let dist_score = if (0.75..=4.8).contains(&dist_to_subj_mi) {
+                16.0
+            } else if (0.40..=7.0).contains(&dist_to_subj_mi) {
+                11.0
+            } else {
+                5.0
+            };
+
+            // Hidden-gem solitude / lesser-known bonus
+            let mut gem_bonus = match tr.crowd_tier {
+                CrowdTier::QuietGem => 22.0_f32,
+                CrowdTier::LowCrowd => 14.0_f32,
+                CrowdTier::Popular => 1.0_f32,
+            };
+            if is_famous_crowded_corridor(&tr.name) {
+                gem_bonus -= 11.0;
+            }
+            if is_generic_connector_name(&tr.name) {
+                gem_bonus -= 15.0;
+            }
+            // Subtle elevation relief bonus (high rim overlooks & valley dramatic uplooks both shine)
+            let elev_diff = (z - target_elev_m).abs();
+            let relief_bonus = if elev_diff <= 750.0 { 6.0 } else { 3.0 };
+
+            let dn = (target_lat - lat) * METERS_PER_DEG_LAT;
+            let de = (target_lon - lon) * meters_per_deg_lon(0.5 * (lat + target_lat)).max(100.0);
+            let view_az = (de.atan2(dn).to_degrees() as f32).rem_euclid(360.0);
+
+            let mi_from_th = (cum_m / 1609.344).max(0.1) as f32;
+            let gain_ft = (cum_gain_m * 3.28084).round().max(0.0) as u32;
+            let hike_min = estimate_tobler_minutes(mi_from_th, gain_ft).max(8);
+
+            // Evaluate BOTH Sunrise & Sunset for this trail vertex and keep the strongest phase!
+            for (phase, d_str, d_lbl, peak_h, w_s, w_e, s_az, s_el, sunlit, fc_opt, phase_list) in [
+                (
+                    LightPhase::Sunrise,
+                    &sr_date,
+                    &sr_day_lbl,
+                    sr_peak,
+                    sr_ws,
+                    sr_we,
+                    sr_az,
+                    sr_el,
+                    sr_sunlit,
+                    &sr_fc_opt,
+                    &sr_windows,
+                ),
+                (
+                    LightPhase::Sunset,
+                    &ss_date,
+                    &ss_day_lbl,
+                    ss_peak,
+                    ss_ws,
+                    ss_we,
+                    ss_az,
+                    ss_el,
+                    ss_sunlit,
+                    &ss_fc_opt,
+                    &ss_windows,
+                ),
+            ] {
+                let mut diff = (s_az - view_az).rem_euclid(360.0);
+                if diff > 180.0 {
+                    diff = 360.0 - diff;
+                }
+                let (rgb_f, geom_lbl) = trail_lighting_spectrum_rgb(diff, s_el);
+                let geom_score = if diff >= 120.0 {
+                    24.0_f32 // Front-Lit Alpenglow
+                } else if diff >= 62.0 {
+                    20.0_f32 // Sculptural Side-Light
+                } else {
+                    13.0_f32 // Dramatic Backlit Rim
+                };
+                let sunlit_bonus = if sunlit { 9.0 } else { 2.0 };
+                let fc_score = fc_opt.as_ref().map(|f| f.light_score as f32).unwrap_or(72.0);
+
+                // Composite ranking: 3D LOS visibility + Hidden-Gem solitude + Solar geometry + 7-Day light forecast!
+                let raw = vis * 26.0
+                    + gem_bonus
+                    + dist_score
+                    + relief_bonus
+                    + geom_score
+                    + sunlit_bonus
+                    + fc_score * 0.48;
+
+                if best_for_trail
+                    .as_ref()
+                    .map(|b| raw > b.sort_score)
+                    .unwrap_or(true)
+                {
+                    let (focal_str, focal_num) = recommend_focal_for_distance(dist_to_subj_mi);
+                    let depart_h = (w_s - (hike_min as f32 / 60.0) - 0.25).rem_euclid(24.0);
+                    let headlamp = match phase {
+                        LightPhase::Sunrise => true,
+                        LightPhase::Sunset => hike_min >= 20,
+                    };
+                    let leave_str = format!(
+                        "Leave TH {} ({}m hike{})",
+                        fmt_hhmm_short(depart_h),
+                        hike_min,
+                        if headlamp { " · Headlamp" } else { "" }
+                    );
+                    let alt_days: Vec<(String, String, String, u8)> = phase_list
+                        .iter()
+                        .skip(1)
+                        .filter(|w| !w.is_bust)
+                        .take(2)
+                        .map(|w| {
+                            (
+                                w.day_label.clone(),
+                                w.date_str.clone(),
+                                fmt_hhmm_short(w.peak_hour_local),
+                                w.light_score,
+                            )
+                        })
+                        .collect();
+
+                    let crowd_desc = match tr.crowd_tier {
+                        CrowdTier::QuietGem => "Lesser-known quiet trail",
+                        CrowdTier::LowCrowd => "Low-crowd vantage",
+                        CrowdTier::Popular => "Scenic trail vantage",
+                    };
+                    let why_hidden_gem = format!(
+                        "{} (mi {:.1}, +{} ft) · {:.0}% clear 3D sightline · {} across {:.1} mi",
+                        crowd_desc,
+                        mi_from_th,
+                        gain_ft,
+                        vis * 100.0,
+                        geom_lbl,
+                        dist_to_subj_mi
+                    );
+                    let (phenom, fc_reason, gate_open) = if let Some(ref fc) = fc_opt {
+                        (
+                            fc.phenomenon.clone(),
+                            fc.causal_reason.clone(),
+                            fc.horizon_gate_open_pct,
+                        )
+                    } else {
+                        (
+                            format!("{} {}", phase.label(), geom_lbl),
+                            "Solar ephemeris & 3D terrain LOS verified (7-day forecast loading)".to_string(),
+                            75.0,
+                        )
+                    };
+
+                    // Normalize overall photographic score into a crisp 50..98 display scale
+                    let display_score = ((vis * 24.0
+                        + (geom_score / 24.0) * 24.0
+                        + (fc_score / 100.0) * 42.0
+                        + if tr.crowd_tier == CrowdTier::QuietGem {
+                            8.0
+                        } else if tr.crowd_tier == CrowdTier::LowCrowd {
+                            5.0
+                        } else {
+                            2.0
+                        })
+                    .clamp(35.0, 98.0)
+                    .round()) as u8;
+
+                    let spot_label = format!(
+                        "Mi {:.1} · {:.0} ft",
+                        mi_from_th,
+                        z * 3.28084
+                    );
+
+                    best_for_trail = Some(Candidate {
+                        rec: HiddenGemRecommendation {
+                            rank: 0,
+                            trail_name: tr.name.clone(),
+                            spot_label,
+                            lat,
+                            lon,
+                            elev_m: z,
+                            target_name: target_name.to_string(),
+                            crowd_tier: tr.crowd_tier,
+                            distance_from_trailhead_mi: (mi_from_th * 10.0).round() / 10.0,
+                            gain_to_spot_ft: gain_ft,
+                            hike_minutes_one_way: hike_min,
+                            headlamp_needed: headlamp,
+                            visibility_fraction: vis,
+                            distance_to_subject_mi: dist_to_subj_mi,
+                            recommended_focal_mm: focal_str.to_string(),
+                            focal_mm_numeric: focal_num,
+                            lighting_label: geom_lbl.to_string(),
+                            lighting_rgb: [
+                                (rgb_f[0] * 255.0) as u8,
+                                (rgb_f[1] * 255.0) as u8,
+                                (rgb_f[2] * 255.0) as u8,
+                            ],
+                            best_date_str: d_str.clone(),
+                            best_day_label: d_lbl.clone(),
+                            best_phase: phase,
+                            best_window_str: format!(
+                                "{}–{}",
+                                fmt_hhmm_short(w_s),
+                                fmt_hhmm_short(w_e)
+                            ),
+                            peak_hour: peak_h,
+                            leave_trailhead_str: leave_str,
+                            overall_score: display_score,
+                            light_forecast_score: fc_score.round() as u8,
+                            horizon_gate_open_pct: gate_open,
+                            phenomenon: phenom,
+                            why_hidden_gem,
+                            forecast_reason: fc_reason,
+                            alternate_days: alt_days,
+                        },
+                        sort_score: raw,
+                        view_az_deg: view_az,
+                    });
+                }
+            }
+        }
+
+        if let Some(c) = best_for_trail {
+            candidates.push(c);
+        }
+    }
+
+    candidates.sort_by(|a, b| {
+        b.sort_score
+            .partial_cmp(&a.sort_score)
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
+
+    // Greedily pick Top 3 spatially distinct, non-duplicate trails with diverse framing angles!
+    fn base_trail_name(s: &str) -> &str {
+        s.split(" (").next().unwrap_or(s).trim()
+    }
+    let mut picked: Vec<Candidate> = Vec::with_capacity(3);
+    for strict_diversity in [true, false] {
+        for cand in &candidates {
+            if picked.len() >= 3 {
+                break;
+            }
+            let cand_base = base_trail_name(&cand.rec.trail_name);
+            if picked
+                .iter()
+                .any(|p| base_trail_name(&p.rec.trail_name).eq_ignore_ascii_case(cand_base))
+            {
+                continue;
+            }
+            let min_dist_m = if strict_diversity { 450.0 } else { 180.0 };
+            let too_close = picked
+                .iter()
+                .any(|p| haversine_m(p.rec.lat, p.rec.lon, cand.rec.lat, cand.rec.lon) < min_dist_m);
+            if too_close {
+                continue;
+            }
+            if strict_diversity {
+                let same_angle = picked.iter().any(|p| {
+                    let mut d = (p.view_az_deg - cand.view_az_deg).rem_euclid(360.0);
+                    if d > 180.0 {
+                        d = 360.0 - d;
+                    }
+                    d < 18.0
+                });
+                if same_angle && candidates.len() >= 6 {
+                    continue;
+                }
+            }
+            picked.push(Candidate {
+                rec: cand.rec.clone(),
+                sort_score: cand.sort_score,
+                view_az_deg: cand.view_az_deg,
+            });
+        }
+    }
+
+    picked
+        .into_iter()
+        .enumerate()
+        .map(|(idx, mut c)| {
+            c.rec.rank = (idx + 1) as u8;
+            c.rec
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use pp_render::NestedImageryAtlases;
+    use pp_weather::{
+        score_day_light_window, synthesize_verdict, HourlySurfacePoint, LightWindowInputs,
+        ModelConsensus,
+    };
+
+    fn make_flat_test_scene(origin_lat: f64, origin_lon: f64) -> TerrainSceneData {
+        let res = 32u32;
+        let heights_m = vec![2000.0_f32; (res * res) as usize];
+        let detail_rgba = vec![128u8; (res * res * 4) as usize];
+        TerrainSceneData {
+            origin_lat,
+            origin_lon,
+            span_m: 20_000.0,
+            height_res: res,
+            heights_m,
+            detail_rgba,
+            min_elev_m: 2000.0,
+            max_elev_m: 2000.0,
+            center_elev_m: 2000.0,
+            imagery: NestedImageryAtlases {
+                near_res: 2,
+                near_span_m: 2000.0,
+                near_rgba: vec![128u8; 16],
+                wide_res: 2,
+                wide_span_m: 20_000.0,
+                wide_rgba: vec![128u8; 16],
+                has_live_imagery: false,
+            },
+            trees: Vec::new(),
+        }
+    }
 
     #[test]
     fn test_trail_visibility_fades_blocked_points_to_dull_grey() {
@@ -959,5 +1533,202 @@ mod tests {
         assert!(chroma_blocked < 0.10, "Blocked trail must fade to dull neutral grey");
         assert!(col_clear[3] > col_blocked[3] + 0.35);
         assert!(w_clear > w_blocked + 4.0);
+    }
+
+    #[test]
+    fn test_hidden_gem_recommender_prefers_quiet_visible_trails_and_best_forecast_day() {
+        let target_lat = 37.7459;
+        let target_lon = -119.5332;
+        let scene = make_flat_test_scene(target_lat, target_lon);
+
+        let make_trail = |name: &str, crowd: CrowdTier, lat: f64, lon: f64, vis: f32| PhotoTrail {
+            name: name.to_string(),
+            distance_mi: 3.4,
+            gain_ft: 850,
+            best_light: "Front-Lit".to_string(),
+            vantage_lat: lat,
+            vantage_lon: lon,
+            light_category: LightCategory::Alpenglow,
+            crowd_tier: crowd,
+            hike_minutes: 65,
+            headlamp_needed: true,
+            source_tag: "USGS".to_string(),
+            nudges: Vec::new(),
+            coords: vec![[lon - 0.005, lat - 0.005], [lon, lat]],
+            vertex_visibility: vec![vis, vis],
+            max_visibility: vis,
+        };
+
+        let trails = vec![
+            // Blocked trail -> must be excluded!
+            make_trail("Blocked Creek Spur", CrowdTier::QuietGem, 37.730, -119.560, 0.15),
+            // Famous crowded trail -> should rank BELOW quiet visible gems
+            make_trail("Mist Trail", CrowdTier::Popular, 37.732, -119.555, 0.95),
+            // 3 distinct quiet/low-crowd gems surrounding Half Dome from different angles
+            make_trail("Pohono Rim Spur", CrowdTier::QuietGem, 37.728, -119.574, 0.96),
+            make_trail("Snow Creek Overlook", CrowdTier::QuietGem, 37.766, -119.546, 0.92),
+            make_trail("Panorama Bench", CrowdTier::LowCrowd, 37.724, -119.548, 0.90),
+        ];
+
+        let rainy_today = score_day_light_window(
+            "2026-11-30",
+            "Today",
+            LightPhase::Sunset,
+            LightWindowInputs {
+                peak_hour_local: 16.3,
+                window_start_h: 15.9,
+                window_end_h: 16.8,
+                local_low_pct: 95.0,
+                local_mid_pct: 95.0,
+                local_high_pct: 85.0,
+                gate_low_pct: 92.0,
+                gate_mid_pct: 90.0,
+                gate_high_pct: 80.0,
+                gate_precip_mm: 2.0,
+                precip_prob_pct: 90.0,
+                precip_mm_hr: 2.4,
+                snowfall_cm_hr: 0.0,
+                prior_3h_precip_prob_pct: 90.0,
+                prior_3h_precip_mm: 2.0,
+                temp_c: 5.0,
+                wind_kmh: 14.0,
+                visibility_m: 6000.0,
+            },
+        );
+        let epic_wed = score_day_light_window(
+            "2026-12-02",
+            "Wed Dec 2",
+            LightPhase::Sunset,
+            LightWindowInputs {
+                peak_hour_local: 16.25,
+                window_start_h: 15.85,
+                window_end_h: 16.75,
+                local_low_pct: 12.0,
+                local_mid_pct: 32.0,
+                local_high_pct: 48.0,
+                gate_low_pct: 5.0,
+                gate_mid_pct: 10.0,
+                gate_high_pct: 20.0,
+                gate_precip_mm: 0.0,
+                precip_prob_pct: 10.0,
+                precip_mm_hr: 0.0,
+                snowfall_cm_hr: 0.0,
+                prior_3h_precip_prob_pct: 55.0,
+                prior_3h_precip_mm: 0.7,
+                temp_c: 6.0,
+                wind_kmh: 9.0,
+                visibility_m: 30000.0,
+            },
+        );
+        let epic_thu_sr = score_day_light_window(
+            "2026-12-03",
+            "Thu Dec 3",
+            LightPhase::Sunrise,
+            LightWindowInputs {
+                peak_hour_local: 7.05,
+                window_start_h: 6.65,
+                window_end_h: 7.45,
+                local_low_pct: 10.0,
+                local_mid_pct: 25.0,
+                local_high_pct: 45.0,
+                gate_low_pct: 6.0,
+                gate_mid_pct: 10.0,
+                gate_high_pct: 20.0,
+                gate_precip_mm: 0.0,
+                precip_prob_pct: 5.0,
+                precip_mm_hr: 0.0,
+                snowfall_cm_hr: 0.0,
+                prior_3h_precip_prob_pct: 0.0,
+                prior_3h_precip_mm: 0.0,
+                temp_c: 1.0,
+                wind_kmh: 8.0,
+                visibility_m: 32000.0,
+            },
+        );
+
+        let surface = HourlySurfacePoint {
+            time_iso: "2026-11-30T16:00".into(),
+            temp_c: 5.0,
+            dewpoint_c: 3.0,
+            rh_pct: 85.0,
+            cloud_total_pct: 95.0,
+            cloud_low_pct: 90.0,
+            cloud_mid_pct: 90.0,
+            cloud_high_pct: 85.0,
+            precip_prob_pct: 90.0,
+            precip_mm_hr: 2.0,
+            rain_mm_hr: 2.0,
+            snowfall_cm_hr: 0.0,
+            weather_code: 63,
+            wind_speed_kmh: 12.0,
+            wind_gust_kmh: 20.0,
+            wind_dir_deg: 220.0,
+            visibility_m: 8000.0,
+            freezing_level_m: 2900.0,
+            cape_jkg: 0.0,
+            pbl_height_m: 1000.0,
+        };
+        let consensus = ModelConsensus {
+            model_names: vec!["HRRR".into()],
+            cloud_total_pcts: vec![90.0],
+            precip_mm_vals: vec![2.0],
+            spread_cloud_pct: 5.0,
+        };
+        let verdict = synthesize_verdict(&surface, 2690.0, None, None, &consensus, None, None, None, None, None);
+
+        let rep = WeatherReport {
+            lat: target_lat,
+            lon: target_lon,
+            target_elev_m: 2690.0,
+            date_str: "2026-11-30".to_string(),
+            local_hour: 16,
+            utc_offset_seconds: -8 * 3600,
+            sun_azimuth_deg: 240.0,
+            sun_elevation_deg: 4.0,
+            tier: 1,
+            fetch_ms: 120,
+            used_nested_grid: false,
+            hrrr_cycle: None,
+            hrrr_bracket_count: 0,
+            surface,
+            hourly: Vec::new(),
+            daily_outlook: Vec::new(),
+            seven_day_light_windows: vec![rainy_today, epic_wed, epic_thu_sr],
+            consensus,
+            nws: None,
+            corridor_ray: None,
+            sky_dome_fire: None,
+            corridor_lut: None,
+            corridor_stations: Vec::new(),
+            tropospheric_hourly: Vec::new(),
+            corridor_slab: None,
+            verdict,
+        };
+
+        let gems = recommend_hidden_gem_spots(
+            &trails,
+            &scene,
+            target_lat,
+            target_lon,
+            "Half Dome",
+            "2026-11-30",
+            Some(&rep),
+        );
+        assert_eq!(gems.len(), 3, "Should recommend 3 distinct hidden gems");
+        assert!(
+            gems.iter().all(|g| g.trail_name != "Blocked Creek Spur"),
+            "Blocked trail must never be recommended"
+        );
+        assert!(
+            gems.iter().all(|g| g.trail_name != "Mist Trail"),
+            "Quiet/Low-crowd gems should outrank crowded Mist Trail"
+        );
+        // Every recommended gem must pick Wed Dec 2 or Thu Dec 3 — NEVER rainy Today (2026-11-30)!
+        assert!(
+            gems.iter().all(|g| g.best_date_str != "2026-11-30"),
+            "Must pair hidden gems with clear/fire forecast days, not rainy Today: {:?}",
+            gems.iter().map(|g| &g.best_date_str).collect::<Vec<_>>()
+        );
+        assert!(gems[0].overall_score >= 75);
     }
 }

@@ -188,6 +188,10 @@ fn sample_tropospheric_cloud(
     // Distinct mesoscale cloud banks & clear sky corridors via smooth 2D fbm
     let bank_uv = p_adv.xz * 0.000058 + vec2<f32>(z_asl * 0.000045, -z_asl * 0.00003);
     let bank_n = fbm2(bank_uv);
+    // Mid-tropospheric altocumulus wave bands (`3.6..6.8 km ASL`) aligned gently with wind shear
+    let mid_band = smoothstep(3200.0, 4400.0, z_asl) * (1.0 - smoothstep(6200.0, 7600.0, z_asl));
+    let alto_uv = p_adv.xz * vec2<f32>(0.000046, 0.000105) + vec2<f32>(bank_n * 0.42, -bank_n * 0.25);
+    let alto_n = fbm2(alto_uv);
 
     // Soft 3D Worley/Perlin volumetric turret billow
     var billow = bank_n;
@@ -201,7 +205,7 @@ fn sample_tropospheric_cloud(
         billow = w_s.r * 0.62 + w_s.g * 0.28 + w_s.b * 0.10;
     }
 
-    let shape = bank_n * 0.62 + billow * 0.38;
+    let shape = mix(bank_n, alto_n, mid_band * 0.55) * 0.60 + billow * 0.40;
 
     // Marine fog sea keeps smooth continuous valley-hugging tops; cumulus/nimbostratus get sculpted rolls!
     let is_fog = smoothstep(u.fog_params.y + 180.0, u.fog_params.y - 60.0, z_asl) * smoothstep(0.25, 0.65, u.fog_params.z);
@@ -213,10 +217,10 @@ fn sample_tropospheric_cloud(
     // Upper-tropospheric cirrus forms sweeping jet-sheared streaks & feathery mares' tails
     let cirrus_uv = p_adv.xz * vec2<f32>(0.000075, 0.000028) + vec2<f32>(bank_n * 0.65, -bank_n * 0.35);
     let cirrus_streak = fbm2(cirrus_uv);
-    let ice_shape = mix(shape, cirrus_streak * 0.70 + billow * 0.30, smoothstep(6200.0, 8000.0, z_asl));
-    let ice_erode_amp = mix(0.62, 0.26, smoothstep(0.25, 0.88, ice_macro));
+    let ice_shape = mix(shape, cirrus_streak * 0.72 + billow * 0.28, smoothstep(6200.0, 8000.0, z_asl));
+    let ice_erode_amp = mix(0.60, 0.25, smoothstep(0.25, 0.88, ice_macro));
     let ice_raw = clamp((ice_macro - (1.0 - ice_shape) * ice_erode_amp) / max(1.0 - ice_erode_amp * 0.58, 0.25), 0.0, 1.0);
-    let ice = smoothstep(0.06, 0.78, ice_raw) * far_fade;
+    let ice = smoothstep(0.05, 0.76, ice_raw) * far_fade;
 
     return vec4<f32>(liq, ice, slab.b, slab.a);
 }
@@ -292,9 +296,9 @@ fn fs_raymarch(in: VsOut) -> @location(0) vec4<f32> {
     let storm = u.wind_storm.z;
     let precip = max(u.weather_a.x, u.weather_a.y);
     let cos_th = dot(rd, sun_dir);
-    let phase = mix(hg_phase(cos_th, -0.28), hg_phase(cos_th, 0.68), 0.72);
+    let phase = mix(hg_phase(cos_th, -0.28), hg_phase(cos_th, 0.72), 0.74);
 
-    var base_sun_col = mix(vec3<f32>(1.0, 0.96, 0.90), vec3<f32>(1.0, 0.46, 0.16), golden);
+    var base_sun_col = mix(vec3<f32>(1.0, 0.96, 0.90), vec3<f32>(1.0, 0.44, 0.15), golden);
     let beam_tint = mix(vec3<f32>(1.0), clamp(u.sun_beam_rgb.rgb * 1.35, vec3<f32>(0.45), vec3<f32>(1.35)), 0.48);
     base_sun_col *= beam_tint * day_fac;
 
@@ -302,7 +306,7 @@ fn fs_raymarch(in: VsOut) -> @location(0) vec4<f32> {
     let sky_amb_top = mix(vec3<f32>(0.48, 0.62, 0.86), vec3<f32>(0.38, 0.43, 0.52), max(storm, precip * 0.72))
         * (0.16 + 0.84 * day_fac);
     let sky_amb_bot = mix(
-        mix(vec3<f32>(0.16, 0.21, 0.34), vec3<f32>(0.54, 0.26, 0.18), (golden + twilight * 0.6) * (1.0 - storm * 0.82)),
+        mix(vec3<f32>(0.16, 0.21, 0.34), vec3<f32>(0.58, 0.26, 0.18), (golden + twilight * 0.6) * (1.0 - storm * 0.82)),
         vec3<f32>(0.085, 0.105, 0.145),
         max(storm * 0.88, precip * 0.82),
     ) * (0.14 + 0.86 * day_fac);
@@ -356,10 +360,10 @@ fn fs_raymarch(in: VsOut) -> @location(0) vec4<f32> {
                 sun_od += (s_val.x * 0.0029 + s_val.y * 0.0009) * step_sun;
             }
             let beer = exp(-sun_od * 1.15);
-            let multi_scatter = exp(-sun_od * 0.24) * 0.42;
+            let multi_scatter = exp(-sun_od * 0.24) * 0.44;
             let powder = 1.0 - 0.58 * exp(-sigma * dt * 2.6);
             // Real upwind 100 km -> ... -> 1 km corridor gate survival!
-            let gate_surv = mix(0.18, 1.0, sample.z);
+            let gate_surv = mix(0.16, 1.0, sample.z);
             let sun_vis = max(beer, multi_scatter) * powder * gate_surv;
 
             let z_asl = world_to_curved_asl(p);
@@ -367,8 +371,8 @@ fn fs_raymarch(in: VsOut) -> @location(0) vec4<f32> {
             var amb = mix(sky_amb_bot, sky_amb_top, smoothstep(0.06, 0.78, deck_h));
 
             // Corridor gate spectral warmth + optional 360-deg CorridorRadiativeLut alpenglow
-            let gate_warm = sample.w * (golden + twilight * 0.8);
-            var fire_tint = mix(vec3<f32>(1.0), vec3<f32>(1.36, 0.66, 0.30), clamp(gate_warm * 0.88, 0.0, 1.0));
+            let gate_warm = sample.w * (golden + twilight * 0.85);
+            var fire_tint = mix(vec3<f32>(1.0), vec3<f32>(1.42, 0.62, 0.26), clamp(gate_warm * 0.90, 0.0, 1.0));
             if (u.render_flags.w > 0.5 && z_asl > 2000.0) {
                 let sun_az = atan2(sun_dir.x, -sun_dir.z);
                 let lut_u = fract(sun_az / 6.2831853 + 1.0);
@@ -377,11 +381,17 @@ fn fs_raymarch(in: VsOut) -> @location(0) vec4<f32> {
                 fire_tint *= mix(vec3<f32>(1.0), clamp(ls.rgb * 1.55, vec3<f32>(0.45), vec3<f32>(1.55)), 0.45);
             }
 
-            // Fiery sunset/alpenglow underlighting when the 100 km horizon gate is open!
-            let under_fire = (1.0 - deck_h * 0.85) * sample.z * (golden * 0.75 + twilight * 0.90) * (1.0 - storm * 0.85);
-            let under_col = vec3<f32>(1.28, 0.46, 0.20) * under_fire * (0.45 + 0.55 * u.wind_storm.w);
+            // Fiery sunset/alpenglow underlighting on cloud undersides & cirrus streaks when the 100 km horizon gate is open!
+            let cirrus_fire_boost = smoothstep(6200.0, 9500.0, z_asl) * 0.55;
+            let under_fire = ((1.0 - deck_h * 0.82) + cirrus_fire_boost)
+                * smoothstep(0.20, 0.92, sample.z)
+                * (golden * 0.80 + twilight * 0.95)
+                * (1.0 - storm * 0.86);
+            let under_col = mix(vec3<f32>(1.32, 0.48, 0.18), vec3<f32>(1.38, 0.34, 0.24), cirrus_fire_boost)
+                * under_fire
+                * (0.45 + 0.55 * u.wind_storm.w);
 
-            let lit = base_sun_col * fire_tint * sun_vis * (0.48 + 3.6 * phase)
+            let lit = base_sun_col * fire_tint * sun_vis * (0.50 + 3.8 * phase)
                 + amb * (0.76 + 0.24 * ice)
                 + under_col;
 

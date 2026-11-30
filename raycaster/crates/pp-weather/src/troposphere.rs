@@ -546,6 +546,266 @@ fn station_band_pcts(stations: &[CorridorStationProfile], d_km: f32) -> (f32, f3
     (low, mid, high)
 }
 
+/// Solar golden-hour phase evaluated across the 7-day forecast.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum LightPhase {
+    Sunrise,
+    Sunset,
+}
+
+impl LightPhase {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Sunrise => "Sunrise",
+            Self::Sunset => "Sunset",
+        }
+    }
+}
+
+/// Physics-based 7-day Sunrise/Sunset light-tracing forecast window combining local multi-layer
+/// clouds (`low/mid/high`), active precipitation/snow, clearing-storm history, and the `70 km`
+/// curved-Earth horizon light gate along the exact sunrise or sunset azimuth.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DayLightWindow {
+    pub date_str: String,
+    pub day_label: String,
+    pub phase: LightPhase,
+    pub peak_hour_local: f32,
+    pub window_start_h: f32,
+    pub window_end_h: f32,
+    pub light_score: u8,
+    pub horizon_gate_open_pct: f32,
+    pub local_low_pct: f32,
+    pub local_mid_pct: f32,
+    pub local_high_pct: f32,
+    pub precip_prob_pct: f32,
+    pub precip_mm_hr: f32,
+    pub snowfall_cm_hr: f32,
+    pub temp_f: f32,
+    pub wind_mph: f32,
+    pub phenomenon: String,
+    pub causal_reason: String,
+    pub is_bust: bool,
+}
+
+/// Raw meteorological inputs for scoring a single Sunrise or Sunset golden-hour light window.
+#[derive(Debug, Clone, Copy)]
+pub struct LightWindowInputs {
+    pub peak_hour_local: f32,
+    pub window_start_h: f32,
+    pub window_end_h: f32,
+    pub local_low_pct: f32,
+    pub local_mid_pct: f32,
+    pub local_high_pct: f32,
+    pub gate_low_pct: f32,
+    pub gate_mid_pct: f32,
+    pub gate_high_pct: f32,
+    pub gate_precip_mm: f32,
+    pub precip_prob_pct: f32,
+    pub precip_mm_hr: f32,
+    pub snowfall_cm_hr: f32,
+    pub prior_3h_precip_prob_pct: f32,
+    pub prior_3h_precip_mm: f32,
+    pub temp_c: f32,
+    pub wind_kmh: f32,
+    pub visibility_m: f32,
+}
+
+/// Scores a single Sunrise or Sunset golden-hour window using curved-Earth `70 km` horizon-gate
+/// beam openness, overhead cirrus/altocumulus fire canvas, clearing-storm breaks, and bust gates.
+pub fn score_day_light_window(
+    date_str: &str,
+    day_label: &str,
+    phase: LightPhase,
+    inp: LightWindowInputs,
+) -> DayLightWindow {
+    let low = inp.local_low_pct.clamp(0.0, 100.0);
+    let mid = inp.local_mid_pct.clamp(0.0, 100.0);
+    let high = inp.local_high_pct.clamp(0.0, 100.0);
+    let g_low = inp.gate_low_pct.clamp(0.0, 100.0);
+    let g_mid = inp.gate_mid_pct.clamp(0.0, 100.0);
+    let g_high = inp.gate_high_pct.clamp(0.0, 100.0);
+    let pop = inp.precip_prob_pct.clamp(0.0, 100.0);
+    let p_mm = inp.precip_mm_hr.max(0.0);
+    let s_cm = inp.snowfall_cm_hr.max(0.0);
+    let temp_f = inp.temp_c * 1.8 + 32.0;
+    let wind_mph = (inp.wind_kmh * 0.621371).max(0.0);
+
+    // 70 km upwind horizon gate blockage: low/mid storm banks & precip at the horizon kill low-angle beams,
+    // whereas thin upper cirrus barely impedes direct sunlight.
+    let gate_precip_pen = if inp.gate_precip_mm >= 0.25 {
+        26.0
+    } else if inp.gate_precip_mm >= 0.08 {
+        12.0
+    } else {
+        0.0
+    };
+    let gate_block = (g_low * 0.82 + g_mid * 0.52 + g_high * 0.10 + gate_precip_pen).clamp(0.0, 100.0);
+    let horizon_gate_open = (100.0 - gate_block).clamp(0.0, 100.0);
+    let gate_frac = horizon_gate_open / 100.0;
+
+    // Detect post-frontal clearing storm: wet 2-4h earlier, now tapering with an opening horizon gate!
+    let active_precip = p_mm >= 0.25 || s_cm >= 0.15;
+    let heavy_precip = p_mm >= 1.0 || s_cm >= 0.5 || pop >= 70.0;
+    let clearing_storm = !active_precip
+        && pop < 55.0
+        && (inp.prior_3h_precip_prob_pct >= 45.0 || inp.prior_3h_precip_mm >= 0.35)
+        && horizon_gate_open >= 42.0
+        && (mid >= 18.0 || high >= 20.0 || low >= 18.0);
+
+    // Ideal overhead "fire canvas" peaks at 25–72% high cirrus or 20–55% broken mid altocumulus
+    let high_canvas = if (20.0..=78.0).contains(&high) {
+        1.0 - ((high - 48.0).abs() / 36.0).clamp(0.0, 0.75)
+    } else if high > 78.0 {
+        0.45
+    } else {
+        (high / 20.0) * 0.45
+    };
+    let mid_canvas = if (15.0..=60.0).contains(&mid) {
+        1.0 - ((mid - 35.0).abs() / 32.0).clamp(0.0, 0.80)
+    } else if mid > 60.0 {
+        (1.0 - (mid - 60.0) / 55.0).clamp(0.10, 0.55)
+    } else {
+        (mid / 15.0) * 0.35
+    };
+    let low_penalty = if low <= 22.0 {
+        0.0
+    } else {
+        ((low - 22.0) / 78.0) * 34.0
+    };
+
+    // Base score: horizon gate openness (44 pts) + overhead fire/alpenglow quality (34 pts) + clarity (22 pts)
+    let mut score = 16.0 + gate_frac * 44.0;
+    let canvas_bonus = (high_canvas * 18.0 + mid_canvas * 14.0) * (0.28 + 0.72 * gate_frac);
+    score += canvas_bonus;
+
+    // Crisp clear alpine light still scores solidly (~76-82) even without clouds, because mountain
+    // alpenglow & long sculptural shadows are crisp & dependable!
+    let clear_alpine = low < 18.0 && mid < 22.0 && high < 22.0 && horizon_gate_open >= 68.0;
+    if clear_alpine {
+        score = score.max(72.0 + gate_frac * 10.0);
+    }
+
+    if clearing_storm {
+        score += 13.0;
+    }
+
+    // Visibility / haze & low-cloud blanket deductions
+    score -= low_penalty;
+    if inp.visibility_m < 6000.0 && low > 30.0 {
+        score -= 10.0;
+    }
+
+    // Active precipitation / high PoP penalties
+    if heavy_precip {
+        score = score.min(26.0) - (p_mm.min(4.0) * 3.0);
+    } else if active_precip {
+        score = (score - 36.0).min(34.0);
+    } else if pop >= 50.0 {
+        score -= (pop - 35.0) * 0.65;
+    } else if pop >= 25.0 {
+        score -= (pop - 20.0) * 0.25;
+    }
+
+    // Solid low/mid overcast with closed horizon gate -> flat grey bust
+    let solid_overcast = (low >= 75.0 || (low >= 50.0 && mid >= 75.0)) && horizon_gate_open < 32.0;
+    if solid_overcast {
+        score = score.min(28.0);
+    }
+
+    // High wind slightly trims tripod sharpness score
+    if wind_mph >= 28.0 {
+        score -= ((wind_mph - 25.0) * 0.35).min(8.0);
+    }
+
+    let final_score = score.clamp(5.0, 98.0).round() as u8;
+    let is_bust = heavy_precip || active_precip || solid_overcast || final_score < 36;
+
+    let az_hint = match phase {
+        LightPhase::Sunrise => "E",
+        LightPhase::Sunset => "W",
+    };
+
+    let phenomenon = if heavy_precip || active_precip {
+        if s_cm >= 0.15 || temp_f <= 33.5 {
+            "Snowstorm Bust".to_string()
+        } else {
+            "Rainstorm Bust".to_string()
+        }
+    } else if solid_overcast {
+        "Solid Cloud Ceiling".to_string()
+    } else if clearing_storm && final_score >= 72 {
+        "Clearing Storm Fire".to_string()
+    } else if horizon_gate_open >= 58.0 && (high >= 22.0 || mid >= 22.0) && low < 45.0 {
+        if final_score >= 82 {
+            "Cirrus Fire Burner".to_string()
+        } else {
+            "Painted Golden Sky".to_string()
+        }
+    } else if clear_alpine {
+        "Crisp Alpine Alpenglow".to_string()
+    } else if horizon_gate_open >= 45.0 {
+        "Filtered Golden Breaks".to_string()
+    } else {
+        "Muted Overcast Light".to_string()
+    };
+
+    let causal_reason = if heavy_precip || active_precip {
+        format!(
+            "{:.0}% precip risk ({:.1} mm/hr) · {:.0}% low/mid storm deck blocking {} horizon gate",
+            pop,
+            p_mm.max(s_cm),
+            low.max(mid),
+            az_hint
+        )
+    } else if clearing_storm {
+        format!(
+            "Post-storm break: {:.0}% open 70km {} gate under {:.0}% mid/{:.0}% high cloud canvas",
+            horizon_gate_open, az_hint, mid, high
+        )
+    } else if horizon_gate_open >= 58.0 && (high >= 22.0 || mid >= 22.0) {
+        format!(
+            "{:.0}% open 70km {} horizon gate · {:.0}% high / {:.0}% mid fire canvas · {:.0}°F",
+            horizon_gate_open, az_hint, high, mid, temp_f
+        )
+    } else if clear_alpine {
+        format!(
+            "{:.0}% open 70km {} gate · clean dry air ({:.0}% clouds) · crisp shadows · {:.0}°F",
+            horizon_gate_open,
+            az_hint,
+            low.max(mid).max(high),
+            temp_f
+        )
+    } else {
+        format!(
+            "{:.0}% open 70km {} gate · L/M/H {:.0}/{:.0}/{:.0}% · {:.0}% precip risk",
+            horizon_gate_open, az_hint, low, mid, high, pop
+        )
+    };
+
+    DayLightWindow {
+        date_str: date_str.to_string(),
+        day_label: day_label.to_string(),
+        phase,
+        peak_hour_local: inp.peak_hour_local,
+        window_start_h: inp.window_start_h,
+        window_end_h: inp.window_end_h,
+        light_score: final_score,
+        horizon_gate_open_pct: horizon_gate_open.round(),
+        local_low_pct: low.round(),
+        local_mid_pct: mid.round(),
+        local_high_pct: high.round(),
+        precip_prob_pct: pop.round(),
+        precip_mm_hr: p_mm,
+        snowfall_cm_hr: s_cm,
+        temp_f: temp_f.round(),
+        wind_mph: wind_mph.round(),
+        phenomenon,
+        causal_reason,
+        is_bust,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -606,5 +866,73 @@ mod tests {
             "Expected clear horizon gate to pass golden light, got {:.2}",
             slab.gates[0].cumulative_survival
         );
+    }
+
+    #[test]
+    fn test_seven_day_light_window_ranks_clearing_storm_cirrus_far_above_rain_bust() {
+        let rain_bust = score_day_light_window(
+            "2026-11-30",
+            "Mon Nov 30",
+            LightPhase::Sunset,
+            LightWindowInputs {
+                peak_hour_local: 16.3,
+                window_start_h: 15.9,
+                window_end_h: 16.8,
+                local_low_pct: 92.0,
+                local_mid_pct: 95.0,
+                local_high_pct: 85.0,
+                gate_low_pct: 90.0,
+                gate_mid_pct: 88.0,
+                gate_high_pct: 80.0,
+                gate_precip_mm: 1.8,
+                precip_prob_pct: 90.0,
+                precip_mm_hr: 2.2,
+                snowfall_cm_hr: 0.0,
+                prior_3h_precip_prob_pct: 85.0,
+                prior_3h_precip_mm: 2.0,
+                temp_c: 6.0,
+                wind_kmh: 18.0,
+                visibility_m: 5500.0,
+            },
+        );
+        let clearing_burner = score_day_light_window(
+            "2026-12-02",
+            "Wed Dec 2",
+            LightPhase::Sunset,
+            LightWindowInputs {
+                peak_hour_local: 16.3,
+                window_start_h: 15.9,
+                window_end_h: 16.8,
+                local_low_pct: 18.0,
+                local_mid_pct: 36.0,
+                local_high_pct: 52.0,
+                gate_low_pct: 8.0,
+                gate_mid_pct: 12.0,
+                gate_high_pct: 25.0,
+                gate_precip_mm: 0.0,
+                precip_prob_pct: 15.0,
+                precip_mm_hr: 0.0,
+                snowfall_cm_hr: 0.0,
+                prior_3h_precip_prob_pct: 60.0,
+                prior_3h_precip_mm: 0.8,
+                temp_c: 5.0,
+                wind_kmh: 12.0,
+                visibility_m: 28000.0,
+            },
+        );
+        assert!(rain_bust.is_bust, "Active rainstorm must be marked bust");
+        assert!(
+            rain_bust.light_score < 28,
+            "Rain bust should score < 28, got {}",
+            rain_bust.light_score
+        );
+        assert!(!clearing_burner.is_bust);
+        assert!(
+            clearing_burner.light_score >= 85,
+            "Clearing storm open-horizon cirrus burner should score >= 85, got {} ({})",
+            clearing_burner.light_score,
+            clearing_burner.phenomenon
+        );
+        assert!(clearing_burner.horizon_gate_open_pct >= 80.0);
     }
 }

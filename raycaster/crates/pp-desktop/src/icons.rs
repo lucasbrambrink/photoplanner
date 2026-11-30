@@ -41,6 +41,7 @@ pub enum UiIcon {
     WeatherFreeze,
     WeatherFire,
     Drop,
+    Sparkle,
 }
 
 pub fn weather_icon_from_wmo(wmo_code: i32, is_night: bool) -> UiIcon {
@@ -487,6 +488,24 @@ pub fn paint_icon(p: &egui::Painter, rect: Rect, icon: UiIcon) {
             ];
             p.add(Shape::convex_polygon(tri, sky, Stroke::NONE));
             p.circle_filled(Pos2::new(c.x, c.y + r * 0.24), r * 0.48, sky);
+        }
+        UiIcon::Sparkle => {
+            // Crisp 4-point golden gem/star icon
+            let v_diamond = vec![
+                Pos2::new(c.x, c.y - r * 0.88),
+                Pos2::new(c.x + r * 0.24, c.y),
+                Pos2::new(c.x, c.y + r * 0.88),
+                Pos2::new(c.x - r * 0.24, c.y),
+            ];
+            let h_diamond = vec![
+                Pos2::new(c.x - r * 0.88, c.y),
+                Pos2::new(c.x, c.y - r * 0.24),
+                Pos2::new(c.x + r * 0.88, c.y),
+                Pos2::new(c.x, c.y + r * 0.24),
+            ];
+            p.add(Shape::convex_polygon(v_diamond, gold, Stroke::NONE));
+            p.add(Shape::convex_polygon(h_diamond, gold, Stroke::NONE));
+            p.circle_filled(c, r * 0.22, Color32::from_rgb(254, 249, 195));
         }
     }
 }
