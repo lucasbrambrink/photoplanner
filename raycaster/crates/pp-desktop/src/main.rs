@@ -614,6 +614,7 @@ enum BgMessage {
     WeatherReady {
         req_id: u64,
         report: Box<WeatherReport>,
+        is_final: bool,
     },
     WeatherError {
         req_id: u64,
@@ -642,7 +643,7 @@ enum BgMessage {
     },
     SightlineReady {
         req_id: u64,
-        report: Box<CustomTripodAnalysisReport>,
+        report: Option<Box<CustomTripodAnalysisReport>>,
     },
     PlaceSearchReady {
         req_id: u64,
@@ -669,7 +670,10 @@ enum BgMessage {
     },
 }
 
+type CachedGoldenHours = (i64, i64, String, Option<i32>, (f32, f32));
+
 struct PhotoPlannerApp {
+    egui_ctx: egui::Context,
     renderer: PhotoRenderer,
     tex_id: Option<egui::TextureId>,
     device: wgpu::Device,
@@ -689,6 +693,7 @@ struct PhotoPlannerApp {
     local_hour: f32,
     user_scrubbed_time: bool,
     last_trail_recolor_hour: f32,
+    cached_golden_hours: Option<CachedGoldenHours>,
 
     camera: SceneCamera,
     grab_anchor: Option<Vec3>,
@@ -705,6 +710,11 @@ struct PhotoPlannerApp {
     hud: HudState,
 
     start_instant: Instant,
+    last_interaction: Instant,
+    frozen_anim_time_sec: f32,
+    render_gen: u64,
+    last_render_fingerprint: Option<u64>,
+    last_cloud_sig: Option<(u64, u8, u8, u8)>,
     req_seq: u64,
     stream_req_seq: u64,
     weather_req_seq: u64,
@@ -791,9 +801,12 @@ impl PhotoPlannerApp {
             .or_else(|| summarize_local_field_reports(&default_cache_dir(), start_preset.name).ok());
 
         let date_str = Local::now().format("%Y-%m-%d").to_string();
-        let (_, golden_ss) = compute_solar_golden_hours(start_preset.lat, start_preset.lon, &date_str, None);
+        let (golden_sr, golden_ss) =
+            compute_solar_golden_hours(start_preset.lat, start_preset.lon, &date_str, None);
+        let now = Instant::now();
 
         let mut app = Self {
+            egui_ctx: cc.egui_ctx.clone(),
             renderer,
             tex_id,
             device,
@@ -808,10 +821,17 @@ impl PhotoPlannerApp {
             weather_origin_lat: start_preset.lat,
             weather_origin_lon: start_preset.lon,
             scene_span_m: DEFAULT_TERRAIN_SPAN_M,
-            date_str,
+            date_str: date_str.clone(),
             local_hour: golden_ss,
             user_scrubbed_time: false,
             last_trail_recolor_hour: golden_ss,
+            cached_golden_hours: Some((
+                (start_preset.lat * 1000.0).round() as i64,
+                (start_preset.lon * 1000.0).round() as i64,
+                date_str,
+                None,
+                (golden_sr, golden_ss),
+            )),
             camera: start_preset.default_camera(start_preset.elev_m as f32),
             grab_anchor: None,
             surface_style: SurfaceStyle::Photoreal,
@@ -825,7 +845,12 @@ impl PhotoPlannerApp {
             show_volumetric_clouds: true,
             live_wind_evolution: false,
             hud: HudState::default(),
-            start_instant: Instant::now(),
+            start_instant: now,
+            last_interaction: now,
+            frozen_anim_time_sec: 0.0,
+            render_gen: 1,
+            last_render_fingerprint: None,
+            last_cloud_sig: None,
             req_seq: 0,
             stream_req_seq: 0,
             weather_req_seq: 0,
@@ -841,7 +866,7 @@ impl PhotoPlannerApp {
             trails_loading: false,
             clouds_loading: false,
             cloud_step_in_flight: false,
-            last_cloud_step: Instant::now(),
+            last_cloud_step: now,
             sightline_loading: false,
             place_loading: false,
             hunt_loading: false,
@@ -887,6 +912,28 @@ impl PhotoPlannerApp {
         app
     }
 
+    fn golden_hours_cached(&mut self, utc_offset_secs: Option<i32>) -> (f32, f32) {
+        let lat_k = (self.lat * 1000.0).round() as i64;
+        let lon_k = (self.lon * 1000.0).round() as i64;
+        if let Some((cl, co, ref cd, coff, val)) = self.cached_golden_hours {
+            if cl == lat_k && co == lon_k && cd == &self.date_str && coff == utc_offset_secs {
+                return val;
+            }
+        }
+        let val = compute_solar_golden_hours(self.lat, self.lon, &self.date_str, utc_offset_secs);
+        self.cached_golden_hours = Some((lat_k, lon_k, self.date_str.clone(), utc_offset_secs, val));
+        val
+    }
+
+    fn compute_frame_fingerprint(
+        &self,
+        target_w: u32,
+        target_h: u32,
+        params: &FrameParams,
+    ) -> u64 {
+        compute_scene_fingerprint(self.render_gen, target_w, target_h, &self.camera, params)
+    }
+
     fn active_target_coords(&self) -> (f64, f64, String) {
         self.custom_target
             .clone()
@@ -923,6 +970,7 @@ impl PhotoPlannerApp {
         let trans = self.current_sky_transmittance();
         let verts = build_trails_geometry(&scene, &self.trails, t_lat, t_lon, sun_az, sun_el, trans);
         self.renderer.upload_trails(&self.device, &verts);
+        self.render_gen = self.render_gen.wrapping_add(1);
     }
 
     /// Recomputes instant 64-pt Line of Sight + Conditions-Aware Best Time(s) of Day for `self.clicked_hit`.
@@ -964,6 +1012,10 @@ impl PhotoPlannerApp {
         self.req_seq += 1;
         self.stream_req_seq += 1;
         self.weather_req_seq += 1;
+        self.cloud_req_seq += 1;
+        self.sightline_req_seq += 1;
+        self.astro_req_seq += 1;
+        self.webcam_req_seq += 1;
         let req_id = self.req_seq;
         let w_req_id = self.weather_req_seq;
         self.lat = lat;
@@ -972,6 +1024,11 @@ impl PhotoPlannerApp {
         self.weather_origin_lon = lon;
         self.scene_span_m = DEFAULT_TERRAIN_SPAN_M;
         self.stream_in_flight = false;
+        self.clouds_loading = false;
+        self.cloud_step_in_flight = false;
+        self.sightline_loading = false;
+        self.astro_loading = false;
+        self.webcams_loading = false;
         self.clicked_hit = None;
         self.custom_target = None;
         self.sightline_report = None;
@@ -984,11 +1041,14 @@ impl PhotoPlannerApp {
         self.webcam_error = None;
         self.cloud_solver = None;
         self.cloud_telemetry = None;
+        self.last_cloud_sig = None;
+        self.cached_golden_hours = None;
         self.hud.field_card_status = None;
+        self.last_interaction = Instant::now();
 
         self.trails.clear();
         if !self.user_scrubbed_time {
-            let (_, golden_ss) = compute_solar_golden_hours(lat, lon, &self.date_str, None);
+            let (_, golden_ss) = self.golden_hours_cached(None);
             self.local_hour = golden_ss;
         }
         if let Some(p) = preset {
@@ -1011,6 +1071,7 @@ impl PhotoPlannerApp {
         self.weather_error = None;
 
         let tx = self.bg_tx.clone();
+        let ctx_t2 = self.egui_ctx.clone();
         let tile_cache = Arc::clone(&self.tile_cache);
         let api_url = self.api_base_url.clone();
         let date_str = self.date_str.clone();
@@ -1020,6 +1081,7 @@ impl PhotoPlannerApp {
 
         // Thread 0: Instant XYZ Tile Pyramid Stream (~250-600ms anywhere in the US!)
         let tx_fast = self.bg_tx.clone();
+        let ctx_fast = self.egui_ctx.clone();
         let tc_fast = Arc::clone(&tile_cache);
         std::thread::spawn(move || {
             let scene = Arc::new(build_streamed_terrain_scene_data(
@@ -1030,10 +1092,12 @@ impl PhotoPlannerApp {
                 None,
             ));
             let _ = tx_fast.send(BgMessage::FastTileSceneReady { req_id, scene });
+            ctx_fast.request_repaint();
         });
 
         // Thread 0b: Real Switchback-Accurate Official Trails (Edge API / TrailDB / USGS Layer 37 / OSM)
         let tx_tr = self.bg_tx.clone();
+        let ctx_tr = self.egui_ctx.clone();
         let tc_tr = Arc::clone(&tile_cache);
         let api_tr = api_url.clone();
         std::thread::spawn(move || {
@@ -1051,10 +1115,12 @@ impl PhotoPlannerApp {
                 req_id,
                 trails: enriched,
             });
+            ctx_tr.request_repaint();
         });
 
         // Thread 1: Fast Weather (Edge API server if configured, else Tier-1 direct)
         let tx_w = self.bg_tx.clone();
+        let ctx_w = self.egui_ctx.clone();
         let date_w = date_str.clone();
         let api_w = api_url.clone();
         std::thread::spawn(move || {
@@ -1065,7 +1131,9 @@ impl PhotoPlannerApp {
                     let _ = tx_w.send(BgMessage::WeatherReady {
                         req_id: w_req_id,
                         report: Box::new(rep),
+                        is_final: true,
                     });
+                    ctx_w.request_repaint();
                     return;
                 }
             }
@@ -1075,6 +1143,7 @@ impl PhotoPlannerApp {
                     let _ = tx_w.send(BgMessage::WeatherReady {
                         req_id: w_req_id,
                         report: Box::new(rep1),
+                        is_final: false,
                     });
                 }
                 Err(e) => {
@@ -1084,6 +1153,7 @@ impl PhotoPlannerApp {
                     });
                 }
             }
+            ctx_w.request_repaint();
         });
 
         // Thread 2: 1m USGS 3DEP LiDAR core + HybridTerrain -> Tier-2 HRRR 3h Bracket + LUT
@@ -1108,6 +1178,7 @@ impl PhotoPlannerApp {
                 terrain: Arc::clone(&terrain),
                 scene: Arc::clone(&scene),
             });
+            ctx_t2.request_repaint();
 
             // If API server already served a full Tier-2 report, no redundant client HRRR parse needed
             if let Some(ref base) = api_url {
@@ -1116,7 +1187,9 @@ impl PhotoPlannerApp {
                     let _ = tx.send(BgMessage::WeatherReady {
                         req_id: w_req_id,
                         report: Box::new(rep),
+                        is_final: true,
                     });
+                    ctx_t2.request_repaint();
                     return;
                 }
             }
@@ -1124,14 +1197,11 @@ impl PhotoPlannerApp {
             let engine = WeatherEngine::default();
             match engine.fetch_tier1_fast(lat, lon, elev, &date_str, local_hour, Some(&terrain)) {
                 Ok(rep1) => {
-                    let _ = tx.send(BgMessage::WeatherReady {
-                        req_id: w_req_id,
-                        report: Box::new(rep1.clone()),
-                    });
                     let rep2 = engine.upgrade_to_tier2_hrrr(rep1, &terrain);
                     let _ = tx.send(BgMessage::WeatherReady {
                         req_id: w_req_id,
                         report: Box::new(rep2),
+                        is_final: true,
                     });
                 }
                 Err(e) => {
@@ -1141,6 +1211,7 @@ impl PhotoPlannerApp {
                     });
                 }
             }
+            ctx_t2.request_repaint();
         });
     }
 
@@ -1152,6 +1223,7 @@ impl PhotoPlannerApp {
         self.stream_in_flight = true;
         let tile_cache = Arc::clone(&self.tile_cache);
         let tx = self.bg_tx.clone();
+        let ctx_s = self.egui_ctx.clone();
         std::thread::spawn(move || {
             let scene = Arc::new(build_streamed_terrain_scene_data(
                 new_lat,
@@ -1167,6 +1239,7 @@ impl PhotoPlannerApp {
                 new_span_m,
                 scene,
             });
+            ctx_s.request_repaint();
         });
     }
 
@@ -1179,6 +1252,7 @@ impl PhotoPlannerApp {
         self.weather_origin_lon = self.lon;
 
         let tx = self.bg_tx.clone();
+        let ctx_w = self.egui_ctx.clone();
         let api_url = self.api_base_url.clone();
         let lat = self.lat;
         let lon = self.lon;
@@ -1194,7 +1268,9 @@ impl PhotoPlannerApp {
                     let _ = tx.send(BgMessage::WeatherReady {
                         req_id: w_req_id,
                         report: Box::new(rep),
+                        is_final: true,
                     });
+                    ctx_w.request_repaint();
                     return;
                 }
             }
@@ -1208,15 +1284,19 @@ impl PhotoPlannerApp {
                 terrain_opt.as_deref(),
             ) {
                 Ok(rep1) => {
+                    let has_terr = terrain_opt.is_some();
                     let _ = tx.send(BgMessage::WeatherReady {
                         req_id: w_req_id,
                         report: Box::new(rep1.clone()),
+                        is_final: !has_terr,
                     });
+                    ctx_w.request_repaint();
                     if let Some(terr) = terrain_opt {
                         let rep2 = engine.upgrade_to_tier2_hrrr(rep1, &terr);
                         let _ = tx.send(BgMessage::WeatherReady {
                             req_id: w_req_id,
                             report: Box::new(rep2),
+                            is_final: true,
                         });
                     }
                 }
@@ -1227,17 +1307,35 @@ impl PhotoPlannerApp {
                     });
                 }
             }
+            ctx_w.request_repaint();
         });
     }
 
-    fn start_cloud_volume_build(&mut self, weather: WeatherVisualState, sun_az: f32, sun_el: f32) {
+    fn start_cloud_volume_build(
+        &mut self,
+        weather: WeatherVisualState,
+        sun_az: f32,
+        sun_el: f32,
+        force: bool,
+    ) {
         let Some(scene) = self.scene_arc.clone() else {
             return;
         };
+        let sig = (
+            self.req_seq,
+            (weather.cloud_low * 10.0).round() as u8,
+            (weather.cloud_mid * 10.0).round() as u8,
+            (weather.cloud_high * 10.0).round() as u8,
+        );
+        if !force && self.last_cloud_sig == Some(sig) {
+            return;
+        }
+        self.last_cloud_sig = Some(sig);
         self.cloud_req_seq += 1;
         let cid = self.cloud_req_seq;
         self.clouds_loading = true;
         let tx = self.bg_tx.clone();
+        let ctx_c = self.egui_ctx.clone();
         std::thread::spawn(move || {
             let (solver, telemetry) =
                 build_fluid_cloud_volume(&scene, &weather, sun_az, sun_el.max(1.5));
@@ -1254,6 +1352,7 @@ impl PhotoPlannerApp {
                 z_top_m,
                 telemetry,
             });
+            ctx_c.request_repaint();
         });
     }
 
@@ -1268,6 +1367,7 @@ impl PhotoPlannerApp {
         self.last_cloud_step = Instant::now();
         let cid = self.cloud_req_seq;
         let tx = self.bg_tx.clone();
+        let ctx_c = self.egui_ctx.clone();
         std::thread::spawn(move || {
             if let Ok(mut guard) = solver_arc.lock() {
                 guard.step(0.45);
@@ -1285,6 +1385,7 @@ impl PhotoPlannerApp {
                     z_top_m,
                     telemetry,
                 });
+                ctx_c.request_repaint();
             }
         });
     }
@@ -1303,24 +1404,29 @@ impl PhotoPlannerApp {
         let date = NaiveDate::parse_from_str(&self.date_str, "%Y-%m-%d")
             .unwrap_or_else(|_| Local::now().date_naive());
         let tx = self.bg_tx.clone();
+        let ctx_sl = self.egui_ctx.clone();
         std::thread::spawn(move || {
-            if let Ok(db) = open_default_recreation_db() {
-                if let Ok(report) = analyze_custom_tripod_point(
-                    &db,
-                    &terrain,
-                    tripod_lat,
-                    tripod_lon,
-                    tgt_lat,
-                    tgt_lon,
-                    &tgt_name,
-                    date,
-                ) {
-                    let _ = tx.send(BgMessage::SightlineReady {
-                        req_id: sid,
-                        report: Box::new(report),
-                    });
-                }
-            }
+            let report = open_default_recreation_db()
+                .ok()
+                .and_then(|db| {
+                    analyze_custom_tripod_point(
+                        &db,
+                        &terrain,
+                        tripod_lat,
+                        tripod_lon,
+                        tgt_lat,
+                        tgt_lon,
+                        &tgt_name,
+                        date,
+                    )
+                    .ok()
+                })
+                .map(Box::new);
+            let _ = tx.send(BgMessage::SightlineReady {
+                req_id: sid,
+                report,
+            });
+            ctx_sl.request_repaint();
         });
     }
 
@@ -1331,16 +1437,20 @@ impl PhotoPlannerApp {
         self.place_error = None;
         let api_url = self.api_base_url.clone();
         let tx = self.bg_tx.clone();
+        let ctx_bg = self.egui_ctx.clone();
         std::thread::spawn(move || {
             let res = api_url
                 .as_deref()
                 .and_then(|u| fetch_geocode_from_api(u, &query).ok())
                 .map(Ok)
-                .unwrap_or_else(|| search_places(&query, &default_cache_dir()).map_err(|e| e.to_string()));
+                .unwrap_or_else(|| {
+                    search_places(&query, &default_cache_dir()).map_err(|e| e.to_string())
+                });
             let _ = tx.send(BgMessage::PlaceSearchReady {
                 req_id: pid,
                 results: res,
             });
+            ctx_bg.request_repaint();
         });
     }
 
@@ -1356,6 +1466,7 @@ impl PhotoPlannerApp {
         let phase = self.hud.hunt_phase;
         let date_str = self.date_str.clone();
         let tx = self.bg_tx.clone();
+        let ctx_bg = self.egui_ctx.clone();
         std::thread::spawn(move || {
             let res = api_url
                 .as_deref()
@@ -1376,6 +1487,7 @@ impl PhotoPlannerApp {
                 req_id: hid,
                 report: res,
             });
+            ctx_bg.request_repaint();
         });
     }
 
@@ -1391,12 +1503,14 @@ impl PhotoPlannerApp {
         let lon = self.lon;
         let date_str = self.date_str.clone();
         let tx = self.bg_tx.clone();
+        let ctx_bg = self.egui_ctx.clone();
         std::thread::spawn(move || {
             let rep = compute_astro_and_annual_calendar(&terrain, &name, lat, lon, &date_str);
             let _ = tx.send(BgMessage::AstroCalendarReady {
                 req_id: aid,
                 report: Box::new(rep),
             });
+            ctx_bg.request_repaint();
         });
     }
 
@@ -1409,6 +1523,7 @@ impl PhotoPlannerApp {
         let lat = self.lat;
         let lon = self.lon;
         let tx = self.bg_tx.clone();
+        let ctx_bg = self.egui_ctx.clone();
         std::thread::spawn(move || {
             let cams = api_url
                 .as_deref()
@@ -1419,12 +1534,14 @@ impl PhotoPlannerApp {
                 req_id: wid,
                 webcams: cams,
             });
+            ctx_bg.request_repaint();
             if let Some(cam) = first {
                 let res = fetch_live_webcam_frame(&cam).map_err(|e| e.to_string());
                 let _ = tx.send(BgMessage::WebcamFrameReady {
                     req_id: wid,
                     frame: res,
                 });
+                ctx_bg.request_repaint();
             }
         });
     }
@@ -1439,12 +1556,14 @@ impl PhotoPlannerApp {
         self.webcams_loading = true;
         self.webcam_error = None;
         let tx = self.bg_tx.clone();
+        let ctx_bg = self.egui_ctx.clone();
         std::thread::spawn(move || {
             let res = fetch_live_webcam_frame(&cam).map_err(|e| e.to_string());
             let _ = tx.send(BgMessage::WebcamFrameReady {
                 req_id: wid,
                 frame: res,
             });
+            ctx_bg.request_repaint();
         });
     }
 
@@ -1456,10 +1575,12 @@ impl PhotoPlannerApp {
         let lat = self.lat;
         let lon = self.lon;
         let tx = self.bg_tx.clone();
+        let ctx_bg = self.egui_ctx.clone();
         std::thread::spawn(move || {
             let res = download_offline_region_pack(&tile_cache, &name, lat, lon, 25.0)
                 .map_err(|e| e.to_string());
             let _ = tx.send(BgMessage::OfflinePackSaved { result: res });
+            ctx_bg.request_repaint();
         });
     }
 
@@ -1483,6 +1604,7 @@ impl PhotoPlannerApp {
                     self.camera.target.y = scene.center_elev_m - 120.0;
                     self.renderer
                         .upload_terrain_scene(&self.device, &self.queue, &scene);
+                    self.render_gen = self.render_gen.wrapping_add(1);
                     self.scene_arc = Some(scene);
                     self.rebuild_shaded_trails(true);
                     self.terrain_loading = false;
@@ -1505,6 +1627,7 @@ impl PhotoPlannerApp {
                         self.tree_count = scene.trees.len();
                         self.renderer
                             .upload_terrain_scene(&self.device, &self.queue, &scene);
+                        self.render_gen = self.render_gen.wrapping_add(1);
                         self.scene_arc = Some(scene);
                         self.rebuild_shaded_trails(true);
                     }
@@ -1538,6 +1661,7 @@ impl PhotoPlannerApp {
                     self.tree_count = scene.trees.len();
                     self.renderer
                         .upload_terrain_scene(&self.device, &self.queue, &scene);
+                    self.render_gen = self.render_gen.wrapping_add(1);
                     self.scene_arc = Some(scene);
                     self.rebuild_shaded_trails(true);
                     self.stream_in_flight = false;
@@ -1549,27 +1673,29 @@ impl PhotoPlannerApp {
                         self.rebuild_shaded_trails(true);
                     }
                 }
-                BgMessage::WeatherReady { req_id, report } if req_id == self.weather_req_seq => {
+                BgMessage::WeatherReady {
+                    req_id,
+                    report,
+                    is_final,
+                } if req_id == self.weather_req_seq => {
                     if let Some(ref lut) = report.corridor_lut {
                         self.renderer
                             .upload_corridor_lut(&self.device, &self.queue, lut);
+                        self.render_gen = self.render_gen.wrapping_add(1);
                     }
-                    if report.tier >= 2 || self.terrain_arc.is_none() {
+                    if is_final || report.tier >= 2 {
                         self.weather_loading = false;
                     }
                     let was_none = self.weather_report.is_none();
                     let upgraded = report.tier >= 2;
                     if !self.user_scrubbed_time {
-                        let (_, exact_golden_ss) = compute_solar_golden_hours(
-                            self.lat,
-                            self.lon,
-                            &self.date_str,
-                            Some(report.utc_offset_seconds),
-                        );
+                        let (_, exact_golden_ss) =
+                            self.golden_hours_cached(Some(report.utc_offset_seconds));
                         self.local_hour = exact_golden_ss;
                     }
                     self.weather_error = None;
                     self.weather_report = Some(*report);
+                    self.render_gen = self.render_gen.wrapping_add(1);
                     if !self.trails.is_empty() {
                         self.rebuild_shaded_trails(false);
                     }
@@ -1606,6 +1732,7 @@ impl PhotoPlannerApp {
                         z_base_m,
                         z_top_m,
                     );
+                    self.render_gen = self.render_gen.wrapping_add(1);
                     self.cloud_solver = Some(solver);
                     self.cloud_telemetry = Some(telemetry);
                     self.clouds_loading = false;
@@ -1630,6 +1757,7 @@ impl PhotoPlannerApp {
                         z_base_m,
                         z_top_m,
                     );
+                    self.render_gen = self.render_gen.wrapping_add(1);
                     self.cloud_telemetry = Some(telemetry);
                     self.cloud_step_in_flight = false;
                 }
@@ -1637,7 +1765,9 @@ impl PhotoPlannerApp {
                     if req_id == self.sightline_req_seq =>
                 {
                     self.sightline_loading = false;
-                    self.sightline_report = Some(*report);
+                    if let Some(r) = report {
+                        self.sightline_report = Some(*r);
+                    }
                 }
                 BgMessage::PlaceSearchReady { req_id, results } if req_id == self.place_req_seq => {
                     self.place_loading = false;
@@ -1723,7 +1853,7 @@ impl PhotoPlannerApp {
             }
         }
         if need_cloud_build && self.show_volumetric_clouds {
-            self.start_cloud_volume_build(active_visual, sun_az, sun_el);
+            self.start_cloud_volume_build(active_visual, sun_az, sun_el, false);
         }
     }
 }
@@ -1731,6 +1861,31 @@ impl PhotoPlannerApp {
 impl eframe::App for PhotoPlannerApp {
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
+
+        // Detect active user interaction (clicks, drags, scrolls, zooms, key presses) so ambient
+        // animations (like falling rain/snow) pause cleanly after 8s of inactivity -> 0% idle CPU/GPU.
+        let user_interacted = ctx.input(|i| {
+            i.pointer.any_pressed()
+                || i.pointer.any_released()
+                || i.pointer.any_down()
+                || i.smooth_scroll_delta.length_sq() > 0.01
+                || (i.zoom_delta() - 1.0).abs() > 0.001
+                || !i.keys_down.is_empty()
+                || i.events.iter().any(|e| {
+                    matches!(
+                        e,
+                        egui::Event::Key { pressed: true, .. }
+                            | egui::Event::Text(_)
+                            | egui::Event::PointerButton { .. }
+                            | egui::Event::MouseWheel { .. }
+                            | egui::Event::Zoom(_)
+                    )
+                })
+        });
+        if user_interacted {
+            self.last_interaction = Instant::now();
+        }
+        let window_focused = ctx.input(|i| i.viewport().focused).unwrap_or(true);
 
         let utc_off = self.weather_report.as_ref().map(|r| r.utc_offset_seconds);
         let (sun_az, sun_el) =
@@ -1771,8 +1926,9 @@ impl eframe::App for PhotoPlannerApp {
             }
         }
 
-        // Live 3D Fluid Wind Advection stepping (~1.5 Hz on worker thread when toggled on)
-        if self.show_volumetric_clouds
+        // Live 3D Fluid Wind Advection stepping (~1.5 Hz on worker thread when toggled on & focused)
+        if window_focused
+            && self.show_volumetric_clouds
             && self.live_wind_evolution
             && self.cloud_solver.is_some()
             && !self.cloud_step_in_flight
@@ -1840,7 +1996,23 @@ impl eframe::App for PhotoPlannerApp {
             self.camera.clamp_above_terrain(g_elev);
         }
 
+        // Gate ambient precipitation shader clock so idle or unfocused windows stay completely still
+        let has_precip = self.show_precip
+            && (active_visual.rain_intensity > 0.03 || active_visual.snow_intensity > 0.03);
+        let precip_anim_active = has_precip
+            && window_focused
+            && self.last_interaction.elapsed() < std::time::Duration::from_secs(8);
+        if precip_anim_active {
+            // Quantize to 20 Hz (50ms) so rain/snow stays fluid without burning 60-120 FPS GPU!
+            self.frozen_anim_time_sec =
+                (self.start_instant.elapsed().as_secs_f32() * 20.0).floor() / 20.0;
+        } else if self.live_wind_evolution && window_focused && self.show_volumetric_clouds {
+            self.frozen_anim_time_sec =
+                (self.start_instant.elapsed().as_secs_f32() * 2.0).floor() / 2.0;
+        }
+
         // Full-bleed edge-to-edge 3D wgpu viewport
+        let mut viewport_target_size = (256u32, 256u32);
         egui::CentralPanel::default()
             .frame(egui::Frame::NONE.fill(egui::Color32::from_rgb(6, 10, 19)))
             .show(ui, |ui| {
@@ -1848,8 +2020,10 @@ impl eframe::App for PhotoPlannerApp {
                 let ppp = ctx.pixels_per_point();
                 let target_w = ((avail.x * ppp).round() as u32).clamp(256, 3840);
                 let target_h = ((avail.y * ppp).round() as u32).clamp(256, 2160);
+                viewport_target_size = (target_w, target_h);
 
                 if self.renderer.resize(&self.device, target_w, target_h) {
+                    self.render_gen = self.render_gen.wrapping_add(1);
                     if let (Some(rs), Some(tid)) = (frame.wgpu_render_state(), self.tex_id) {
                         let mut egui_r = rs.renderer.write();
                         egui_r.update_egui_texture_from_wgpu_texture(
@@ -1864,7 +2038,7 @@ impl eframe::App for PhotoPlannerApp {
                 let params = FrameParams {
                     sun_azimuth_deg: sun_az,
                     sun_elevation_deg: sun_el,
-                    time_sec: self.start_instant.elapsed().as_secs_f32(),
+                    time_sec: self.frozen_anim_time_sec,
                     surface_style: self.surface_style,
                     shadow_depth: self.shadow_depth,
                     show_trees: self.show_trees,
@@ -1875,8 +2049,14 @@ impl eframe::App for PhotoPlannerApp {
                     show_volumetric_clouds: self.show_volumetric_clouds,
                     weather: active_visual,
                 };
-                self.renderer
-                    .render_frame(&self.device, &self.queue, &self.camera, &params);
+                // Skip full 3D wgpu pass (terrain + 31k trees + 50k trail verts + volumetric cloud raymarch)
+                // whenever nothing affecting the 3D scene changed (e.g. HUD hovers, tooltips, idle, spinners)!
+                let fp = self.compute_frame_fingerprint(target_w, target_h, &params);
+                if self.last_render_fingerprint != Some(fp) {
+                    self.renderer
+                        .render_frame(&self.device, &self.queue, &self.camera, &params);
+                    self.last_render_fingerprint = Some(fp);
+                }
 
                 if let Some(tid) = self.tex_id {
                     let resp = ui.add(
@@ -2109,6 +2289,7 @@ impl eframe::App for PhotoPlannerApp {
             });
 
         // Unified Single-Panel Translucent Glass HUD
+        let (sunrise_golden_h, sunset_golden_h) = self.golden_hours_cached(utc_off);
         let custom_tgt_name = self.custom_target.as_ref().map(|t| t.2.as_str());
         let drifted_km = approx_distance_km(
             self.lat,
@@ -2121,12 +2302,6 @@ impl eframe::App for PhotoPlannerApp {
             .api_base_url
             .as_deref()
             .unwrap_or("Direct Client (set PHOTOPLANNER_API_URL for Edge Server)");
-        let (sunrise_golden_h, sunset_golden_h) = compute_solar_golden_hours(
-            self.lat,
-            self.lon,
-            &self.date_str,
-            self.weather_report.as_ref().map(|r| r.utc_offset_seconds),
-        );
         let prev_local_hour = self.local_hour;
 
         let mut hc = HudContext {
@@ -2213,12 +2388,7 @@ impl eframe::App for PhotoPlannerApp {
             if new_date != self.date_str {
                 self.date_str = new_date;
                 if !self.user_scrubbed_time {
-                    let (_, gs) = compute_solar_golden_hours(
-                        self.lat,
-                        self.lon,
-                        &self.date_str,
-                        self.weather_report.as_ref().map(|r| r.utc_offset_seconds),
-                    );
+                    let (_, gs) = self.golden_hours_cached(utc_off);
                     self.local_hour = gs;
                 }
                 self.astro_report = None;
@@ -2234,12 +2404,7 @@ impl eframe::App for PhotoPlannerApp {
                 if next_s != self.date_str {
                     self.date_str = next_s;
                     if !self.user_scrubbed_time {
-                        let (_, gs) = compute_solar_golden_hours(
-                            self.lat,
-                            self.lon,
-                            &self.date_str,
-                            self.weather_report.as_ref().map(|r| r.utc_offset_seconds),
-                        );
+                        let (_, gs) = self.golden_hours_cached(utc_off);
                         self.local_hour = gs;
                     }
                     self.astro_report = None;
@@ -2304,7 +2469,7 @@ impl eframe::App for PhotoPlannerApp {
             let next_vis = self
                 .weather_override
                 .visual_state_override(base_visual, self.center_elev_m);
-            self.start_cloud_volume_build(next_vis, sun_az, sun_el);
+            self.start_cloud_volume_build(next_vis, sun_az, sun_el, true);
         }
         if actions.save_offline_pack {
             self.start_offline_pack_download();
@@ -2382,11 +2547,48 @@ impl eframe::App for PhotoPlannerApp {
             }
         }
 
-        if active_visual.rain_intensity > 0.02
-            || active_visual.snow_intensity > 0.02
-            || active_visual.fog_density > 0.02
-            || self.live_wind_evolution
-            || self.terrain_loading
+        // Check if input or HUD controls mutated 3D scene state AFTER render_frame ran on this frame.
+        let post_utc_off = self.weather_report.as_ref().map(|r| r.utc_offset_seconds);
+        let (post_sun_az, post_sun_el) = compute_sun(
+            self.lat,
+            self.lon,
+            &self.date_str,
+            self.local_hour,
+            post_utc_off,
+        );
+        let post_base_vis = self
+            .weather_report
+            .as_ref()
+            .map(|r| {
+                r.verdict_for_hour(self.local_hour.round() as usize)
+                    .1
+                    .visual_state
+            })
+            .unwrap_or_default();
+        let post_active_vis = self
+            .weather_override
+            .visual_state_override(post_base_vis, self.center_elev_m);
+        let post_params = FrameParams {
+            sun_azimuth_deg: post_sun_az,
+            sun_elevation_deg: post_sun_el,
+            time_sec: self.frozen_anim_time_sec,
+            surface_style: self.surface_style,
+            shadow_depth: self.shadow_depth,
+            show_trees: self.show_trees,
+            show_precip: self.show_precip,
+            show_trails: self.show_trails,
+            show_light_rays: self.show_light_rays,
+            light_ray_opacity: self.light_ray_opacity,
+            show_volumetric_clouds: self.show_volumetric_clouds,
+            weather: post_active_vis,
+        };
+        let post_fp = self.compute_frame_fingerprint(
+            viewport_target_size.0,
+            viewport_target_size.1,
+            &post_params,
+        );
+
+        let any_loading = self.terrain_loading
             || self.stream_in_flight
             || self.weather_loading
             || self.trails_loading
@@ -2396,10 +2598,21 @@ impl eframe::App for PhotoPlannerApp {
             || self.hunt_loading
             || self.astro_loading
             || self.webcams_loading
-            || self.offline_pack_saving
-        {
+            || self.offline_pack_saving;
+
+        if self.last_render_fingerprint != Some(post_fp) {
+            // Render the updated camera/sun/toggle state on the very next frame (0 lag), then settle!
             ctx.request_repaint();
+        } else if any_loading {
+            // Workers call ctx.request_repaint() the instant they finish; cap fallback poll at 10 Hz.
+            ctx.request_repaint_after(std::time::Duration::from_millis(100));
+        } else if precip_anim_active {
+            // Smooth 20 FPS falling rain/snow for 8s after user interaction, then pauses cleanly to 0% idle!
+            ctx.request_repaint_after(std::time::Duration::from_millis(50));
+        } else if self.live_wind_evolution && window_focused && self.show_volumetric_clouds {
+            ctx.request_repaint_after(std::time::Duration::from_millis(650));
         }
+        // Otherwise: do NOT call request_repaint -> true 0% idle CPU & GPU!
     }
 }
 
@@ -2429,6 +2642,56 @@ fn main() -> Result<()> {
         Box::new(move |cc| Ok(Box::new(PhotoPlannerApp::new(cc, start_preset)))),
     )
     .map_err(|e| anyhow::anyhow!("eframe error: {}", e))
+}
+
+fn compute_scene_fingerprint(
+    render_gen: u64,
+    target_w: u32,
+    target_h: u32,
+    camera: &SceneCamera,
+    params: &FrameParams,
+) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    render_gen.hash(&mut h);
+    target_w.hash(&mut h);
+    target_h.hash(&mut h);
+    (camera.mode as u8).hash(&mut h);
+    camera.target.x.to_bits().hash(&mut h);
+    camera.target.y.to_bits().hash(&mut h);
+    camera.target.z.to_bits().hash(&mut h);
+    camera.yaw_deg.to_bits().hash(&mut h);
+    camera.pitch_deg.to_bits().hash(&mut h);
+    camera.distance_m.to_bits().hash(&mut h);
+    camera.eye_pos.x.to_bits().hash(&mut h);
+    camera.eye_pos.y.to_bits().hash(&mut h);
+    camera.eye_pos.z.to_bits().hash(&mut h);
+    camera.look_az_deg.to_bits().hash(&mut h);
+    camera.look_pitch_deg.to_bits().hash(&mut h);
+    camera.focal_length_mm.to_bits().hash(&mut h);
+    params.sun_azimuth_deg.to_bits().hash(&mut h);
+    params.sun_elevation_deg.to_bits().hash(&mut h);
+    params.time_sec.to_bits().hash(&mut h);
+    (params.surface_style as u8).hash(&mut h);
+    params.shadow_depth.to_bits().hash(&mut h);
+    params.show_trees.hash(&mut h);
+    params.show_precip.hash(&mut h);
+    params.show_trails.hash(&mut h);
+    params.show_light_rays.hash(&mut h);
+    params.light_ray_opacity.to_bits().hash(&mut h);
+    params.show_volumetric_clouds.hash(&mut h);
+    let w = &params.weather;
+    w.rain_intensity.to_bits().hash(&mut h);
+    w.snow_intensity.to_bits().hash(&mut h);
+    w.surface_wetness.to_bits().hash(&mut h);
+    w.snow_cover_factor.to_bits().hash(&mut h);
+    w.cloud_low.to_bits().hash(&mut h);
+    w.cloud_mid.to_bits().hash(&mut h);
+    w.cloud_high.to_bits().hash(&mut h);
+    w.fog_density.to_bits().hash(&mut h);
+    w.storm_darkening.to_bits().hash(&mut h);
+    w.direct_transmittance.to_bits().hash(&mut h);
+    h.finish()
 }
 
 #[cfg(test)]
@@ -2465,6 +2728,45 @@ mod tests {
             (19.7..=20.2).contains(&ss_sum),
             "Expected summer sunset golden hour ~20:00, got {:.2}",
             ss_sum
+        );
+    }
+
+    #[test]
+    fn test_compute_scene_fingerprint_idle_stability_and_invalidation() {
+        let cam = SceneCamera::default();
+        let params = FrameParams::default();
+        let base = compute_scene_fingerprint(1, 2880, 1800, &cam, &params);
+        // Identical idle state produces identical fingerprint -> 3D wgpu pass is skipped!
+        assert_eq!(base, compute_scene_fingerprint(1, 2880, 1800, &cam, &params));
+
+        // GPU upload generation bump invalidates
+        assert_ne!(base, compute_scene_fingerprint(2, 2880, 1800, &cam, &params));
+
+        // Viewport resize invalidates
+        assert_ne!(base, compute_scene_fingerprint(1, 1440, 900, &cam, &params));
+
+        // Camera change invalidates
+        let mut cam2 = cam.clone();
+        cam2.yaw_deg += 0.25;
+        assert_ne!(base, compute_scene_fingerprint(1, 2880, 1800, &cam2, &params));
+
+        // Sun / toggle / weather / animation clock changes invalidate
+        let mut p_sun = params.clone();
+        p_sun.sun_elevation_deg += 0.1;
+        assert_ne!(base, compute_scene_fingerprint(1, 2880, 1800, &cam, &p_sun));
+
+        let mut p_trails = params.clone();
+        p_trails.show_trails = !p_trails.show_trails;
+        assert_ne!(
+            base,
+            compute_scene_fingerprint(1, 2880, 1800, &cam, &p_trails)
+        );
+
+        let mut p_rain = params;
+        p_rain.weather.rain_intensity = 0.8;
+        assert_ne!(
+            base,
+            compute_scene_fingerprint(1, 2880, 1800, &cam, &p_rain)
         );
     }
 }

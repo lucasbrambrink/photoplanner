@@ -765,12 +765,18 @@ pub fn draw_hud(ctx: &egui::Context, hud: &mut HudState, hc: &mut HudContext<'_>
                                 .size(11.0)
                                 .color(Color32::from_rgb(252, 165, 165)),
                         );
-                    } else {
+                    } else if hc.weather_loading {
                         ui.spinner();
                         ui.label(
                             egui::RichText::new("Fetching NOAA NWS + HRRR...")
                                 .size(11.5)
                                 .color(Color32::from_rgb(203, 213, 225)),
+                        );
+                    } else {
+                        ui.label(
+                            egui::RichText::new("Weather unavailable (click refresh)")
+                                .size(11.0)
+                                .color(Color32::from_rgb(148, 163, 184)),
                         );
                     }
 
