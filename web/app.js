@@ -6226,7 +6226,7 @@ let _cachedRibbonSlices = [];
 let _archetypeDelegationBound = false;
 
 const CHAPTER_SHORT_ARCH_LABEL = {
-  giant_softbox: "Softbox",
+  giant_softbox: "Overcast",
   clearing_storm: "Storm",
   atmospheric_diffusion: "Mist",
   high_thin_veil: "Veil",
@@ -6421,18 +6421,42 @@ function renderLightChaptersStrip(minutes) {
   }
 
   const activeId = activeCh?.id || "";
-  const key = `${activeId}|${chapters.map((c) => `${c.id}:${c.peak_minutes}:${c.light_archetypes?.dominant_id}:${c.light_archetypes?.dominant_pct}`).join(",")}`;
+  const hasWeather = Boolean(state.weatherReport);
+  const key = `${hasWeather ? "live" : state.weatherLoadState}|${activeId}|${chapters
+    .map((c) => {
+      const a = c.light_archetypes || {};
+      const pct = a.dominant_pct ?? a.dominant_probability_pct ?? (a.probabilities?.[a.dominant_id] || 0);
+      return `${c.id}:${c.peak_minutes}:${a.dominant_id}:${pct}`;
+    })
+    .join(",")}`;
   if (key === _lastChaptersRenderKey) return;
   _lastChaptersRenderKey = key;
 
   stripEl.innerHTML = chapters
     .map((ch) => {
+      const isAct = ch.id === activeId;
+      if (!hasWeather) {
+        const statusTxt = state.weatherLoadState === "error" ? "No forecast" : "Loading…";
+        const tip = `${ch.full_label} (${ch.start_local}–${ch.end_local}) · ${statusTxt}`;
+        return `
+          <button
+            type="button"
+            class="light-chapter-btn${isAct ? " is-active" : ""}"
+            data-chapter-jump="${escapeHtmlText(ch.id)}"
+            aria-pressed="${isAct ? "true" : "false"}"
+            title="${escapeHtmlText(tip)}"
+            style="--chap-col:#64748b;"
+          >
+            <span class="light-chapter-name">${escapeHtmlText(ch.label)}</span>
+            <span class="light-chapter-time">${escapeHtmlText(ch.peak_local)}</span>
+            <span class="light-chapter-odds">${statusTxt}</span>
+          </button>`;
+      }
       const arch = ch.light_archetypes || {};
       const domId = arch.dominant_id || "filtered_gold";
-      const domPct = arch.dominant_pct ?? (arch.probabilities?.[domId] || 0);
+      const domPct = arch.dominant_pct ?? arch.dominant_probability_pct ?? (arch.probabilities?.[domId] || 0);
       const meta = getArchetypeMeta(domId);
       const shortArch = CHAPTER_SHORT_ARCH_LABEL[domId] || meta.short_name;
-      const isAct = ch.id === activeId;
       const tip = `${ch.full_label} (${ch.start_local}–${ch.end_local}) · ${meta.name} ${domPct}%`;
       return `
         <button
@@ -6461,8 +6485,14 @@ function renderTimelineArchetypeRibbon() {
   const ribbonKey = [
     state.landmark,
     state.date,
-    wr ? `${wr.phase}|${wr.source}|${wr.hourly_timeline?.length || 0}` : "solar-only",
-    chapters.map((c) => `${c.peak_minutes}:${c.light_archetypes?.dominant_id}:${c.light_archetypes?.dominant_pct}`).join(","),
+    wr ? `${wr.phase}|${wr.source}|${wr.hourly_timeline?.length || 0}` : `pending:${state.weatherLoadState}`,
+    chapters
+      .map((c) => {
+        const a = c.light_archetypes || {};
+        const pct = a.dominant_pct ?? a.dominant_probability_pct ?? (a.probabilities?.[a.dominant_id] || 0);
+        return `${c.peak_minutes}:${a.dominant_id}:${pct}`;
+      })
+      .join(","),
   ].join("||");
   if (ribbonKey === _lastRibbonRenderKey) return;
   _lastRibbonRenderKey = ribbonKey;
@@ -6473,6 +6503,14 @@ function renderTimelineArchetypeRibbon() {
   const W = canvas.width;
   const H = canvas.height;
   ctx.clearRect(0, 0, W, H);
+
+  // Never paint fake clear-sky golden bars while real NWP weather is still syncing
+  if (!wr) {
+    ctx.fillStyle = "rgba(100, 116, 139, 0.35)";
+    ctx.fillRect(0, 0, W, H);
+    _cachedRibbonSlices = [];
+    return;
+  }
 
   // Sample 144 slices across 0..1440 min (every 10 minutes) for smooth stacked 100% archetype bands
   const nSlices = 144;
@@ -6874,11 +6912,17 @@ function renderLightArchetypeScenarioUI(dist, activeId, hourlyMet = null, physSt
     vpPillsEl.innerHTML = pillsHtml + mixChipHtml;
   }
 
-  // Live conditions update when scrubbing hourly timeline
-  if (hourlyMet) {
-    const condEl = document.getElementById("brief-temp-wind");
-    if (condEl && Number.isFinite(hourlyMet.tempF) && Number.isFinite(hourlyMet.windMph)) {
-      condEl.textContent = `${hourlyMet.tempF}°F · ${hourlyMet.windMph} mph`;
+  // Live conditions update when scrubbing hourly timeline (include live cloud deck % so overcast/rain is unmistakable)
+  const condEl = document.getElementById("brief-temp-wind");
+  if (condEl) {
+    if (!state.weatherReport) {
+      condEl.textContent = state.weatherLoadState === "error" ? "Unavailable" : "Loading…";
+    } else if (hourlyMet && Number.isFinite(hourlyMet.tempF) && Number.isFinite(hourlyMet.windMph)) {
+      const maxCloud = Math.round(
+        Math.max(hourlyMet.cloudLowPct || 0, hourlyMet.cloudMidPct || 0, hourlyMet.cloudHighPct || 0)
+      );
+      const skyTag = maxCloud >= 75 ? `☁ ${maxCloud}%` : maxCloud >= 30 ? `⛅ ${maxCloud}%` : `☀ ${maxCloud}%`;
+      condEl.textContent = `${skyTag} · ${hourlyMet.tempF}°F · ${hourlyMet.windMph} mph`;
     }
   }
 }
@@ -6917,9 +6961,13 @@ function syncBriefVerdictHero(w) {
 
   const condEl = document.getElementById("brief-temp-wind");
   if (condEl) {
+    const maxCloud = Math.round(
+      Math.max(w.cloud_low_pct || 0, w.cloud_mid_pct || 0, w.cloud_high_pct || 0)
+    );
+    const skyTag = maxCloud >= 75 ? `☁ ${maxCloud}%` : maxCloud >= 30 ? `⛅ ${maxCloud}%` : `☀ ${maxCloud}%`;
     const temp = w.temp_sunset_f != null ? `${Math.round(w.temp_sunset_f)}°F` : "--";
     const wind = w.wind_mph != null ? `${Math.round(w.wind_mph)} mph` : "--";
-    condEl.textContent = `${temp} · ${wind}`;
+    condEl.textContent = `${skyTag} · ${temp} · ${wind}`;
   }
 
   _lastArchetypeUiKey = "";
@@ -7863,6 +7911,8 @@ async function loadLandmarkScenario(customCoord = undefined) {
   state.cachedTruthReport = null;
   state.cachedTruthKey = "";
   state.weatherReport = null;
+  state.weatherLoadState = "loading";
+  state.weatherErrorMsg = "";
   state.trailPhotoTarget = null;
   state.pinnedArchetypeId =
     pendingBootArchetype && ARCHETYPE_VISUAL_PROFILES[pendingBootArchetype]
@@ -7944,10 +7994,10 @@ async function loadLandmarkScenario(customCoord = undefined) {
       signal
     );
 
-    // Start weather corridor request in parallel, but render 3D terrain immediately when DEM arrives!
+    // Start weather corridor request in parallel at normal priority so live clouds arrive fast
     const weatherPromise = fetch(
       `/api/weather-forecast?lat=${lm.summit_lat}&lon=${lm.summit_lon}&date=${encodeURIComponent(state.date)}&phase=sunset&sun_az=${initAz}&sun_el=${initEl}&elev_m=${lm.summit_elevation_m}&engine=${encodeURIComponent(state.weatherEngine)}&replay_mode=${initReplay}`,
-      { signal, priority: "low" }
+      { signal }
     );
 
     const terrainPatchData = await terrainPatchPromise;
@@ -7983,6 +8033,11 @@ async function loadLandmarkScenario(customCoord = undefined) {
         const wDoc = await weatherRes.json();
         if (reqSeq !== scenarioLoadSeq || signal.aborted) return;
         state.weatherReport = wDoc;
+        state.weatherLoadState = "ready";
+        state.weatherErrorMsg = "";
+        _lastArchetypeUiKey = "";
+        _lastChaptersRenderKey = "";
+        _lastRibbonRenderKey = "";
         if (isPast) {
           state.cachedTruthReport = state.weatherReport;
           state.cachedTruthKey = truthKey;
@@ -8004,7 +8059,14 @@ async function loadLandmarkScenario(customCoord = undefined) {
       .catch((wErr) => {
         if (wErr?.name === "AbortError" || reqSeq !== scenarioLoadSeq) return;
         console.warn("Weather corridor fetch failed:", wErr);
-        if (modeEl) modeEl.textContent = "AUTO · GEOMETRY READY";
+        state.weatherReport = null;
+        state.weatherLoadState = "error";
+        state.weatherErrorMsg = String(wErr?.message || "Weather forecast unavailable");
+        _lastArchetypeUiKey = "";
+        _lastChaptersRenderKey = "";
+        _lastRibbonRenderKey = "";
+        updateSunRaysAndShader();
+        if (modeEl) modeEl.textContent = "Forecast unavailable";
         if (leverEl) leverEl.textContent = "3D terrain & solar geometry ready; atmospheric corridor forecast temporarily unavailable.";
       });
 
