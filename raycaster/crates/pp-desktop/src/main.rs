@@ -52,6 +52,12 @@ struct Cli {
     /// Draw 3D trail ribbons in screenshot
     #[arg(long)]
     show_trails: bool,
+    /// Hide the 3D light-ray vector field & shadow boundaries (shown by default)
+    #[arg(long)]
+    no_light_rays: bool,
+    /// Light-ray vector field intensity multiplier (0.0..2.0)
+    #[arg(long, default_value_t = 1.0)]
+    ray_opacity: f32,
     /// Run live Tier-1 + Tier-2 HRRR S3 weather + GPU compute shadow benchmark and exit
     #[arg(long)]
     bench: bool,
@@ -309,6 +315,8 @@ fn run_headless_screenshot(cli: &Cli, out_path: &std::path::Path) -> Result<()> 
         show_trees: true,
         show_precip: true,
         show_trails: cli.show_trails,
+        show_light_rays: !cli.no_light_rays,
+        light_ray_opacity: cli.ray_opacity,
         weather: visual,
     };
 
@@ -323,12 +331,13 @@ fn run_headless_screenshot(cli: &Cli, out_path: &std::path::Path) -> Result<()> 
         out_path,
     )?;
     println!(
-        "Rendered {} ({}x{}, {} trees, trails={}, vf={}, sun={:.1}°/{:.1}°) -> {}",
+        "Rendered {} ({}x{}, {} trees, trails={}, rays={}, vf={}, sun={:.1}°/{:.1}°) -> {}",
         preset.name,
         cli.width,
         cli.height,
         scene_data.trees.len(),
         trail_verts.len() / 6,
+        !cli.no_light_rays,
         cli.viewfinder,
         sun_az,
         eval_el,
@@ -370,6 +379,8 @@ struct PhotoPlannerApp {
     show_trees: bool,
     show_precip: bool,
     show_trails: bool,
+    show_light_rays: bool,
+    light_ray_opacity: f32,
     hud: HudState,
 
     start_instant: Instant,
@@ -424,6 +435,8 @@ impl PhotoPlannerApp {
             show_trees: true,
             show_precip: true,
             show_trails: true,
+            show_light_rays: true,
+            light_ray_opacity: 1.0,
             hud: HudState::default(),
             start_instant: Instant::now(),
             req_seq: 0,
@@ -620,6 +633,8 @@ impl eframe::App for PhotoPlannerApp {
                     show_trees: self.show_trees,
                     show_precip: self.show_precip,
                     show_trails: self.show_trails,
+                    show_light_rays: self.show_light_rays,
+                    light_ray_opacity: self.light_ray_opacity,
                     weather: active_visual,
                 };
                 self.renderer
@@ -676,6 +691,8 @@ impl eframe::App for PhotoPlannerApp {
             &mut self.show_trees,
             &mut self.show_precip,
             &mut self.show_trails,
+            &mut self.show_light_rays,
+            &mut self.light_ray_opacity,
             &mut self.camera,
             self.weather_report.as_ref(),
             scrubbed_verdict.as_ref(),

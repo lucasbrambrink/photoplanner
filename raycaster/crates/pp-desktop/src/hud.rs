@@ -247,6 +247,8 @@ pub fn draw_hud(
     show_trees: &mut bool,
     show_precip: &mut bool,
     show_trails: &mut bool,
+    show_light_rays: &mut bool,
+    light_ray_opacity: &mut f32,
     camera: &mut SceneCamera,
     weather: Option<&WeatherReport>,
     scrubbed_verdict: Option<&ActionableVerdict>,
@@ -336,6 +338,15 @@ pub fn draw_hud(
                         .clicked()
                     {
                         actions.jump_hour = Some(17.5);
+                    }
+
+                    ui.separator();
+
+                    if pill_button(ui, "☀ Rays", *show_light_rays)
+                        .on_hover_text("Toggle 3D Light-Ray Vector Field & Shadow Boundaries")
+                        .clicked()
+                    {
+                        *show_light_rays = !*show_light_rays;
                     }
 
                     ui.separator();
@@ -754,6 +765,10 @@ pub fn draw_hud(
                                 });
                             }
                             ui.add_space(6.0);
+                            ui.checkbox(show_light_rays, "3D Light-Ray Vector Field & Shadow Boundaries");
+                            if *show_light_rays {
+                                ui.add(egui::Slider::new(light_ray_opacity, 0.25..=1.8).text("Light Ray Intensity"));
+                            }
                             ui.add(egui::Slider::new(shadow_depth, 0.7..=1.55).text("Shadow Darkness"));
                             ui.checkbox(show_trees, "3D Instanced Conifer Forests");
                             ui.checkbox(show_trails, "3D Trail Ribbons");

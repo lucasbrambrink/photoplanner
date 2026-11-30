@@ -9,8 +9,8 @@
 
 use crate::camera::SceneCamera;
 use crate::mesh::{
-    build_conifer_mesh, build_warped_terrain_mesh, TerrainVertex, TrailVertex, TreeInstance,
-    TreeVertex,
+    build_conifer_mesh, build_light_ray_field_mesh, build_warped_terrain_mesh, LightRayVertex,
+    TerrainVertex, TrailVertex, TreeInstance, TreeVertex,
 };
 use crate::terrain_data::TerrainSceneData;
 use anyhow::{anyhow, Result};
@@ -42,6 +42,10 @@ pub struct FrameParams {
     pub show_trees: bool,
     pub show_precip: bool,
     pub show_trails: bool,
+    /// Draw 3D GPU vector field of light rays, directional arrowheads & shadow-casting boundaries
+    pub show_light_rays: bool,
+    /// Visual intensity multiplier for the 3D light-ray vector field (`0.2..1.8`, default `1.0`)
+    pub light_ray_opacity: f32,
     pub weather: WeatherVisualState,
 }
 
@@ -56,6 +60,8 @@ impl Default for FrameParams {
             show_trees: true,
             show_precip: true,
             show_trails: true,
+            show_light_rays: true,
+            light_ray_opacity: 1.0,
             weather: WeatherVisualState::default(),
         }
     }
@@ -75,6 +81,7 @@ struct SceneUniforms {
     fog_params: [f32; 4],
     wind_storm: [f32; 4],
     render_flags: [f32; 4],
+    ray_params: [f32; 4],
 }
 
 #[repr(C)]
@@ -102,6 +109,7 @@ pub struct PhotoRenderer {
     terrain_pipeline: wgpu::RenderPipeline,
     trees_pipeline: wgpu::RenderPipeline,
     trails_pipeline: wgpu::RenderPipeline,
+    light_rays_pipeline: wgpu::RenderPipeline,
     precip_pipeline: wgpu::RenderPipeline,
 
     terrain_vb: wgpu::Buffer,
@@ -116,6 +124,9 @@ pub struct PhotoRenderer {
 
     trail_vb: Option<wgpu::Buffer>,
     trail_vert_count: u32,
+
+    light_rays_vb: wgpu::Buffer,
+    light_rays_vert_count: u32,
 
     sampler_linear: wgpu::Sampler,
 
@@ -252,6 +263,7 @@ impl PhotoRenderer {
             fog_params: [100.0, 400.0, 0.0, 0.08],
             wind_storm: [3.0, 1.0, 0.0, 0.4],
             render_flags: [0.0, 1.24, 1.0, 0.0],
+            ray_params: [1.0, 0.0, 0.0, 0.0],
         };
         let uniform_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("pp_scene_uniforms"),
@@ -405,13 +417,13 @@ impl PhotoRenderer {
                 },
                 wgpu::BindGroupLayoutEntry {
                     binding: 5,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
                     ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
                     count: None,
                 },
                 wgpu::BindGroupLayoutEntry {
                     binding: 6,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
                     ty: wgpu::BindingType::Texture {
                         sample_type: wgpu::TextureSampleType::Float { filterable: true },
                         view_dimension: wgpu::TextureViewDimension::D2,
@@ -421,7 +433,7 @@ impl PhotoRenderer {
                 },
                 wgpu::BindGroupLayoutEntry {
                     binding: 7,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
                     ty: wgpu::BindingType::Texture {
                         sample_type: wgpu::TextureSampleType::Float { filterable: true },
                         view_dimension: wgpu::TextureViewDimension::D2,
@@ -485,6 +497,10 @@ impl PhotoRenderer {
         let trails_mod = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("trails.wgsl"),
             source: wgpu::ShaderSource::Wgsl(include_str!("shaders/trails.wgsl").into()),
+        });
+        let light_rays_mod = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("light_rays.wgsl"),
+            source: wgpu::ShaderSource::Wgsl(include_str!("shaders/light_rays.wgsl").into()),
         });
         let precip_mod = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("precip.wgsl"),
@@ -696,6 +712,59 @@ impl PhotoRenderer {
             cache: None,
         });
 
+        let light_rays_blend = wgpu::BlendState {
+            color: wgpu::BlendComponent {
+                src_factor: wgpu::BlendFactor::SrcAlpha,
+                dst_factor: wgpu::BlendFactor::One,
+                operation: wgpu::BlendOperation::Add,
+            },
+            alpha: wgpu::BlendComponent::OVER,
+        };
+        let light_rays_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("pp_light_rays_pipeline"),
+            layout: Some(&terrain_pl),
+            vertex: wgpu::VertexState {
+                module: &light_rays_mod,
+                entry_point: Some("vs_main"),
+                buffers: &[Some(wgpu::VertexBufferLayout {
+                    array_stride: std::mem::size_of::<LightRayVertex>() as wgpu::BufferAddress,
+                    step_mode: wgpu::VertexStepMode::Vertex,
+                    attributes: &[
+                        wgpu::VertexAttribute { offset: 0, shader_location: 0, format: wgpu::VertexFormat::Float32 },
+                        wgpu::VertexAttribute { offset: 4, shader_location: 1, format: wgpu::VertexFormat::Float32 },
+                        wgpu::VertexAttribute { offset: 8, shader_location: 2, format: wgpu::VertexFormat::Float32 },
+                        wgpu::VertexAttribute { offset: 12, shader_location: 3, format: wgpu::VertexFormat::Float32x3 },
+                    ],
+                })],
+                compilation_options: Default::default(),
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &light_rays_mod,
+                entry_point: Some("fs_main"),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: target_format,
+                    blend: Some(light_rays_blend),
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+                compilation_options: Default::default(),
+            }),
+            primitive: wgpu::PrimitiveState {
+                topology: wgpu::PrimitiveTopology::TriangleList,
+                cull_mode: None,
+                ..Default::default()
+            },
+            depth_stencil: Some(wgpu::DepthStencilState {
+                format: wgpu::TextureFormat::Depth32Float,
+                depth_write_enabled: Some(false),
+                depth_compare: Some(wgpu::CompareFunction::LessEqual),
+                stencil: Default::default(),
+                bias: Default::default(),
+            }),
+            multisample: Default::default(),
+            multiview_mask: None,
+            cache: None,
+        });
+
         let precip_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("pp_precip_pipeline"),
             layout: Some(&sky_pl),
@@ -756,6 +825,14 @@ impl PhotoRenderer {
             usage: wgpu::BufferUsages::INDEX,
         });
 
+        let lr_verts = build_light_ray_field_mesh();
+        let light_rays_vb = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("pp_light_rays_vb"),
+            contents: bytemuck::cast_slice(&lr_verts),
+            usage: wgpu::BufferUsages::VERTEX,
+        });
+        let light_rays_vert_count = lr_verts.len() as u32;
+
         let (color_tex, color_view, depth_tex, depth_view) = create_targets(device, width, height);
 
         Self {
@@ -773,6 +850,7 @@ impl PhotoRenderer {
             terrain_pipeline,
             trees_pipeline,
             trails_pipeline,
+            light_rays_pipeline,
             precip_pipeline,
             terrain_vb,
             terrain_ib,
@@ -784,6 +862,8 @@ impl PhotoRenderer {
             tree_instance_count: 0,
             trail_vb: None,
             trail_vert_count: 0,
+            light_rays_vb,
+            light_rays_vert_count,
             sampler_linear,
             height_view: None,
             detail_view: None,
@@ -1050,6 +1130,12 @@ impl PhotoRenderer {
                 self.has_imagery,
                 self.has_corridor_lut,
             ],
+            ray_params: [
+                if params.show_light_rays { params.light_ray_opacity.clamp(0.0, 2.0) } else { 0.0 },
+                0.0,
+                0.0,
+                0.0,
+            ],
         };
         queue.write_buffer(&self.uniform_buf, 0, bytemuck::bytes_of(&uniforms));
 
@@ -1147,7 +1233,17 @@ impl PhotoRenderer {
                 }
             }
 
-            // 5. 3D Rain Streaks / Falling Snowflakes
+            // 5. 3D Light-Ray Vector Field & Shadow-Boundary Grazing Curtains (100% GPU!)
+            if params.show_light_rays && params.light_ray_opacity > 0.01 && self.light_rays_vert_count > 0 {
+                if let Some(ref t_bg) = self.terrain_bg {
+                    rpass.set_pipeline(&self.light_rays_pipeline);
+                    rpass.set_bind_group(0, t_bg, &[]);
+                    rpass.set_vertex_buffer(0, self.light_rays_vb.slice(..));
+                    rpass.draw(0..self.light_rays_vert_count, 0..1);
+                }
+            }
+
+            // 6. 3D Rain Streaks / Falling Snowflakes
             if params.show_precip && (w.rain_intensity > 0.03 || w.snow_intensity > 0.03) {
                 rpass.set_pipeline(&self.precip_pipeline);
                 rpass.set_bind_group(0, &self.sky_bg, &[]);

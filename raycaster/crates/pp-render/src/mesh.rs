@@ -41,6 +41,24 @@ pub struct TrailVertex {
     pub color: [f32; 4],
 }
 
+/// Parametric vertex for the 100% GPU-evaluated 3D Light-Ray Vector Field & Shadow-Boundary system.
+/// Uploaded once at renderer startup; updates in O(1) CPU time when scrubbing sun elevation/azimuth.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Pod, Zeroable)]
+pub struct LightRayVertex {
+    /// Primary spatial parameter (`lat_frac` in valley lattice, or `lat_off_m` in hero monolith slices)
+    pub a: f32,
+    /// Secondary spatial parameter (`d_frac` in valley lattice, or `prev_lat_off_m` for connected hero sheets)
+    pub b: f32,
+    /// Element kind (`0..=9`):
+    /// 0=valley grazing ray, 1=valley vector arrowhead, 2=valley incoming feeder, 3=valley light curtain,
+    /// 4=valley terminator cap, 5=hero grazing ray, 6=hero arrowhead, 7=hero grazing sheet,
+    /// 8=hero silhouette rim, 9=hero ground shadow terminator
+    pub kind: f32,
+    /// Element-local quad/triangle coordinates: `[longitudinal_t, lateral_side, aux]`
+    pub corner: [f32; 3],
+}
+
 /// Builds a seamless `N x N` radially-concentrated terrain mesh (`uv` in `[0, 1]^2`).
 /// Uses `f(t) = sign(t) * (0.34 * |t| + 0.66 * t^2)` for `t in [-1, 1]`, giving ~3x finer
 /// vertex spacing over the central mountain massif with zero LOD seams or cracks.
@@ -129,4 +147,80 @@ pub fn build_conifer_mesh() -> (Vec<TreeVertex>, Vec<u32>) {
     add_cone(0.64, 1.00, 0.18, 0.005, 0.64, 1.00, 1.00, 6);
 
     (verts, idx)
+}
+
+/// Builds the static GPU vertex buffer for the 3D Light-Ray Vector Field & Shadow-Boundary system.
+/// Includes:
+/// 1. Full-park `37 x 33` solar-aligned shadow-casting ridge vector lattice (incoming sunward rays,
+///    grazing shadow-boundary beams, directional vector arrowheads, translucent shadow-boundary curtains,
+///    and ground shadow-terminator markers).
+/// 2. `41`-slice Hero Monolith grazing sheet, silhouette rim ribbon, and ground shadow terminator curve.
+pub fn build_light_ray_field_mesh() -> Vec<LightRayVertex> {
+    let mut verts = Vec::with_capacity(42_500);
+
+    let push_quad = |out: &mut Vec<LightRayVertex>, a: f32, b: f32, kind: f32, aux: f32| {
+        let v00 = LightRayVertex { a, b, kind, corner: [0.0, -1.0, aux] };
+        let v01 = LightRayVertex { a, b, kind, corner: [0.0, 1.0, aux] };
+        let v10 = LightRayVertex { a, b, kind, corner: [1.0, -1.0, aux] };
+        let v11 = LightRayVertex { a, b, kind, corner: [1.0, 1.0, aux] };
+        out.extend_from_slice(&[v00, v10, v11, v00, v11, v01]);
+    };
+
+    // Single sharp directional vector arrowhead triangle:
+    // corner.x = 1.0 (tip), 0.0 (rear wings); corner.y = 0.0 (tip), -1.0/+1.0 (wings); corner.z = position frac
+    let push_arrow = |out: &mut Vec<LightRayVertex>, a: f32, b: f32, kind: f32, pos_frac: f32| {
+        out.push(LightRayVertex { a, b, kind, corner: [1.0, 0.0, pos_frac] });
+        out.push(LightRayVertex { a, b, kind, corner: [0.0, -1.0, pos_frac] });
+        out.push(LightRayVertex { a, b, kind, corner: [0.0, 1.0, pos_frac] });
+    };
+
+    // 1. Full-Park 41 x 35 Solar-Aligned Ridge Shadow-Casting Vector Field
+    let half_lanes: i32 = 20;
+    let d_steps: i32 = 35;
+    for lane in -half_lanes..=half_lanes {
+        let lat_frac = (lane as f32 / half_lanes as f32) * 0.92;
+        for s in 1..=d_steps {
+            let d_frac = -0.92 + (s as f32 / (d_steps as f32 + 1.0)) * 1.84;
+
+            // Kind 3: Vertical shadow-boundary light curtain
+            push_quad(&mut verts, lat_frac, d_frac, 3.0, 0.0);
+            // Kind 2: Sunward incoming light-ray vector shaft arriving onto the ridge crest
+            push_quad(&mut verts, lat_frac, d_frac, 2.0, 0.0);
+            // Kind 0: Grazing shadow-boundary ray beam (ridge crest -> leeward terrain shadow landing)
+            push_quad(&mut verts, lat_frac, d_frac, 0.0, 0.0);
+            // Kind 1: Sleek directional vector chevrons (1 incoming, 2 spaced along grazing shadow ray)
+            push_arrow(&mut verts, lat_frac, d_frac, 1.0, -0.58);
+            push_arrow(&mut verts, lat_frac, d_frac, 1.0, 0.36);
+            push_arrow(&mut verts, lat_frac, d_frac, 1.0, 0.74);
+            // Kind 4: Ground shadow-terminator impact marker at leeward landing
+            push_quad(&mut verts, lat_frac, d_frac, 4.0, 0.0);
+        }
+    }
+
+    // 2. Hero Massif / Monolith Grazing Curtain, Rim & Shadow Terminator (41 slices across +/-1260 m)
+    let n_slices: i32 = 41;
+    let slice_span_m: f32 = 2520.0;
+    let mut prev_lat: Option<f32> = None;
+    for i in 0..n_slices {
+        let lat_off = -slice_span_m * 0.5 + (i as f32 / (n_slices - 1) as f32) * slice_span_m;
+        if let Some(p_lat) = prev_lat {
+            // Kind 7: Continuous translucent golden grazing light sheet from monolith crest -> ground shadow
+            push_quad(&mut verts, lat_off, p_lat, 7.0, 0.0);
+            // Kind 8: Glowing peak silhouette rim ribbon along the shadow-casting ridge
+            push_quad(&mut verts, lat_off, p_lat, 8.0, 0.0);
+            // Kind 9: Glowing ground shadow terminator ribbon where the monolith's shadow lands
+            push_quad(&mut verts, lat_off, p_lat, 9.0, 0.0);
+        }
+        if i % 4 == 0 {
+            // Kind 5: Hero grazing light-ray beam (aux=0: leeward shadow ray, aux=1: sunward feeder)
+            push_quad(&mut verts, lat_off, 0.0, 5.0, 1.0);
+            push_quad(&mut verts, lat_off, 0.0, 5.0, 0.0);
+            // Kind 6: Sleek hero directional vector chevrons
+            push_arrow(&mut verts, lat_off, 0.0, 6.0, -0.55);
+            push_arrow(&mut verts, lat_off, 0.0, 6.0, 0.45);
+        }
+        prev_lat = Some(lat_off);
+    }
+
+    verts
 }
