@@ -682,7 +682,36 @@ const VP_HEX = ["#38bdf8", "#a855f7", "#22c55e"];
 const timeScrubber = document.getElementById("time-scrubber");
 const timeOutput = document.getElementById("time-scrubber-output");
 const loadingEl = document.getElementById("viewport-loading");
+const loadingTitleEl = document.getElementById("loading-title");
 const loadingTextEl = document.getElementById("loading-text");
+const loadingStepEls = {
+  sightlines: document.getElementById("loading-step-sightlines"),
+  terrain: document.getElementById("loading-step-terrain"),
+  weather: document.getElementById("loading-step-weather"),
+};
+
+function setGlobalLoadingState({ visible, title, subtitle, steps } = {}) {
+  if (!loadingEl) return;
+  if (typeof title === "string" && loadingTitleEl) {
+    loadingTitleEl.textContent = title;
+  }
+  if (typeof subtitle === "string" && loadingTextEl) {
+    loadingTextEl.textContent = subtitle;
+  }
+  if (steps && typeof steps === "object") {
+    for (const [key, status] of Object.entries(steps)) {
+      const el = loadingStepEls[key];
+      if (!el) continue;
+      el.classList.toggle("is-active", status === "active");
+      el.classList.toggle("is-done", status === "done");
+      el.classList.toggle("is-error", status === "error");
+    }
+  }
+  if (typeof visible === "boolean") {
+    loadingEl.hidden = !visible;
+    loadingEl.setAttribute("aria-busy", String(visible));
+  }
+}
 const vfOverlay = document.getElementById("viewfinder-overlay");
 const vfHudReadout = document.getElementById("vf-hud-readout");
 const cursorCoordsBar = document.getElementById("cursor-coords-bar");
@@ -2222,11 +2251,20 @@ function intersectTerrainHeightfield(ray) {
   return null;
 }
 
-function makeTextSprite(text, bgColor = "#0f172a", borderColor = "#f59e0b", textColor = "#f8fafc") {
-  const cacheKey = `${text}|${bgColor}|${borderColor}|${textColor}`;
+let hoveredLabelSprite = null;
+const _tmpSpriteWorldPos = new THREE.Vector3();
+
+function makeTextSprite(
+  text,
+  bgColor = "#0f172a",
+  borderColor = "#f59e0b",
+  textColor = "#f8fafc",
+  opts = {}
+) {
+  const cacheKey = `hi2|${text}|${bgColor}|${borderColor}|${textColor}`;
   let cached = spriteTextureCache.get(cacheKey);
   if (!cached) {
-    if (spriteTextureCache.size > 96) {
+    if (spriteTextureCache.size > 128) {
       const oldestKey = spriteTextureCache.keys().next().value;
       const oldEntry = spriteTextureCache.get(oldestKey);
       (oldEntry?.tex || oldEntry)?.dispose?.();
@@ -2234,19 +2272,20 @@ function makeTextSprite(text, bgColor = "#0f172a", borderColor = "#f59e0b", text
     }
     const canvas = document.createElement("canvas");
     const ctx = canvas.getContext("2d");
-    const fontSpec = "700 26px -apple-system, BlinkMacSystemFont, 'Inter', sans-serif";
+    // 2× Hi-DPI canvas so 3D cards stay razor-sharp both at rest and when enlarged on hover
+    const fontSpec = "700 44px -apple-system, BlinkMacSystemFont, 'Inter', sans-serif";
     ctx.font = fontSpec;
     const textW = Math.ceil(ctx.measureText(text).width);
-    const canvasW = Math.max(360, Math.min(1100, textW + 64));
-    const canvasH = 88;
+    const canvasW = Math.max(440, Math.min(2048, textW + 108));
+    const canvasH = 136;
     canvas.width = canvasW;
     canvas.height = canvasH;
 
     ctx.fillStyle = bgColor;
     ctx.strokeStyle = borderColor;
-    ctx.lineWidth = 4;
+    ctx.lineWidth = 6;
     ctx.beginPath();
-    ctx.roundRect(8, 8, canvasW - 16, canvasH - 16, 18);
+    ctx.roundRect(10, 10, canvasW - 20, canvasH - 20, 28);
     ctx.fill();
     ctx.stroke();
 
@@ -2254,21 +2293,122 @@ function makeTextSprite(text, bgColor = "#0f172a", borderColor = "#f59e0b", text
     ctx.font = fontSpec;
     ctx.textAlign = "center";
     ctx.textBaseline = "middle";
-    ctx.fillText(text, canvasW / 2, canvasH / 2 + 1, canvasW - 44);
+    ctx.shadowColor = "rgba(0, 0, 0, 0.55)";
+    ctx.shadowBlur = 4;
+    ctx.fillText(text, canvasW / 2, canvasH / 2 + 2, canvasW - 64);
+    ctx.shadowBlur = 0;
 
     const tex = new THREE.CanvasTexture(canvas);
+    tex.anisotropy = Math.min(8, renderer.capabilities.getMaxAnisotropy?.() || 4);
+    tex.generateMipmaps = true;
+    tex.minFilter = THREE.LinearMipmapLinearFilter;
+    tex.magFilter = THREE.LinearFilter;
     cached = { tex, aspect: canvasW / canvasH };
     spriteTextureCache.set(cacheKey, cached);
   }
 
   const tex = cached.tex || cached;
-  const aspect = cached.aspect || 420 / 88;
-  const mat = new THREE.SpriteMaterial({ map: tex, depthTest: false });
+  const aspect = cached.aspect || 440 / 136;
+  const restPxHeight = Number.isFinite(opts.restPxHeight) ? opts.restPxHeight : 28;
+  const hoverPxHeight = Number.isFinite(opts.hoverPxHeight)
+    ? opts.hoverPxHeight
+    : Math.max(52, Math.round(restPxHeight * 2.0));
+  const mat = new THREE.SpriteMaterial({
+    map: tex,
+    depthTest: false,
+    transparent: true,
+  });
   const sprite = new THREE.Sprite(mat);
+  sprite.userData.isLabelSprite = true;
+  sprite.userData.labelText = text;
   sprite.userData.aspect = aspect;
+  sprite.userData.restPxHeight = restPxHeight;
+  sprite.userData.hoverPxHeight = hoverPxHeight;
+  sprite.userData.currentPxHeight = restPxHeight;
+  sprite.userData.baseRenderOrder = opts.renderOrder || 999;
   sprite.scale.set(98 * aspect, 98, 1);
-  sprite.renderOrder = 999;
+  sprite.renderOrder = sprite.userData.baseRenderOrder;
   return sprite;
+}
+
+function collectVisibleLabelSprites() {
+  const out = [];
+  const roots = [
+    trailsGroup,
+    parkTrailsGroup,
+    customPinGroup,
+    recommendedTrailGroup,
+    corridorGatesSubGroup,
+    nightAstroSubGroup,
+  ];
+  for (let i = 0; i < roots.length; i++) {
+    const grp = roots[i];
+    if (!grp || !grp.visible) continue;
+    // Also ensure ancestor group (e.g. sunBeamsGroup / sunBeamsDynamicExtrasGroup) is visible
+    let anc = grp.parent;
+    let ancVisible = true;
+    while (anc) {
+      if (!anc.visible) {
+        ancVisible = false;
+        break;
+      }
+      anc = anc.parent;
+    }
+    if (!ancVisible) continue;
+    for (let j = 0; j < grp.children.length; j++) {
+      const ch = grp.children[j];
+      if (ch.visible && ch.isSprite && ch.userData?.isLabelSprite) {
+        out.push(ch);
+      }
+    }
+  }
+  return out;
+}
+
+function update3DLabelSprites(dtS = 0.016) {
+  const sprites = collectVisibleLabelSprites();
+  if (sprites.length === 0) return;
+
+  // If hovered sprite is no longer mounted/visible, release hover
+  if (hoveredLabelSprite && !sprites.includes(hoveredLabelSprite)) {
+    hoveredLabelSprite = null;
+  }
+
+  const viewportH = Math.max(240, renderer.domElement.clientHeight || window.innerHeight || 800);
+  const tanHalfFov = Math.tan(THREE.MathUtils.degToRad((camera.fov || 45) * 0.5));
+  const lerpAlpha = 1.0 - Math.exp(-15.0 * Math.min(0.1, Math.max(0.004, dtS)));
+  let stillAnimating = false;
+
+  for (let i = 0; i < sprites.length; i++) {
+    const sp = sprites[i];
+    const isHovered = sp === hoveredLabelSprite;
+    const targetPx = isHovered
+      ? sp.userData.hoverPxHeight || 54
+      : sp.userData.restPxHeight || 28;
+    const prevPx = Number.isFinite(sp.userData.currentPxHeight)
+      ? sp.userData.currentPxHeight
+      : targetPx;
+    const nextPx =
+      Math.abs(targetPx - prevPx) < 0.25
+        ? targetPx
+        : prevPx + (targetPx - prevPx) * lerpAlpha;
+    sp.userData.currentPxHeight = nextPx;
+    if (Math.abs(targetPx - nextPx) >= 0.25) {
+      stillAnimating = true;
+    }
+
+    sp.getWorldPosition(_tmpSpriteWorldPos);
+    const camDist = Math.max(40, camera.position.distanceTo(_tmpSpriteWorldPos));
+    const worldPerPx = (2.0 * camDist * tanHalfFov) / viewportH;
+    const worldH = Math.max(18, Math.min(3400, nextPx * worldPerPx));
+    const aspect = sp.userData.aspect || 4.0;
+    sp.scale.set(worldH * aspect, worldH, 1);
+    sp.renderOrder = isHovered ? 2000 : sp.userData.baseRenderOrder || 999;
+  }
+
+  if (stillAnimating) {
+    lastUserActivityMs = performance.now();
+  }
 }
 
 // Cached flat PlaneGeometry reused across scenarios — displaced 100% in `TERRAIN_VERTEX_SHADER` on GPU!
@@ -5049,11 +5189,13 @@ function updateSunRaysAndShader() {
       (state.showAtmosphere || weatherDisclosure?.open) &&
       (state.weatherReport?.corridor_raycast || state.weatherReport?.ray_path_stations?.length === 3)
   );
+  // Strictly opt-in: only show 3D Night Astro overlay when the user explicitly opens Astrophotography in Lab
   const showNightAstro = Boolean(
     shouldBuildSunBeams &&
       targetWorld &&
       state.terrainPatch &&
-      (astroDisclosureEl?.open || elevationDeg <= -0.5) &&
+      labDrawerVisible &&
+      astroDisclosureEl?.open &&
       astroAtm
   );
 
@@ -5102,8 +5244,10 @@ function updateSunRaysAndShader() {
         const labelText = isClear
           ? `CLEAR 380km ${gridTag}: ${directProb}% DIRECT · ${kelvinVal} K`
           : `${blkLbl.toUpperCase()} GATE @ ${blkDistKm} km (${blkAltFt.toLocaleString()} ft) · -${blkLoss}% BEAM`;
-        const causalSprite = makeTextSprite(labelText, "#0f172a", borderHex, textHex);
-        causalSprite.scale.set(270 * (causalSprite.userData.aspect || 4.8), 270, 1);
+        const causalSprite = makeTextSprite(labelText, "#0f172a", borderHex, textHex, {
+          restPxHeight: 28,
+          hoverPxHeight: 54,
+        });
         corridorGatesSubGroup.add(causalSprite);
 
         let fogSprite = null;
@@ -5113,9 +5257,9 @@ function updateSunRaysAndShader() {
             `FOG ${inv.fog_top_ft.toLocaleString()} ft • ΔT ${sign}${inv.inversion_delta_t_f}°F • ${wr.temp_sunset_f}°F`,
             "#0f172a",
             "#34d399",
-            "#d1fae5"
+            "#d1fae5",
+            { restPxHeight: 25, hoverPxHeight: 50 }
           );
-          fogSprite.scale.set(110 * (fogSprite.userData.aspect || 4.8), 110, 1);
           corridorGatesSubGroup.add(fogSprite);
         }
 
@@ -5148,54 +5292,13 @@ function updateSunRaysAndShader() {
       }
     }
 
-    // Night Astrophotography Jet Stream Streamlines, AOD Badge & Galactic Core Vector (independent of sun scrubber!)
+    // Opt-in Night Astrophotography Galactic Core Vector (jet stream & AOD graphs live cleanly inside Lab → Astrophotography)
     nightAstroSubGroup.visible = showNightAstro;
     if (showNightAstro) {
-      const nightStaticKey = `${lmName}_${astroAtm.jet_stream_250hpa_mph}_${astroAtm.aod_550nm}_${astroGeo?.galactic_core_peak_az_deg ?? 205}`;
+      const nightStaticKey = `${lmName}_${astroGeo?.galactic_core_peak_az_deg ?? 205}_${astroGeo?.galactic_core_peak_el_deg ?? 14}`;
       if (nightStaticKey !== _lastNightAstroStaticKey) {
         _lastNightAstroStaticKey = nightStaticKey;
         disposeObjectTree(nightAstroSubGroup);
-
-        const jetY = targetWorld.y + 1850;
-        const shearAmp = Math.min(180, Math.max(22, astroAtm.vertical_wind_shear_mph * 2.2));
-        for (let lane = -900; lane <= 900; lane += 450) {
-          const streamPts = [];
-          for (let x = -3400; x <= 3400; x += 220) {
-            const waveY = jetY + Math.sin(x * 0.0022 + lane * 0.01) * shearAmp;
-            const waveZ = targetWorld.z + lane + Math.cos(x * 0.0018) * (shearAmp * 0.65);
-            streamPts.push(new THREE.Vector3(targetWorld.x + x, waveY, waveZ));
-          }
-          const streamGeo = new THREE.BufferGeometry().setFromPoints(streamPts);
-          const streamMat = new THREE.LineBasicMaterial({
-            color: 0x818cf8,
-            transparent: true,
-            opacity: 0.55,
-            blending: THREE.AdditiveBlending,
-            depthWrite: false,
-          });
-          nightAstroSubGroup.add(new THREE.Line(streamGeo, streamMat));
-        }
-
-        const jetBadge = makeTextSprite(
-          `250hPa JET STREAM (${astroAtm.jet_stream_250hpa_mph} MPH • SEEING ${astroAtm.seeing_score}/100)`,
-          "#0f172a",
-          "#818cf8",
-          "#e0e7ff"
-        );
-        jetBadge.scale.set(460, 88, 1);
-        jetBadge.position.set(targetWorld.x - 450, jetY + 150, targetWorld.z - 250);
-        nightAstroSubGroup.add(jetBadge);
-
-        const hazeColor = astroAtm.aod_550nm < 0.12 ? "#34d399" : "#f59e0b";
-        const hazeBadge = makeTextSprite(
-          `UPPER HAZE / AOD ${astroAtm.aod_550nm} (${astroAtm.transparency_score}% TRANSPARENCY)`,
-          "#0f172a",
-          hazeColor,
-          "#ecfdf5"
-        );
-        hazeBadge.scale.set(450, 86, 1);
-        hazeBadge.position.set(targetWorld.x + 650, targetWorld.y + 820, targetWorld.z + 320);
-        nightAstroSubGroup.add(hazeBadge);
 
         if (astroGeo) {
           const gcPeakAz = astroGeo.galactic_core_peak_az_deg ?? 205;
@@ -5210,11 +5313,11 @@ function updateSunRaysAndShader() {
           ).normalize();
           const gcEnd = targetWorld.clone().addScaledVector(gcDirWorld, 3400);
           const gcCurve = new THREE.LineCurve3(targetWorld, gcEnd);
-          const gcTube = new THREE.TubeGeometry(gcCurve, 12, 10, 8, false);
+          const gcTube = new THREE.TubeGeometry(gcCurve, 12, 8, 8, false);
           const gcMat = new THREE.MeshBasicMaterial({
             color: 0xc084fc,
             transparent: true,
-            opacity: 0.42,
+            opacity: 0.36,
             blending: THREE.AdditiveBlending,
             depthWrite: false,
           });
@@ -5224,9 +5327,9 @@ function updateSunRaysAndShader() {
             `🌌 GALACTIC CORE (AZ ${gcPeakAz}° • +${gcClearDeg}° CLEAR)`,
             "#0f172a",
             "#c084fc",
-            "#f3e8ff"
+            "#f3e8ff",
+            { restPxHeight: 28, hoverPxHeight: 54 }
           );
-          gcSprite.scale.set(450, 86, 1);
           gcSprite.position.copy(gcEnd).add(new THREE.Vector3(0, 90, 0));
           nightAstroSubGroup.add(gcSprite);
         }
@@ -7902,8 +8005,14 @@ async function loadLandmarkScenario(customCoord = undefined) {
   }
   const activeCoord = state.customCoord;
 
-  loadingEl.hidden = false;
+  setGlobalLoadingState({
+    visible: true,
+    title: `${activeCoord ? activeCoord.name : state.landmark} · ${state.date}`,
+    subtitle: "Ray-casting sightlines & solar geometry…",
+    steps: { sightlines: "active", terrain: "pending", weather: "pending" },
+  });
   inspectorCard.hidden = true;
+  hideCloudHoverTooltip(true);
   window.getSelection?.()?.removeAllRanges?.();
   disposeObjectTree(customPinGroup);
 
@@ -7958,7 +8067,11 @@ async function loadLandmarkScenario(customCoord = undefined) {
   if (modeEl) modeEl.textContent = "AUTO · SOLVING LIGHT";
   if (leverEl) leverEl.textContent = "Solving 380 km curved-Earth solar corridor and 4-layer cloud column…";
 
-  loadingTextEl.textContent = `1/2 Ray-casting sightlines for ${label}…`;
+  setGlobalLoadingState({
+    title: `${label} · ${state.date}`,
+    subtitle: `1/3 Ray-casting sightlines for ${label}…`,
+    steps: { sightlines: "active", terrain: "pending", weather: "pending" },
+  });
 
   try {
     let planUrl;
@@ -7983,7 +8096,11 @@ async function loadLandmarkScenario(customCoord = undefined) {
     const initReplay = isPast ? "truth" : "auto";
     const truthKey = buildTruthCacheKey(lm.summit_lat, lm.summit_lon, state.date, "sunset");
 
-    loadingTextEl.textContent = `2/2 Streaming 3D terrain mesh for ${lm.name || label}…`;
+    setGlobalLoadingState({
+      title: `${lm.name || label} · ${state.date}`,
+      subtitle: `2/3 Streaming 3D terrain & live HRRR/ECMWF weather…`,
+      steps: { sightlines: "done", terrain: "active", weather: "active" },
+    });
 
     const activeSpanM = state.terrainSpanM || 28000;
     const terrainPatchPromise = fetchBinaryOrJsonTerrainPatch(
@@ -7994,7 +8111,7 @@ async function loadLandmarkScenario(customCoord = undefined) {
       signal
     );
 
-    // Start weather corridor request in parallel at normal priority so live clouds arrive fast
+    // Fetch live weather corridor in parallel and hold the global loading screen until ready
     const weatherPromise = fetch(
       `/api/weather-forecast?lat=${lm.summit_lat}&lon=${lm.summit_lon}&date=${encodeURIComponent(state.date)}&phase=sunset&sun_az=${initAz}&sun_el=${initEl}&elev_m=${lm.summit_elevation_m}&engine=${encodeURIComponent(state.weatherEngine)}&replay_mode=${initReplay}`,
       { signal }
@@ -8020,56 +8137,71 @@ async function loadLandmarkScenario(customCoord = undefined) {
     buildTrailsAndSightlines();
     renderSidebar();
     setCameraMode(state.cameraMode === "map2d" ? "map2d" : "orbit");
-    updateSunRaysAndShader();
-    wakeRenderLoop(true);
-    loadingEl.hidden = true;
     loadParkExplorer(null, signal);
 
-    // Stream weather corridor asynchronously with full error isolation
-    weatherPromise
-      .then(async (weatherRes) => {
-        if (reqSeq !== scenarioLoadSeq || signal.aborted) return;
-        if (!weatherRes.ok) throw new Error(`Weather HTTP ${weatherRes.status}`);
-        const wDoc = await weatherRes.json();
-        if (reqSeq !== scenarioLoadSeq || signal.aborted) return;
-        state.weatherReport = wDoc;
-        state.weatherLoadState = "ready";
-        state.weatherErrorMsg = "";
-        _lastArchetypeUiKey = "";
-        _lastChaptersRenderKey = "";
-        _lastRibbonRenderKey = "";
-        if (isPast) {
-          state.cachedTruthReport = state.weatherReport;
-          state.cachedTruthKey = truthKey;
-        }
-        _activeCorridorLutSector = null;
-        _lastSyncedFluidMinutes = -999;
-        try {
-          volumetricEngine.setLiveWeatherReport(state.weatherReport);
-        } catch (veErr) {
-          console.warn("Volumetric weather sync warning:", veErr);
-        }
-        renderWeatherCard(state.weatherReport);
-        renderWebcamChromaComparison();
-        updateSunRaysAndShader();
-        updateViewfinderReadout();
-        loadParkExplorer(null, signal);
-        wakeRenderLoop(true);
-      })
-      .catch((wErr) => {
-        if (wErr?.name === "AbortError" || reqSeq !== scenarioLoadSeq) return;
-        console.warn("Weather corridor fetch failed:", wErr);
-        state.weatherReport = null;
-        state.weatherLoadState = "error";
-        state.weatherErrorMsg = String(wErr?.message || "Weather forecast unavailable");
-        _lastArchetypeUiKey = "";
-        _lastChaptersRenderKey = "";
-        _lastRibbonRenderKey = "";
-        updateSunRaysAndShader();
-        if (modeEl) modeEl.textContent = "Forecast unavailable";
-        if (leverEl) leverEl.textContent = "3D terrain & solar geometry ready; atmospheric corridor forecast temporarily unavailable.";
-      });
+    setGlobalLoadingState({
+      subtitle: `3/3 Solving live HRRR / ECMWF cloud decks & light…`,
+      steps: { sightlines: "done", terrain: "done", weather: "active" },
+    });
 
+    // Wait for live weather before revealing the 3D scene (bounded by a 25s timeout so UI never hangs)
+    try {
+      const weatherRes = await Promise.race([
+        weatherPromise,
+        new Promise((_, reject) =>
+          setTimeout(() => reject(new Error("Live weather request timed out")), 25000)
+        ),
+      ]);
+      if (reqSeq !== scenarioLoadSeq || signal.aborted) return;
+      if (!weatherRes.ok) throw new Error(`Weather HTTP ${weatherRes.status}`);
+      const wDoc = await weatherRes.json();
+      if (reqSeq !== scenarioLoadSeq || signal.aborted) return;
+      state.weatherReport = wDoc;
+      state.weatherLoadState = "ready";
+      state.weatherErrorMsg = "";
+      _lastArchetypeUiKey = "";
+      _lastChaptersRenderKey = "";
+      _lastRibbonRenderKey = "";
+      if (isPast) {
+        state.cachedTruthReport = state.weatherReport;
+        state.cachedTruthKey = truthKey;
+      }
+      _activeCorridorLutSector = null;
+      _lastSyncedFluidMinutes = -999;
+      try {
+        volumetricEngine.setLiveWeatherReport(state.weatherReport);
+      } catch (veErr) {
+        console.warn("Volumetric weather sync warning:", veErr);
+      }
+      renderWeatherCard(state.weatherReport);
+      renderWebcamChromaComparison();
+      setGlobalLoadingState({
+        subtitle: "Compositing 3D atmosphere & lighting…",
+        steps: { sightlines: "done", terrain: "done", weather: "done" },
+      });
+    } catch (wErr) {
+      if (wErr?.name === "AbortError" || reqSeq !== scenarioLoadSeq || signal.aborted) return;
+      console.warn("Weather corridor fetch failed:", wErr);
+      state.weatherReport = null;
+      state.weatherLoadState = "error";
+      state.weatherErrorMsg = String(wErr?.message || "Weather forecast unavailable");
+      _lastArchetypeUiKey = "";
+      _lastChaptersRenderKey = "";
+      _lastRibbonRenderKey = "";
+      if (modeEl) modeEl.textContent = "Forecast unavailable";
+      if (leverEl) leverEl.textContent = "3D terrain & solar geometry ready; atmospheric corridor forecast temporarily unavailable.";
+      setGlobalLoadingState({
+        subtitle: "Live weather unavailable — showing terrain & solar geometry",
+        steps: { sightlines: "done", terrain: "done", weather: "error" },
+      });
+    }
+
+    updateSunRaysAndShader();
+    updateViewfinderReadout();
+    update3DLabelSprites(0.05);
+    volumetricEngine.renderPipeline(worldScene, overlayScene, 0.016, state.showAtmosphere);
+    loadParkExplorer(null, signal);
+    wakeRenderLoop(true);
     fetchWebcamTruthForScenario("sunset", signal);
   } catch (err) {
     if (err?.name === "AbortError") return;
@@ -8079,7 +8211,7 @@ async function loadLandmarkScenario(customCoord = undefined) {
     if (leverEl) leverEl.textContent = `Could not load ${label}: ${err.message}`;
   } finally {
     if (reqSeq === scenarioLoadSeq) {
-      loadingEl.hidden = true;
+      setGlobalLoadingState({ visible: false });
     }
   }
 }
@@ -8232,11 +8364,20 @@ volumetricEngine.onCloudProbeCallback = (probe, meta) => {
     !cloudHoverTooltipEl ||
     !state.showAtmosphere ||
     !meta ||
-    latestPointerButtons !== 0 ||
+    meta.mode !== "click" ||
     !probe ||
     probe.cloudAlpha < 0.038
   ) {
     hideCloudHoverTooltip(false);
+    if (meta?.isOffTrail) {
+      const hoverBadgeEl = document.getElementById("trail-hover-badge");
+      const hint = "Click a trail to inspect sightline · Click a cloud to inspect layer · Drag to pan";
+      cursorCoordsBar.textContent = hint;
+      if (hoverBadgeEl) {
+        hoverBadgeEl.textContent = hint;
+        hoverBadgeEl.hidden = false;
+      }
+    }
     return;
   }
 
@@ -8298,8 +8439,11 @@ volumetricEngine.onCloudProbeCallback = (probe, meta) => {
 
     cloudHoverTooltipEl.innerHTML = `
       <div class="cht-top-row">
-        <span class="cht-layer-title">${escapeHtmlText(layerMeta.short_name || layerMeta.name)}</span>
-        <span class="conf-pill conf-${confTier}">${confPct}% Confidence</span>
+        <div class="cht-title-group">
+          <span class="cht-layer-title">${escapeHtmlText(layerMeta.short_name || layerMeta.name)}</span>
+          <span class="conf-pill conf-${confTier}">${confPct}% Confidence</span>
+        </div>
+        <button type="button" class="cht-close-btn" aria-label="Close cloud layer card">&times;</button>
       </div>
       <div class="cht-meta-row">
         <span>${altFtRounded.toLocaleString()} ft ASL (${altKmStr} km)</span>
@@ -8323,6 +8467,18 @@ volumetricEngine.onCloudProbeCallback = (probe, meta) => {
   setHoveredCloudLayerHighlight(domId);
 };
 
+cloudHoverTooltipEl?.addEventListener("click", (e) => {
+  if (e.target.closest?.(".cht-close-btn")) {
+    hideCloudHoverTooltip(true);
+  }
+});
+
+window.addEventListener("keydown", (e) => {
+  if (e.key === "Escape" && cloudHoverTooltipEl && !cloudHoverTooltipEl.hidden) {
+    hideCloudHoverTooltip(true);
+  }
+});
+
 function updatePointerNDCFromCoords(clientX, clientY) {
   const rect = renderer.domElement.getBoundingClientRect();
   pointerNDC.x = ((clientX - rect.left) / rect.width) * 2 - 1;
@@ -8336,7 +8492,10 @@ function updatePointerNDC(event) {
 renderer.domElement.addEventListener(
   "pointerleave",
   () => {
-    hideCloudHoverTooltip(true);
+    if (hoveredLabelSprite) {
+      hoveredLabelSprite = null;
+      wakeRenderLoop(true);
+    }
   },
   { passive: true }
 );
@@ -8351,8 +8510,10 @@ renderer.domElement.addEventListener(
     latestPointerButtons = e.buttons;
     if (e.buttons !== 0) {
       hideCloudHoverTooltip(true);
-    } else if (cloudHoverTooltipEl && !cloudHoverTooltipEl.hidden) {
-      positionCloudHoverTooltip(e.clientX, e.clientY);
+      if (hoveredLabelSprite) {
+        hoveredLabelSprite = null;
+        wakeRenderLoop(true);
+      }
     }
     if (pointerHoverRafPending) return;
     pointerHoverRafPending = true;
@@ -8362,13 +8523,34 @@ renderer.domElement.addEventListener(
       updatePointerNDCFromCoords(latestPointerClientX, latestPointerClientY);
       raycaster.setFromCamera(pointerNDC, camera);
 
+      // Check if hovering any 3D floating card sprite -> enlarge smoothly for clear reading
+      const visibleLabels = latestPointerButtons === 0 ? collectVisibleLabelSprites() : [];
+      if (visibleLabels.length > 0) {
+        const labelHits = raycaster.intersectObjects(visibleLabels, false);
+        if (labelHits.length > 0) {
+          const hitSprite = labelHits[0].object;
+          if (hoveredLabelSprite !== hitSprite) {
+            hoveredLabelSprite = hitSprite;
+            wakeRenderLoop(true);
+          }
+          renderer.domElement.style.cursor = "pointer";
+          if (hitSprite.userData?.labelText) {
+            cursorCoordsBar.textContent = hitSprite.userData.labelText;
+          }
+          return;
+        }
+      }
+      if (hoveredLabelSprite) {
+        hoveredLabelSprite = null;
+        wakeRenderLoop(true);
+      }
+
       // Check if hovering a Glowing Quiet Light Pin first
       if (state.showQuietPins && quietPinMeshes.length > 0) {
         const qHits = raycaster.intersectObjects(quietPinMeshes, false);
         if (qHits.length > 0 && qHits[0].object.userData?.quietVp) {
           const qvp = qHits[0].object.userData.quietVp;
           renderer.domElement.style.cursor = "pointer";
-          hideCloudHoverTooltip(true);
           cursorCoordsBar.textContent = `${qvp.name} • Score ${Math.round(qvp.quiet_light_score)} • ${qvp.access_badge} • Click for Ideal Light`;
           return;
         }
@@ -8381,7 +8563,6 @@ renderer.domElement.addEventListener(
         const vp = state.shootReport?.top_viewpoints?.[vpIdx];
         if (vp) {
           renderer.domElement.style.cursor = "pointer";
-          hideCloudHoverTooltip(true);
           cursorCoordsBar.textContent = `VP${vp.viewpoint_rank}: ${vp.viewpoint_label} (${vp.hike_distance_to_vp_miles} mi) • Click to highlight`;
           return;
         }
@@ -8412,7 +8593,7 @@ renderer.domElement.addEventListener(
           }
         } else {
           renderer.domElement.style.cursor = latestPointerButtons !== 0 ? "grabbing" : "grab";
-          cursorCoordsBar.textContent = `${lat.toFixed(4)}, ${lon.toFixed(4)} • ${elevFt.toLocaleString()} ft • Drag: Pan · ⌘+Drag: Rotate · Click a trail to inspect`;
+          cursorCoordsBar.textContent = `${lat.toFixed(4)}, ${lon.toFixed(4)} • ${elevFt.toLocaleString()} ft • Drag: Pan · ⌘+Drag: Rotate · Click trail or cloud to inspect`;
           if (hoverBadgeEl) hoverBadgeEl.hidden = true;
         }
       } else {
@@ -8422,24 +8603,7 @@ renderer.domElement.addEventListener(
         // Local scene coordinates: +X = East, -Z = North, +Y = Up
         const azDeg = ((Math.atan2(d.x, -d.z) * 180) / Math.PI + 360) % 360;
         const elDeg = (Math.asin(Math.max(-1, Math.min(1, d.y))) * 180) / Math.PI;
-        cursorCoordsBar.textContent = `Sky Azimuth ${azDeg.toFixed(1)}° (${compassLabel(azDeg)}) • Elev ${elDeg >= 0 ? "+" : ""}${elDeg.toFixed(1)}° • Hover cloud for confidence`;
-      }
-
-      if (state.showAtmosphere && latestPointerButtons === 0) {
-        const nowPerf = performance.now();
-        if (nowPerf - lastCloudProbeReqMs >= 38) {
-          lastCloudProbeReqMs = nowPerf;
-          const maxProbeDist = terrHit ? Math.max(15.0, terrHit.distance) : 116000.0;
-          volumetricEngine.requestCloudProbe(
-            raycaster.ray.origin,
-            raycaster.ray.direction,
-            maxProbeDist,
-            { clientX: latestPointerClientX, clientY: latestPointerClientY }
-          );
-          wakeRenderLoop(false);
-        }
-      } else {
-        hideCloudHoverTooltip(true);
+        cursorCoordsBar.textContent = `Sky Azimuth ${azDeg.toFixed(1)}° (${compassLabel(azDeg)}) • Elev ${elDeg >= 0 ? "+" : ""}${elDeg.toFixed(1)}° • Click cloud to inspect layer`;
       }
     });
   },
@@ -8709,6 +8873,10 @@ renderer.domElement.addEventListener("pointerdown", (e) => {
   pointerDownPos = { x: e.clientX, y: e.clientY };
   latestPointerButtons = e.buttons;
   hideCloudHoverTooltip(true);
+  if (hoveredLabelSprite) {
+    hoveredLabelSprite = null;
+    wakeRenderLoop(true);
+  }
 });
 
 renderer.domElement.addEventListener("pointerup", async (e) => {
@@ -8748,8 +8916,19 @@ renderer.domElement.addEventListener("pointerup", async (e) => {
     return;
   }
 
-  // 2. Intersect terrain -> snap & calculate ONLY from mapped trails (when trails exist)
-  if (hits.length === 0) return;
+  // 2. Sky click -> inspect cloud deck on click (not hover!)
+  if (hits.length === 0) {
+    if (state.showAtmosphere) {
+      volumetricEngine.requestCloudProbe(
+        raycaster.ray.origin,
+        raycaster.ray.direction,
+        116000.0,
+        { clientX: e.clientX, clientY: e.clientY, mode: "click", isOffTrail: false }
+      );
+      wakeRenderLoop(true);
+    }
+    return;
+  }
 
   if (state.clickMode === "target") {
     const { lat, lon } = worldToLatLonElev(hits[0].point);
@@ -8765,13 +8944,23 @@ renderer.domElement.addEventListener("pointerup", async (e) => {
   if (renderedTrailIndex.length > 0) {
     const trailHit = findNearestRenderedTrailHit(hits[0].point.x, hits[0].point.z, 170);
     if (!trailHit) {
-      // Ignore off-trail clicks so users only inspect reachable trail points
-      const hoverBadgeEl = document.getElementById("trail-hover-badge");
-      const hint = "Click on a trail to inspect light & sightline · Drag to pan · ⌘+Drag to rotate";
-      cursorCoordsBar.textContent = hint;
-      if (hoverBadgeEl) {
-        hoverBadgeEl.textContent = hint;
-        hoverBadgeEl.hidden = false;
+      // Off-trail click: if clicking a cloud/fog layer above terrain, open the pinned cloud card; otherwise show gentle trail hint
+      if (state.showAtmosphere) {
+        volumetricEngine.requestCloudProbe(
+          raycaster.ray.origin,
+          raycaster.ray.direction,
+          Math.max(15.0, hits[0].distance),
+          { clientX: e.clientX, clientY: e.clientY, mode: "click", isOffTrail: true }
+        );
+        wakeRenderLoop(true);
+      } else {
+        const hoverBadgeEl = document.getElementById("trail-hover-badge");
+        const hint = "Click on a trail to inspect light & sightline · Drag to pan · ⌘+Drag to rotate";
+        cursorCoordsBar.textContent = hint;
+        if (hoverBadgeEl) {
+          hoverBadgeEl.textContent = hint;
+          hoverBadgeEl.hidden = false;
+        }
       }
       return;
     }
@@ -9088,8 +9277,12 @@ async function setTerrainSpanM(spanM) {
   const lm = state.shootReport?.target_landmark;
   if (!lm) return;
   const reqId = ++terrainSpanReloadSeq;
-  loadingEl.hidden = false;
-  loadingTextEl.textContent = `Expanding 3D terrain to ${(validSpan / 1000).toFixed(0)} × ${(validSpan / 1000).toFixed(0)} km…`;
+  setGlobalLoadingState({
+    visible: true,
+    title: `${lm.name || state.landmark} · ${(validSpan / 1000).toFixed(0)} km`,
+    subtitle: `Expanding 3D terrain to ${(validSpan / 1000).toFixed(0)} × ${(validSpan / 1000).toFixed(0)} km…`,
+    steps: { sightlines: "done", terrain: "active", weather: state.weatherReport ? "done" : "pending" },
+  });
   try {
     const patch = await fetchBinaryOrJsonTerrainPatch(
       lm.summit_lat,
@@ -9106,12 +9299,14 @@ async function setTerrainSpanM(spanM) {
     }
     setCameraMode(state.cameraMode);
     updateSunRaysAndShader();
+    update3DLabelSprites(0.05);
+    volumetricEngine.renderPipeline(worldScene, overlayScene, 0.016, state.showAtmosphere);
     wakeRenderLoop(true);
   } catch (err) {
     console.error("Failed to reload terrain span:", err);
   } finally {
     if (reqId === terrainSpanReloadSeq) {
-      loadingEl.hidden = true;
+      setGlobalLoadingState({ visible: false });
     }
   }
 }
@@ -10083,6 +10278,7 @@ function animate(nowMs = performance.now()) {
     }
   }
 
+  update3DLabelSprites(dtRealS);
   volumetricEngine.renderPipeline(worldScene, overlayScene, dtRealS, state.showAtmosphere);
 }
 
@@ -11731,8 +11927,10 @@ function buildParkTrailsAndQuietPins() {
         ? "#fb923c"
         : "#38bdf8";
     const shortLabel = cand.name.length > 28 ? `${cand.name.slice(0, 26)}…` : cand.name;
-    const sprite = makeTextSprite(shortLabel, "rgba(10, 17, 32, 0.88)", borderCol, "#f1f5f9");
-    sprite.scale.multiplyScalar(0.68);
+    const sprite = makeTextSprite(shortLabel, "rgba(10, 17, 32, 0.9)", borderCol, "#f1f5f9", {
+      restPxHeight: 22,
+      hoverPxHeight: 46,
+    });
     sprite.position.set(cand.mid.x, cand.mid.y + 88, cand.mid.z);
     parkTrailsGroup.add(sprite);
   }
@@ -12201,9 +12399,9 @@ function highlightRecommendedTrailIn3D(rec) {
       `🥾 ${rec.trailName} (Leave ${formatMinutes12h(rec.leaveMin)})`,
       "#0f172a",
       rec.lightKind === "alpenglow" ? "#ff6b35" : rec.lightKind === "backlit" ? "#e879f9" : "#fbbf24",
-      "#ffffff"
+      "#ffffff",
+      { restPxHeight: 28, hoverPxHeight: 54 }
     );
-    startSprite.scale.set(340, 68, 1);
     startSprite.position.set(startPt.x, startPt.y + 110, startPt.z);
     recommendedTrailGroup.add(startSprite);
   }

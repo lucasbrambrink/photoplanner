@@ -18,7 +18,7 @@
   <title>LightFinder — 3D Light &amp; Lens Viewfinder</title>
   <meta name="description" content="LightFinder — 3D topographic terrain, 7-archetype probabilistic light engine, and 16–200mm lens viewfinder." />
   <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%23f59e0b' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Ccircle cx='12' cy='8' r='3.5'/%3E%3Cpath d='M3 20l6-8 4 5 3-4 5 7H3z'/%3E%3C/svg%3E" />
-  <link rel="stylesheet" href="/styles.css?v=20261129i" />
+  <link rel="stylesheet" href="/styles.css?v=20261130e" />
   <script type="importmap">
     {
       "imports": {
@@ -34,8 +34,8 @@
     <div id="canvas-container" class="canvas-container"></div>
     <img id="webcam-ghost-overlay" class="webcam-ghost-overlay" alt="" hidden />
 
-    <!-- Floating 3D Cloud Hover Provenance Tooltip (pointer-events: none) -->
-    <div id="cloud-hover-tooltip" class="cloud-hover-tooltip" role="status" aria-live="polite" hidden></div>
+    <!-- Pinned 3D Cloud Layer Inspector Card (opens on click, not hover) -->
+    <div id="cloud-hover-tooltip" class="cloud-hover-tooltip" role="dialog" aria-label="Cloud layer details" hidden></div>
 
     <!-- First-Person Optical Camera Viewfinder Overlay (Full-Bleed, Pure EVF) -->
     <div class="viewfinder-overlay" id="viewfinder-overlay" hidden>
@@ -77,10 +77,31 @@
       </div>
     </div>
 
-    <!-- Loading Indicator (Minimal Center Capsule) -->
-    <div class="viewport-loading" id="viewport-loading">
-      <span class="spinner" aria-hidden="true"></span>
-      <span id="loading-text">Loading terrain &amp; solar corridor…</span>
+    <!-- Global Full-Screen Scene Loading Overlay (blocks render reveal until DEM + live weather arrive) -->
+    <div class="viewport-loading" id="viewport-loading" role="status" aria-live="polite" aria-busy="true">
+      <div class="viewport-loading-card">
+        <div class="viewport-loading-header">
+          <progress aria-label="Loading 3D terrain and live weather" class="loading-spinner"></progress>
+          <div class="viewport-loading-copy">
+            <div class="viewport-loading-title" id="loading-title">Preparing 3D Scene</div>
+            <div class="viewport-loading-subtitle" id="loading-text">Loading terrain &amp; live weather forecast…</div>
+          </div>
+        </div>
+        <ol class="viewport-loading-steps" aria-label="Loading progress">
+          <li class="loading-step is-active" id="loading-step-sightlines">
+            <span class="loading-step-dot" aria-hidden="true"></span>
+            <span>Sightlines &amp; solar geometry</span>
+          </li>
+          <li class="loading-step" id="loading-step-terrain">
+            <span class="loading-step-dot" aria-hidden="true"></span>
+            <span>High-res 3D DEM terrain &amp; trails</span>
+          </li>
+          <li class="loading-step" id="loading-step-weather">
+            <span class="loading-step-dot" aria-hidden="true"></span>
+            <span>Live HRRR / ECMWF clouds &amp; sky light</span>
+          </li>
+        </ol>
+      </div>
     </div>
 
     <!-- =====================================================================
@@ -1060,6 +1081,6 @@
     </div>
   </main>
 
-  <script type="module" src="/app.js?v=20261130d"></script>
+  <script type="module" src="/app.js?v=20261130e"></script>
 </body>
 </html>
