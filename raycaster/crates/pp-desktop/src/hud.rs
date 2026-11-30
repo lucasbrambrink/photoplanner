@@ -497,7 +497,7 @@ pub fn draw_hud(ctx: &egui::Context, hud: &mut HudState, hc: &mut HudContext<'_>
                             .color(Color32::from_rgb(248, 250, 252)),
                     );
                     ui.add(
-                        egui::Slider::new(hc.local_hour, 5.0..=21.0)
+                        egui::Slider::new(hc.local_hour, 0.0..=23.5)
                             .show_value(false)
                             .step_by(0.1),
                     );
@@ -929,28 +929,86 @@ pub fn draw_hud(ctx: &egui::Context, hud: &mut HudState, hc: &mut HudContext<'_>
                         }
                     }
 
-                    // Row 3: Compact Daytime Hourly Icon Strip
+                    // Row 3: 4-Section Day Forecast Mini-Cards (Night · Sunrise · Midday · Sunset)
                     if let Some(rep) = hc.weather {
-                        if rep.hourly.len() >= 20 {
+                        if rep.hourly.len() >= 22 {
+                            let slots = build_four_part_forecast(rep, hc.date_str);
+                            let cur_h = hc.local_hour.round() as usize;
                             ui.horizontal(|ui| {
-                                ui.spacing_mut().item_spacing.x = 3.0;
-                                let cur_h = hc.local_hour.round() as usize;
-                                for h in (6..=20).step_by(2) {
-                                    let pt = &rep.hourly[h];
-                                    let (ic, _, _) = wmo_weather_label(pt.weather_code);
-                                    let lbl = format!("{} {:02}h", ic, h);
-                                    let is_cur = cur_h == h || cur_h == h + 1;
-                                    if pill_button(ui, &lbl, is_cur)
+                                ui.spacing_mut().item_spacing.x = 5.0;
+                                for slot in &slots {
+                                    let is_active =
+                                        (cur_h as isize - slot.hour_idx as isize).abs() <= 2;
+                                    let bg = if is_active {
+                                        Color32::from_rgba_unmultiplied(245, 158, 11, 36)
+                                    } else {
+                                        Color32::from_rgba_unmultiplied(30, 41, 59, 165)
+                                    };
+                                    let stroke = if is_active {
+                                        Stroke::new(1.0, Color32::from_rgb(251, 191, 36))
+                                    } else {
+                                        Stroke::new(
+                                            0.8,
+                                            Color32::from_rgba_unmultiplied(148, 163, 184, 48),
+                                        )
+                                    };
+                                    let resp = Frame::NONE
+                                        .fill(bg)
+                                        .stroke(stroke)
+                                        .corner_radius(CornerRadius::same(8))
+                                        .inner_margin(Margin::symmetric(8, 4))
+                                        .show(ui, |ui| {
+                                            ui.vertical(|ui| {
+                                                ui.spacing_mut().item_spacing.y = 1.0;
+                                                ui.horizontal(|ui| {
+                                                    ui.spacing_mut().item_spacing.x = 4.0;
+                                                    ui.label(
+                                                        egui::RichText::new(format!(
+                                                            "{} {}",
+                                                            slot.phase_icon, slot.phase_name
+                                                        ))
+                                                        .strong()
+                                                        .size(10.5)
+                                                        .color(if is_active {
+                                                            Color32::from_rgb(254, 240, 138)
+                                                        } else {
+                                                            Color32::from_rgb(203, 213, 225)
+                                                        }),
+                                                    );
+                                                    ui.label(
+                                                        egui::RichText::new(&slot.time_label)
+                                                            .monospace()
+                                                            .size(9.5)
+                                                            .color(Color32::from_rgb(
+                                                                148, 163, 184,
+                                                            )),
+                                                    );
+                                                });
+                                                ui.label(
+                                                    egui::RichText::new(format!(
+                                                        "{} {:.0}°F · ☁{:.0}% · {}{:.0}%",
+                                                        slot.weather_icon,
+                                                        slot.temp_f,
+                                                        slot.cloud_pct,
+                                                        slot.precip_icon,
+                                                        slot.precip_prob_pct
+                                                    ))
+                                                    .size(10.5)
+                                                    .color(Color32::from_rgb(241, 245, 249)),
+                                                );
+                                            });
+                                        })
+                                        .response
+                                        .interact(egui::Sense::click())
                                         .on_hover_text(format!(
-                                            "{:02}:00 · {:.0}°F · Cloud {:.0}% · Precip {:.0}%",
-                                            h,
-                                            pt.temp_c * 1.8 + 32.0,
-                                            pt.cloud_total_pct,
-                                            pt.precip_prob_pct
-                                        ))
-                                        .clicked()
-                                    {
-                                        actions.jump_hour = Some(h as f32);
+                                            "{} ({}) · {} · Wind {:.0} mph · Click to preview 3D light",
+                                            slot.phase_name,
+                                            slot.time_label,
+                                            slot.headline,
+                                            slot.wind_mph
+                                        ));
+                                    if resp.clicked() {
+                                        actions.jump_hour = Some(slot.hour_idx as f32);
                                     }
                                 }
                             });
@@ -1119,6 +1177,96 @@ pub fn draw_hud(ctx: &egui::Context, hud: &mut HudState, hc: &mut HudContext<'_>
     actions
 }
 
+struct DayPartSlot {
+    phase_icon: &'static str,
+    phase_name: &'static str,
+    hour_idx: usize,
+    time_label: String,
+    weather_icon: String,
+    temp_f: f64,
+    cloud_pct: f64,
+    precip_icon: &'static str,
+    precip_prob_pct: f64,
+    wind_mph: f64,
+    headline: String,
+}
+
+fn build_four_part_forecast(rep: &WeatherReport, date_str: &str) -> [DayPartSlot; 4] {
+    let today_d = rep
+        .daily_outlook
+        .iter()
+        .find(|d| d.date_str == date_str)
+        .or_else(|| rep.daily_outlook.first());
+
+    let parse_hhmm = |iso: &str, fallback_h: usize| -> (usize, String) {
+        if let Some(tpart) = iso.split('T').nth(1) {
+            let h = tpart
+                .get(0..2)
+                .and_then(|s| s.parse::<usize>().ok())
+                .unwrap_or(fallback_h);
+            return (h.min(23), tpart.chars().take(5).collect());
+        }
+        (fallback_h, format!("{:02}:00", fallback_h))
+    };
+
+    let (sr_h, sr_lbl) = today_d
+        .map(|d| parse_hhmm(&d.sunrise_iso, 7))
+        .unwrap_or((7, "07:00".to_string()));
+    let (ss_h, ss_lbl) = today_d
+        .map(|d| parse_hhmm(&d.sunset_iso, 17))
+        .unwrap_or((17, "17:00".to_string()));
+    let midday_h = ((sr_h + ss_h) / 2).clamp(11, 14);
+    let night_h = (ss_h + 4).clamp(21, 23);
+
+    let make_slot = |phase_icon: &'static str,
+                     phase_name: &'static str,
+                     h_idx: usize,
+                     time_label: String,
+                     is_night: bool|
+     -> DayPartSlot {
+        let (pt, hv) = rep.verdict_for_hour(h_idx);
+        let (raw_ic, _, _) = wmo_weather_label(pt.weather_code);
+        let weather_icon = if is_night && (raw_ic == "☀" || raw_ic == "🌤") {
+            "🌙".to_string()
+        } else {
+            raw_ic.to_string()
+        };
+        let is_snow = pt.snowfall_cm_hr > 0.05 || (pt.temp_c <= 0.5 && pt.precip_prob_pct >= 25.0);
+        let precip_icon = if is_snow { "❄" } else { "💧" };
+        let headline = if is_night {
+            if pt.cloud_total_pct < 25.0 && pt.precip_prob_pct < 20.0 {
+                "✨ Clear Starry Sky".to_string()
+            } else if pt.precip_prob_pct >= 45.0 {
+                format!("{} {}", hv.icon, hv.headline)
+            } else {
+                format!("{} {}% Cloud Deck", weather_icon, pt.cloud_total_pct.round())
+            }
+        } else {
+            format!("{} {}", hv.icon, hv.headline)
+        };
+        DayPartSlot {
+            phase_icon,
+            phase_name,
+            hour_idx: h_idx,
+            time_label,
+            weather_icon,
+            temp_f: pt.temp_c * 1.8 + 32.0,
+            cloud_pct: pt.cloud_total_pct,
+            precip_icon,
+            precip_prob_pct: pt.precip_prob_pct,
+            wind_mph: pt.wind_speed_kmh * 0.621371,
+            headline,
+        }
+    };
+
+    [
+        make_slot("🌙", "Night", night_h, format!("{:02}:00", night_h), true),
+        make_slot("🌅", "Sunrise", sr_h, sr_lbl, false),
+        make_slot("☀", "Midday", midday_h, format!("{:02}:00", midday_h), false),
+        make_slot("🌇", "Sunset", ss_h, ss_lbl, false),
+    ]
+}
+
 fn draw_brief_tab(
     ui: &mut egui::Ui,
     hud: &mut HudState,
@@ -1142,85 +1290,92 @@ fn draw_brief_tab(
                 );
             }
 
-            // Sunrise & Sunset Golden Hour Cards
-            if rep.hourly.len() >= 20 {
+            // 4-Section Day Forecast Cards (Night · Sunrise · Midday · Sunset)
+            if rep.hourly.len() >= 22 {
                 ui.add_space(6.0);
-                let today_d = rep
-                    .daily_outlook
-                    .iter()
-                    .find(|d| d.date_str == hc.date_str)
-                    .or_else(|| rep.daily_outlook.first());
-                let parse_hhmm = |iso: &str, fallback_h: usize| -> (usize, String) {
-                    if let Some(tpart) = iso.split('T').nth(1) {
-                        let h = tpart
-                            .get(0..2)
-                            .and_then(|s| s.parse::<usize>().ok())
-                            .unwrap_or(fallback_h);
-                        return (h.min(23), tpart.chars().take(5).collect());
-                    }
-                    (fallback_h, format!("{:02}:00", fallback_h))
-                };
-                let (sr_h, sr_lbl) = today_d
-                    .map(|d| parse_hhmm(&d.sunrise_iso, 7))
-                    .unwrap_or((7, "07:00".to_string()));
-                let (ss_h, ss_lbl) = today_d
-                    .map(|d| parse_hhmm(&d.sunset_iso, 17))
-                    .unwrap_or((17, "17:00".to_string()));
+                ui.label(
+                    egui::RichText::new("DAY FORECAST (click any card to preview light)")
+                        .strong()
+                        .size(10.0)
+                        .color(Color32::from_rgb(148, 163, 184)),
+                );
+                ui.add_space(3.0);
+                let slots = build_four_part_forecast(rep, hc.date_str);
+                let cur_h = hc.local_hour.round() as usize;
 
-                ui.columns(2, |cols| {
-                    for (col_idx, (title, h_idx, t_lbl)) in [
-                        ("🌅 Sunrise", sr_h, sr_lbl),
-                        ("🌇 Sunset", ss_h, ss_lbl),
-                    ]
-                    .into_iter()
-                    .enumerate()
-                    {
-                        let (pt, hv) = rep.verdict_for_hour(h_idx);
-                        let (ic, _, _) = wmo_weather_label(pt.weather_code);
-                        Frame::NONE
-                            .fill(Color32::from_rgba_unmultiplied(30, 41, 59, 155))
-                            .stroke(Stroke::new(
-                                0.8,
-                                Color32::from_rgba_unmultiplied(148, 163, 184, 48),
-                            ))
-                            .corner_radius(CornerRadius::same(8))
-                            .inner_margin(Margin::symmetric(8, 6))
-                            .show(&mut cols[col_idx], |ui| {
-                                ui.horizontal(|ui| {
-                                    ui.label(
-                                        egui::RichText::new(title)
+                for pair in slots.chunks(2) {
+                    ui.columns(2, |cols| {
+                        for (col_idx, slot) in pair.iter().enumerate() {
+                            let is_active =
+                                (cur_h as isize - slot.hour_idx as isize).abs() <= 2;
+                            let stroke = if is_active {
+                                Stroke::new(1.0, Color32::from_rgb(251, 191, 36))
+                            } else {
+                                Stroke::new(
+                                    0.8,
+                                    Color32::from_rgba_unmultiplied(148, 163, 184, 48),
+                                )
+                            };
+                            let fill = if is_active {
+                                Color32::from_rgba_unmultiplied(245, 158, 11, 28)
+                            } else {
+                                Color32::from_rgba_unmultiplied(30, 41, 59, 155)
+                            };
+                            let card_resp = Frame::NONE
+                                .fill(fill)
+                                .stroke(stroke)
+                                .corner_radius(CornerRadius::same(8))
+                                .inner_margin(Margin::symmetric(8, 6))
+                                .show(&mut cols[col_idx], |ui| {
+                                    ui.horizontal(|ui| {
+                                        ui.label(
+                                            egui::RichText::new(format!(
+                                                "{} {}",
+                                                slot.phase_icon, slot.phase_name
+                                            ))
                                             .strong()
                                             .size(11.5)
                                             .color(Color32::from_rgb(253, 224, 71)),
+                                        );
+                                        ui.with_layout(
+                                            egui::Layout::right_to_left(egui::Align::Center),
+                                            |ui| {
+                                                if pill_button(ui, &slot.time_label, is_active)
+                                                    .clicked()
+                                                {
+                                                    actions.jump_hour = Some(slot.hour_idx as f32);
+                                                }
+                                            },
+                                        );
+                                    });
+                                    ui.label(
+                                        egui::RichText::new(format!(
+                                            "{} {:.0}°F · ☁ {:.0}% · {} {:.0}% · 💨 {:.0}",
+                                            slot.weather_icon,
+                                            slot.temp_f,
+                                            slot.cloud_pct,
+                                            slot.precip_icon,
+                                            slot.precip_prob_pct,
+                                            slot.wind_mph
+                                        ))
+                                        .size(10.8)
+                                        .color(Color32::from_rgb(226, 232, 240)),
                                     );
-                                    ui.with_layout(
-                                        egui::Layout::right_to_left(egui::Align::Center),
-                                        |ui| {
-                                            if pill_button(ui, &t_lbl, false).clicked() {
-                                                actions.jump_hour = Some(h_idx as f32);
-                                            }
-                                        },
+                                    ui.label(
+                                        egui::RichText::new(&slot.headline)
+                                            .size(10.2)
+                                            .color(Color32::from_rgb(186, 230, 253)),
                                     );
-                                });
-                                ui.label(
-                                    egui::RichText::new(format!(
-                                        "{} {:.0}°F · ☁ {:.0}% · 💧 {:.0}%",
-                                        ic,
-                                        pt.temp_c * 1.8 + 32.0,
-                                        pt.cloud_total_pct,
-                                        pt.precip_prob_pct
-                                    ))
-                                    .size(11.0)
-                                    .color(Color32::from_rgb(226, 232, 240)),
-                                );
-                                ui.label(
-                                    egui::RichText::new(format!("{} {}", hv.icon, hv.headline))
-                                        .size(10.5)
-                                        .color(Color32::from_rgb(186, 230, 253)),
-                                );
-                            });
-                    }
-                });
+                                })
+                                .response
+                                .interact(egui::Sense::click());
+                            if card_resp.clicked() {
+                                actions.jump_hour = Some(slot.hour_idx as f32);
+                            }
+                        }
+                    });
+                    ui.add_space(4.0);
+                }
             }
 
             // Clickable 7-Day Multi-Day Forecast Strip
