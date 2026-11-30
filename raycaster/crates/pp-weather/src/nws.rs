@@ -18,6 +18,8 @@ pub struct NwsAlert {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct NwsPeriod {
     pub name: String,
+    #[serde(default)]
+    pub start_time_iso: String,
     pub is_daytime: bool,
     pub temperature_f: f64,
     pub wind_speed: String,
@@ -28,10 +30,37 @@ pub struct NwsPeriod {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct NwsHourlyPeriod {
+    /// Local ISO-8601 timestamp from NWS, e.g. `"2026-11-30T16:00:00-08:00"`
+    pub start_time_iso: String,
+    pub is_daytime: bool,
+    pub temperature_f: f64,
+    pub precip_prob_pct: Option<f64>,
+    pub wind_speed_mph: f64,
+    pub wind_direction: String,
+    pub short_forecast: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct NwsForecastSummary {
     pub office: String,
     pub periods: Vec<NwsPeriod>,
+    #[serde(default)]
+    pub hourly_periods: Vec<NwsHourlyPeriod>,
     pub alerts: Vec<NwsAlert>,
+}
+
+fn parse_nws_wind_mph(s: &str) -> f64 {
+    let nums: Vec<f64> = s
+        .split(|c: char| !c.is_ascii_digit() && c != '.')
+        .filter(|tok| !tok.is_empty())
+        .filter_map(|tok| tok.parse::<f64>().ok())
+        .collect();
+    if nums.is_empty() {
+        0.0
+    } else {
+        nums.iter().sum::<f64>() / nums.len() as f64
+    }
 }
 
 fn http_agent() -> ureq::Agent {
@@ -41,7 +70,8 @@ fn http_agent() -> ureq::Agent {
         .build()
 }
 
-/// Fetches authoritative NOAA NWS forecast periods + active hazardous weather alerts for US coordinates.
+/// Fetches authoritative NOAA NWS forecast periods, hourly forecasts (`forecastHourly`),
+/// and active hazardous weather alerts for US coordinates.
 /// Returns `None` gracefully outside the US or on transient network failure.
 pub fn fetch_nws_summary(lat: f64, lon: f64, cache_dir: &Path) -> Option<NwsForecastSummary> {
     // Only query NWS inside US bounding box (CONUS + AK + HI)
@@ -49,7 +79,7 @@ pub fn fetch_nws_summary(lat: f64, lon: f64, cache_dir: &Path) -> Option<NwsFore
         return None;
     }
 
-    let key = format!("nws_v1_{:.2}_{:.2}", lat, lon);
+    let key = format!("nws_v2_{:.2}_{:.2}", lat, lon);
     if let Some(cached) = cache::get_json::<NwsForecastSummary>(cache_dir, &key, 1800) {
         return Some(cached);
     }
@@ -67,26 +97,45 @@ pub fn fetch_nws_summary(lat: f64, lon: f64, cache_dir: &Path) -> Option<NwsFore
 
     let props = points_json.get("properties")?;
     let forecast_url = props.get("forecast")?.as_str()?.to_string();
+    let hourly_url = props
+        .get("forecastHourly")
+        .and_then(|v| v.as_str())
+        .map(|s| s.to_string());
     let office = props
         .get("cwa")
         .and_then(|v| v.as_str())
         .unwrap_or("NWS")
         .to_string();
 
-    // Fetch forecast and active alerts concurrently
+    // Fetch 12-hour forecast, hourly forecast, and active alerts concurrently
     let alerts_url = format!(
         "https://api.weather.gov/alerts/active?point={:.4},{:.4}",
         lat, lon
     );
-    let (fc_res, al_res) = rayon::join(
+    let ((fc_res, hr_res), al_res) = rayon::join(
         || {
-            agent
-                .get(&forecast_url)
-                .set("User-Agent", NWS_USER_AGENT)
-                .set("Accept", "application/geo+json")
-                .call()
-                .ok()
-                .and_then(|r| r.into_json::<serde_json::Value>().ok())
+            rayon::join(
+                || {
+                    agent
+                        .get(&forecast_url)
+                        .set("User-Agent", NWS_USER_AGENT)
+                        .set("Accept", "application/geo+json")
+                        .call()
+                        .ok()
+                        .and_then(|r| r.into_json::<serde_json::Value>().ok())
+                },
+                || {
+                    hourly_url.as_ref().and_then(|u| {
+                        agent
+                            .get(u)
+                            .set("User-Agent", NWS_USER_AGENT)
+                            .set("Accept", "application/geo+json")
+                            .call()
+                            .ok()
+                            .and_then(|r| r.into_json::<serde_json::Value>().ok())
+                    })
+                },
+            )
         },
         || {
             agent
@@ -106,9 +155,14 @@ pub fn fetch_nws_summary(lat: f64, lon: f64, cache_dir: &Path) -> Option<NwsFore
             .and_then(|p| p.get("periods"))
             .and_then(|v| v.as_array())
         {
-            for item in arr.iter().take(6) {
+            for item in arr.iter().take(10) {
                 let name = item
                     .get("name")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string();
+                let start_time_iso = item
+                    .get("startTime")
                     .and_then(|v| v.as_str())
                     .unwrap_or("")
                     .to_string();
@@ -146,6 +200,7 @@ pub fn fetch_nws_summary(lat: f64, lon: f64, cache_dir: &Path) -> Option<NwsFore
                     .to_string();
                 periods.push(NwsPeriod {
                     name,
+                    start_time_iso,
                     is_daytime,
                     temperature_f,
                     wind_speed,
@@ -153,6 +208,58 @@ pub fn fetch_nws_summary(lat: f64, lon: f64, cache_dir: &Path) -> Option<NwsFore
                     precip_prob_pct,
                     short_forecast,
                     detailed_forecast,
+                });
+            }
+        }
+    }
+
+    let mut hourly_periods = Vec::new();
+    if let Some(hr) = hr_res {
+        if let Some(arr) = hr
+            .get("properties")
+            .and_then(|p| p.get("periods"))
+            .and_then(|v| v.as_array())
+        {
+            for item in arr.iter().take(96) {
+                let start_time_iso = item
+                    .get("startTime")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string();
+                if start_time_iso.len() < 13 {
+                    continue;
+                }
+                let is_daytime = item
+                    .get("isDaytime")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(true);
+                let temperature_f = item
+                    .get("temperature")
+                    .and_then(|v| v.as_f64())
+                    .unwrap_or(50.0);
+                let precip_prob_pct = item
+                    .get("probabilityOfPrecipitation")
+                    .and_then(|p| p.get("value"))
+                    .and_then(|v| v.as_f64());
+                let wind_str = item.get("windSpeed").and_then(|v| v.as_str()).unwrap_or("");
+                let wind_direction = item
+                    .get("windDirection")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string();
+                let short_forecast = item
+                    .get("shortForecast")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string();
+                hourly_periods.push(NwsHourlyPeriod {
+                    start_time_iso,
+                    is_daytime,
+                    temperature_f,
+                    precip_prob_pct,
+                    wind_speed_mph: parse_nws_wind_mph(wind_str),
+                    wind_direction,
+                    short_forecast,
                 });
             }
         }
@@ -188,13 +295,14 @@ pub fn fetch_nws_summary(lat: f64, lon: f64, cache_dir: &Path) -> Option<NwsFore
         }
     }
 
-    if periods.is_empty() && alerts.is_empty() {
+    if periods.is_empty() && hourly_periods.is_empty() && alerts.is_empty() {
         return None;
     }
 
     let summary = NwsForecastSummary {
         office,
         periods,
+        hourly_periods,
         alerts,
     };
     cache::put_json(cache_dir, &key, &summary);

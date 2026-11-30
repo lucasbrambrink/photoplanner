@@ -114,7 +114,7 @@ pub fn discover_and_enrich_trails(
     let cache_dir = default_trails_cache_dir();
 
     let raw_routes: Vec<TrailRouteRecord> = api_base_url
-        .and_then(|u| fetch_trails_from_edge_api(u, target_lat, target_lon, 10.5))
+        .and_then(|u| fetch_trails_from_edge_api(u, target_lat, target_lon, 13.5))
         .unwrap_or_else(|| {
             open_default_recreation_db()
                 .map(|db| {
@@ -122,7 +122,7 @@ pub fn discover_and_enrich_trails(
                         &db,
                         target_lat,
                         target_lon,
-                        10.5,
+                        13.5,
                         Some(terrain),
                         &cache_dir,
                     )
@@ -132,7 +132,7 @@ pub fn discover_and_enrich_trails(
 
     let mut trails = Vec::new();
     for mut rec in raw_routes {
-        if rec.geometry.len() < 3 {
+        if rec.geometry.len() < 2 {
             continue;
         }
         // Ensure exact DEM elevation gain is computed from the active high-res surface
@@ -154,7 +154,7 @@ pub fn discover_and_enrich_trails(
             }
         }
 
-        let dist = rec.distance_miles.max(0.35) as f32;
+        let dist = rec.distance_miles.max(0.15) as f32;
         let gain = rec.elevation_gain_feet.max(0.0) as u32;
         let mins = estimate_tobler_minutes(dist, gain);
         let light_cat = classify_light_category(
@@ -174,27 +174,31 @@ pub fn discover_and_enrich_trails(
             LightCategory::Shadowed => format!("Blue-Hour / Twilights · Peak {:.0} ft", best_z * 3.28084),
         };
 
-        let base_elev = elevs.first().copied().unwrap_or(0.0);
-        let scan = scan_trail_corridor_breakouts(
-            &rec,
-            &elevs,
-            base_elev,
-            fog_top_ft,
-            fog_top_ft.map(|f| f + 450.0),
-            None,
-        );
-        let nudges = generate_trail_nudges(
-            &scan.samples,
-            &scan.breakout_zones,
-            None,
-            None,
-            fog_top_ft,
-            fog_top_ft.map(|f| f + 450.0),
-        )
-        .into_iter()
-        .take(2)
-        .map(|n| format!("{}: {}", n.headline, n.detail))
-        .collect();
+        let nudges = if trails.len() < 32 {
+            let base_elev = elevs.first().copied().unwrap_or(0.0);
+            let scan = scan_trail_corridor_breakouts(
+                &rec,
+                &elevs,
+                base_elev,
+                fog_top_ft,
+                fog_top_ft.map(|f| f + 450.0),
+                None,
+            );
+            generate_trail_nudges(
+                &scan.samples,
+                &scan.breakout_zones,
+                None,
+                None,
+                fog_top_ft,
+                fog_top_ft.map(|f| f + 450.0),
+            )
+            .into_iter()
+            .take(2)
+            .map(|n| format!("{}: {}", n.headline, n.detail))
+            .collect()
+        } else {
+            Vec::new()
+        };
 
         trails.push(PhotoTrail {
             name: rec.name.clone(),
@@ -211,7 +215,7 @@ pub fn discover_and_enrich_trails(
             nudges,
             coords: rec.geometry,
         });
-        if trails.len() >= 14 {
+        if trails.len() >= 120 {
             break;
         }
     }

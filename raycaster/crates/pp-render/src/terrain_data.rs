@@ -148,14 +148,21 @@ impl TerrainSceneData {
                     pts.clear();
                     continue;
                 }
-                let steps = (seg_len / 22.0).ceil().clamp(1.0, 12.0) as usize;
+                let steps = (seg_len / 16.0).ceil().clamp(1.0, 16.0) as usize;
                 let start_k = usize::from(!pts.is_empty());
+                let sample_r = (self.span_m / self.height_res.max(1) as f64).clamp(10.0, 24.0) * 0.65;
                 for k in start_k..=steps {
                     let t = k as f64 / steps as f64;
                     let east = e0 + (e1 - e0) * t;
                     let north = n0 + (n1 - n0) * t;
                     if east.abs() <= half * 0.96 && north.abs() <= half * 0.96 {
-                        let elev = self.sample_elev_m(east, north) + 4.8;
+                        // Sample center + 4 neighbors so ribbons never clip under steep 50–70° cliff walls
+                        let z_c = self.sample_elev_m(east, north);
+                        let z_n = self.sample_elev_m(east, north + sample_r);
+                        let z_s = self.sample_elev_m(east, north - sample_r);
+                        let z_e = self.sample_elev_m(east + sample_r, north);
+                        let z_w = self.sample_elev_m(east - sample_r, north);
+                        let elev = z_c.max(z_n).max(z_s).max(z_e).max(z_w) + 9.0;
                         pts.push(Vec3::new(east as f32, elev, -north as f32));
                     } else if !pts.is_empty() {
                         emit_ribbon_run(&pts, *color, *half_width_m, &mut verts);

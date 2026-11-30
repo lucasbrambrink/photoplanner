@@ -160,6 +160,54 @@ fn compute_sun(
     (sp.azimuth_deg as f32, sp.apparent_elevation_deg as f32)
 }
 
+/// Computes exact local golden-hour times `(sunrise_golden_h, sunset_golden_h)` for `(lat, lon, date_str)`:
+/// - `sunrise_golden_h`: ~15 minutes AFTER local sunrise (`+0.25 h`)
+/// - `sunset_golden_h`: ~21 minutes BEFORE local sunset (`-0.35 h`, prime ~3° golden hour!)
+fn compute_solar_golden_hours(
+    lat: f64,
+    lon: f64,
+    date_str: &str,
+    utc_offset_secs: Option<i32>,
+) -> (f32, f32) {
+    let mut sunrise_h: Option<f32> = None;
+    let mut prev_el = compute_sun(lat, lon, date_str, 3.0, utc_offset_secs).1;
+    let mut h = 3.05_f32;
+    while h <= 11.5 {
+        let el = compute_sun(lat, lon, date_str, h, utc_offset_secs).1;
+        if prev_el <= 0.0 && el > 0.0 {
+            let frac = (-prev_el / (el - prev_el).max(1e-4)).clamp(0.0, 1.0);
+            sunrise_h = Some((h - 0.05) + frac * 0.05);
+            break;
+        }
+        prev_el = el;
+        h += 0.05;
+    }
+
+    let mut sunset_h: Option<f32> = None;
+    let mut prev_el_pm = compute_sun(lat, lon, date_str, 13.5, utc_offset_secs).1;
+    let mut hp = 13.55_f32;
+    while hp <= 23.0 {
+        let el = compute_sun(lat, lon, date_str, hp, utc_offset_secs).1;
+        if prev_el_pm >= 0.0 && el < 0.0 {
+            let frac = (prev_el_pm / (prev_el_pm - el).max(1e-4)).clamp(0.0, 1.0);
+            sunset_h = Some((hp - 0.05) + frac * 0.05);
+            break;
+        }
+        prev_el_pm = el;
+        hp += 0.05;
+    }
+
+    let sr_golden = sunrise_h
+        .map(|s| ((s + 0.25) * 20.0).round() / 20.0)
+        .unwrap_or(7.0)
+        .clamp(4.0, 11.0);
+    let ss_golden = sunset_h
+        .map(|s| ((s - 0.35) * 20.0).round() / 20.0)
+        .unwrap_or(17.0)
+        .clamp(14.0, 22.0);
+    (sr_golden, ss_golden)
+}
+
 fn build_trails_geometry(
     scene: &TerrainSceneData,
     trails: &[PhotoTrail],
@@ -168,7 +216,7 @@ fn build_trails_geometry(
         .iter()
         .enumerate()
         .map(|(i, t)| {
-            let width = if i == 0 { 10.5 } else { 8.0 };
+            let width = if i < 6 { 11.0 } else { 8.5 };
             (t.coords.clone(), t.ribbon_color(), width)
         })
         .collect();
@@ -244,8 +292,9 @@ fn run_live_benchmark(cli: &Cli) -> Result<()> {
         .span_km
         .map(|k| k.clamp(10.0, 120.0) * 1000.0)
         .unwrap_or(DEFAULT_TERRAIN_SPAN_M);
-    let date_str = Utc::now().format("%Y-%m-%d").to_string();
-    let local_hour = cli.hour.unwrap_or(preset.default_sunset_hour).round() as usize;
+    let date_str = Local::now().format("%Y-%m-%d").to_string();
+    let (_, golden_ss) = compute_solar_golden_hours(lat, lon, &date_str, None);
+    let local_hour = cli.hour.unwrap_or(golden_ss).round() as usize;
 
     let tile_cache = TilePyramidCache::default();
     let t_stream = Instant::now();
@@ -274,8 +323,14 @@ fn run_live_benchmark(cli: &Cli) -> Result<()> {
         local_hour,
         Some(&terrain),
     )?;
+    let (_, exact_golden_ss) =
+        compute_solar_golden_hours(lat, lon, &date_str, Some(rep1.utc_offset_seconds));
+    let gh_h = exact_golden_ss.floor() as u32;
+    let gh_m = ((exact_golden_ss - exact_golden_ss.floor()) * 60.0).round() as u32;
     println!(
-        "[BENCH] Tier-1 Weather: {} ms | Verdict='{} {}' | Conf={:?} | Conditions='{}'",
+        "[BENCH] Golden-Hour Sunset Default: {:02}:{:02} | Tier-1 Weather: {} ms | Verdict='{} {}' | Conf={:?} | Conditions='{}'",
+        gh_h % 24,
+        gh_m % 60,
         t1.elapsed().as_millis(),
         rep1.verdict.icon,
         rep1.verdict.headline,
@@ -388,8 +443,9 @@ fn run_headless_screenshot(cli: &Cli, out_path: &std::path::Path) -> Result<()> 
         .span_km
         .map(|k| k.clamp(10.0, 120.0) * 1000.0)
         .unwrap_or(DEFAULT_TERRAIN_SPAN_M);
-    let local_hour = cli.hour.unwrap_or(preset.default_sunset_hour);
-    let date_str = Utc::now().format("%Y-%m-%d").to_string();
+    let date_str = Local::now().format("%Y-%m-%d").to_string();
+    let (_, golden_ss) = compute_solar_golden_hours(lat, lon, &date_str, None);
+    let local_hour = cli.hour.unwrap_or(golden_ss);
     let (sun_az, sun_el) = compute_sun(lat, lon, &date_str, local_hour, None);
 
     let tile_cache = Arc::new(TilePyramidCache::default());
@@ -610,6 +666,7 @@ struct PhotoPlannerApp {
     scene_span_m: f64,
     date_str: String,
     local_hour: f32,
+    user_scrubbed_time: bool,
     last_trail_recolor_hour: f32,
 
     camera: SceneCamera,
@@ -711,6 +768,9 @@ impl PhotoPlannerApp {
             .and_then(|u| fetch_field_report_summary_from_api(u, start_preset.name).ok())
             .or_else(|| summarize_local_field_reports(&default_cache_dir(), start_preset.name).ok());
 
+        let date_str = Local::now().format("%Y-%m-%d").to_string();
+        let (_, golden_ss) = compute_solar_golden_hours(start_preset.lat, start_preset.lon, &date_str, None);
+
         let mut app = Self {
             renderer,
             tex_id,
@@ -726,9 +786,10 @@ impl PhotoPlannerApp {
             weather_origin_lat: start_preset.lat,
             weather_origin_lon: start_preset.lon,
             scene_span_m: DEFAULT_TERRAIN_SPAN_M,
-            date_str: Local::now().format("%Y-%m-%d").to_string(),
-            local_hour: start_preset.default_sunset_hour,
-            last_trail_recolor_hour: start_preset.default_sunset_hour,
+            date_str,
+            local_hour: golden_ss,
+            user_scrubbed_time: false,
+            last_trail_recolor_hour: golden_ss,
             camera: start_preset.default_camera(start_preset.elev_m as f32),
             grab_anchor: None,
             surface_style: SurfaceStyle::Photoreal,
@@ -836,11 +897,14 @@ impl PhotoPlannerApp {
         self.hud.field_card_status = None;
 
         self.trails.clear();
+        if !self.user_scrubbed_time {
+            let (_, golden_ss) = compute_solar_golden_hours(lat, lon, &self.date_str, None);
+            self.local_hour = golden_ss;
+        }
         if let Some(p) = preset {
             self.active_slug = p.slug.to_string();
             self.active_name = p.name.to_string();
             self.active_region = p.region.to_string();
-            self.local_hour = p.default_sunset_hour;
             self.camera = p.default_camera(p.elev_m as f32);
         } else {
             self.active_slug = "custom".to_string();
@@ -1411,6 +1475,15 @@ impl PhotoPlannerApp {
                     }
                     let was_none = self.weather_report.is_none();
                     let upgraded = report.tier >= 2;
+                    if !self.user_scrubbed_time {
+                        let (_, exact_golden_ss) = compute_solar_golden_hours(
+                            self.lat,
+                            self.lon,
+                            &self.date_str,
+                            Some(report.utc_offset_seconds),
+                        );
+                        self.local_hour = exact_golden_ss;
+                    }
                     self.weather_error = None;
                     self.weather_report = Some(*report);
                     if (was_none || upgraded) && self.scene_arc.is_some() {
@@ -1849,7 +1922,7 @@ impl eframe::App for PhotoPlannerApp {
                 }
             });
 
-        // Floating Translucent Icon-Driven HUD + Unified Right-Hand Inspector Drawer
+        // Unified Single-Panel Translucent Glass HUD
         let custom_tgt_name = self.custom_target.as_ref().map(|t| t.2.as_str());
         let drifted_km = approx_distance_km(
             self.lat,
@@ -1862,6 +1935,13 @@ impl eframe::App for PhotoPlannerApp {
             .api_base_url
             .as_deref()
             .unwrap_or("Direct Client (set PHOTOPLANNER_API_URL for Edge Server)");
+        let (sunrise_golden_h, sunset_golden_h) = compute_solar_golden_hours(
+            self.lat,
+            self.lon,
+            &self.date_str,
+            self.weather_report.as_ref().map(|r| r.utc_offset_seconds),
+        );
+        let prev_local_hour = self.local_hour;
 
         let mut hc = HudContext {
             active_name: &self.active_name,
@@ -1870,6 +1950,8 @@ impl eframe::App for PhotoPlannerApp {
             lat: self.lat,
             lon: self.lon,
             local_hour: &mut self.local_hour,
+            sunrise_golden_hour: sunrise_golden_h,
+            sunset_golden_hour: sunset_golden_h,
             sun_az_deg: sun_az,
             sun_el_deg: sun_el,
             surface_style: &mut self.surface_style,
@@ -1923,20 +2005,35 @@ impl eframe::App for PhotoPlannerApp {
             offline_pack_status: self.offline_pack_status.as_deref(),
         };
         let actions = draw_hud(&ctx, &mut self.hud, &mut hc);
+        if (self.local_hour - prev_local_hour).abs() > 1e-3 {
+            self.user_scrubbed_time = true;
+        }
 
         // Dispatch user actions cleanly
         if let Some(preset) = actions.switch_preset {
+            self.user_scrubbed_time = false;
             self.start_location_load(preset.lat, preset.lon, Some(preset), None, None);
         } else if let Some((la, lo, maybe_name)) = actions.switch_custom {
+            self.user_scrubbed_time = false;
             self.start_location_load(la, lo, None, maybe_name, None);
         } else if let Some((name, region, la, lo, target_h)) = actions.jump_to_hunt_spot {
             self.local_hour = target_h as f32;
+            self.user_scrubbed_time = true;
             self.start_location_load(la, lo, None, Some(name), Some(region));
         } else if actions.sync_weather_here {
             self.start_location_load(self.lat, self.lon, None, None, Some("Panned Area".to_string()));
         } else if let Some(new_date) = actions.switch_date {
             if new_date != self.date_str {
                 self.date_str = new_date;
+                if !self.user_scrubbed_time {
+                    let (_, gs) = compute_solar_golden_hours(
+                        self.lat,
+                        self.lon,
+                        &self.date_str,
+                        self.weather_report.as_ref().map(|r| r.utc_offset_seconds),
+                    );
+                    self.local_hour = gs;
+                }
                 self.astro_report = None;
                 self.start_weather_only_load();
             }
@@ -1948,6 +2045,15 @@ impl eframe::App for PhotoPlannerApp {
                 let next_s = next_d.format("%Y-%m-%d").to_string();
                 if next_s != self.date_str {
                     self.date_str = next_s;
+                    if !self.user_scrubbed_time {
+                        let (_, gs) = compute_solar_golden_hours(
+                            self.lat,
+                            self.lon,
+                            &self.date_str,
+                            self.weather_report.as_ref().map(|r| r.utc_offset_seconds),
+                        );
+                        self.local_hour = gs;
+                    }
                     self.astro_report = None;
                     self.start_weather_only_load();
                 }
@@ -1958,6 +2064,7 @@ impl eframe::App for PhotoPlannerApp {
 
         if let Some(jh) = actions.jump_hour {
             self.local_hour = jh;
+            self.user_scrubbed_time = true;
         }
         if let Some(hit) = actions.stand_at_hit {
             if let Some(ref sc) = self.scene_arc {
@@ -2135,4 +2242,42 @@ fn main() -> Result<()> {
         Box::new(move |cc| Ok(Box::new(PhotoPlannerApp::new(cc, start_preset)))),
     )
     .map_err(|e| anyhow::anyhow!("eframe error: {}", e))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_compute_solar_golden_hours_yosemite_winter_and_summer() {
+        // Half Dome on Nov 30 (PST = UTC-8): sunset is ~16:43, so golden hour (-21 min) should be ~16:22!
+        let (sr_win, ss_win) =
+            compute_solar_golden_hours(37.7459, -119.5332, "2026-11-30", Some(-8 * 3600));
+        assert!(
+            (6.9..=7.5).contains(&sr_win),
+            "Expected winter sunrise golden hour ~07:10, got {:.2}",
+            sr_win
+        );
+        assert!(
+            (16.2..=16.6).contains(&ss_win),
+            "Expected winter sunset golden hour ~16:22 (21 min before 16:43 sunset), got {:.2}",
+            ss_win
+        );
+        let (_, el_win) =
+            compute_sun(37.7459, -119.5332, "2026-11-30", ss_win, Some(-8 * 3600));
+        assert!(
+            (1.5..=6.0).contains(&el_win),
+            "Expected golden-hour sun elevation 1.5°..6.0°, got {:.2}°",
+            el_win
+        );
+
+        // Half Dome on Jun 21 (PDT = UTC-7): sunset is ~20:23, golden hour ~20:02!
+        let (_, ss_sum) =
+            compute_solar_golden_hours(37.7459, -119.5332, "2026-06-21", Some(-7 * 3600));
+        assert!(
+            (19.7..=20.2).contains(&ss_sum),
+            "Expected summer sunset golden hour ~20:00, got {:.2}",
+            ss_sum
+        );
+    }
 }

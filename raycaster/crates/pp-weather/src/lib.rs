@@ -37,7 +37,7 @@ pub use hrrr_grib2::{
     fetch_hrrr_s3_bracket, fetch_hrrr_s3_corridor, HrrrBracketResult, HrrrCorridorResult,
     HrrrSurfaceSample,
 };
-pub use nws::{fetch_nws_summary, NwsAlert, NwsForecastSummary, NwsPeriod};
+pub use nws::{fetch_nws_summary, NwsAlert, NwsForecastSummary, NwsHourlyPeriod, NwsPeriod};
 pub use open_meteo::{
     fetch_open_meteo_corridor, DailyForecastDay, HourlySurfacePoint, ModelConsensus,
     OpenMeteoCorridorBundle, CORRIDOR_BACKOFF_KM,
@@ -154,7 +154,7 @@ impl WeatherEngine {
             || fetch_nws_summary(lat, lon, &self.cache_dir),
         );
 
-        let om = match om_res {
+        let mut om = match om_res {
             Ok(b) => b,
             Err(om_err) => {
                 if let Some(ref nws) = nws_res {
@@ -233,6 +233,14 @@ impl WeatherEngine {
                 }
             }
         };
+
+        // Fuse official NOAA NWS hourly + 12h period forecasts into Open-Meteo for US locations
+        // so rain/snow probabilities, weather codes, and cloud decks match weather.gov accurately!
+        if let Some(ref nws) = nws_res {
+            fuse_nws_into_hourly(&mut om.target_hourly, nws, target_elev_m);
+            fuse_nws_into_daily(&mut om.daily_outlook, nws);
+        }
+
         let exact_utc = Utc.from_utc_datetime(&naive.and_hms_opt(0, 0, 0).unwrap())
             + chrono::Duration::seconds((local_hour as i64) * 3600 - om.utc_offset_seconds as i64);
         let sp_exact = solar_position(lat, lon, exact_utc);
@@ -400,5 +408,243 @@ impl WeatherEngine {
         report.tier = 2;
         report.fetch_ms += t0.elapsed().as_millis() as u64;
         report
+    }
+}
+
+/// Fuses official NOAA NWS `forecastHourly` and 12-hour `periods` into Open-Meteo's 24-hour
+/// local series so US precipitation probability, weather codes, cloud decks, and wet/snow rates
+/// match `weather.gov` accurately (preventing dry global-model misses on active storm days).
+pub fn fuse_nws_into_hourly(
+    hourly: &mut [HourlySurfacePoint],
+    nws: &NwsForecastSummary,
+    target_elev_m: f64,
+) {
+    for pt in hourly.iter_mut() {
+        // `pt.time_iso` is `"YYYY-MM-DDTHH:00"` (local time)
+        let prefix = pt.time_iso.get(0..13).unwrap_or("");
+        let date_part = pt.time_iso.get(0..10).unwrap_or("");
+        let hour_u: u32 = pt
+            .time_iso
+            .get(11..13)
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(12);
+        let is_day = (6..18).contains(&hour_u);
+
+        // 1) Prefer exact hourly match from NWS `forecastHourly`
+        let (matched_pop, matched_fc, matched_temp_f, matched_wind_mph) = if let Some(hp) = nws
+            .hourly_periods
+            .iter()
+            .find(|h| !prefix.is_empty() && h.start_time_iso.starts_with(prefix))
+        {
+            (
+                hp.precip_prob_pct,
+                Some(hp.short_forecast.as_str()),
+                Some(hp.temperature_f),
+                Some(hp.wind_speed_mph),
+            )
+        } else if let Some(p) = nws.periods.iter().find(|p| {
+            !date_part.is_empty()
+                && p.start_time_iso.starts_with(date_part)
+                && p.is_daytime == is_day
+        }) {
+            // 2) Fallback to matching 12-hour NWS period (covers earlier hours of today & days 4-5)
+            (
+                p.precip_prob_pct,
+                Some(p.short_forecast.as_str()),
+                Some(p.temperature_f),
+                None,
+            )
+        } else {
+            (None, None, None, None)
+        };
+
+        if let Some(pop) = matched_pop {
+            pt.precip_prob_pct = pt.precip_prob_pct.max(pop);
+        }
+        if let Some(tf) = matched_temp_f {
+            let nws_c = (tf - 32.0) * 5.0 / 9.0;
+            // Blend smoothly toward official NWS elevation-grid temperature
+            pt.temp_c = 0.45 * pt.temp_c + 0.55 * nws_c;
+        }
+        if let Some(wmph) = matched_wind_mph {
+            if wmph > 0.5 {
+                pt.wind_speed_kmh = pt.wind_speed_kmh.max(wmph * 1.60934);
+            }
+        }
+
+        let Some(fc) = matched_fc else {
+            continue;
+        };
+        let fc_low = fc.to_lowercase();
+        let nws_pop = matched_pop.unwrap_or(pt.precip_prob_pct);
+        let nws_storm = fc_low.contains("thunder") || fc_low.contains("t-storm");
+        let nws_snow = fc_low.contains("snow")
+            || fc_low.contains("flurr")
+            || fc_low.contains("sleet")
+            || fc_low.contains("wintry");
+        let nws_rain = fc_low.contains("rain")
+            || fc_low.contains("shower")
+            || fc_low.contains("drizzle");
+        let nws_fog = fc_low.contains("fog") || fc_low.contains("mist");
+        let nws_overcast = fc_low.contains("cloudy") || fc_low.contains("overcast");
+
+        if (nws_storm || nws_snow || nws_rain) && nws_pop >= 40.0 {
+            let heavy = fc_low.contains("heavy");
+            let likely = nws_pop >= 55.0
+                || fc_low.contains("likely")
+                || (!fc_low.contains("slight") && !fc_low.contains("chance"));
+
+            pt.cloud_total_pct = pt.cloud_total_pct.max(if likely { 92.0 } else { 80.0 });
+            pt.cloud_low_pct = pt.cloud_low_pct.max(if likely { 74.0 } else { 54.0 });
+            pt.cloud_mid_pct = pt.cloud_mid_pct.max(if likely { 84.0 } else { 66.0 });
+
+            if nws_storm {
+                pt.weather_code = 95;
+                pt.precip_mm_hr = pt.precip_mm_hr.max(if heavy { 5.0 } else { 2.2 });
+                pt.rain_mm_hr = pt.rain_mm_hr.max(pt.precip_mm_hr);
+            } else if nws_snow && (!nws_rain || pt.temp_c <= 1.2 || target_elev_m >= pt.freezing_level_m - 120.0) {
+                if pt.weather_code < 71 {
+                    pt.weather_code = if heavy { 75 } else { 73 };
+                }
+                if likely {
+                    pt.snowfall_cm_hr = pt.snowfall_cm_hr.max(if heavy { 2.0 } else { 0.7 });
+                    pt.precip_mm_hr = pt.precip_mm_hr.max(if heavy { 2.5 } else { 0.9 });
+                }
+            } else if nws_rain {
+                if pt.weather_code < 51 {
+                    pt.weather_code = if heavy {
+                        65
+                    } else if likely {
+                        63
+                    } else {
+                        61
+                    };
+                }
+                if likely {
+                    pt.precip_mm_hr = pt.precip_mm_hr.max(if heavy {
+                        4.5
+                    } else if nws_pop >= 75.0 {
+                        1.8
+                    } else {
+                        0.9
+                    });
+                    pt.rain_mm_hr = pt.rain_mm_hr.max(pt.precip_mm_hr);
+                }
+            }
+        } else if nws_overcast && !fc_low.contains("partly") {
+            pt.cloud_total_pct = pt.cloud_total_pct.max(82.0);
+            pt.cloud_mid_pct = pt.cloud_mid_pct.max(68.0);
+            if pt.weather_code < 3 {
+                pt.weather_code = 3;
+            }
+        }
+
+        if nws_fog {
+            pt.visibility_m = pt.visibility_m.min(2000.0);
+        }
+    }
+}
+
+/// Fuses NWS 12-hour period PoP & rain/snow weather codes into Open-Meteo's 7-day strip.
+pub fn fuse_nws_into_daily(daily: &mut [DailyForecastDay], nws: &NwsForecastSummary) {
+    for day in daily.iter_mut() {
+        for p in &nws.periods {
+            if !p.start_time_iso.starts_with(&day.date_str) {
+                continue;
+            }
+            if let Some(pop) = p.precip_prob_pct {
+                day.precip_prob_max_pct = day.precip_prob_max_pct.max(pop);
+            }
+            let fc = p.short_forecast.to_lowercase();
+            let pop = p.precip_prob_pct.unwrap_or(0.0);
+            if pop >= 50.0 {
+                if fc.contains("thunder") {
+                    day.weather_code = 95;
+                } else if fc.contains("snow") && day.weather_code < 71 {
+                    day.weather_code = 73;
+                } else if (fc.contains("rain") || fc.contains("shower")) && day.weather_code < 61 {
+                    day.weather_code = 63;
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_nws_rain_fuses_over_dry_open_meteo_and_blocks_filtered_golden_light() {
+        // Reproduces exact Yosemite 2026-11-30 bug:
+        // Open-Meteo showed 100% overcast with 0 mm rain / 11% PoP at 16:00 while NOAA NWS
+        // forecastHourly predicted 70% "Light Rain Likely" at 41°F.
+        let mut hourly = vec![HourlySurfacePoint {
+            time_iso: "2026-11-30T16:00".into(),
+            temp_c: 4.5,
+            dewpoint_c: 2.0,
+            rh_pct: 84.0,
+            cloud_total_pct: 100.0,
+            cloud_low_pct: 30.0,
+            cloud_mid_pct: 80.0,
+            cloud_high_pct: 90.0,
+            precip_prob_pct: 11.0,
+            precip_mm_hr: 0.0,
+            rain_mm_hr: 0.0,
+            snowfall_cm_hr: 0.0,
+            weather_code: 3,
+            wind_speed_kmh: 9.0,
+            wind_gust_kmh: 16.0,
+            wind_dir_deg: 185.0,
+            visibility_m: 14000.0,
+            freezing_level_m: 2950.0,
+            cape_jkg: 0.0,
+            pbl_height_m: 1100.0,
+        }];
+        let nws = NwsForecastSummary {
+            office: "HNX".into(),
+            periods: vec![NwsPeriod {
+                name: "Today".into(),
+                start_time_iso: "2026-11-30T10:00:00-08:00".into(),
+                is_daytime: true,
+                temperature_f: 41.0,
+                wind_speed: "5 to 10 mph".into(),
+                wind_direction: "S".into(),
+                precip_prob_pct: Some(70.0),
+                short_forecast: "Light Rain Likely".into(),
+                detailed_forecast: "Rain likely. Chance of precipitation is 70%.".into(),
+            }],
+            hourly_periods: vec![NwsHourlyPeriod {
+                start_time_iso: "2026-11-30T16:00:00-08:00".into(),
+                is_daytime: true,
+                temperature_f: 41.0,
+                precip_prob_pct: Some(70.0),
+                wind_speed_mph: 7.5,
+                wind_direction: "S".into(),
+                short_forecast: "Light Rain Likely".into(),
+            }],
+            alerts: vec![],
+        };
+
+        fuse_nws_into_hourly(&mut hourly, &nws, 2690.0);
+        let pt = &hourly[0];
+        assert!(pt.precip_prob_pct >= 70.0);
+        assert!(pt.weather_code >= 61, "Expected rain WMO code, got {}", pt.weather_code);
+        assert!(pt.precip_mm_hr >= 0.8);
+
+        let consensus = ModelConsensus {
+            model_names: vec!["HRRR".into()],
+            cloud_total_pcts: vec![100.0],
+            precip_mm_vals: vec![1.0],
+            spread_cloud_pct: 10.0,
+        };
+        let v = synthesize_verdict(pt, 2690.0, None, None, &consensus, Some(&nws), None, None, None, None);
+        assert_ne!(v.headline, "Filtered Golden Light");
+        assert!(
+            v.headline.contains("Rain") || v.headline.contains("Snow"),
+            "Expected inclement rain/snow headline, got '{}'",
+            v.headline
+        );
+        assert!(v.visual_state.rain_intensity > 0.25 || v.visual_state.snow_intensity > 0.25);
     }
 }

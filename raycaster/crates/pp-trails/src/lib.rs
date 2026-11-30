@@ -103,33 +103,56 @@ pub fn discover_routes_for_location(
     terrain: Option<&dyn ElevationSurface>,
     cache_dir: &Path,
 ) -> Vec<TrailRouteRecord> {
+    let mut combined: Vec<TrailRouteRecord> = Vec::new();
+    let mut seen_names: std::collections::HashSet<String> = std::collections::HashSet::new();
+
+    // 1. Official USGS The National Map Layer 37 (NPS / USFS / BLM / State Parks — full dense network!)
+    if let Ok(usgs) =
+        usgs_trails::fetch_usgs_trails_near(lat, lon, radius_km * 1000.0, terrain, cache_dir)
+    {
+        for r in usgs {
+            seen_names.insert(r.name.to_lowercase());
+            combined.push(r);
+        }
+    }
+
+    // 2. Merge any real local TrailBinder `db.sqlite3` routes within proper radius_deg
     if db.is_real_db() {
-        if let Ok(mut local) = db.find_all_routes_near(lat, lon, radius_km, 28.0) {
-            if !local.is_empty() {
-                local.truncate(18);
-                return local;
+        let radius_deg = (radius_km / 111.32).clamp(0.02, 0.25);
+        if let Ok(local) = db.find_all_routes_near(lat, lon, radius_deg, 28.0) {
+            for r in local {
+                let k = r.name.to_lowercase();
+                if r.geometry.len() >= 2 && !seen_names.contains(&k) {
+                    seen_names.insert(k);
+                    combined.push(r);
+                }
             }
         }
     }
 
-    if let Ok(usgs) =
-        usgs_trails::fetch_usgs_trails_near(lat, lon, radius_km * 1000.0, terrain, cache_dir)
-    {
-        if !usgs.is_empty() {
-            return usgs;
+    // 3. Stitched OpenStreetMap Overpass (international areas or US gaps where USGS returned < 6 trails)
+    if combined.len() < 6 {
+        if let Ok(osm) =
+            overpass::fetch_overpass_trails_near(lat, lon, radius_km * 1000.0, terrain, cache_dir)
+        {
+            for r in osm {
+                let k = r.name.to_lowercase();
+                if !seen_names.contains(&k) {
+                    seen_names.insert(k);
+                    combined.push(r);
+                }
+            }
         }
     }
 
-    if let Ok(osm) =
-        overpass::fetch_overpass_trails_near(lat, lon, radius_km * 1000.0, terrain, cache_dir)
-    {
-        if !osm.is_empty() {
-            return osm;
-        }
+    if !combined.is_empty() {
+        combined.truncate(140);
+        return combined;
     }
 
-    // Last-resort offline fallback only if both USGS & OSM are unreachable
-    db.find_all_routes_near(lat, lon, radius_km, 24.0)
+    // 4. Last-resort offline fallback only if both USGS & OSM are unreachable
+    let radius_deg = (radius_km / 111.32).clamp(0.05, 0.35);
+    db.find_all_routes_near(lat, lon, radius_deg, 24.0)
         .unwrap_or_default()
 }
 

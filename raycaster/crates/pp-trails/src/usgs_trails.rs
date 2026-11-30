@@ -272,8 +272,8 @@ pub fn fetch_usgs_trails_near(
         return Ok(Vec::new());
     }
 
-    let rad = radius_m.clamp(2_000.0, 14_000.0);
-    let cache_key = format!("usgs_trails_v2_{:.2}_{:.2}_{:.0}.json", lat, lon, rad);
+    let rad = radius_m.clamp(2_000.0, 16_000.0);
+    let cache_key = format!("usgs_trails_v3_{:.2}_{:.2}_{:.0}.json", lat, lon, rad);
     let cache_path = cache_dir.join(&cache_key);
 
     if let Ok(meta) = fs::metadata(&cache_path) {
@@ -306,7 +306,7 @@ pub fn fetch_usgs_trails_near(
     let dlat = rad / METERS_PER_DEG_LAT;
     let dlon = rad / meters_per_deg_lon(lat).max(100.0);
     let url = format!(
-        "{}?geometry={:.5},{:.5},{:.5},{:.5}&geometryType=esriGeometryEnvelope&inSR=4326&spatialRel=esriSpatialRelIntersects&where=name+IS+NOT+NULL&outFields=name,lengthmiles,primarytrailmaintainer,trailsurface,hikerpedestrian,trailtype,nationaltraildesignation&returnGeometry=true&outSR=4326&f=geojson&resultRecordCount=450",
+        "{}?geometry={:.5},{:.5},{:.5},{:.5}&geometryType=esriGeometryEnvelope&inSR=4326&spatialRel=esriSpatialRelIntersects&where=1%3D1&outFields=name,lengthmiles,primarytrailmaintainer,trailsurface,hikerpedestrian,trailtype,nationaltraildesignation&returnGeometry=true&outSR=4326&f=geojson&resultRecordCount=2000",
         USGS_TRAILS_URL,
         lon - dlon,
         lat - dlat,
@@ -316,7 +316,7 @@ pub fn fetch_usgs_trails_near(
 
     let agent = ureq::AgentBuilder::new()
         .timeout_connect(Duration::from_secs(5))
-        .timeout_read(Duration::from_secs(12))
+        .timeout_read(Duration::from_secs(14))
         .build();
 
     let resp = agent
@@ -358,19 +358,12 @@ pub fn parse_usgs_trails_geojson(
     }
 
     let mut groups: HashMap<String, GroupedTrail> = HashMap::new();
+    let mut unnamed_segments: Vec<Vec<[f64; 2]>> = Vec::new();
 
     for feat in features {
         let Some(props) = feat.get("properties") else {
             continue;
         };
-        let raw_name = props
-            .get("name")
-            .and_then(|v| v.as_str())
-            .unwrap_or("")
-            .trim();
-        if raw_name.len() < 3 || is_utility_or_non_hiking_name(raw_name) {
-            continue;
-        }
         if let Some(hiker) = props.get("hikerpedestrian").and_then(|v| v.as_str()) {
             if hiker.eq_ignore_ascii_case("no") || hiker.eq_ignore_ascii_case("n") {
                 continue;
@@ -381,6 +374,20 @@ pub fn parse_usgs_trails_geojson(
         };
         let segs = extract_coords_from_geometry(geom);
         if segs.is_empty() {
+            continue;
+        }
+
+        let raw_name = props
+            .get("name")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .trim();
+        if raw_name.len() < 3 {
+            // Keep unnamed backcountry / spur trail segments so full park networks render cleanly
+            unnamed_segments.extend(segs);
+            continue;
+        }
+        if is_utility_or_non_hiking_name(raw_name) {
             continue;
         }
 
@@ -407,55 +414,98 @@ pub fn parse_usgs_trails_geojson(
 
     for (_, grp) in groups {
         let chains = stitch_connected_chains(grp.segments, 85.0);
-        let Some(best_chain) = chains.into_iter().next() else {
-            continue;
-        };
-        let dist_m = polyline_length_m(&best_chain);
-        let dist_mi = dist_m / 1609.344;
-        if dist_mi < 0.35 || best_chain.len() < 4 {
-            continue;
+        // Keep ALL meaningful stitched branches of each named trail (not just the single longest!)
+        for (branch_idx, chain) in chains.into_iter().take(6).enumerate() {
+            let dist_m = polyline_length_m(&chain);
+            let dist_mi = dist_m / 1609.344;
+            let min_mi = if branch_idx == 0 { 0.15 } else { 0.25 };
+            if dist_mi < min_mi || chain.len() < 2 {
+                continue;
+            }
+
+            let min_dist_to_center_m = chain
+                .iter()
+                .map(|p| haversine_m(center_lat, center_lon, p[1], p[0]))
+                .fold(f64::INFINITY, f64::min);
+
+            let gain_ft = terrain
+                .map(|t| (compute_smoothed_elevation_gain_m(&chain, t) * 3.28084).round())
+                .unwrap_or(0.0);
+
+            let th = chain[0];
+            let route_type = match grp.agency.as_str() {
+                "NPS" | "USFS" | "BLM" | "FWS" => format!("USGS · {}", grp.agency),
+                _ => "USGS Trail".to_string(),
+            };
+            let branch_name = if branch_idx == 0 {
+                grp.display_name.clone()
+            } else {
+                format!("{} (Branch {})", grp.display_name, branch_idx + 1)
+            };
+
+            let rank_score = (dist_mi.min(10.0) * 14.0)
+                - (min_dist_to_center_m / 450.0)
+                - (branch_idx as f64 * 4.0);
+
+            routes.push((
+                rank_score,
+                TrailRouteRecord {
+                    id: 700_000 + seq,
+                    name: branch_name,
+                    route_type,
+                    trailhead_id: format!("USGS_{}", seq),
+                    trailhead_name: "Official Trailhead".to_string(),
+                    trailhead_lat: th[1],
+                    trailhead_lon: th[0],
+                    distance_miles: (dist_mi * 10.0).round() / 10.0,
+                    elevation_gain_feet: gain_ft,
+                    geometry: chain,
+                    landmarks: Vec::new(),
+                },
+            ));
+            seq += 1;
         }
+    }
 
-        // Compute minimum distance from trail to target center so iconic nearby trails rank highest
-        let min_dist_to_center_m = best_chain
-            .iter()
-            .map(|p| haversine_m(center_lat, center_lon, p[1], p[0]))
-            .fold(f64::INFINITY, f64::min);
-
-        let gain_ft = terrain
-            .map(|t| (compute_smoothed_elevation_gain_m(&best_chain, t) * 3.28084).round())
-            .unwrap_or(0.0);
-
-        let th = best_chain[0];
-        let route_type = match grp.agency.as_str() {
-            "NPS" | "USFS" | "BLM" | "FWS" => format!("USGS · {}", grp.agency),
-            _ => "USGS Trail".to_string(),
-        };
-
-        // Score balances proximity to landmark + meaningful trail length (prefers iconic park trails!)
-        let rank_score = (dist_mi.min(10.0) * 14.0) - (min_dist_to_center_m / 450.0);
-
-        routes.push((
-            rank_score,
-            TrailRouteRecord {
-                id: 700_000 + seq,
-                name: grp.display_name,
-                route_type,
-                trailhead_id: format!("USGS_{}", seq),
-                trailhead_name: "Official Trailhead".to_string(),
-                trailhead_lat: th[1],
-                trailhead_lon: th[0],
-                distance_miles: (dist_mi * 10.0).round() / 10.0,
-                elevation_gain_feet: gain_ft,
-                geometry: best_chain,
-                landmarks: Vec::new(),
-            },
-        ));
-        seq += 1;
+    // Stitch & include substantial unnamed spur/connector trails (up to 35 chains >= 0.25 mi)
+    if !unnamed_segments.is_empty() {
+        let unnamed_chains = stitch_connected_chains(unnamed_segments, 65.0);
+        for (idx, chain) in unnamed_chains.into_iter().take(35).enumerate() {
+            let dist_mi = polyline_length_m(&chain) / 1609.344;
+            if dist_mi < 0.25 || chain.len() < 3 {
+                continue;
+            }
+            let min_dist_to_center_m = chain
+                .iter()
+                .map(|p| haversine_m(center_lat, center_lon, p[1], p[0]))
+                .fold(f64::INFINITY, f64::min);
+            let gain_ft = terrain
+                .map(|t| (compute_smoothed_elevation_gain_m(&chain, t) * 3.28084).round())
+                .unwrap_or(0.0);
+            let th = chain[0];
+            let rank_score = (dist_mi.min(6.0) * 6.0) - (min_dist_to_center_m / 450.0) - 25.0;
+            routes.push((
+                rank_score,
+                TrailRouteRecord {
+                    id: 750_000 + seq,
+                    name: format!("Backcountry Connector #{}", idx + 1),
+                    route_type: "USGS Trail".to_string(),
+                    trailhead_id: format!("USGS_CONN_{}", seq),
+                    trailhead_name: "Trail Junction".to_string(),
+                    trailhead_lat: th[1],
+                    trailhead_lon: th[0],
+                    distance_miles: (dist_mi * 10.0).round() / 10.0,
+                    elevation_gain_feet: gain_ft,
+                    geometry: chain,
+                    landmarks: Vec::new(),
+                },
+            ));
+            seq += 1;
+        }
     }
 
     routes.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
-    routes.into_iter().take(18).map(|(_, r)| r).collect()
+    routes.into_iter().take(140).map(|(_, r)| r).collect()
 }
 
 #[cfg(test)]

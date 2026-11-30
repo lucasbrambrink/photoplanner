@@ -14,6 +14,7 @@ pub struct LandmarkPreset {
     pub default_yaw_deg: f32,
     pub default_pitch_deg: f32,
     pub default_dist_m: f32,
+    #[allow(dead_code)]
     pub default_sunset_hour: f32,
 }
 

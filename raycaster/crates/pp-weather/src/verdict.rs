@@ -209,19 +209,22 @@ pub fn synthesize_verdict(
     let snow_line_ft = snow_line_m * 3.28084;
     let is_snow_here = hrrr_is_snow.unwrap_or(false)
         || snow_cm >= 0.08
-        || (precip_mm >= 0.15 && (surface.temp_c <= 1.2 || target_elev_m >= snow_line_m - 120.0));
+        || ((precip_mm >= 0.15 || surface.precip_prob_pct >= 55.0)
+            && (surface.temp_c <= 1.0 || target_elev_m >= snow_line_m - 120.0));
 
     let (wmo_icon, _wmo_name, mut precip_kind) = wmo_weather_label(surface.weather_code);
-    if precip_kind == PrecipKind::None && precip_mm >= 0.15 {
+    if precip_kind == PrecipKind::None && (precip_mm >= 0.15 || surface.precip_prob_pct >= 55.0) {
         precip_kind = if is_snow_here {
             if snow_cm >= 1.5 || precip_mm >= 3.0 {
                 PrecipKind::HeavySnow
+            } else if surface.temp_c > 0.3 {
+                PrecipKind::MixedSnowRain
             } else {
                 PrecipKind::Snow
             }
         } else if precip_mm >= 4.0 {
             PrecipKind::HeavyRain
-        } else if precip_mm >= 0.5 {
+        } else if precip_mm >= 0.5 || surface.precip_prob_pct >= 60.0 {
             PrecipKind::Rain
         } else {
             PrecipKind::Drizzle
@@ -235,7 +238,7 @@ pub fn synthesize_verdict(
     }
 
     // Light transmittance quantiles from `pp-raycast` (or fast cloud-derived estimate in Tier 1)
-    let (p10, p50, p90, beam_rgb) = if let Some(cr) = corridor {
+    let (mut p10, mut p50, mut p90, beam_rgb) = if let Some(cr) = corridor {
         (
             (cr.transmittance_p10 * 100.0).clamp(0.0, 100.0),
             (cr.transmittance_expected * 100.0).clamp(0.0, 100.0),
@@ -243,11 +246,13 @@ pub fn synthesize_verdict(
             cr.expected_beam_rgb,
         )
     } else {
-        let eff_cloud = (surface.cloud_low_pct * 0.65
+        let layer_cloud = surface.cloud_low_pct * 0.65
             + surface.cloud_mid_pct * 0.45
-            + surface.cloud_high_pct * 0.22)
+            + surface.cloud_high_pct * 0.22;
+        let eff_cloud = layer_cloud
+            .max(surface.cloud_total_pct * 0.90)
             .clamp(0.0, 100.0);
-        let exp = (100.0 - eff_cloud * 0.85).clamp(4.0, 95.0);
+        let exp = (100.0 - eff_cloud * 0.88).clamp(4.0, 95.0);
         let half_spread = (10.0 + consensus.spread_cloud_pct * 0.45).clamp(8.0, 36.0);
         (
             (exp - half_spread).clamp(0.0, 100.0),
@@ -256,6 +261,12 @@ pub fn synthesize_verdict(
             [1.0, 0.72, 0.36],
         )
     };
+    // Guard against optimistic direct-light scores during solid overcast + active precip risk
+    if surface.cloud_total_pct >= 88.0 && (precip_kind != PrecipKind::None || surface.precip_prob_pct >= 45.0) {
+        p50 = p50.min(24.0);
+        p10 = p10.min(p50);
+        p90 = p90.min(48.0);
+    }
     let spread = (p90 - p10).max(0.0);
 
     // Build inclement weather & safety hazard badges
@@ -394,11 +405,19 @@ pub fn synthesize_verdict(
             },
             "Falling snow and muted contrast — great for intimate forested/granite winter textures; low direct sun odds.",
         )
-    } else if matches!(precip_kind, PrecipKind::HeavyRain | PrecipKind::Rain) {
+    } else if matches!(precip_kind, PrecipKind::MixedSnowRain) {
+        (
+            "🌨",
+            "Rain & Snow Mix",
+            "Wet wintry mix near snow line — weather-seal gear; watch higher ridges for fresh snow dusting and storm mist.",
+        )
+    } else if matches!(precip_kind, PrecipKind::HeavyRain | PrecipKind::Rain | PrecipKind::Drizzle) {
         (
             "🌧",
             if matches!(precip_kind, PrecipKind::HeavyRain) {
                 "Heavy Rain"
+            } else if matches!(precip_kind, PrecipKind::Drizzle) {
+                "Light Rain & Mist"
             } else {
                 "Inclement Rain"
             },
@@ -449,7 +468,15 @@ pub fn synthesize_verdict(
     };
 
     let cond_icon = if precip_kind != PrecipKind::None {
-        wmo_icon
+        if matches!(precip_kind, PrecipKind::MixedSnowRain) {
+            "🌨"
+        } else if matches!(precip_kind, PrecipKind::Snow | PrecipKind::HeavySnow) {
+            "❄"
+        } else if matches!(precip_kind, PrecipKind::Thunderstorm) {
+            "⚡"
+        } else {
+            wmo_icon
+        }
     } else if surface.cloud_total_pct < 18.0 {
         "☀"
     } else if surface.cloud_total_pct < 55.0 {
@@ -457,10 +484,21 @@ pub fn synthesize_verdict(
     } else {
         "☁"
     };
-    let conditions_pill = format!(
-        "{} {:.0}% · {:.0}°F · {:.0} mph {}",
-        cond_icon, surface.cloud_total_pct, temp_f, wind_mph, wind_dir
-    );
+    let conditions_pill = if precip_kind != PrecipKind::None || surface.precip_prob_pct >= 45.0 {
+        format!(
+            "{} {:.0}% precip · {:.0}°F · {:.0} mph {}",
+            cond_icon,
+            surface.precip_prob_pct.max(if precip_mm >= 0.3 { 70.0 } else { 0.0 }),
+            temp_f,
+            wind_mph,
+            wind_dir
+        )
+    } else {
+        format!(
+            "{} {:.0}% · {:.0}°F · {:.0} mph {}",
+            cond_icon, surface.cloud_total_pct, temp_f, wind_mph, wind_dir
+        )
+    };
 
     let nws_excerpt = nws.and_then(|n| {
         n.periods.first().map(|p| {
