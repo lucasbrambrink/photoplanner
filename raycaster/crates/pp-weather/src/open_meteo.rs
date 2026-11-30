@@ -50,6 +50,20 @@ pub struct ModelConsensus {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DailyForecastDay {
+    pub date_str: String,
+    pub weather_code: i32,
+    pub temp_max_c: f64,
+    pub temp_min_c: f64,
+    pub precip_prob_max_pct: f64,
+    pub precip_sum_mm: f64,
+    pub snowfall_sum_cm: f64,
+    pub wind_gust_max_kmh: f64,
+    pub sunrise_iso: String,
+    pub sunset_iso: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct OpenMeteoCorridorBundle {
     pub date_str: String,
     pub origin_lat: f64,
@@ -60,6 +74,8 @@ pub struct OpenMeteoCorridorBundle {
     /// 13 corridor stations evaluated at `selected_hour_idx`
     pub corridor_stations: Vec<CorridorStationProfile>,
     pub consensus: ModelConsensus,
+    #[serde(default)]
+    pub daily_outlook: Vec<DailyForecastDay>,
 }
 
 fn http_agent() -> ureq::Agent {
@@ -229,7 +245,7 @@ pub fn fetch_open_meteo_corridor(
     cache_dir: &Path,
 ) -> Result<OpenMeteoCorridorBundle> {
     let key = format!(
-        "om_v1_{:.2}_{:.2}_{:.0}_{}_{}",
+        "om_v2_{:.2}_{:.2}_{:.0}_{}_{}",
         lat, lon, sun_az_deg, date_str, target_hour_local
     );
     if let Some(cached) = cache::get_json::<OpenMeteoCorridorBundle>(cache_dir, &key, 1200) {
@@ -279,6 +295,10 @@ pub fn fetch_open_meteo_corridor(
         "{}?latitude={}&longitude={}&hourly={}&start_date={}&end_date={}&timezone=auto{}",
         base, lats_csv, lons_csv, hourly_vars, date_str, date_str, key_q
     );
+    let single_url = format!(
+        "{}?latitude={:.4}&longitude={:.4}&hourly={}&start_date={}&end_date={}&timezone=auto{}",
+        base, lat, lon, hourly_vars, date_str, date_str, key_q
+    );
 
     // Parallel multi-model spread query at target point (best_match vs ecmwf_ifs025 vs gfs_seamless)
     let spread_url = format!(
@@ -286,16 +306,35 @@ pub fn fetch_open_meteo_corridor(
         base, lat, lon, date_str, date_str, key_q
     );
 
+    // Parallel 7-day daily forecast outlook
+    let daily_url = format!(
+        "{}?latitude={:.4}&longitude={:.4}&daily=weather_code,temperature_2m_max,temperature_2m_min,precipitation_probability_max,precipitation_sum,snowfall_sum,wind_gusts_10m_max,sunrise,sunset&forecast_days=7&timezone=auto{}",
+        base, lat, lon, key_q
+    );
+
     let agent = http_agent();
-    let (corr_res, spread_res) = rayon::join(
+    let (corr_res, (spread_res, daily_res)) = rayon::join(
         || {
             agent
                 .get(&corridor_url)
                 .call()
                 .map_err(|e| e.to_string())
                 .and_then(|r| r.into_json::<serde_json::Value>().map_err(|e| e.to_string()))
+                .or_else(|_| {
+                    // Fallback to lightweight single-point query if 13-coord batch hits 429 or times out
+                    agent
+                        .get(&single_url)
+                        .call()
+                        .map_err(|e| e.to_string())
+                        .and_then(|r| r.into_json::<serde_json::Value>().map_err(|e| e.to_string()))
+                })
         },
-        || agent.get(&spread_url).call().ok().and_then(|r| r.into_json::<serde_json::Value>().ok()),
+        || {
+            rayon::join(
+                || agent.get(&spread_url).call().ok().and_then(|r| r.into_json::<serde_json::Value>().ok()),
+                || agent.get(&daily_url).call().ok().and_then(|r| r.into_json::<serde_json::Value>().ok()),
+            )
+        },
     );
 
     let corr_json = corr_res.map_err(|e| anyhow!("Open-Meteo corridor fetch failed: {}", e))?;
@@ -410,6 +449,43 @@ pub fn fetch_open_meteo_corridor(
     let max_c = cloud_total_pcts.iter().copied().fold(f64::NEG_INFINITY, f64::max);
     let spread_cloud_pct = (max_c - min_c).max(0.0);
 
+    let mut daily_outlook = Vec::new();
+    if let Some(dj) = daily_res {
+        if let Some(d_obj) = dj.get("daily") {
+            if let Some(d_times) = d_obj.get("time").and_then(|v| v.as_array()) {
+                for (i, d_val) in d_times.iter().enumerate() {
+                    let d_str = d_val.as_str().unwrap_or("").to_string();
+                    let sunrise_iso = d_obj
+                        .get("sunrise")
+                        .and_then(|v| v.as_array())
+                        .and_then(|a| a.get(i))
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .to_string();
+                    let sunset_iso = d_obj
+                        .get("sunset")
+                        .and_then(|v| v.as_array())
+                        .and_then(|a| a.get(i))
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .to_string();
+                    daily_outlook.push(DailyForecastDay {
+                        date_str: d_str,
+                        weather_code: arr_i32(d_obj, "weather_code", i, 0),
+                        temp_max_c: arr_f64(d_obj, "temperature_2m_max", i, 12.0),
+                        temp_min_c: arr_f64(d_obj, "temperature_2m_min", i, 2.0),
+                        precip_prob_max_pct: arr_f64(d_obj, "precipitation_probability_max", i, 0.0),
+                        precip_sum_mm: arr_f64(d_obj, "precipitation_sum", i, 0.0),
+                        snowfall_sum_cm: arr_f64(d_obj, "snowfall_sum", i, 0.0),
+                        wind_gust_max_kmh: arr_f64(d_obj, "wind_gusts_10m_max", i, 15.0),
+                        sunrise_iso,
+                        sunset_iso,
+                    });
+                }
+            }
+        }
+    }
+
     let bundle = OpenMeteoCorridorBundle {
         date_str: date_str.to_string(),
         origin_lat: lat,
@@ -424,6 +500,7 @@ pub fn fetch_open_meteo_corridor(
             precip_mm_vals,
             spread_cloud_pct,
         },
+        daily_outlook,
     };
     cache::put_json(cache_dir, &key, &bundle);
     Ok(bundle)

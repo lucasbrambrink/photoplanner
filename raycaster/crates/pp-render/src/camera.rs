@@ -146,7 +146,41 @@ impl SceneCamera {
             let forward_horiz = Vec3::new(-yaw.sin(), 0.0, -yaw.cos());
             let scale = self.distance_m * 0.0014;
             self.target += right * (-dx * scale) + forward_horiz * (dy * scale);
+            self.target.x = self.target.x.clamp(-11_500.0, 11_500.0);
+            self.target.z = self.target.z.clamp(-11_500.0, 11_500.0);
         }
+    }
+
+    /// Intersects a world-space ray with horizontal plane `y = plane_y` (returns `None` near/above horizon).
+    pub fn intersect_horizontal_plane(orig: Vec3, dir: Vec3, plane_y: f32) -> Option<Vec3> {
+        if dir.y >= -0.045 {
+            return None;
+        }
+        let t = (plane_y - orig.y) / dir.y;
+        if !(10.0..=65_000.0).contains(&t) {
+            return None;
+        }
+        Some(orig + dir * t)
+    }
+
+    /// True 1-to-1 ground-locked grab-and-hold pan: slides `self.target` horizontally so the
+    /// grabbed 3D terrain `anchor` stays locked directly beneath the current cursor screen ray.
+    /// Returns `true` if ground-locked pan succeeded (caller can fall back to `pan_drag` if `false`).
+    pub fn grab_pan_to_ray(&mut self, anchor: Vec3, uv_x: f32, uv_y: f32, aspect: f32) -> bool {
+        if self.mode != CameraMode::Orbit {
+            return false;
+        }
+        let (orig, dir) = self.screen_ray(uv_x, uv_y, aspect);
+        if let Some(cur) = Self::intersect_horizontal_plane(orig, dir, anchor.y) {
+            let dx = anchor.x - cur.x;
+            let dz = anchor.z - cur.z;
+            if (dx * dx + dz * dz).sqrt() < 4_500.0 {
+                self.target.x = (self.target.x + dx).clamp(-11_500.0, 11_500.0);
+                self.target.z = (self.target.z + dz).clamp(-11_500.0, 11_500.0);
+                return true;
+            }
+        }
+        false
     }
 
     pub fn zoom(&mut self, delta: f32) {

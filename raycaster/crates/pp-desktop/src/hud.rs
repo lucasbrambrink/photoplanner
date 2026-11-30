@@ -125,12 +125,23 @@ impl WeatherOverride {
     }
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct HudState {
     pub active_drawer: Option<HudDrawer>,
     pub show_custom_coords: bool,
     pub custom_lat_str: String,
     pub custom_lon_str: String,
+}
+
+impl Default for HudState {
+    fn default() -> Self {
+        Self {
+            active_drawer: Some(HudDrawer::Brief),
+            show_custom_coords: false,
+            custom_lat_str: String::new(),
+            custom_lon_str: String::new(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -145,6 +156,8 @@ pub enum HudDrawer {
 pub struct HudActions {
     pub switch_preset: Option<&'static LandmarkPreset>,
     pub switch_custom: Option<(f64, f64)>,
+    pub switch_date: Option<String>,
+    pub step_day: i32,
     pub refresh_weather: bool,
     pub jump_hour: Option<f32>,
     pub stand_at_hit: Option<TerrainHit>,
@@ -236,6 +249,7 @@ pub fn draw_hud(
     hud: &mut HudState,
     active_name: &str,
     active_region: &str,
+    date_str: &str,
     lat: f64,
     lon: f64,
     local_hour: &mut f32,
@@ -251,6 +265,7 @@ pub fn draw_hud(
     light_ray_opacity: &mut f32,
     camera: &mut SceneCamera,
     weather: Option<&WeatherReport>,
+    weather_error: Option<&str>,
     scrubbed_verdict: Option<&ActionableVerdict>,
     trails: &[PhotoTrail],
     clicked_hit: Option<TerrainHit>,
@@ -261,6 +276,8 @@ pub fn draw_hud(
     let mut actions = HudActions {
         switch_preset: None,
         switch_custom: None,
+        switch_date: None,
+        step_day: 0,
         refresh_weather: false,
         jump_hour: None,
         stand_at_hit: None,
@@ -287,7 +304,7 @@ pub fn draw_hud(
 
                     egui::ComboBox::from_id_salt("landmark_combo")
                         .selected_text(format!("{} · {}", active_name, active_region))
-                        .width(205.0)
+                        .width(195.0)
                         .show_ui(ui, |ui| {
                             for preset in PRESET_LANDMARKS {
                                 let sel = preset.name == active_name;
@@ -309,6 +326,28 @@ pub fn draw_hud(
                             hud.custom_lat_str = format!("{:.4}", lat);
                             hud.custom_lon_str = format!("{:.4}", lon);
                         }
+                    }
+
+                    ui.separator();
+
+                    // Date stepper (◀ YYYY-MM-DD ▶)
+                    if pill_button(ui, "◀", false)
+                        .on_hover_text("Previous day forecast")
+                        .clicked()
+                    {
+                        actions.step_day = -1;
+                    }
+                    ui.label(
+                        egui::RichText::new(date_str)
+                            .monospace()
+                            .size(11.5)
+                            .color(Color32::from_rgb(226, 232, 240)),
+                    );
+                    if pill_button(ui, "▶", false)
+                        .on_hover_text("Next day forecast")
+                        .clicked()
+                    {
+                        actions.step_day = 1;
                     }
 
                     ui.separator();
@@ -363,17 +402,31 @@ pub fn draw_hud(
 
                     ui.separator();
 
-                    for ov in [
-                        WeatherOverride::Live,
-                        WeatherOverride::Rainstorm,
-                        WeatherOverride::Snowstorm,
-                        WeatherOverride::CoastalFog,
-                        WeatherOverride::GoldenClear,
-                    ] {
-                        if pill_button(ui, ov.label(), *weather_override == ov).clicked() {
-                            *weather_override = ov;
-                        }
-                    }
+                    let sim_label = match *weather_override {
+                        WeatherOverride::Live => "Live Forecast".to_string(),
+                        other => format!("Sim: {}", other.label()),
+                    };
+                    egui::ComboBox::from_id_salt("weather_sim_combo")
+                        .selected_text(sim_label)
+                        .width(106.0)
+                        .show_ui(ui, |ui| {
+                            for ov in [
+                                WeatherOverride::Live,
+                                WeatherOverride::GoldenClear,
+                                WeatherOverride::Rainstorm,
+                                WeatherOverride::Snowstorm,
+                                WeatherOverride::CoastalFog,
+                            ] {
+                                let label = if ov == WeatherOverride::Live {
+                                    "📡 Live Forecast"
+                                } else {
+                                    ov.label()
+                                };
+                                if ui.selectable_label(*weather_override == ov, label).clicked() {
+                                    *weather_override = ov;
+                                }
+                            }
+                        });
 
                     if terrain_loading || weather_loading {
                         ui.spinner();
@@ -473,9 +526,18 @@ pub fn draw_hud(
                                     .size(12.5)
                                     .color(Color32::from_rgb(226, 232, 240)),
                             );
+                        } else if let Some(err) = weather_error {
+                            ui.label(
+                                egui::RichText::new(format!("⚠ Weather offline: {}", err))
+                                    .size(12.0)
+                                    .color(Color32::from_rgb(252, 165, 165)),
+                            );
+                            if pill_button(ui, "↻ Retry", true).clicked() {
+                                actions.refresh_weather = true;
+                            }
                         } else {
                             ui.label(
-                                egui::RichText::new("⏳ Fetching NWS + 3 km HRRR corridor…")
+                                egui::RichText::new("⏳ Fetching NOAA NWS + 7-day & 3 km HRRR forecast…")
                                     .size(12.5)
                                     .color(Color32::from_rgb(203, 213, 225)),
                             );
@@ -653,47 +715,191 @@ pub fn draw_hud(
                     match drawer {
                         HudDrawer::Brief => {
                             if let (Some(rep), Some(v)) = (weather, active_v) {
-                                ui.label(egui::RichText::new(&v.brief_line).size(12.0).color(Color32::from_rgb(226, 232, 240)));
-                                if let Some(ref sw) = v.swing_warning {
-                                    ui.add_space(4.0);
-                                    ui.label(egui::RichText::new(format!("↕ {}", sw)).size(11.5).color(Color32::from_rgb(253, 224, 71)));
-                                }
-                                if let Some(ref nws_txt) = v.nws_excerpt {
-                                    ui.add_space(6.0);
-                                    ui.label(egui::RichText::new(nws_txt).size(11.0).color(Color32::from_rgb(186, 230, 253)));
-                                }
-                                if let Some(ref cyc) = rep.hrrr_cycle {
-                                    ui.add_space(4.0);
-                                    ui.label(
-                                        egui::RichText::new(format!(
-                                            "Source: {} ({}-hr bracket · Nested 2D 3 km Grid)",
-                                            cyc,
-                                            rep.hrrr_bracket_count.max(1)
-                                        ))
-                                        .size(10.5)
-                                        .color(Color32::from_rgb(148, 163, 184)),
-                                    );
-                                }
-                                ui.add_space(6.0);
-                                ui.collapsing("Forecast Spread & Models (P10 / P50 / P90)", |ui| {
-                                    ui.label(
-                                        egui::RichText::new(format!(
-                                            "Direct Light Odds:  P10 {:.0}%  ·  Expected {:.0}%  ·  P90 {:.0}%",
-                                            v.light_p10_pct, v.light_p50_pct, v.light_p90_pct
-                                        ))
-                                        .size(11.5)
-                                        .color(Color32::from_rgb(226, 232, 240)),
-                                    );
-                                    for (m, c) in rep.consensus.model_names.iter().zip(rep.consensus.cloud_total_pcts.iter()) {
+                                egui::ScrollArea::vertical().max_height(470.0).show(ui, |ui| {
+                                    ui.label(egui::RichText::new(&v.brief_line).size(12.0).color(Color32::from_rgb(226, 232, 240)));
+                                    if let Some(ref sw) = v.swing_warning {
+                                        ui.add_space(4.0);
+                                        ui.label(egui::RichText::new(format!("↕ {}", sw)).size(11.5).color(Color32::from_rgb(253, 224, 71)));
+                                    }
+
+                                    // Sunrise & Sunset Golden Hour Shoot Window Cards
+                                    if rep.hourly.len() >= 20 {
+                                        ui.add_space(6.0);
+                                        let today_d = rep.daily_outlook.iter().find(|d| d.date_str == date_str).or_else(|| rep.daily_outlook.first());
+                                        let parse_hhmm = |iso: &str, fallback_h: usize| -> (usize, String) {
+                                            if let Some(tpart) = iso.split('T').nth(1) {
+                                                let h = tpart.get(0..2).and_then(|s| s.parse::<usize>().ok()).unwrap_or(fallback_h);
+                                                return (h.min(23), tpart.chars().take(5).collect());
+                                            }
+                                            (fallback_h, format!("{:02}:00", fallback_h))
+                                        };
+                                        let (sr_h, sr_lbl) = today_d
+                                            .map(|d| parse_hhmm(&d.sunrise_iso, 7))
+                                            .unwrap_or((7, "07:00".to_string()));
+                                        let (ss_h, ss_lbl) = today_d
+                                            .map(|d| parse_hhmm(&d.sunset_iso, 17))
+                                            .unwrap_or((17, "17:00".to_string()));
+
+                                        ui.columns(2, |cols| {
+                                            for (col_idx, (title, h_idx, t_lbl)) in [
+                                                ("🌅 Sunrise", sr_h, sr_lbl),
+                                                ("🌇 Sunset", ss_h, ss_lbl),
+                                            ]
+                                            .into_iter()
+                                            .enumerate()
+                                            {
+                                                let (pt, hv) = rep.verdict_for_hour(h_idx);
+                                                let (ic, _, _) = wmo_weather_label(pt.weather_code);
+                                                Frame::NONE
+                                                    .fill(Color32::from_rgba_unmultiplied(30, 41, 59, 155))
+                                                    .stroke(Stroke::new(0.8, Color32::from_rgba_unmultiplied(148, 163, 184, 48)))
+                                                    .corner_radius(CornerRadius::same(8))
+                                                    .inner_margin(Margin::symmetric(8, 6))
+                                                    .show(&mut cols[col_idx], |ui| {
+                                                        ui.horizontal(|ui| {
+                                                            ui.label(egui::RichText::new(title).strong().size(11.5).color(Color32::from_rgb(253, 224, 71)));
+                                                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                                                if pill_button(ui, &t_lbl, false).clicked() {
+                                                                    actions.jump_hour = Some(h_idx as f32);
+                                                                }
+                                                            });
+                                                        });
+                                                        ui.label(
+                                                            egui::RichText::new(format!(
+                                                                "{} {:.0}°F · ☁ {:.0}% · 💧 {:.0}%",
+                                                                ic,
+                                                                pt.temp_c * 1.8 + 32.0,
+                                                                pt.cloud_total_pct,
+                                                                pt.precip_prob_pct
+                                                            ))
+                                                            .size(11.0)
+                                                            .color(Color32::from_rgb(226, 232, 240)),
+                                                        );
+                                                        ui.label(
+                                                            egui::RichText::new(format!("{} {}", hv.icon, hv.headline))
+                                                                .size(10.5)
+                                                                .color(Color32::from_rgb(186, 230, 253)),
+                                                        );
+                                                    });
+                                            }
+                                        });
+                                    }
+
+                                    // Clickable 7-Day Multi-Day Forecast Strip
+                                    if !rep.daily_outlook.is_empty() {
+                                        ui.add_space(7.0);
                                         ui.label(
-                                            egui::RichText::new(format!("  • {}: {:.0}% cloud", m, c))
-                                                .size(11.0)
+                                            egui::RichText::new("7-DAY FORECAST (click any day)")
+                                                .strong()
+                                                .size(10.0)
                                                 .color(Color32::from_rgb(148, 163, 184)),
                                         );
+                                        ui.add_space(2.0);
+                                        ui.horizontal_wrapped(|ui| {
+                                            ui.spacing_mut().item_spacing = Vec2::new(4.0, 4.0);
+                                            for day in &rep.daily_outlook {
+                                                let (ic, _, _) = wmo_weather_label(day.weather_code);
+                                                let short_d = day.date_str.get(5..10).unwrap_or(&day.date_str);
+                                                let hi_f = (day.temp_max_c * 1.8 + 32.0).round() as i32;
+                                                let lo_f = (day.temp_min_c * 1.8 + 32.0).round() as i32;
+                                                let active = day.date_str == date_str;
+                                                let precip_tag = if day.snowfall_sum_cm >= 0.5 {
+                                                    format!(" ❄{:.0}%", day.precip_prob_max_pct)
+                                                } else if day.precip_prob_max_pct >= 25.0 {
+                                                    format!(" 💧{:.0}%", day.precip_prob_max_pct)
+                                                } else {
+                                                    String::new()
+                                                };
+                                                let chip = format!("{} {} {}/{}°{}", short_d, ic, hi_f, lo_f, precip_tag);
+                                                if pill_button(ui, &chip, active)
+                                                    .on_hover_text(format!(
+                                                        "{} · High {}°F / Low {}°F · Precip {:.0}% ({:.1} mm) · Gust {:.0} mph",
+                                                        day.date_str,
+                                                        hi_f,
+                                                        lo_f,
+                                                        day.precip_prob_max_pct,
+                                                        day.precip_sum_mm,
+                                                        day.wind_gust_max_kmh * 0.621371
+                                                    ))
+                                                    .clicked()
+                                                {
+                                                    actions.switch_date = Some(day.date_str.clone());
+                                                }
+                                            }
+                                        });
                                     }
+
+                                    // Official NOAA NWS Multi-Period Narrative Forecast
+                                    if let Some(ref nws) = rep.nws {
+                                        if !nws.periods.is_empty() {
+                                            ui.add_space(7.0);
+                                            ui.label(
+                                                egui::RichText::new(format!("NOAA NWS FORECAST ({})", nws.office))
+                                                    .strong()
+                                                    .size(10.0)
+                                                    .color(Color32::from_rgb(125, 211, 252)),
+                                            );
+                                            for p in nws.periods.iter().take(3) {
+                                                let pop_s = p
+                                                    .precip_prob_pct
+                                                    .map(|v| format!(" · {:.0}% precip", v))
+                                                    .unwrap_or_default();
+                                                ui.label(
+                                                    egui::RichText::new(format!(
+                                                        "{}: {:.0}°F · {}{}",
+                                                        p.name, p.temperature_f, p.short_forecast, pop_s
+                                                    ))
+                                                    .size(11.0)
+                                                    .color(Color32::from_rgb(226, 232, 240)),
+                                                )
+                                                .on_hover_text(&p.detailed_forecast);
+                                            }
+                                        }
+                                    }
+
+                                    if let Some(ref cyc) = rep.hrrr_cycle {
+                                        ui.add_space(5.0);
+                                        ui.label(
+                                            egui::RichText::new(format!(
+                                                "Source: {} ({}-hr bracket · Nested 2D 3 km Grid)",
+                                                cyc,
+                                                rep.hrrr_bracket_count.max(1)
+                                            ))
+                                            .size(10.5)
+                                            .color(Color32::from_rgb(148, 163, 184)),
+                                        );
+                                    }
+                                    ui.add_space(6.0);
+                                    ui.collapsing("Forecast Spread & Models (P10 / P50 / P90)", |ui| {
+                                        ui.label(
+                                            egui::RichText::new(format!(
+                                                "Direct Light Odds:  P10 {:.0}%  ·  Expected {:.0}%  ·  P90 {:.0}%",
+                                                v.light_p10_pct, v.light_p50_pct, v.light_p90_pct
+                                            ))
+                                            .size(11.5)
+                                            .color(Color32::from_rgb(226, 232, 240)),
+                                        );
+                                        for (m, c) in rep.consensus.model_names.iter().zip(rep.consensus.cloud_total_pcts.iter()) {
+                                            ui.label(
+                                                egui::RichText::new(format!("  • {}: {:.0}% cloud", m, c))
+                                                    .size(11.0)
+                                                    .color(Color32::from_rgb(148, 163, 184)),
+                                            );
+                                        }
+                                    });
                                 });
+                            } else if let Some(err) = weather_error {
+                                ui.label(
+                                    egui::RichText::new(format!("⚠ Forecast fetch error:\n{}", err))
+                                        .size(11.5)
+                                        .color(Color32::from_rgb(252, 165, 165)),
+                                );
+                                ui.add_space(6.0);
+                                if pill_button(ui, "↻ Retry Forecast", true).clicked() {
+                                    actions.refresh_weather = true;
+                                }
                             } else {
-                                ui.label("Waiting for live weather data…");
+                                ui.label("Loading live NOAA NWS + 7-day & 3 km HRRR forecast…");
                             }
                         }
                         HudDrawer::Trails => {
@@ -774,7 +980,7 @@ pub fn draw_hud(
                             ui.checkbox(show_trails, "3D Trail Ribbons");
                             ui.checkbox(show_precip, "3D Rain & Snow Precipitation");
                             ui.label(
-                                egui::RichText::new("Click Terrain: Inspect · Drag: Orbit · Right-Drag: Pan · Scroll: Zoom")
+                                egui::RichText::new("Grab & Drag: Pan · Right/Shift-Drag: Orbit · Scroll/Pinch: Zoom · Click: Inspect")
                                     .size(10.5)
                                     .color(Color32::from_rgb(148, 163, 184)),
                             );

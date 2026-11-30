@@ -33,8 +33,8 @@ pub use hrrr_grib2::{
 };
 pub use nws::{fetch_nws_summary, NwsAlert, NwsForecastSummary, NwsPeriod};
 pub use open_meteo::{
-    fetch_open_meteo_corridor, HourlySurfacePoint, ModelConsensus, OpenMeteoCorridorBundle,
-    CORRIDOR_BACKOFF_KM,
+    fetch_open_meteo_corridor, DailyForecastDay, HourlySurfacePoint, ModelConsensus,
+    OpenMeteoCorridorBundle, CORRIDOR_BACKOFF_KM,
 };
 pub use verdict::{
     synthesize_verdict, ActionableVerdict, ConfidenceTier, HazardBadge, HazardSeverity, PrecipKind,
@@ -59,6 +59,8 @@ pub struct WeatherReport {
     pub hrrr_bracket_count: usize,
     pub surface: HourlySurfacePoint,
     pub hourly: Vec<HourlySurfacePoint>,
+    #[serde(default)]
+    pub daily_outlook: Vec<DailyForecastDay>,
     pub consensus: ModelConsensus,
     pub nws: Option<NwsForecastSummary>,
     pub corridor_ray: Option<CorridorRayResult>,
@@ -146,7 +148,85 @@ impl WeatherEngine {
             || fetch_nws_summary(lat, lon, &self.cache_dir),
         );
 
-        let om = om_res?;
+        let om = match om_res {
+            Ok(b) => b,
+            Err(om_err) => {
+                if let Some(ref nws) = nws_res {
+                    let p0 = nws.periods.first();
+                    let temp_c = p0.map(|p| (p.temperature_f - 32.0) * 5.0 / 9.0).unwrap_or(10.0);
+                    let pop = p0.and_then(|p| p.precip_prob_pct).unwrap_or(10.0);
+                    let fc_low = p0
+                        .map(|p| p.short_forecast.to_lowercase())
+                        .unwrap_or_default();
+                    let is_snow = fc_low.contains("snow") || fc_low.contains("flurr");
+                    let is_rain = fc_low.contains("rain") || fc_low.contains("shower");
+                    let cloud_pct = if fc_low.contains("clear") || fc_low.contains("sunny") {
+                        15.0
+                    } else if fc_low.contains("partly") {
+                        48.0
+                    } else if fc_low.contains("mostly cloudy") {
+                        78.0
+                    } else if fc_low.contains("cloud") || is_rain || is_snow {
+                        90.0
+                    } else {
+                        40.0
+                    };
+                    let wmo = if is_snow {
+                        73
+                    } else if is_rain {
+                        63
+                    } else if cloud_pct > 75.0 {
+                        3
+                    } else if cloud_pct > 35.0 {
+                        2
+                    } else {
+                        0
+                    };
+                    let hourly_pts: Vec<HourlySurfacePoint> = (0..24)
+                        .map(|h| HourlySurfacePoint {
+                            time_iso: format!("{}T{:02}:00", date_str, h),
+                            temp_c,
+                            dewpoint_c: temp_c - 4.0,
+                            rh_pct: if is_rain || is_snow { 86.0 } else { 52.0 },
+                            cloud_total_pct: cloud_pct,
+                            cloud_low_pct: cloud_pct * 0.5,
+                            cloud_mid_pct: cloud_pct * 0.65,
+                            cloud_high_pct: cloud_pct * 0.55,
+                            precip_prob_pct: pop,
+                            precip_mm_hr: if is_rain || is_snow { 1.4 } else { 0.0 },
+                            rain_mm_hr: if is_rain && !is_snow { 1.4 } else { 0.0 },
+                            snowfall_cm_hr: if is_snow { 1.2 } else { 0.0 },
+                            weather_code: wmo,
+                            wind_speed_kmh: 12.0,
+                            wind_gust_kmh: 20.0,
+                            wind_dir_deg: 250.0,
+                            visibility_m: if is_snow || is_rain { 7000.0 } else { 24000.0 },
+                            freezing_level_m: (target_elev_m + (temp_c / 0.0065)).clamp(0.0, 5500.0),
+                            cape_jkg: 0.0,
+                            pbl_height_m: 1200.0,
+                        })
+                        .collect();
+                    OpenMeteoCorridorBundle {
+                        date_str: date_str.to_string(),
+                        origin_lat: lat,
+                        origin_lon: lon,
+                        sun_azimuth_deg: sp.azimuth_deg,
+                        utc_offset_seconds: (approx_offset_h * 3600) as i32,
+                        target_hourly: hourly_pts,
+                        corridor_stations: Vec::new(),
+                        consensus: ModelConsensus {
+                            model_names: vec![format!("NOAA NWS ({})", nws.office)],
+                            cloud_total_pcts: vec![cloud_pct],
+                            precip_mm_vals: vec![if is_rain || is_snow { 1.4 } else { 0.0 }],
+                            spread_cloud_pct: 12.0,
+                        },
+                        daily_outlook: Vec::new(),
+                    }
+                } else {
+                    return Err(om_err);
+                }
+            }
+        };
         let exact_utc = Utc.from_utc_datetime(&naive.and_hms_opt(0, 0, 0).unwrap())
             + chrono::Duration::seconds((local_hour as i64) * 3600 - om.utc_offset_seconds as i64);
         let sp_exact = solar_position(lat, lon, exact_utc);
@@ -213,6 +293,7 @@ impl WeatherEngine {
             hrrr_bracket_count: 0,
             surface,
             hourly: om.target_hourly,
+            daily_outlook: om.daily_outlook,
             consensus: om.consensus,
             nws: nws_res,
             corridor_ray,

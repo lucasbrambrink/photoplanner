@@ -9,7 +9,7 @@ mod landmarks;
 mod trails;
 
 use anyhow::Result;
-use chrono::{NaiveDate, TimeZone, Utc};
+use chrono::{Duration as ChronoDuration, Local, NaiveDate, TimeZone, Utc};
 use clap::Parser;
 use glam::Vec3;
 use hud::{draw_hud, HudState, WeatherOverride};
@@ -356,6 +356,10 @@ enum BgMessage {
         req_id: u64,
         report: Box<WeatherReport>,
     },
+    WeatherError {
+        req_id: u64,
+        message: String,
+    },
 }
 
 struct PhotoPlannerApp {
@@ -373,6 +377,7 @@ struct PhotoPlannerApp {
     local_hour: f32,
 
     camera: SceneCamera,
+    grab_anchor: Option<Vec3>,
     surface_style: SurfaceStyle,
     weather_override: WeatherOverride,
     shadow_depth: f32,
@@ -385,6 +390,7 @@ struct PhotoPlannerApp {
 
     start_instant: Instant,
     req_seq: u64,
+    weather_req_seq: u64,
     terrain_loading: bool,
     weather_loading: bool,
     center_elev_m: f32,
@@ -394,7 +400,9 @@ struct PhotoPlannerApp {
     trails: Vec<PhotoTrail>,
     clicked_hit: Option<TerrainHit>,
     weather_report: Option<WeatherReport>,
-    bg_rx: Option<Receiver<BgMessage>>,
+    weather_error: Option<String>,
+    bg_tx: mpsc::Sender<BgMessage>,
+    bg_rx: Receiver<BgMessage>,
 }
 
 impl PhotoPlannerApp {
@@ -415,6 +423,7 @@ impl PhotoPlannerApp {
                 wgpu::FilterMode::Linear,
             ))
         };
+        let (bg_tx, bg_rx) = mpsc::channel();
 
         let mut app = Self {
             renderer,
@@ -426,9 +435,10 @@ impl PhotoPlannerApp {
             active_region: start_preset.region.to_string(),
             lat: start_preset.lat,
             lon: start_preset.lon,
-            date_str: Utc::now().format("%Y-%m-%d").to_string(),
+            date_str: Local::now().format("%Y-%m-%d").to_string(),
             local_hour: start_preset.default_sunset_hour,
             camera: start_preset.default_camera(start_preset.elev_m as f32),
+            grab_anchor: None,
             surface_style: SurfaceStyle::Photoreal,
             weather_override: WeatherOverride::Live,
             shadow_depth: 1.24,
@@ -440,6 +450,7 @@ impl PhotoPlannerApp {
             hud: HudState::default(),
             start_instant: Instant::now(),
             req_seq: 0,
+            weather_req_seq: 0,
             terrain_loading: false,
             weather_loading: false,
             center_elev_m: start_preset.elev_m as f32,
@@ -449,7 +460,9 @@ impl PhotoPlannerApp {
             trails: trails_for_landmark(start_preset.slug),
             clicked_hit: None,
             weather_report: None,
-            bg_rx: None,
+            weather_error: None,
+            bg_tx,
+            bg_rx,
         };
         app.start_location_load(start_preset.lat, start_preset.lon, Some(start_preset));
         app
@@ -457,10 +470,13 @@ impl PhotoPlannerApp {
 
     fn start_location_load(&mut self, lat: f64, lon: f64, preset: Option<&'static LandmarkPreset>) {
         self.req_seq += 1;
+        self.weather_req_seq += 1;
         let req_id = self.req_seq;
+        let w_req_id = self.weather_req_seq;
         self.lat = lat;
         self.lon = lon;
         self.clicked_hit = None;
+        self.grab_anchor = None;
         if let Some(p) = preset {
             self.active_slug = p.slug.to_string();
             self.active_name = p.name.to_string();
@@ -477,21 +493,31 @@ impl PhotoPlannerApp {
         self.terrain_loading = true;
         self.weather_loading = true;
         self.weather_report = None;
+        self.weather_error = None;
 
-        let (tx, rx) = mpsc::channel();
-        self.bg_rx = Some(rx);
-
+        let tx = self.bg_tx.clone();
         let date_str = self.date_str.clone();
         let local_hour = self.local_hour.round() as usize;
         let approx_elev = self.center_elev_m as f64;
 
         // Thread 1: Fast Tier-1 Weather (<400ms) immediately
-        let tx_w = tx.clone();
+        let tx_w = self.bg_tx.clone();
         let date_w = date_str.clone();
         std::thread::spawn(move || {
             let engine = WeatherEngine::default();
-            if let Ok(rep1) = engine.fetch_tier1_fast(lat, lon, approx_elev, &date_w, local_hour, None) {
-                let _ = tx_w.send(BgMessage::WeatherReady { req_id, report: Box::new(rep1) });
+            match engine.fetch_tier1_fast(lat, lon, approx_elev, &date_w, local_hour, None) {
+                Ok(rep1) => {
+                    let _ = tx_w.send(BgMessage::WeatherReady {
+                        req_id: w_req_id,
+                        report: Box::new(rep1),
+                    });
+                }
+                Err(e) => {
+                    let _ = tx_w.send(BgMessage::WeatherError {
+                        req_id: w_req_id,
+                        message: e.to_string(),
+                    });
+                }
             }
         });
 
@@ -520,26 +546,73 @@ impl PhotoPlannerApp {
             });
 
             let engine = WeatherEngine::default();
-            if let Ok(rep1) = engine.fetch_tier1_fast(lat, lon, elev, &date_str, local_hour, Some(&terrain)) {
-                let _ = tx.send(BgMessage::WeatherReady {
-                    req_id,
-                    report: Box::new(rep1.clone()),
-                });
-                let rep2 = engine.upgrade_to_tier2_hrrr(rep1, &terrain);
-                let _ = tx.send(BgMessage::WeatherReady {
-                    req_id,
-                    report: Box::new(rep2),
-                });
+            match engine.fetch_tier1_fast(lat, lon, elev, &date_str, local_hour, Some(&terrain)) {
+                Ok(rep1) => {
+                    let _ = tx.send(BgMessage::WeatherReady {
+                        req_id: w_req_id,
+                        report: Box::new(rep1.clone()),
+                    });
+                    let rep2 = engine.upgrade_to_tier2_hrrr(rep1, &terrain);
+                    let _ = tx.send(BgMessage::WeatherReady {
+                        req_id: w_req_id,
+                        report: Box::new(rep2),
+                    });
+                }
+                Err(e) => {
+                    let _ = tx.send(BgMessage::WeatherError {
+                        req_id: w_req_id,
+                        message: e.to_string(),
+                    });
+                }
+            }
+        });
+    }
+
+    /// Reloads ONLY weather for a new date (reuses already-loaded 1m LiDAR terrain & 35k trees instantly!)
+    fn start_weather_only_load(&mut self) {
+        self.weather_req_seq += 1;
+        let w_req_id = self.weather_req_seq;
+        self.weather_loading = true;
+        self.weather_error = None;
+
+        let tx = self.bg_tx.clone();
+        let lat = self.lat;
+        let lon = self.lon;
+        let elev = self.center_elev_m as f64;
+        let date_str = self.date_str.clone();
+        let local_hour = self.local_hour.round() as usize;
+        let terrain_opt = self.terrain_arc.clone();
+
+        std::thread::spawn(move || {
+            let engine = WeatherEngine::default();
+            match engine.fetch_tier1_fast(lat, lon, elev, &date_str, local_hour, terrain_opt.as_deref()) {
+                Ok(rep1) => {
+                    let _ = tx.send(BgMessage::WeatherReady {
+                        req_id: w_req_id,
+                        report: Box::new(rep1.clone()),
+                    });
+                    if let Some(terr) = terrain_opt {
+                        let rep2 = engine.upgrade_to_tier2_hrrr(rep1, &terr);
+                        let _ = tx.send(BgMessage::WeatherReady {
+                            req_id: w_req_id,
+                            report: Box::new(rep2),
+                        });
+                    }
+                }
+                Err(e) => {
+                    let _ = tx.send(BgMessage::WeatherError {
+                        req_id: w_req_id,
+                        message: e.to_string(),
+                    });
+                }
             }
         });
     }
 
     fn poll_background(&mut self) {
         let mut msgs = Vec::new();
-        if let Some(ref rx) = self.bg_rx {
-            while let Ok(m) = rx.try_recv() {
-                msgs.push(m);
-            }
+        while let Ok(m) = self.bg_rx.try_recv() {
+            msgs.push(m);
         }
         for msg in msgs {
             match msg {
@@ -559,15 +632,22 @@ impl PhotoPlannerApp {
                     self.scene_arc = Some(scene);
                     self.terrain_loading = false;
                 }
-                BgMessage::WeatherReady { req_id, report } if req_id == self.req_seq => {
+                BgMessage::WeatherReady { req_id, report } if req_id == self.weather_req_seq => {
                     if let Some(ref lut) = report.corridor_lut {
                         self.renderer
                             .upload_corridor_lut(&self.device, &self.queue, lut);
                     }
-                    if report.tier >= 2 {
+                    if report.tier >= 2 || self.terrain_arc.is_none() {
                         self.weather_loading = false;
                     }
+                    self.weather_error = None;
                     self.weather_report = Some(*report);
+                }
+                BgMessage::WeatherError { req_id, message } if req_id == self.weather_req_seq => {
+                    self.weather_loading = false;
+                    if self.weather_report.is_none() {
+                        self.weather_error = Some(message);
+                    }
                 }
                 _ => {}
             }
@@ -579,6 +659,51 @@ impl eframe::App for PhotoPlannerApp {
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         self.poll_background();
+
+        // Keyboard map navigation (WASD / Arrows pan, Q/E rotate, R resets view) when no text input is focused
+        if !ctx.egui_wants_keyboard_input() {
+            let dt = ctx.input(|i| i.stable_dt.clamp(0.004, 0.05));
+            let pan_px = 420.0 * dt;
+            let rot_px = 260.0 * dt;
+            let (mut dx, mut dy, mut rot, mut reset) = (0.0f32, 0.0f32, 0.0f32, false);
+            ctx.input(|i| {
+                if i.key_down(egui::Key::W) || i.key_down(egui::Key::ArrowUp) {
+                    dy += pan_px;
+                }
+                if i.key_down(egui::Key::S) || i.key_down(egui::Key::ArrowDown) {
+                    dy -= pan_px;
+                }
+                if i.key_down(egui::Key::A) || i.key_down(egui::Key::ArrowLeft) {
+                    dx += pan_px;
+                }
+                if i.key_down(egui::Key::D) || i.key_down(egui::Key::ArrowRight) {
+                    dx -= pan_px;
+                }
+                if i.key_down(egui::Key::Q) {
+                    rot -= rot_px;
+                }
+                if i.key_down(egui::Key::E) {
+                    rot += rot_px;
+                }
+                if i.key_pressed(egui::Key::R) {
+                    reset = true;
+                }
+            });
+            if dx != 0.0 || dy != 0.0 {
+                self.camera.pan_drag(dx, dy);
+                ctx.request_repaint();
+            }
+            if rot != 0.0 {
+                self.camera.orbit_drag(rot, 0.0);
+                ctx.request_repaint();
+            }
+            if reset {
+                let p = find_preset(&self.active_slug);
+                self.camera = p.default_camera(self.center_elev_m);
+                self.grab_anchor = None;
+                ctx.request_repaint();
+            }
+        }
 
         let utc_off = self.weather_report.as_ref().map(|r| r.utc_offset_seconds);
         let (sun_az, sun_el) = compute_sun(self.lat, self.lon, &self.date_str, self.local_hour, utc_off);
@@ -645,30 +770,91 @@ impl eframe::App for PhotoPlannerApp {
                         egui::Image::new(egui::load::SizedTexture::new(tid, avail))
                             .sense(egui::Sense::click_and_drag()),
                     );
+                    let rect = resp.rect;
+                    let aspect = rect.width() / rect.height().max(1.0);
+                    let mods = ctx.input(|i| i.modifiers);
+                    let orbit_mod = mods.shift || mods.alt || mods.ctrl || mods.command;
+
+                    // Hand grab cursor on the 3D map
+                    if resp.dragged_by(egui::PointerButton::Primary) {
+                        ctx.set_cursor_icon(if orbit_mod || self.camera.mode == CameraMode::Viewfinder {
+                            egui::CursorIcon::Move
+                        } else {
+                            egui::CursorIcon::Grabbing
+                        });
+                    } else if resp.hovered() && self.camera.mode == CameraMode::Orbit {
+                        ctx.set_cursor_icon(egui::CursorIcon::Grab);
+                    }
+
+                    // Click-to-inspect terrain point (short click without drag)
                     if resp.clicked() {
                         if let (Some(pos), Some(ref sc)) = (resp.interact_pointer_pos(), &self.scene_arc) {
-                            let rect = resp.rect;
                             let uv_x = ((pos.x - rect.left()) / rect.width().max(1.0)).clamp(0.0, 1.0);
                             let uv_y = ((pos.y - rect.top()) / rect.height().max(1.0)).clamp(0.0, 1.0);
-                            let aspect = rect.width() / rect.height().max(1.0);
                             let (orig, dir) = self.camera.screen_ray(uv_x, uv_y, aspect);
                             self.clicked_hit = sc.raycast_world(orig, dir);
                         }
                     }
+
+                    // Grab-and-hold navigation: lock 3D terrain point under cursor on primary press!
+                    if resp.drag_started_by(egui::PointerButton::Primary)
+                        && !orbit_mod
+                        && self.camera.mode == CameraMode::Orbit
+                    {
+                        if let Some(pos) = resp.interact_pointer_pos() {
+                            let uv_x = ((pos.x - rect.left()) / rect.width().max(1.0)).clamp(0.0, 1.0);
+                            let uv_y = ((pos.y - rect.top()) / rect.height().max(1.0)).clamp(0.0, 1.0);
+                            let (orig, dir) = self.camera.screen_ray(uv_x, uv_y, aspect);
+                            let anchor = self
+                                .scene_arc
+                                .as_ref()
+                                .and_then(|sc| sc.raycast_world(orig, dir))
+                                .map(|h| Vec3::new(h.east_m, h.elev_m, -h.north_m))
+                                .or_else(|| {
+                                    SceneCamera::intersect_horizontal_plane(orig, dir, self.camera.target.y)
+                                });
+                            self.grab_anchor = anchor;
+                        }
+                    }
+
                     if resp.dragged_by(egui::PointerButton::Primary) {
                         let d = resp.drag_delta();
-                        self.camera.orbit_drag(d.x, d.y);
+                        if orbit_mod || self.camera.mode == CameraMode::Viewfinder {
+                            self.grab_anchor = None;
+                            self.camera.orbit_drag(d.x, d.y);
+                        } else {
+                            let mut panned = false;
+                            if let (Some(anchor), Some(pos)) = (self.grab_anchor, resp.interact_pointer_pos()) {
+                                let uv_x = ((pos.x - rect.left()) / rect.width().max(1.0)).clamp(0.0, 1.0);
+                                let uv_y = ((pos.y - rect.top()) / rect.height().max(1.0)).clamp(0.0, 1.0);
+                                panned = self.camera.grab_pan_to_ray(anchor, uv_x, uv_y, aspect);
+                            }
+                            if !panned {
+                                self.camera.pan_drag(d.x, d.y);
+                            }
+                        }
                     }
+
+                    if resp.drag_stopped() {
+                        self.grab_anchor = None;
+                    }
+
+                    // Right-drag or Middle-drag smoothly orbits & tilts the 3D camera
                     if resp.dragged_by(egui::PointerButton::Secondary)
                         || resp.dragged_by(egui::PointerButton::Middle)
                     {
                         let d = resp.drag_delta();
-                        self.camera.pan_drag(d.x, d.y);
+                        self.camera.orbit_drag(d.x, d.y);
                     }
+
+                    // Smooth scroll-wheel / trackpad zoom & native macOS pinch-to-zoom
                     if resp.hovered() {
-                        let scroll = ctx.input(|i| i.smooth_scroll_delta.y);
+                        let (scroll, pinch) = ctx.input(|i| (i.smooth_scroll_delta.y, i.zoom_delta()));
                         if scroll.abs() > 0.1 {
                             self.camera.zoom(scroll);
+                        }
+                        if (pinch - 1.0).abs() > 0.002 {
+                            self.camera.zoom((pinch - 1.0) * 520.0);
                         }
                     }
                 }
@@ -680,6 +866,7 @@ impl eframe::App for PhotoPlannerApp {
             &mut self.hud,
             &self.active_name,
             &self.active_region,
+            &self.date_str,
             self.lat,
             self.lon,
             &mut self.local_hour,
@@ -695,6 +882,7 @@ impl eframe::App for PhotoPlannerApp {
             &mut self.light_ray_opacity,
             &mut self.camera,
             self.weather_report.as_ref(),
+            self.weather_error.as_deref(),
             scrubbed_verdict.as_ref(),
             &self.trails,
             self.clicked_hit,
@@ -707,8 +895,24 @@ impl eframe::App for PhotoPlannerApp {
             self.start_location_load(preset.lat, preset.lon, Some(preset));
         } else if let Some((la, lo)) = actions.switch_custom {
             self.start_location_load(la, lo, None);
+        } else if let Some(new_date) = actions.switch_date {
+            if new_date != self.date_str {
+                self.date_str = new_date;
+                self.start_weather_only_load();
+            }
+        } else if actions.step_day != 0 {
+            if let Ok(cur_d) = NaiveDate::parse_from_str(&self.date_str, "%Y-%m-%d") {
+                let today = Local::now().date_naive();
+                let next_d = (cur_d + ChronoDuration::days(actions.step_day as i64))
+                    .clamp(today - ChronoDuration::days(1), today + ChronoDuration::days(6));
+                let next_s = next_d.format("%Y-%m-%d").to_string();
+                if next_s != self.date_str {
+                    self.date_str = next_s;
+                    self.start_weather_only_load();
+                }
+            }
         } else if actions.refresh_weather {
-            self.start_location_load(self.lat, self.lon, None);
+            self.start_weather_only_load();
         }
         if let Some(jh) = actions.jump_hour {
             self.local_hour = jh;
