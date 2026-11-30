@@ -3516,133 +3516,171 @@ const GPU_VALLEY_LIGHT_VERTEX_SHADER = /* glsl */ `
   }
 
   void main() {
-    // position.x = latFrac (-0.92..+0.92), position.y = dFrac (-0.92..+0.92), position.z = role (0..6)
+    // position.x = latFrac (-0.94..+0.94), position.y = dFrac (-0.94..+0.94), position.z = role (0..6)
     float latFrac = position.x;
     float dFrac = position.y;
     float role = position.z;
 
-    vec3 propDir = normalize(-uSunDirWorld);
-    vec3 rightVec = normalize(vec3(-uSunDirWorld.z, 0.0, uSunDirWorld.x) + vec3(1e-5, 0.0, 0.0));
-    float halfSpan = uSpanM * 0.475;
+    vec3 sunDirN = normalize(uSunDirWorld + vec3(0.0, 1e-5, 0.0));
+    vec3 propDir = -sunDirN;
+    vec3 propHoriz = normalize(vec3(propDir.x, 0.0, propDir.z) + vec3(1e-5, 0.0, 0.0));
+    vec3 rightVec = normalize(vec3(-propHoriz.z, 0.0, propHoriz.x));
+    float horizMag = max(0.05, length(sunDirN.xz));
+    float tanEl = clamp(sunDirN.y / horizMag, -0.05, 1.8);
+
+    float halfSpan = uSpanM * 0.48;
     float latOff = latFrac * halfSpan;
-    float stepD = (halfSpan * 1.88) / 36.0;
+    float stepD = (halfSpan * 1.90) / 50.0;
     float d = dFrac * halfSpan;
 
     vec3 laneCenter = rightVec * latOff;
-    bool inC = false, inM1 = false, inM2 = false, inP1 = false, inP2 = false;
-    vec3 pC  = laneCenter + propDir * d;
-    vec3 pM1 = laneCenter + propDir * (d - stepD);
-    vec3 pM2 = laneCenter + propDir * (d - 2.0 * stepD);
-    vec3 pP1 = laneCenter + propDir * (d + stepD);
-    vec3 pP2 = laneCenter + propDir * (d + 2.0 * stepD);
+    bool inC = false, inM1 = false, inP1 = false, inP2 = false;
+    vec3 pC  = laneCenter + propHoriz * d;
+    vec3 pM1 = laneCenter + propHoriz * (d - stepD);
+    vec3 pP1 = laneCenter + propHoriz * (d + stepD);
+    vec3 pP2 = laneCenter + propHoriz * (d + 2.0 * stepD);
 
     float yC  = sampleLocalY(pC.xz, inC);
     float yM1 = sampleLocalY(pM1.xz, inM1);
-    float yM2 = sampleLocalY(pM2.xz, inM2);
     float yP1 = sampleLocalY(pP1.xz, inP1);
     float yP2 = sampleLocalY(pP2.xz, inP2);
 
-    float rC  = yC  - d * propDir.y;
-    float rM1 = yM1 - (d - stepD) * propDir.y;
-    float rM2 = yM2 - (d - 2.0 * stepD) * propDir.y;
-    float rP1 = yP1 - (d + stepD) * propDir.y;
-    float rP2 = yP2 - (d + 2.0 * stepD) * propDir.y;
+    // Height relative to the grazing solar plane (a true shadow-casting ridge crest is a local max)
+    float rC  = yC  + d * tanEl;
+    float rM1 = yM1 + (d - stepD) * tanEl;
+    float rP1 = yP1 + (d + stepD) * tanEl;
+    float rP2 = yP2 + (d + 2.0 * stepD) * tanEl;
 
-    bool isCrest = inC && inP2 && (rC > rM1) && (rC >= rM2) && (rC >= rP1) && (rC > rP2) && ((yC - yP2) > 24.0);
+    bool isCrest = inC && inP1 && (rC > rM1) && (rC > rP1 + 6.0) && (!inP2 || rC > rP2 + 12.0) && ((yC - yP1) > 12.0);
     if (!isCrest) {
       vColor = vec4(0.0);
       gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
       return;
     }
 
+    // Verify this ridge crest itself actually receives direct sunlight (not buried in a taller peak's shadow)
+    vec3 crestOrigin = vec3(pC.x, yC + 4.5, pC.z);
+    float upMaxDist = min(uSpanM * 0.38, 9000.0);
+    float upStep = upMaxDist / 10.0;
+    for (int uIdx = 1; uIdx <= 10; uIdx++) {
+      float ud = float(uIdx) * upStep;
+      vec2 uxz = crestOrigin.xz - propHoriz.xz * ud;
+      bool inU = false;
+      float gyU = sampleLocalY(uxz, inU);
+      if (!inU) break;
+      float rayYU = crestOrigin.y + ud * tanEl - (ud * ud) / 14698000.0;
+      if (gyU > rayYU + 5.0) {
+        vColor = vec4(0.0);
+        gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
+        return;
+      }
+    }
+
     vec2 crestEN = vec2(pC.x, -pC.z);
     float zCrestAsl = yC + 5.0 + uMinZ;
-    float cloudTrans = 1.0;
+    float rawCt = 1.0;
     if (uUseFluidShadows > 0.5) {
       vec2 shadowUv = fract(crestEN / max(uCloudDomainM, 1000.0) + 0.5);
-      cloudTrans = texture2D(uCloudShadowTex, shadowUv).r;
+      rawCt = texture2D(uCloudShadowTex, shadowUv).r;
     }
     if (uHasCorridorHorizon > 0.5 || uUseCorridorAtmo > 0.5) {
-      float sunAzDeg = mod(degrees(atan(uSunDirWorld.x, -uSunDirWorld.z)) + 360.0, 360.0);
-      float sunElDeg = degrees(asin(clamp(uSunDirWorld.y, -1.0, 1.0)));
+      float sunAzDeg = mod(degrees(atan(sunDirN.x, -sunDirN.z)) + 360.0, 360.0);
+      float sunElDeg = degrees(asin(clamp(sunDirN.y, -1.0, 1.0)));
       vec4 corr = sampleCorridorLut(sunAzDeg, zCrestAsl);
       if (uHasCorridorHorizon > 0.5) {
         float farH = decodeCorridorHorizonDeg(corr.a);
-        cloudTrans *= smoothstep(farH - 0.28, farH + 0.28, sunElDeg);
+        rawCt *= smoothstep(farH - 0.28, farH + 0.28, sunElDeg);
       }
       if (uUseCorridorAtmo > 0.5 && uUseFluidShadows > 0.5) {
         vec3 cMod = computeCorridorAtmoModulation(corr.rgb, zCrestAsl);
-        cloudTrans *= clamp(dot(cMod, vec3(0.55, 0.33, 0.12)), 0.0, 1.15);
+        rawCt *= clamp(dot(cMod, vec3(0.55, 0.33, 0.12)), 0.0, 1.15);
       }
     }
-    if (cloudTrans < 0.02 || (uIsOvercast > 0.5 && cloudTrans < 0.16)) {
+    float cloudTrans = uIsOvercast > 0.5 ? rawCt : (0.30 + 0.70 * rawCt);
+    if (uIsOvercast > 0.5 && rawCt < 0.14) {
       vColor = vec4(0.0);
       gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
       return;
     }
 
-    vec3 crestOrigin = vec3(pC.x, yC + 5.0, pC.z);
-    float maxRayDist = clamp(uSpanM * 0.28, 3200.0, 9600.0);
-    float marchStep = maxRayDist / 16.0;
-    vec3 endPos = crestOrigin + propDir * maxRayDist;
+    // March 24 steps leeward until the shadow-boundary ray hits the opposite hillside or valley floor
+    float maxRayDist = clamp(uSpanM * 0.32, 3600.0, 10500.0);
+    float marchStep = maxRayDist / 24.0;
+    vec3 endPos = vec3(
+      crestOrigin.x + propHoriz.x * maxRayDist,
+      crestOrigin.y - maxRayDist * tanEl,
+      crestOrigin.z + propHoriz.z * maxRayDist
+    );
     float endDist = maxRayDist;
-    for (int m = 1; m <= 16; m++) {
+    for (int m = 1; m <= 24; m++) {
       float md = float(m) * marchStep;
-      vec3 mp = crestOrigin + propDir * md;
+      vec2 mxz = crestOrigin.xz + propHoriz.xz * md;
+      float my = crestOrigin.y - md * tanEl;
       bool inM = false;
-      float gy = sampleLocalY(mp.xz, inM);
+      float gy = sampleLocalY(mxz, inM);
       if (!inM) {
-        endPos = mp;
+        endPos = vec3(mxz.x, my, mxz.y);
         endDist = md;
         break;
       }
-      if (mp.y <= gy + 2.5) {
-        endPos = vec3(mp.x, gy + 2.8, mp.z);
+      if (my <= gy + 2.5) {
+        endPos = vec3(mxz.x, gy + 2.5, mxz.y);
         endDist = md;
         break;
       }
     }
 
-    float ribbonH = clamp(uSpanM * 0.005, 68.0, 145.0);
+    // Skip trivial ultra-short rays that immediately hit flat ground right next to the crest
+    if (endDist < stepD * 0.6) {
+      vColor = vec4(0.0);
+      gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
+      return;
+    }
+
+    float ribbonH = clamp(uSpanM * 0.0042, 56.0, 125.0);
     vec3 worldPt = crestOrigin;
     vec3 col = uGrazeColor;
     float alpha = 0.0;
 
     if (role < 0.5) {
-      // 0: Sunward feeder start
-      worldPt = crestOrigin - propDir * (maxRayDist * 0.26);
+      // 0: Subtle sunward feeder start
+      worldPt = vec3(
+        crestOrigin.x - propHoriz.x * (maxRayDist * 0.18),
+        crestOrigin.y + (maxRayDist * 0.18) * tanEl,
+        crestOrigin.z - propHoriz.z * (maxRayDist * 0.18)
+      );
       col = uBaseColor;
-      alpha = 0.025 * cloudTrans;
+      alpha = 0.02 * cloudTrans;
     } else if (role < 1.5) {
-      // 1: Crest origin (line)
+      // 1: Sunlit ridge crest origin (crisp grazing line)
       worldPt = crestOrigin;
       col = uGrazeColor;
-      alpha = 0.28 * cloudTrans;
+      alpha = 0.42 * cloudTrans;
     } else if (role < 2.5) {
-      // 2: Leeward end (line)
+      // 2: Leeward shadow-landing terminator point (line)
       worldPt = endPos;
       col = uGrazeColor;
-      alpha = 0.20 * (1.0 - endDist / (maxRayDist * 1.3)) * cloudTrans;
+      alpha = 0.28 * (1.0 - endDist / (maxRayDist * 1.45)) * cloudTrans;
     } else if (role < 3.5) {
-      // 3: Quad bottom-crest
+      // 3: Vertical shadow-boundary sheet bottom-crest
       worldPt = crestOrigin;
       col = uGrazeColor;
-      alpha = 0.08 * cloudTrans;
+      alpha = 0.095 * cloudTrans;
     } else if (role < 4.5) {
-      // 4: Quad bottom-leeward
+      // 4: Vertical shadow-boundary sheet bottom-leeward
       worldPt = endPos;
       col = uGrazeColor;
       alpha = 0.055 * cloudTrans;
     } else if (role < 5.5) {
-      // 5: Quad top-leeward
-      worldPt = endPos + vec3(0.0, ribbonH * 0.48, 0.0);
+      // 5: Sheet top-leeward
+      worldPt = endPos + vec3(0.0, ribbonH * 0.45, 0.0);
       col = uBaseColor;
-      alpha = 0.008 * cloudTrans;
+      alpha = 0.010 * cloudTrans;
     } else {
-      // 6: Quad top-crest
+      // 6: Sheet top-crest
       worldPt = crestOrigin + vec3(0.0, ribbonH, 0.0);
       col = uBaseColor;
-      alpha = 0.012 * cloudTrans;
+      alpha = 0.015 * cloudTrans;
     }
 
     vColor = vec4(col * alpha, alpha);
@@ -3853,14 +3891,15 @@ function ensureGpuValleyLightField() {
 
   const lineVerts = [];
   const quadVerts = [];
-  for (let lane = -17; lane <= 17; lane++) {
-    const latFrac = (lane / 17.0) * 0.92;
-    for (let s = 2; s <= 34; s++) {
-      const dFrac = -0.94 + (s / 36.0) * 1.88;
-      // Feeder line (0 -> 1) + Leeward ray line (1 -> 2)
+  // Dense 57 x 49 full-park shadow-casting ray lattice covering every ridge, peak, and canyon wall
+  for (let lane = -28; lane <= 28; lane++) {
+    const latFrac = (lane / 28.0) * 0.94;
+    for (let s = 1; s <= 49; s++) {
+      const dFrac = -0.95 + (s / 50.0) * 1.90;
+      // Feeder line (0 -> 1) + Leeward shadow-boundary ray line (1 -> 2)
       lineVerts.push(latFrac, dFrac, 0, latFrac, dFrac, 1);
       lineVerts.push(latFrac, dFrac, 1, latFrac, dFrac, 2);
-      // Vertical sunlit area quad (3, 4, 5) + (3, 5, 6)
+      // Vertical sunlit-air / shadow-boundary curtain quad (3, 4, 5) + (3, 5, 6)
       quadVerts.push(
         latFrac, dFrac, 3,
         latFrac, dFrac, 4,
@@ -4033,77 +4072,14 @@ function updateValleyLightField(sunDirWorld, elevationDeg) {
   );
   u.uIsOvercast.value = isOvercastWithGaps ? 1.0 : 0.0;
 
-  // Rebuild discrete 3D Crepuscular Cloud-Gap cones ONLY when gaps/azimuth quantized key changes
-  const showGaps = state.showAtmosphere && activeCloudGaps.length > 0 && elevationDeg > -1.5;
-  if (!showGaps) {
+  // Keep discrete synthetic Cloud-Break cones disabled — real shadows & terrain ray casting speak for themselves
+  if (gpuValleyGapsGroup) {
     gpuValleyGapsGroup.visible = false;
-    return;
-  }
-  gpuValleyGapsGroup.visible = true;
-
-  const gapsKey = `${activeCloudGaps.length}_${activeCloudGaps[0]?.eastM}_${sunDirWorld.x.toFixed(2)}_${sunDirWorld.z.toFixed(2)}_${isGolden ? 1 : 0}_${isOvercastWithGaps ? 1 : 0}`;
-  if (gapsKey === _lastValleyGapsKey) {
-    return;
-  }
-  _lastValleyGapsKey = gapsKey;
-
-  activeGodRayMaterials = [];
-  disposeObjectTree(gpuValleyGapsGroup);
-
-  const horizLen = Math.max(0.01, Math.hypot(sunDirWorld.x, sunDirWorld.z));
-  const cloudSlant = computeDynamicCloudSlant(sunDirWorld.y, horizLen);
-  const slantDx = (-sunDirWorld.x / horizLen) * cloudSlant;
-  const slantDz = (-sunDirWorld.z / horizLen) * cloudSlant;
-  const nowSec = performance.now() * 0.001;
-
-  activeCloudGaps.forEach((gap, gIdx) => {
-    const gapOrigin = new THREE.Vector3(gap.wx, gap.wy, gap.wz);
-    const estGroundY = sampleLocalTerrainY(gap.wx + slantDx * gap.wy, -(gap.wz + slantDz * gap.wy));
-    const dropY = Math.max(80, gap.wy - (estGroundY + 3.0));
-    const landX = gap.wx + slantDx * dropY;
-    const landZ = gap.wz + slantDz * dropY;
-    const landY = sampleLocalTerrainY(landX, -landZ) + 3.0;
-    const landPt = new THREE.Vector3(landX, landY, landZ);
-    const beamVec = landPt.clone().sub(gapOrigin);
-    const beamLen = beamVec.length();
-
-    if (beamLen > 60) {
-      const topR = Math.max(120, gap.radiusM * 0.34);
-      const botR = Math.max(240, gap.radiusM * 0.76);
-      const coneGeo = new THREE.CylinderGeometry(topR, botR, beamLen, 24, 1, true);
-      const coneMat = new THREE.ShaderMaterial({
-        vertexShader: GODRAY_VERTEX_SHADER,
-        fragmentShader: GODRAY_FRAGMENT_SHADER,
-        uniforms: {
-          uBeamColor: { value: new THREE.Color(isGolden ? 0xfbbf24 : 0xfde047) },
-          uBaseOpacity: { value: isOvercastWithGaps ? 0.30 : 0.18 },
-          uCloudTime: { value: nowSec },
-          uWindDirENU: { value: activeWindDirENU.clone() },
-        },
-        transparent: true,
-        side: THREE.DoubleSide,
-        blending: THREE.AdditiveBlending,
-        depthWrite: false,
-      });
-      activeGodRayMaterials.push(coneMat);
-      const coneMesh = new THREE.Mesh(coneGeo, coneMat);
-      coneMesh.position.copy(gapOrigin).addScaledVector(beamVec, 0.5);
-      coneMesh.quaternion.setFromUnitVectors(new THREE.Vector3(0, -1, 0), beamVec.clone().normalize());
-      gpuValleyGapsGroup.add(coneMesh);
+    if (gpuValleyGapsGroup.children.length > 0) {
+      activeGodRayMaterials = [];
+      disposeObjectTree(gpuValleyGapsGroup);
     }
-
-    if (gIdx < 2) {
-      const gapBadge = makeTextSprite(
-        `☀️ CLOUD BREAK #${gIdx + 1} (${gap.transmittancePct}% Ray Pass • τ=${gap.tau})`,
-        "#0f172a",
-        "#fbbf24",
-        "#fef3c7"
-      );
-      gapBadge.scale.set(440, 88, 1);
-      gapBadge.position.set(gap.wx, gap.wy + 170, gap.wz);
-      gpuValleyGapsGroup.add(gapBadge);
-    }
-  });
+  }
 }
 
 // ============================================================================
