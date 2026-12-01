@@ -129,7 +129,8 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let N = normalize(in.world_normal);
     let ndotl = max(dot(N, sun_dir), 0.0);
     let view_dir = normalize(u.camera_pos.xyz - in.world_pos);
-    let rim = pow(max(dot(-view_dir, sun_dir), 0.0), 4.0) * is_foliage * 0.35;
+    let backlit = pow(max(dot(-view_dir, sun_dir), 0.0), 3.2);
+    let rim = backlit * is_foliage * (0.28 + 0.42 * in.foliage_ao) * (1.0 + 0.65 * warm_beam_fac);
 
     let sun_col = mix(vec3<f32>(1.0, 0.95, 0.86), vec3<f32>(1.0, 0.54, 0.19), warm_beam_fac * 0.86);
     let direct_str = (2.58 + 0.45 * golden) * collimated_beam * day_fac;

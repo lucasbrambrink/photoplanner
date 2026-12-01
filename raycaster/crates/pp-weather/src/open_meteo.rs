@@ -60,13 +60,57 @@ pub struct HourlySurfacePoint {
     pub pbl_height_m: f64,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+/// Per-hour multi-model ensemble snapshot across up to 4 independent NWP models
+/// (HRRR/Best, ECMWF IFS, NOAA GFS, DWD ICON) for true continuous `p10 / p50 / p90` forecasting.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct HourlyModelEnsemble {
+    pub cloud_total_pcts: Vec<f64>,
+    pub cloud_low_pcts: Vec<f64>,
+    pub cloud_mid_pcts: Vec<f64>,
+    pub cloud_high_pcts: Vec<f64>,
+    pub precip_mm_vals: Vec<f64>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ModelConsensus {
     pub model_names: Vec<String>,
-    /// Cloud cover (%) at target hour across available NWP models (HRRR, IFS, GFS)
+    /// Cloud cover (%) at target hour across available NWP models (HRRR, IFS, GFS, ICON)
     pub cloud_total_pcts: Vec<f64>,
+    #[serde(default)]
+    pub cloud_low_pcts: Vec<f64>,
+    #[serde(default)]
+    pub cloud_mid_pcts: Vec<f64>,
+    #[serde(default)]
+    pub cloud_high_pcts: Vec<f64>,
     pub precip_mm_vals: Vec<f64>,
     pub spread_cloud_pct: f64,
+    /// Full 24-hour multi-model ensemble snapshots so scrubbing time updates real `p10 / p50 / p90` spread!
+    #[serde(default)]
+    pub hourly_ensembles: Vec<HourlyModelEnsemble>,
+}
+
+impl ModelConsensus {
+    /// Returns a consensus slice tailored to a specific local hour (`0..23`), falling back to `self`.
+    pub fn for_hour(&self, hour_idx: usize) -> ModelConsensus {
+        let Some(he) = self.hourly_ensembles.get(hour_idx) else {
+            return self.clone();
+        };
+        if he.cloud_total_pcts.is_empty() {
+            return self.clone();
+        }
+        let min_c = he.cloud_total_pcts.iter().copied().fold(f64::INFINITY, f64::min);
+        let max_c = he.cloud_total_pcts.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+        ModelConsensus {
+            model_names: self.model_names.clone(),
+            cloud_total_pcts: he.cloud_total_pcts.clone(),
+            cloud_low_pcts: he.cloud_low_pcts.clone(),
+            cloud_mid_pcts: he.cloud_mid_pcts.clone(),
+            cloud_high_pcts: he.cloud_high_pcts.clone(),
+            precip_mm_vals: he.precip_mm_vals.clone(),
+            spread_cloud_pct: (max_c - min_c).max(0.0),
+            hourly_ensembles: Vec::new(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -604,9 +648,10 @@ pub fn fetch_open_meteo_corridor(
         key_q
     );
 
-    // Parallel multi-model spread query at target point (best_match vs ecmwf_ifs025 vs gfs_seamless)
+    // Parallel 4-model ensemble query at target point (HRRR/Best, ECMWF IFS, NOAA GFS, DWD ICON)
+    // across total/low/mid/high cloud layers + precip for true continuous p10/p50/p90 forecasting!
     let spread_url = format!(
-        "{}?latitude={:.4}&longitude={:.4}&hourly=cloud_cover,precipitation&models=best_match,ecmwf_ifs025,gfs_seamless&start_date={}&end_date={}&timezone=auto{}",
+        "{}?latitude={:.4}&longitude={:.4}&hourly=cloud_cover,cloud_cover_low,cloud_cover_mid,cloud_cover_high,precipitation&models=best_match,ecmwf_ifs025,gfs_seamless,icon_seamless&start_date={}&end_date={}&timezone=auto{}",
         base, lat, lon, date_str, date_str, key_q
     );
 
@@ -769,39 +814,77 @@ pub fn fetch_open_meteo_corridor(
         }
     }
 
-    // Parse multi-model consensus spread
+    // Parse 4-model ensemble spread across all 24 hours (HRRR/Best, ECMWF IFS, NOAA GFS, DWD ICON)
     let mut model_names = Vec::new();
     let mut cloud_total_pcts = Vec::new();
+    let mut cloud_low_pcts = Vec::new();
+    let mut cloud_mid_pcts = Vec::new();
+    let mut cloud_high_pcts = Vec::new();
     let mut precip_mm_vals = Vec::new();
+    let n_hours = target_hourly.len().max(24);
+    let mut hourly_ensembles: Vec<HourlyModelEnsemble> =
+        (0..n_hours).map(|_| HourlyModelEnsemble::default()).collect();
+
     if let Some(sp) = spread_res {
         if let Some(h_sp) = sp.get("hourly") {
             for (suffix, label) in [
                 ("best_match", "HRRR/Best"),
                 ("ecmwf_ifs025", "ECMWF IFS"),
                 ("gfs_seamless", "NOAA GFS"),
+                ("icon_seamless", "DWD ICON"),
             ] {
                 let ck = format!("cloud_cover_{}", suffix);
+                let lk = format!("cloud_cover_low_{}", suffix);
+                let mk = format!("cloud_cover_mid_{}", suffix);
+                let hk = format!("cloud_cover_high_{}", suffix);
                 let pk = format!("precipitation_{}", suffix);
                 if h_sp.get(&ck).is_some() {
                     model_names.push(label.to_string());
-                    cloud_total_pcts.push(arr_f64(h_sp, &ck, h_idx, 0.0));
-                    precip_mm_vals.push(arr_f64(h_sp, &pk, h_idx, 0.0));
+                    let c_sel = arr_f64(h_sp, &ck, h_idx, 0.0);
+                    let l_sel = arr_f64(h_sp, &lk, h_idx, c_sel * 0.45);
+                    let m_sel = arr_f64(h_sp, &mk, h_idx, c_sel * 0.45);
+                    let h_sel = arr_f64(h_sp, &hk, h_idx, c_sel * 0.45);
+                    let p_sel = arr_f64(h_sp, &pk, h_idx, 0.0);
+                    cloud_total_pcts.push(c_sel);
+                    cloud_low_pcts.push(l_sel);
+                    cloud_mid_pcts.push(m_sel);
+                    cloud_high_pcts.push(h_sel);
+                    precip_mm_vals.push(p_sel);
+
+                    for (hr, he) in hourly_ensembles.iter_mut().enumerate() {
+                        let ch = arr_f64(h_sp, &ck, hr, c_sel);
+                        he.cloud_total_pcts.push(ch);
+                        he.cloud_low_pcts.push(arr_f64(h_sp, &lk, hr, ch * 0.45));
+                        he.cloud_mid_pcts.push(arr_f64(h_sp, &mk, hr, ch * 0.45));
+                        he.cloud_high_pcts.push(arr_f64(h_sp, &hk, hr, ch * 0.45));
+                        he.precip_mm_vals.push(arr_f64(h_sp, &pk, hr, 0.0));
+                    }
                 }
             }
         }
     }
     if cloud_total_pcts.is_empty() {
-        let c0 = target_hourly
-            .get(h_idx)
-            .map(|p| p.cloud_total_pct)
-            .unwrap_or(0.0);
-        let p0 = target_hourly
-            .get(h_idx)
-            .map(|p| p.precip_mm_hr)
-            .unwrap_or(0.0);
+        let pt0 = target_hourly.get(h_idx);
+        let c0 = pt0.map(|p| p.cloud_total_pct).unwrap_or(0.0);
+        let l0 = pt0.map(|p| p.cloud_low_pct).unwrap_or(0.0);
+        let m0 = pt0.map(|p| p.cloud_mid_pct).unwrap_or(0.0);
+        let h0 = pt0.map(|p| p.cloud_high_pct).unwrap_or(0.0);
+        let p0 = pt0.map(|p| p.precip_mm_hr).unwrap_or(0.0);
         model_names.push("Open-Meteo".to_string());
         cloud_total_pcts.push(c0);
+        cloud_low_pcts.push(l0);
+        cloud_mid_pcts.push(m0);
+        cloud_high_pcts.push(h0);
         precip_mm_vals.push(p0);
+        for (hr, he) in hourly_ensembles.iter_mut().enumerate() {
+            if let Some(pt) = target_hourly.get(hr) {
+                he.cloud_total_pcts.push(pt.cloud_total_pct);
+                he.cloud_low_pcts.push(pt.cloud_low_pct);
+                he.cloud_mid_pcts.push(pt.cloud_mid_pct);
+                he.cloud_high_pcts.push(pt.cloud_high_pct);
+                he.precip_mm_vals.push(pt.precip_mm_hr);
+            }
+        }
     }
     let min_c = cloud_total_pcts
         .iter()
@@ -881,8 +964,12 @@ pub fn fetch_open_meteo_corridor(
         consensus: ModelConsensus {
             model_names,
             cloud_total_pcts,
+            cloud_low_pcts,
+            cloud_mid_pcts,
+            cloud_high_pcts,
             precip_mm_vals,
             spread_cloud_pct,
+            hourly_ensembles,
         },
         daily_outlook,
         seven_day_light_windows,

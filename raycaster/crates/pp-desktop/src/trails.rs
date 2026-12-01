@@ -1689,6 +1689,7 @@ mod tests {
             cloud_total_pcts: vec![90.0],
             precip_mm_vals: vec![2.0],
             spread_cloud_pct: 5.0,
+            ..Default::default()
         };
         let verdict = synthesize_verdict(&surface, 2690.0, None, None, &consensus, None, None, None, None, None);
 

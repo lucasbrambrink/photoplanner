@@ -534,10 +534,47 @@ fn append_golden_gate_bridge(
             }
         }
     }
+
+    // D. Fort Point Historic Steel Arch (97 m span carrying the south viaduct over Civil War-era Fort Point!)
+    let arch_s0 = -side_span - 118.0;
+    let arch_s1 = -side_span - 16.0;
+    let arch_mid = 0.5 * (arch_s0 + arch_s1);
+    let arch_half = 0.5 * (arch_s1 - arch_s0);
+    let arch_segs = 14usize;
+    let ds_arch = (arch_s1 - arch_s0) / arch_segs as f32;
+    let arch_base_y = 6.0_f32;
+    let arch_crown_y = deck_y_anch - 8.5;
+    for &side in &[-1.0_f32, 1.0_f32] {
+        let lat_off = right * (side * (deck_half_w - 1.2));
+        for i in 0..arch_segs {
+            let s0 = arch_s0 + i as f32 * ds_arch;
+            let s1 = s0 + ds_arch;
+            let u0 = ((s0 - arch_mid) / arch_half).clamp(-1.0, 1.0);
+            let u1 = ((s1 - arch_mid) / arch_half).clamp(-1.0, 1.0);
+            let y0 = arch_base_y + (arch_crown_y - arch_base_y) * (1.0 - u0 * u0);
+            let y1 = arch_base_y + (arch_crown_y - arch_base_y) * (1.0 - u1 * u1);
+            let p0 = p_south_tower + fwd * s0 + lat_off + Vec3::Y * y0;
+            let p1 = p_south_tower + fwd * s1 + lat_off + Vec3::Y * y1;
+            push_beam(verts, p0, p1, 1.45, intl_orange_dark);
+
+            // Vertical spandrel struts connecting the steel arch up to the viaduct deck
+            if i > 0 && i < arch_segs && i % 2 == 0 {
+                let yd = deck_y_at(s0) - 4.0;
+                if yd > y0 + 2.5 {
+                    let p_top = p_south_tower + fwd * s0 + lat_off + Vec3::Y * yd;
+                    push_beam(verts, p0, p_top, 0.85, intl_orange);
+                }
+            }
+        }
+    }
+    // Historic brick Fort Point masonry bastion right beneath the steel arch
+    let fort_c = p_south_tower + fwd * arch_mid + Vec3::Y * 11.0;
+    let brick = [0.46, 0.24, 0.17, 0.14];
+    push_oriented_box(verts, fort_c, fwd, right, 54.0, 18.0, 44.0, brick);
 }
 
 /// Iconic San Francisco Skyline landmarks (Salesforce Tower, Transamerica Pyramid, Coit Tower,
-/// Bay Bridge Western Span, Alcatraz, plus curated Downtown skyline cluster if OSM isn't loaded yet).
+/// Alcatraz Island, Bay Bridge Western Span, plus curated Downtown skyline cluster if OSM isn't loaded yet).
 fn append_sf_skyline_heroes(
     verts: &mut Vec<LandmarkVertex>,
     scene: &TerrainSceneData,
@@ -596,6 +633,35 @@ fn append_sf_skyline_heroes(
     if let Some(p) = to_world(37.8024, -122.4058) {
         let stucco = [0.76, 0.74, 0.69, 0.12];
         push_tapered_prism(verts, p - Vec3::Y * 2.0, 64.0, 10.5, 9.2, 10, stucco);
+    }
+
+    // 3b. Alcatraz Island Cellhouse, Water Tower, and Lighthouse (37.8270, -122.4230)
+    if let Some(p) = to_world(37.8270, -122.4230) {
+        let concrete_alcatraz = [0.64, 0.61, 0.56, 0.14];
+        let lighthouse_white = [0.84, 0.82, 0.78, 0.22];
+        let water_tank = [0.52, 0.54, 0.56, 0.35];
+        let base_y = p.y.max(24.0);
+        let island_c = Vec3::new(p.x, base_y, p.z);
+        let fwd_alc = Vec3::new(-0.78, 0.0, -0.62).normalize();
+        let right_alc = Vec3::new(-fwd_alc.z, 0.0, fwd_alc.x);
+        // Main Cellhouse block along the island crest
+        push_oriented_box(
+            verts,
+            island_c + Vec3::Y * 10.0,
+            fwd_alc,
+            right_alc,
+            148.0,
+            22.0,
+            34.0,
+            concrete_alcatraz,
+        );
+        // Iconic 26 m white octagonal Alcatraz Lighthouse south of cellhouse
+        let lh_base = island_c - fwd_alc * 58.0 + right_alc * 16.0;
+        push_tapered_prism(verts, lh_base, 28.0, 4.6, 3.2, 8, lighthouse_white);
+        // Historic Water Tower on the northwest end
+        let wt_base = island_c + fwd_alc * 64.0 - right_alc * 14.0;
+        push_tapered_prism(verts, wt_base + Vec3::Y * 14.0, 14.0, 6.2, 6.2, 10, water_tank);
+        push_beam(verts, wt_base, wt_base + Vec3::Y * 15.0, 2.2, water_tank);
     }
 
     // 4. Bay Bridge Western Suspension Towers & Deck (if inside viewport)

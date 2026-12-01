@@ -341,30 +341,30 @@ fn fs_raymarch(in: VsOut) -> @location(0) vec4<f32> {
     let cam_above_ceiling = smoothstep(u.cloud_params.x - 100.0, u.cloud_params.x + 650.0, ro.y)
         * smoothstep(-0.02, -0.18, rd.y);
 
-    // 56 adaptive curved-Earth raymarch steps
-    let n_steps = 56;
+    // 72 adaptive curved-Earth raymarch steps + low-discrepancy R2 jitter (butter-smooth cirrus & billows!)
+    let n_steps = 72;
     let span = t_end - t_start;
-    let j = ign(in.clip_pos.xy);
+    let j = fract(ign(in.clip_pos.xy) + 0.38196601 * fract(u.camera_pos.w * 0.1));
 
     var trans = 1.0;
     var accum = vec3<f32>(0.0);
 
     for (var i = 0; i < n_steps; i = i + 1) {
-        if (trans < 0.02) {
+        if (trans < 0.015) {
             break;
         }
         let f0 = f32(i) / f32(n_steps);
         let f1 = f32(i + 1) / f32(n_steps);
-        let fm = mix(f0, f1, 0.25 + 0.50 * j);
-        let t0 = t_start + span * (0.34 * f0 + 0.66 * f0 * f0);
-        let t1 = t_start + span * (0.34 * f1 + 0.66 * f1 * f1);
-        let t = t_start + span * (0.34 * fm + 0.66 * fm * fm);
-        let dt = max(t1 - t0, 18.0);
+        let fm = mix(f0, f1, 0.20 + 0.60 * j);
+        let t0 = t_start + span * (0.30 * f0 + 0.70 * f0 * f0);
+        let t1 = t_start + span * (0.30 * f1 + 0.70 * f1 * f1);
+        let t = t_start + span * (0.30 * fm + 0.70 * fm * fm);
+        let dt = max(t1 - t0, 16.0);
 
         let p = ro + rd * t;
         let sample = sample_tropospheric_cloud(p, domain_xy, z_base, z_top, sun_horiz, true);
-        // Gentle near-camera clear zone (220..900 m) prevents flat grey soup if camera grazes a cloud base!
-        let near_cam_fade = smoothstep(180.0, 920.0, t);
+        // Gentle near-camera clear zone (180..880 m) prevents flat grey soup if camera grazes a cloud base!
+        let near_cam_fade = smoothstep(180.0, 880.0, t);
         let p_asl = world_to_curved_asl(p);
         let is_low_fog_layer = select(0.0, smoothstep(u.fog_params.y + 180.0, u.fog_params.y - 40.0, p_asl), has_fog);
         let orbit_cutaway = select(
@@ -372,34 +372,43 @@ fn fs_raymarch(in: VsOut) -> @location(0) vec4<f32> {
             mix(1.0, mix(0.16, 1.0, is_low_fog_layer), cam_above_ceiling * smoothstep(u.cloud_params.x - 180.0, u.cloud_params.x + 280.0, p_asl)),
             hit_terrain,
         );
-        let liq = sample.x * near_cam_fade * orbit_cutaway;
-        let ice = sample.y * near_cam_fade * orbit_cutaway;
+        // Smooth far-horizon fade eliminates any horizontal fog-shelf seam over coastal oceans!
+        let far_horizon_fade = 1.0 - smoothstep(55000.0, 118000.0, t) * (0.35 + 0.55 * is_low_fog_layer);
+        let liq = sample.x * near_cam_fade * orbit_cutaway * far_horizon_fade;
+        let ice = sample.y * near_cam_fade * orbit_cutaway * far_horizon_fade;
 
-        let sigma = liq * 0.0028 + ice * 0.00095;
-        if (sigma > 0.00002) {
-            // 4-step sun-direction self-shadowing (sculpts crisp sunlit billows & dark brooding bases!)
+        let sigma = liq * 0.0029 + ice * 0.00095;
+        if (sigma > 0.000018) {
+            // 4-step sun-direction self-shadowing + Wrenninge 2-octave multiple scattering!
             var sun_od = 0.0;
-            let step_sun = clamp(dt * 0.70, 220.0, 1100.0);
+            let step_sun = clamp(dt * 0.68, 210.0, 1050.0);
             for (var s = 1; s <= 4; s = s + 1) {
                 let sd = f32(s) * step_sun;
                 let sp = p + sun_dir * sd;
                 let s_val = sample_tropospheric_cloud(sp, domain_xy, z_base, z_top, sun_horiz, false);
                 sun_od += (s_val.x * 0.0029 + s_val.y * 0.0009) * step_sun;
             }
-            let beer = exp(-sun_od * 1.15);
-            let multi_scatter = exp(-sun_od * 0.24) * 0.44;
-            let powder = 1.0 - 0.58 * exp(-sigma * dt * 2.6);
+            let beer_oct1 = exp(-sun_od * 1.18);
+            let beer_oct2 = exp(-sun_od * 0.34) * 0.52;
+            let beer_oct3 = exp(-sun_od * 0.11) * 0.22;
+            let powder = 1.0 - 0.56 * exp(-sigma * dt * 2.8);
             // Real upwind 100 km -> ... -> 1 km corridor gate survival (collapses to ~0.04 in closed storms!)
             let gate_surv = mix(0.04, 1.0, sample.z);
-            let sun_vis = max(beer, multi_scatter) * powder * gate_surv;
+            let phase_oct1 = mix(hg_phase(cos_th, -0.26), hg_phase(cos_th, 0.78), 0.78);
+            let phase_oct2 = mix(hg_phase(cos_th, -0.14), hg_phase(cos_th, 0.42), 0.65);
+            let direct_scatter = (beer_oct1 * (0.45 + 3.9 * phase_oct1)
+                + beer_oct2 * (0.52 + 1.8 * phase_oct2)
+                + beer_oct3 * 0.48)
+                * powder
+                * gate_surv;
 
-            let z_asl = world_to_curved_asl(p);
+            let z_asl = p_asl;
             let deck_h = clamp((z_asl - u.cloud_params.x) / max(u.cloud_params.y - u.cloud_params.x, 1400.0), 0.0, 1.0);
             var amb = mix(sky_amb_bot, sky_amb_top, smoothstep(0.06, 0.78, deck_h));
 
             // Corridor gate spectral warmth + optional 360-deg CorridorRadiativeLut alpenglow
             let gate_warm = sample.w * sample.z * (golden + twilight * 0.85) * (1.0 - overcast * 0.90);
-            var fire_tint = mix(vec3<f32>(1.0), vec3<f32>(1.42, 0.62, 0.26), clamp(gate_warm * 0.90, 0.0, 1.0));
+            var fire_tint = mix(vec3<f32>(1.0), vec3<f32>(1.46, 0.62, 0.24), clamp(gate_warm * 0.92, 0.0, 1.0));
             if (u.render_flags.w > 0.5 && z_asl > 2000.0 && overcast < 0.75) {
                 let sun_az = atan2(sun_dir.x, -sun_dir.z);
                 let lut_u = fract(sun_az / 6.2831853 + 1.0);
@@ -409,22 +418,22 @@ fn fs_raymarch(in: VsOut) -> @location(0) vec4<f32> {
             }
 
             // Fiery sunset/alpenglow underlighting ONLY when the 100 km horizon gate is open!
-            let cirrus_fire_boost = smoothstep(6200.0, 9500.0, z_asl) * 0.55;
+            let cirrus_fire_boost = smoothstep(6200.0, 9500.0, z_asl) * 0.58;
             let under_fire = ((1.0 - deck_h * 0.82) + cirrus_fire_boost)
-                * smoothstep(0.24, 0.92, sample.z)
-                * (golden * 0.80 + twilight * 0.95)
+                * smoothstep(0.22, 0.90, sample.z)
+                * (golden * 0.82 + twilight * 0.98)
                 * (1.0 - overcast * 0.95);
-            let under_col = mix(vec3<f32>(1.32, 0.48, 0.18), vec3<f32>(1.38, 0.34, 0.24), cirrus_fire_boost)
+            let under_col = mix(vec3<f32>(1.36, 0.48, 0.18), vec3<f32>(1.42, 0.34, 0.24), cirrus_fire_boost)
                 * under_fire
                 * (0.45 + 0.55 * u.wind_storm.w);
 
-            let lit = base_sun_col * fire_tint * sun_vis * (0.50 + 3.8 * phase)
+            let lit = base_sun_col * fire_tint * direct_scatter
                 + amb * (0.76 + 0.24 * ice)
                 + under_col;
 
             // Smooth atmospheric aerial perspective into the distant horizon
-            let dist_haze = 1.0 - exp(-t * (0.0000075 + u.fog_params.w * 0.000022 + overcast * 0.000022));
-            let shaded = mix(lit, horiz_haze, clamp(dist_haze * 0.84, 0.0, 0.90));
+            let dist_haze = 1.0 - exp(-t * (0.0000080 + u.fog_params.w * 0.000024 + overcast * 0.000022));
+            let shaded = mix(lit, horiz_haze, clamp(dist_haze * 0.86, 0.0, 0.92));
 
             let step_trans = exp(-sigma * dt);
             accum += trans * shaded * (1.0 - step_trans);

@@ -49,8 +49,8 @@ pub use troposphere::{
     SLAB_MAX_ALT_M, SLAB_MAX_DIST_KM,
 };
 pub use verdict::{
-    synthesize_verdict, ActionableVerdict, ConfidenceTier, HazardBadge, HazardSeverity, PrecipKind,
-    SunsetQualityGrade, WeatherVisualState,
+    synthesize_verdict, ActionableVerdict, ConfidenceTier, ForecastQuantile, HazardBadge,
+    HazardSeverity, PrecipKind, ProbabilisticForecast, SunsetQualityGrade, WeatherVisualState,
 };
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -104,12 +104,13 @@ impl WeatherReport {
             .cloned()
             .unwrap_or_else(|| self.surface.clone());
         let near_center = (local_hour as isize - self.local_hour as isize).abs() <= 1;
+        let hour_consensus = self.consensus.for_hour(idx);
         let v = synthesize_verdict(
             &pt,
             self.target_elev_m,
             if near_center { self.corridor_ray.as_ref() } else { None },
             if near_center { self.sky_dome_fire.as_ref() } else { None },
-            &self.consensus,
+            &hour_consensus,
             self.nws.as_ref(),
             None,
             None,
@@ -289,6 +290,7 @@ impl WeatherEngine {
                             cloud_total_pcts: vec![cloud_pct],
                             precip_mm_vals: vec![if is_rain || is_snow { 1.4 } else { 0.0 }],
                             spread_cloud_pct: 12.0,
+                            ..Default::default()
                         },
                         daily_outlook: Vec::new(),
                         seven_day_light_windows: Vec::new(),
@@ -797,6 +799,7 @@ mod tests {
             cloud_total_pcts: vec![100.0],
             precip_mm_vals: vec![1.0],
             spread_cloud_pct: 10.0,
+            ..Default::default()
         };
         let v = synthesize_verdict(pt, 2690.0, None, None, &consensus, Some(&nws), None, None, None, None);
         assert_ne!(v.headline, "Filtered Golden Light");

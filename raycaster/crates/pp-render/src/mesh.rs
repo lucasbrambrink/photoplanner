@@ -99,52 +99,92 @@ pub fn build_warped_terrain_mesh(grid_n: u32) -> (Vec<TerrainVertex>, Vec<u32>) 
     (verts, indices)
 }
 
-/// Builds a compact, realistic 3-tiered 3D Sierra/Alpine conifer mesh (unit height `0..1`, radius `~0.32`).
-/// Looks natural from both aerial orbit AND ground viewfinder angles.
+/// Builds a detailed 5-tier scalloped 3D Sierra/Alpine conifer mesh (unit height `0..1`, radius `~0.35`).
+/// Alternates protruding bough tips and recessed branch valleys around each tier with downward droop
+/// so foreground trees in Ground Viewfinder mode look organic and feathered rather than smooth cones!
 pub fn build_conifer_mesh() -> (Vec<TreeVertex>, Vec<u32>) {
     let mut verts = Vec::new();
     let mut idx = Vec::new();
 
-    // Helper to add a 6-sided cone / frustum
-    let mut add_cone = |y_bot: f32, y_top: f32, r_bot: f32, r_top: f32, ao_bot: f32, ao_top: f32, snow_top: f32, sides: usize| {
+    // Tapered dark bark trunk (0.0 -> 0.40)
+    {
+        let sides = 6usize;
         let base_v = verts.len() as u32;
         for s in 0..=sides {
             let ang = (s as f32 / sides as f32) * std::f32::consts::TAU;
             let (sa, ca) = ang.sin_cos();
-            let slope_len = ((r_bot - r_top).powi(2) + (y_top - y_bot).powi(2)).sqrt().max(0.001);
-            let ny = (r_bot - r_top) / slope_len;
-            let nr = (y_top - y_bot) / slope_len;
-            let nrm = [ca * nr, ny, sa * nr];
+            let nrm = [ca, 0.12, sa];
             verts.push(TreeVertex {
-                pos: [ca * r_bot, y_bot, sa * r_bot],
+                pos: [ca * 0.056, 0.0, sa * 0.056],
                 normal: nrm,
-                foliage_ao: ao_bot,
-                snow_mask: snow_top * 0.35,
+                foliage_ao: 0.0,
+                snow_mask: 0.0,
             });
             verts.push(TreeVertex {
-                pos: [ca * r_top, y_top, sa * r_top],
+                pos: [ca * 0.026, 0.42, sa * 0.026],
                 normal: nrm,
-                foliage_ao: ao_top,
-                snow_mask: snow_top,
+                foliage_ao: 0.0,
+                snow_mask: 0.0,
             });
         }
         for s in 0..sides as u32 {
             let a = base_v + s * 2;
-            let b = a + 1;
-            let c = a + 2;
-            let d = a + 3;
-            idx.extend_from_slice(&[a, c, b, b, c, d]);
+            idx.extend_from_slice(&[a, a + 2, a + 1, a + 1, a + 2, a + 3]);
+        }
+    }
+
+    // Helper: adds a scalloped multi-bough conifer tier with alternating branch tips & inner valleys
+    let mut add_bough_tier = |y_bot: f32,
+                              y_top: f32,
+                              r_bot: f32,
+                              r_top: f32,
+                              ao_bot: f32,
+                              ao_top: f32,
+                              snow_top: f32,
+                              lobes: usize,
+                              phase_rad: f32| {
+        let segs = lobes * 2;
+        let base_v = verts.len() as u32;
+        for s in 0..=segs {
+            let ang = (s as f32 / segs as f32) * std::f32::consts::TAU + phase_rad;
+            let (sa, ca) = ang.sin_cos();
+            let is_tip = s % 2 == 0;
+            // Branch tips flare outward & droop slightly downward; valleys tuck inward for organic silhouette!
+            let r_mod = if is_tip { 1.14 } else { 0.74 };
+            let y_droop = if is_tip { -0.028 * (r_bot / 0.34) } else { 0.014 };
+            let rb = r_bot * r_mod;
+            let rt = r_top * (0.88 + 0.12 * r_mod);
+            let yb = (y_bot + y_droop).max(0.06);
+            let slope_len = ((rb - rt).powi(2) + (y_top - yb).powi(2)).sqrt().max(0.001);
+            let ny = (rb - rt) / slope_len;
+            let nr = (y_top - yb) / slope_len;
+            let nrm = [ca * nr, ny, sa * nr];
+            let tip_ao_boost = if is_tip { 1.06 } else { 0.78 };
+            verts.push(TreeVertex {
+                pos: [ca * rb, yb, sa * rb],
+                normal: nrm,
+                foliage_ao: (ao_bot * tip_ao_boost).clamp(0.08, 1.0),
+                snow_mask: snow_top * if is_tip { 0.58 } else { 0.24 },
+            });
+            verts.push(TreeVertex {
+                pos: [ca * rt, y_top, sa * rt],
+                normal: nrm,
+                foliage_ao: (ao_top * tip_ao_boost).clamp(0.12, 1.0),
+                snow_mask: snow_top,
+            });
+        }
+        for s in 0..segs as u32 {
+            let a = base_v + s * 2;
+            idx.extend_from_slice(&[a, a + 2, a + 1, a + 1, a + 2, a + 3]);
         }
     };
 
-    // Dark bark trunk (0.0 -> 0.28)
-    add_cone(0.0, 0.28, 0.055, 0.032, 0.0, 0.0, 0.0, 5);
-    // Lower pine skirt (0.16 -> 0.56)
-    add_cone(0.16, 0.56, 0.34, 0.11, 0.38, 0.78, 0.65, 6);
-    // Middle bough tier (0.42 -> 0.78)
-    add_cone(0.42, 0.78, 0.27, 0.08, 0.50, 0.88, 0.85, 6);
-    // Upper crown spire (0.64 -> 1.00)
-    add_cone(0.64, 1.00, 0.18, 0.005, 0.64, 1.00, 1.00, 6);
+    // 5 staggered overlapping bough tiers (rotated phase per tier for lush 360° silhouette!)
+    add_bough_tier(0.14, 0.42, 0.34, 0.14, 0.34, 0.70, 0.62, 5, 0.00);
+    add_bough_tier(0.32, 0.58, 0.30, 0.12, 0.44, 0.78, 0.74, 5, 0.62);
+    add_bough_tier(0.49, 0.74, 0.24, 0.09, 0.54, 0.86, 0.86, 5, 1.24);
+    add_bough_tier(0.65, 0.88, 0.17, 0.05, 0.66, 0.94, 0.95, 4, 0.40);
+    add_bough_tier(0.79, 1.00, 0.10, 0.004, 0.78, 1.00, 1.00, 4, 1.15);
 
     (verts, idx)
 }

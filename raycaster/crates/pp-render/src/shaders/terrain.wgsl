@@ -372,19 +372,57 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let shadow_tint = mix(vec3<f32>(0.80, 0.89, 1.12), vec3<f32>(0.92, 0.86, 1.04), alpenglow_bounce * 0.48 * gate_warmth);
     color *= mix(vec3<f32>(1.0), shadow_tint * umbra_scale, sharp_umbra_w * 0.86);
 
-    // 6. Ocean Water Surface Shading
+    // 6. Photorealistic Ocean Water Shading (3-octave wave normals + dual-lobe GGX sun glitter + coastal surf foam!)
     if (is_ocean > 0.01) {
-        let wave = noise2(in.world_pos.xz * 0.035 + vec2<f32>(u.camera_pos.w * 0.4, -u.camera_pos.w * 0.25));
-        let ocean_n = normalize(vec3<f32>((wave - 0.5) * 0.08, 1.0, (gran.z - 0.5) * 0.08));
-        let fresnel = pow(1.0 - max(dot(ocean_n, view_dir), 0.0), 4.0);
-        let deep_water = vec3<f32>(0.012, 0.034, 0.078) * (0.20 + 0.80 * day_fac) * (1.0 - overcast_scatter * 0.45);
+        let wt = u.camera_pos.w;
+        let wp = in.world_pos.xz;
+        // 3 directional swell + capillary wave octaves for crisp animated ocean ripples
+        let w1 = noise2(wp * 0.018 + vec2<f32>(wt * 0.28, -wt * 0.16));
+        let w2 = noise2(wp * 0.052 + vec2<f32>(-wt * 0.36, wt * 0.22));
+        let w3 = noise2(wp * 0.135 + vec2<f32>(wt * 0.52, wt * 0.44));
+        let w_dx = (w1 - 0.5) * 0.055 + (w2 - 0.5) * 0.042 + (w3 - 0.5) * 0.026;
+        let w_dz = (w2 - 0.5) * 0.052 + (w3 - 0.5) * 0.036 + (gran.z - 0.5) * 0.022;
+        // Gentle distance damping prevents sub-pixel specular aliasing near horizon
+        let ripple_fade = 1.0 - smoothstep(6000.0, 22000.0, cam_dist) * 0.55;
+        let ocean_n = normalize(vec3<f32>(w_dx * ripple_fade, 1.0, w_dz * ripple_fade));
+
+        let ndotv = max(dot(ocean_n, view_dir), 0.0);
+        let fresnel = 0.03 + 0.97 * pow(1.0 - ndotv, 5.0);
+        // Deep Pacific teal-indigo absorption vs shallow emerald-slate coastal shelf
+        let shallow_fac = smoothstep(0.05, 1.9, z);
+        let deep_col = mix(vec3<f32>(0.008, 0.028, 0.062), vec3<f32>(0.018, 0.056, 0.072), shallow_fac)
+            * (0.20 + 0.80 * day_fac)
+            * (1.0 - overcast_scatter * 0.42);
+        // Directional sunset reflection (warm horizon gold toward sun, deep cobalt opposite!)
+        let refl_dir = reflect(-view_dir, ocean_n);
+        let refl_sun_az = clamp(dot(normalize(refl_dir.xz + vec2<f32>(1e-5)), normalize(sun_dir.xz + vec2<f32>(1e-5))) * 0.5 + 0.5, 0.0, 1.0);
+        let sky_refl_clear = mix(
+            vec3<f32>(0.11, 0.22, 0.42),
+            mix(vec3<f32>(0.96, 0.52, 0.22), vec3<f32>(1.00, 0.36, 0.18), u.wind_storm.w * 0.65),
+            warm_beam_fac * (0.24 + 0.76 * pow(refl_sun_az, 1.8)),
+        );
         let sky_refl = mix(
-            mix(vec3<f32>(0.14, 0.24, 0.44), vec3<f32>(0.86, 0.46, 0.22), warm_beam_fac * 0.78),
-            vec3<f32>(0.12, 0.145, 0.185),
-            overcast_scatter * 0.90,
-        ) * (0.18 + 0.82 * day_fac);
-        let water_spec = pow(max(dot(ocean_n, half_vec), 0.0), 140.0) * sun_color_base * 2.4 * direct_vis * collimated_beam;
-        let ocean_col = mix(deep_water, sky_refl, 0.18 + 0.72 * fresnel) + water_spec;
+            sky_refl_clear,
+            vec3<f32>(0.11, 0.135, 0.175),
+            overcast_scatter * 0.92,
+        ) * (0.16 + 0.84 * day_fac);
+
+        // Dual-lobe GGX sun glitter track: crisp wave-crest sparkle + broad warm solar shimmer path
+        let ndoth_w = max(dot(ocean_n, half_vec), 0.0);
+        let spec_tight = pow(ndoth_w, 260.0) * 3.8;
+        let spec_broad = pow(ndoth_w, 34.0) * 0.42 * (0.5 + 0.5 * warm_beam_fac);
+        let water_spec = (spec_tight + spec_broad) * sun_color_base * beam_tint * direct_vis * collimated_beam * day_fac;
+
+        // Organic coastal shoreline surf / whitewater foam along rocky headlands & beaches
+        let foam_n = fbm3(wp * 0.016 + vec2<f32>(wt * 0.08, -wt * 0.05));
+        let shore_band = smoothstep(0.12, 0.95, z) * (1.0 - smoothstep(1.35, 2.45, z));
+        let foam_mask = smoothstep(0.42, 0.72, foam_n) * shore_band * 0.68;
+        let foam_col = mix(vec3<f32>(0.74, 0.80, 0.86), vec3<f32>(0.98, 0.76, 0.58), warm_beam_fac * 0.60)
+            * (0.22 + 0.78 * day_fac)
+            * (1.0 - overcast_scatter * 0.52);
+
+        var ocean_col = mix(deep_col, sky_refl, clamp(0.14 + 0.82 * fresnel, 0.0, 0.96)) + water_spec;
+        ocean_col = mix(ocean_col, foam_col, foam_mask);
         color = mix(color, ocean_col, is_ocean);
     }
 

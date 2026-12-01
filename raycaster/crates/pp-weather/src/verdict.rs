@@ -166,7 +166,64 @@ impl SunsetQualityGrade {
     }
 }
 
-/// Decisive, scannable photographer forecast summary (NWS clarity + optional expandable spread).
+/// Selectable probabilistic forecast quantile for 3D scene rendering (`p50` Best Estimate by default).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum ForecastQuantile {
+    /// 10th-percentile light outcome (pessimistic: heavier stratus/precip, tighter horizon gate)
+    P10,
+    /// 50th-percentile expected continuous physical blend across all models & uncertainties (Default)
+    #[default]
+    P50,
+    /// 90th-percentile light outcome (optimistic: cleaner horizon gate, elevated cirrus canvas)
+    P90,
+}
+
+impl ForecastQuantile {
+    pub fn short_label(self) -> &'static str {
+        match self {
+            Self::P10 => "p10",
+            Self::P50 => "p50",
+            Self::P90 => "p90",
+        }
+    }
+
+    pub fn description(self) -> &'static str {
+        match self {
+            Self::P10 => "p10 Conservative (heavier clouds/precip)",
+            Self::P50 => "p50 Best Estimate (expected joint conditions)",
+            Self::P90 => "p90 Optimistic (clearer horizon gate / fire)",
+        }
+    }
+}
+
+/// True continuous multi-model `p10 / p50 / p90` joint probabilistic forecast distribution.
+/// Rather than snapping to discrete weather archetypes, each quantile synthesizes a physically
+/// self-consistent combination of cloud layers, horizon gate transmittance, precip phase, and fog.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ProbabilisticForecast {
+    /// Sunset / Sunrise quality score distribution `[p10, p50, p90]` (`0..=100`)
+    pub quality_p10: u8,
+    pub quality_p50: u8,
+    pub quality_p90: u8,
+    /// Multi-model layer cloud distributions `[p10_optimistic, p50_expected, p90_heavy]` in `%`
+    pub cloud_low_p10_50_90: [f32; 3],
+    pub cloud_mid_p10_50_90: [f32; 3],
+    pub cloud_high_p10_50_90: [f32; 3],
+    /// Precip rate distribution `[p10_dry, p50_expected, p90_wet]` in `mm/hr`
+    pub precip_mm_p10_50_90: [f32; 3],
+    /// Horizon light-gate transmittance `[p10_blocked, p50_expected, p90_open]` in `%`
+    pub gate_trans_p10_50_90: [f32; 3],
+    /// Consensus agreement (`0..100%`) across NWP ensemble (HRRR/Best, ECMWF IFS, NOAA GFS, DWD ICON)
+    pub model_agreement_pct: f32,
+    /// Human-readable explanation of the primary driver of uncertainty (or model consensus)
+    pub uncertainty_driver: String,
+    /// Continuous 3D visual state for each quantile (`p50` is the default best-estimate render!)
+    pub visual_p10: WeatherVisualState,
+    pub visual_p50: WeatherVisualState,
+    pub visual_p90: WeatherVisualState,
+}
+
+/// Decisive, scannable photographer forecast summary (NWS clarity + continuous `p10/p50/p90` distribution).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ActionableVerdict {
     /// Short icon glyph (`🌅`, `🔥`, `☁`, `🌧`, `❄`, `⚡`, `🌫`, `☀`)
@@ -204,8 +261,22 @@ pub struct ActionableVerdict {
     pub best_sky_fire_score: f64,
     /// Plain-English NWS forecast excerpt (if available in US)
     pub nws_excerpt: Option<String>,
-    /// Visual state directly consumed by `pp-render`
+    /// Full continuous `p10 / p50 / p90` multi-model probabilistic distribution & visual states
+    #[serde(default)]
+    pub probabilistic: ProbabilisticForecast,
+    /// Default Best-Estimate (`p50`) visual state directly consumed by `pp-render`
     pub visual_state: WeatherVisualState,
+}
+
+impl ActionableVerdict {
+    /// Returns the continuous physical `WeatherVisualState` for `P10`, `P50` (Best Estimate), or `P90`.
+    pub fn visual_state_for_quantile(&self, q: ForecastQuantile) -> WeatherVisualState {
+        match q {
+            ForecastQuantile::P10 => self.probabilistic.visual_p10,
+            ForecastQuantile::P50 => self.visual_state,
+            ForecastQuantile::P90 => self.probabilistic.visual_p90,
+        }
+    }
 }
 
 pub fn wmo_weather_label(code: i32) -> (&'static str, &'static str, PrecipKind) {
@@ -565,19 +636,6 @@ pub fn synthesize_verdict(
         })
     });
 
-    // Derive 3D visual state for `pp-render`
-    let rain_intensity = match precip_kind {
-        PrecipKind::HeavyRain | PrecipKind::Thunderstorm => (0.72 + (precip_mm / 12.0).min(0.28)) as f32,
-        PrecipKind::Rain => (0.35 + (precip_mm / 6.0).min(0.45)) as f32,
-        PrecipKind::Drizzle | PrecipKind::MixedSnowRain => 0.22,
-        _ => 0.0,
-    };
-    let snow_intensity = match precip_kind {
-        PrecipKind::HeavySnow => 0.92,
-        PrecipKind::Snow => (0.45 + (snow_cm / 2.0).min(0.45)) as f32,
-        PrecipKind::MixedSnowRain => 0.35,
-        _ => 0.0,
-    };
     let wind_ms = surface.wind_speed_kmh / 3.6;
     // Meteorological wind direction is FROM deg -> velocity vector goes TO (deg + 180)
     let to_rad = (surface.wind_dir_deg + 180.0).to_radians();
@@ -594,13 +652,7 @@ pub fn synthesize_verdict(
 
     let low_frac = (surface.cloud_low_pct / 100.0).clamp(0.0, 1.0) as f32;
     let mid_frac = (surface.cloud_mid_pct / 100.0).clamp(0.0, 1.0) as f32;
-    let high_frac = (surface.cloud_high_pct / 100.0).clamp(0.0, 1.0) as f32;
-    let total_frac = (surface.cloud_total_pct / 100.0).clamp(0.0, 1.0) as f32;
-
-    // Effective low/mid overcast optical opacity + closed-corridor transmittance:
-    // Thick clouds & active snow/rain dramatically darken the sky and scatter collimated sunbeams
-    // into soft omnidirectional diffuse light (NOT sharp golden shadows!).
-    let precip_active = rain_intensity > 0.08 || snow_intensity > 0.08 || precip_kind != PrecipKind::None;
+    let precip_active = precip_mm > 0.15 || snow_cm > 0.08 || precip_kind != PrecipKind::None;
     let effective_p50 = if precip_active && surface.cloud_total_pct >= 80.0 {
         p50.min(12.0)
     } else if surface.cloud_total_pct >= 92.0 && (low_frac + mid_frac * 0.8) >= 1.15 {
@@ -608,96 +660,47 @@ pub fn synthesize_verdict(
     } else {
         p50
     };
-    let direct_trans = (effective_p50 / 100.0).clamp(0.01, 1.0) as f32;
 
-    let overcast_blanket = ((low_frac * 0.78 + mid_frac * 0.62 + high_frac * 0.16)
-        .max(total_frac * 0.82))
-    .clamp(0.0, 1.0);
-    let gate_blocked = (1.0 - direct_trans * 1.15).clamp(0.0, 1.0);
-    let overcast_dark = overcast_blanket * (0.38 + 0.62 * gate_blocked);
-    let precip_dark = rain_intensity * 0.78
-        + snow_intensity * 0.76
-        + if matches!(precip_kind, PrecipKind::Thunderstorm) { 0.30 } else { 0.0 }
-        + if precip_active && total_frac >= 0.85 { 0.25 } else { 0.0 };
-    let storm_darkening = precip_dark
-        .max(overcast_dark * 0.82)
-        .clamp(0.0, 0.94);
+    // Synthesize continuous multi-model `p10 / p50 / p90` joint physical distribution!
+    // Uses all available NWP models (HRRR/Best, ECMWF IFS, NOAA GFS, DWD ICON) + corridor gates
+    // + NOAA NWS anchor without snapping to rigid weather archetypes.
+    let aod_val = hrrr_aod.unwrap_or(0.09).clamp(0.04, 1.0) as f32;
+    let probabilistic = build_probabilistic_forecast(
+        surface,
+        target_elev_m,
+        consensus,
+        precip_kind,
+        precip_mm,
+        snow_cm,
+        snow_line_m,
+        wind_east_ms,
+        wind_north_ms,
+        aod_val,
+        p10,
+        effective_p50,
+        p90,
+        best_fire_score as f32,
+        beam_rgb,
+        fog_density,
+    );
 
-    // Physical direct vs cloud-scattered diffuse irradiance partition:
-    // Clear sky -> ~12% diffuse (crisp shadows); 100% overcast snow -> ~98% diffuse (shadowless dim winter light!)
-    let diffuse_fraction_pct = ((1.0 - direct_trans * (1.0 - storm_darkening * 0.75)) * 100.0)
-        .clamp(10.0, 99.0)
-        .round();
+    // Default 3D scene visual state = `p50` continuous Best Estimate across the full distribution!
+    let visual_state = probabilistic.visual_p50;
 
-    // Physical Espy LCL cloud base (`z_base = sfc + 125 * (T - Td)`), hugging upper mountain ridges
-    // during active rain/snow nimbostratus rather than floating artificially high at 12,000+ ft!
-    let spread_c = (surface.temp_c - surface.dewpoint_c).max(0.35);
-    let raw_lcl_m = target_elev_m + 125.0 * spread_c;
-    let cloud_base_m = if precip_active {
-        let low_ceiling = (target_elev_m + 340.0 + (80.0 * spread_c).min(380.0))
-            .clamp(950.0, 4200.0);
-        low_ceiling as f32
-    } else if fog_density > 0.25 {
-        (target_elev_m - 600.0).max(40.0) as f32
-    } else if surface.cloud_low_pct >= 25.0 {
-        raw_lcl_m.clamp(target_elev_m + 380.0, target_elev_m + 1900.0) as f32
-    } else {
-        (target_elev_m + 1500.0).clamp(2600.0, 4600.0) as f32
-    };
-    let cloud_top_m = if precip_active {
-        (cloud_base_m + 2900.0 + (rain_intensity.max(snow_intensity)) * 1200.0).clamp(4800.0, 8600.0)
-    } else if surface.cloud_mid_pct >= 20.0 {
-        (cloud_base_m + 2400.0).clamp(4400.0, 7400.0)
-    } else {
-        (cloud_base_m + 1350.0).clamp(3600.0, 6200.0)
-    };
-
-    // Sky-fire is strictly suppressed when the horizon gate is closed or storming!
-    let effective_sky_fire = if precip_active || direct_trans < 0.14 || storm_darkening > 0.65 {
-        0.0_f32
-    } else {
-        ((best_fire_score / 100.0) as f32 * (0.35 + 0.65 * direct_trans)).clamp(0.0, 1.0)
-    };
-
-    // Explicit Sunset / Sunrise Quality Grade ("Will it be a Dud, Fair, Good, Great, or Spectacular sunset?")
-    let (light_quality_score, light_quality_grade, light_quality_summary) =
+    // Continuous Best-Estimate (`p50`) Sunset / Sunrise Quality Grade & causal summary
+    let (raw_light_score, _, light_quality_summary) =
         evaluate_sunset_quality(
             surface,
             target_elev_m,
             precip_kind,
-            direct_trans,
-            best_fire_score as f32,
-            fog_density,
-            hrrr_aod.unwrap_or(0.09) as f32,
+            visual_state.direct_transmittance,
+            (visual_state.sky_fire_intensity * 100.0).max(best_fire_score as f32),
+            visual_state.fog_density,
+            aod_val,
         );
-
-    let visual_state = WeatherVisualState {
-        precip_kind,
-        rain_intensity,
-        snow_intensity,
-        snow_line_m: snow_line_m as f32,
-        surface_wetness: (rain_intensity * 0.95 + if surface.precip_prob_pct > 60.0 && !is_snow_here { 0.25 } else { 0.0 }).clamp(0.0, 1.0),
-        snow_cover_factor: (0.14 + snow_intensity * 0.65 + if surface.temp_c < 0.0 { 0.25 } else { 0.0 }).clamp(0.0, 1.0),
-        cloud_low: low_frac,
-        cloud_mid: mid_frac,
-        cloud_high: high_frac,
-        cloud_base_m,
-        cloud_top_m,
-        fog_base_m: (target_elev_m - 600.0).max(20.0) as f32,
-        fog_top_m: (target_elev_m.min(950.0) + 220.0) as f32,
-        fog_density,
-        wind_east_ms,
-        wind_north_ms,
-        aod_550: hrrr_aod.unwrap_or(0.09).clamp(0.04, 1.0) as f32,
-        direct_transmittance: direct_trans,
-        storm_darkening,
-        sun_beam_rgb: if storm_darkening > 0.60 {
-            [0.64, 0.70, 0.78]
-        } else {
-            beam_rgb
-        },
-        sky_fire_intensity: effective_sky_fire,
-    };
+    // Keep reported score cleanly anchored inside `[quality_p10, quality_p90]`
+    let light_quality_score = probabilistic.quality_p50.max(raw_light_score.min(probabilistic.quality_p90));
+    let light_quality_grade = SunsetQualityGrade::from_score(light_quality_score);
 
     ActionableVerdict {
         icon: icon.to_string(),
@@ -708,16 +711,373 @@ pub fn synthesize_verdict(
         swing_warning,
         hazards,
         light_p10_pct: p10,
-        light_p50_pct: effective_p50,
+        light_p50_pct: (visual_state.direct_transmittance * 100.0) as f64,
         light_p90_pct: p90,
         light_quality_score,
         light_quality_grade,
         light_quality_summary,
-        diffuse_fraction_pct,
+        diffuse_fraction_pct: ((1.0 - visual_state.direct_transmittance * (1.0 - visual_state.storm_darkening * 0.75)) * 100.0)
+            .clamp(10.0, 99.0)
+            .round(),
         best_sky_fire_label: best_fire_label,
         best_sky_fire_score: best_fire_score,
         nws_excerpt,
+        probabilistic,
         visual_state,
+    }
+}
+
+impl SunsetQualityGrade {
+    pub fn from_score(score: u8) -> Self {
+        if score >= 87 {
+            Self::Spectacular
+        } else if score >= 76 {
+            Self::Great
+        } else if score >= 58 {
+            Self::Good
+        } else if score >= 36 {
+            Self::Fair
+        } else {
+            Self::Dud
+        }
+    }
+}
+
+/// Computes empirical `[p10, p50, p90]` quantiles from multi-model ensemble values fused with anchor.
+fn ensemble_quantiles(samples: &[f64], anchor: f64, min_half_spread: f64, lo: f64, hi: f64) -> [f32; 3] {
+    let mut vals: Vec<f64> = samples
+        .iter()
+        .copied()
+        .filter(|v| v.is_finite())
+        .collect();
+    // Anchor carries NWS + HRRR fusion weight (included twice so NWS/HRRR steers expected median!)
+    vals.push(anchor);
+    vals.push(anchor);
+    vals.sort_by(|a, b| a.total_cmp(b));
+    let n = vals.len();
+    let at = |q: f64| -> f64 {
+        let pos = q * (n.saturating_sub(1)) as f64;
+        let i0 = (pos.floor() as usize).min(n - 1);
+        let i1 = (i0 + 1).min(n - 1);
+        let t = pos - i0 as f64;
+        vals[i0] * (1.0 - t) + vals[i1] * t
+    };
+    let q50 = at(0.50).clamp(lo, hi);
+    let q10 = at(0.10).min(q50 - min_half_spread * 0.5).clamp(lo, hi);
+    let q90 = at(0.90).max(q50 + min_half_spread * 0.5).clamp(lo, hi);
+    [q10 as f32, q50 as f32, q90 as f32]
+}
+
+/// Continuously synthesizes a physically self-consistent `WeatherVisualState` from raw continuous
+/// atmospheric variables (no rigid archetype step jumps!). Smoothly handles partial rain/snow
+/// phase transitions across the freezing level, Beer-Lambert cloud optical depth, and open-gate fire.
+#[allow(clippy::too_many_arguments)]
+fn synthesize_continuous_visual_state(
+    surface: &HourlySurfacePoint,
+    target_elev_m: f64,
+    cloud_low_pct: f32,
+    cloud_mid_pct: f32,
+    cloud_high_pct: f32,
+    precip_mm_hr: f32,
+    snow_cm_hr: f32,
+    precip_prob_pct: f32,
+    gate_trans_pct: f32,
+    snow_line_m: f64,
+    wind_east_ms: f32,
+    wind_north_ms: f32,
+    aod_550: f32,
+    sky_fire_score: f32,
+    beam_rgb: [f32; 3],
+    base_fog_density: f32,
+    is_thunder: bool,
+) -> (WeatherVisualState, PrecipKind) {
+    let low_frac = (cloud_low_pct / 100.0).clamp(0.0, 1.0);
+    let mid_frac = (cloud_mid_pct / 100.0).clamp(0.0, 1.0);
+    let high_frac = (cloud_high_pct / 100.0).clamp(0.0, 1.0);
+    let total_frac = low_frac.max(mid_frac).max(high_frac * 0.85);
+
+    // Smooth continuous rain/snow phase partition across freezing transition zone
+    // (`temp_c in [-1.2 .. +2.8]` and `target_elev_m` vs `snow_line_m ± 240 m`)
+    let temp_snow_w = ((2.4 - surface.temp_c as f32) / 3.6).clamp(0.0, 1.0);
+    let elev_snow_w = ((target_elev_m as f32 - (snow_line_m as f32 - 220.0)) / 420.0).clamp(0.0, 1.0);
+    let snow_phase = if snow_cm_hr >= 0.12 && precip_mm_hr < 0.8 {
+        0.92
+    } else {
+        (0.55 * temp_snow_w + 0.45 * elev_snow_w).clamp(0.0, 1.0)
+    };
+
+    // Continuous total precipitation intensity (smooth Michaelis-Menten saturation curve, 0..1)
+    let eff_mm = precip_mm_hr.max(snow_cm_hr * 1.1).max(if precip_prob_pct >= 55.0 {
+        ((precip_prob_pct - 50.0) / 50.0) * 0.55
+    } else {
+        0.0
+    });
+    let total_precip_int = if eff_mm > 0.04 {
+        (eff_mm / (eff_mm + 2.2)).clamp(0.0, 0.96)
+    } else {
+        0.0
+    };
+    let snow_intensity = (total_precip_int * snow_phase).clamp(0.0, 0.96);
+    let rain_intensity = (total_precip_int * (1.0 - snow_phase * 0.85)).clamp(0.0, 0.96);
+
+    let precip_kind = if is_thunder {
+        PrecipKind::Thunderstorm
+    } else if total_precip_int < 0.06 {
+        PrecipKind::None
+    } else if snow_phase >= 0.72 {
+        if snow_intensity >= 0.65 { PrecipKind::HeavySnow } else { PrecipKind::Snow }
+    } else if snow_phase >= 0.30 {
+        PrecipKind::MixedSnowRain
+    } else if rain_intensity >= 0.62 {
+        PrecipKind::HeavyRain
+    } else if rain_intensity >= 0.22 {
+        PrecipKind::Rain
+    } else {
+        PrecipKind::Drizzle
+    };
+
+    // Continuous Beer-Lambert optical-depth attenuation from multi-layer clouds + precip + horizon gate
+    let local_tau = low_frac * 2.15 + mid_frac * 1.35 + high_frac * 0.28 + total_precip_int * 2.40;
+    let local_trans = (-local_tau * 0.58).exp().clamp(0.01, 1.0);
+    let gate_trans = (gate_trans_pct / 100.0).clamp(0.01, 1.0);
+    let direct_trans = (0.62 * gate_trans + 0.38 * local_trans)
+        .min(if total_precip_int > 0.25 && total_frac > 0.78 { 0.14 } else { 1.0 })
+        .clamp(0.01, 1.0);
+
+    // Continuous storm/overcast darkening (`1 - exp(-tau_dark)` — smooth, zero abrupt step jumps!)
+    let gate_blocked = (1.0 - direct_trans * 1.15).clamp(0.0, 1.0);
+    let tau_dark = low_frac * (0.55 + 1.05 * gate_blocked)
+        + mid_frac * (0.35 + 0.65 * gate_blocked)
+        + total_precip_int * 1.95
+        + if is_thunder { 0.85 } else { 0.0 };
+    let storm_darkening = (1.0 - (-tau_dark).exp()).clamp(0.0, 0.94);
+
+    // Continuous LCL cloud base & thickness
+    let spread_c = (surface.temp_c - surface.dewpoint_c).max(0.35) as f32;
+    let raw_lcl_m = target_elev_m as f32 + 125.0 * spread_c;
+    let precip_low_w = (total_precip_int * 2.2).clamp(0.0, 1.0);
+    let dry_base = if low_frac >= 0.25 {
+        raw_lcl_m.clamp(target_elev_m as f32 + 420.0, target_elev_m as f32 + 1850.0)
+    } else {
+        (target_elev_m as f32 + 1450.0).clamp(2500.0, 4600.0)
+    };
+    let storm_base = (target_elev_m as f32 + 380.0 + (75.0 * spread_c).min(360.0)).clamp(950.0, 4200.0);
+    let fog_density = (base_fog_density + (low_frac - 0.55).max(0.0) * if target_elev_m < 1100.0 && spread_c < 3.5 { 0.65 } else { 0.0 }).clamp(0.0, 0.92);
+    let cloud_base_m = if fog_density > 0.35 && precip_low_w < 0.25 {
+        (target_elev_m as f32 - 520.0).max(35.0)
+    } else {
+        dry_base * (1.0 - precip_low_w) + storm_base * precip_low_w
+    };
+    let cloud_top_m = (cloud_base_m + 1500.0 + mid_frac * 1400.0 + total_precip_int * 1800.0).clamp(3600.0, 8600.0);
+
+    // Continuous sky-fire potential: product of open horizon gate * high/mid fire canvas * low-stratus clearance!
+    let canvas_fire = ((high_frac * 0.72 + mid_frac * 0.58) * (1.0 - (low_frac - 0.35).max(0.0) * 1.15)).clamp(0.0, 1.0);
+    let inferred_fire = canvas_fire * direct_trans * (1.0 - storm_darkening * 0.90);
+    let effective_sky_fire = (((sky_fire_score / 100.0).max(inferred_fire))
+        * (0.25 + 0.75 * direct_trans)
+        * (1.0 - (storm_darkening - 0.45).max(0.0) * 2.2).clamp(0.0, 1.0))
+        .clamp(0.0, 1.0);
+
+    // Continuous beam color interpolation from warm open-gate sunset -> cool overcast storm slate
+    let cool_blend = ((storm_darkening - 0.35) / 0.45).clamp(0.0, 1.0);
+    let sun_beam_rgb = [
+        beam_rgb[0] * (1.0 - cool_blend) + 0.64 * cool_blend,
+        beam_rgb[1] * (1.0 - cool_blend) + 0.70 * cool_blend,
+        beam_rgb[2] * (1.0 - cool_blend) + 0.78 * cool_blend,
+    ];
+
+    let vis = WeatherVisualState {
+        precip_kind,
+        rain_intensity,
+        snow_intensity,
+        snow_line_m: snow_line_m as f32,
+        surface_wetness: (rain_intensity * 0.95 + (precip_prob_pct - 55.0).max(0.0) * 0.006 * (1.0 - snow_phase)).clamp(0.0, 1.0),
+        snow_cover_factor: (0.12 + snow_intensity * 0.68 + temp_snow_w * 0.28).clamp(0.0, 1.0),
+        cloud_low: low_frac,
+        cloud_mid: mid_frac,
+        cloud_high: high_frac,
+        cloud_base_m,
+        cloud_top_m,
+        fog_base_m: (target_elev_m as f32 - 600.0).max(20.0),
+        fog_top_m: (target_elev_m.min(950.0) as f32 + 220.0),
+        fog_density,
+        wind_east_ms,
+        wind_north_ms,
+        aod_550,
+        direct_transmittance: direct_trans,
+        storm_darkening,
+        sun_beam_rgb,
+        sky_fire_intensity: effective_sky_fire,
+    };
+    (vis, precip_kind)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_probabilistic_forecast(
+    surface: &HourlySurfacePoint,
+    target_elev_m: f64,
+    consensus: &ModelConsensus,
+    precip_kind: PrecipKind,
+    precip_mm: f64,
+    snow_cm: f64,
+    snow_line_m: f64,
+    wind_east_ms: f32,
+    wind_north_ms: f32,
+    aod_550: f32,
+    gate_p10: f64,
+    gate_p50: f64,
+    gate_p90: f64,
+    sky_fire_score: f32,
+    beam_rgb: [f32; 3],
+    base_fog_density: f32,
+) -> ProbabilisticForecast {
+    let low_q = ensemble_quantiles(&consensus.cloud_low_pcts, surface.cloud_low_pct, 10.0, 0.0, 100.0);
+    let mid_q = ensemble_quantiles(&consensus.cloud_mid_pcts, surface.cloud_mid_pct, 10.0, 0.0, 100.0);
+    let high_q = ensemble_quantiles(&consensus.cloud_high_pcts, surface.cloud_high_pct, 12.0, 0.0, 100.0);
+    let prec_q = ensemble_quantiles(&consensus.precip_mm_vals, precip_mm, 0.0, 0.0, 25.0);
+    let is_thunder = matches!(precip_kind, PrecipKind::Thunderstorm);
+
+    // P10 (Pessimistic 10th percentile for photography light): heavier low/mid clouds & precip, tighter gate
+    let (visual_p10, pk10) = synthesize_continuous_visual_state(
+        surface,
+        target_elev_m,
+        low_q[2],
+        mid_q[2],
+        high_q[2],
+        prec_q[2],
+        (snow_cm as f32) * 1.25,
+        (surface.precip_prob_pct as f32 + 12.0).clamp(0.0, 100.0),
+        gate_p10 as f32,
+        snow_line_m,
+        wind_east_ms,
+        wind_north_ms,
+        (aod_550 * 1.25).min(0.85),
+        sky_fire_score * 0.45,
+        beam_rgb,
+        (base_fog_density * 1.25).min(0.92),
+        is_thunder,
+    );
+
+    // P50 (Best Estimate — Continuous Expected Combination of All Physical Conditions)
+    let (visual_p50, pk50) = synthesize_continuous_visual_state(
+        surface,
+        target_elev_m,
+        low_q[1],
+        mid_q[1],
+        high_q[1],
+        prec_q[1],
+        snow_cm as f32,
+        surface.precip_prob_pct as f32,
+        gate_p50 as f32,
+        snow_line_m,
+        wind_east_ms,
+        wind_north_ms,
+        aod_550,
+        sky_fire_score,
+        beam_rgb,
+        base_fog_density,
+        is_thunder,
+    );
+
+    // P90 (Optimistic 90th percentile for photography light): clearing low stratus, open horizon gate, intact cirrus canvas
+    let (visual_p90, pk90) = synthesize_continuous_visual_state(
+        surface,
+        target_elev_m,
+        low_q[0],
+        mid_q[0],
+        high_q[1].max(high_q[0]),
+        prec_q[0],
+        (snow_cm as f32) * 0.45,
+        (surface.precip_prob_pct as f32 - 18.0).clamp(0.0, 100.0),
+        gate_p90 as f32,
+        snow_line_m,
+        wind_east_ms,
+        wind_north_ms,
+        (aod_550 * 0.85).max(0.04),
+        (sky_fire_score * 1.15).min(100.0),
+        beam_rgb,
+        (base_fog_density * 0.65).clamp(0.0, 0.90),
+        false,
+    );
+
+    let eval_with = |vis: &WeatherVisualState, pk: PrecipKind, low: f32, mid: f32, high: f32, pop: f32| -> u8 {
+        let mut s_pt = surface.clone();
+        s_pt.cloud_low_pct = low as f64;
+        s_pt.cloud_mid_pct = mid as f64;
+        s_pt.cloud_high_pct = high as f64;
+        s_pt.cloud_total_pct = low.max(mid).max(high) as f64;
+        s_pt.precip_prob_pct = pop as f64;
+        evaluate_sunset_quality(
+            &s_pt,
+            target_elev_m,
+            pk,
+            vis.direct_transmittance,
+            vis.sky_fire_intensity * 100.0,
+            vis.fog_density,
+            vis.aod_550,
+        )
+        .0
+    };
+
+    let raw_q10 = eval_with(&visual_p10, pk10, low_q[2], mid_q[2], high_q[2], (surface.precip_prob_pct as f32 + 12.0).min(100.0));
+    let raw_q50 = eval_with(&visual_p50, pk50, low_q[1], mid_q[1], high_q[1], surface.precip_prob_pct as f32);
+    let raw_q90 = eval_with(&visual_p90, pk90, low_q[0], mid_q[0], high_q[1].max(high_q[0]), (surface.precip_prob_pct as f32 - 18.0).max(0.0));
+
+    let quality_p50 = raw_q50;
+    let quality_p10 = raw_q10.min(quality_p50);
+    let quality_p90 = raw_q90.max(quality_p50);
+
+    // Diagnose model consensus & primary uncertainty driver in plain English
+    let low_span = (low_q[2] - low_q[0]).abs();
+    let mid_span = (mid_q[2] - mid_q[0]).abs();
+    let gate_span = (gate_p90 - gate_p10).abs() as f32;
+    let prec_span = (prec_q[2] - prec_q[0]).abs();
+    let model_agreement_pct = (100.0 - consensus.spread_cloud_pct as f32 * 0.72 - gate_span * 0.25)
+        .clamp(22.0, 98.0)
+        .round();
+
+    let n_models = consensus.model_names.len().max(1);
+    let uncertainty_driver = if quality_p90.saturating_sub(quality_p10) <= 14 {
+        format!(
+            "High consensus across {} models ({:.0}% agreement) — narrow outcome range",
+            n_models, model_agreement_pct
+        )
+    } else if low_span >= 28.0 && low_span >= mid_span {
+        format!(
+            "Models split on low stratus/marine deck ({:.0}%–{:.0}%) across {} models",
+            low_q[0], low_q[2], n_models
+        )
+    } else if prec_span >= 0.8 {
+        format!(
+            "Precip timing uncertainty ({:.1}–{:.1} mm/hr) drives the p10–p90 swing",
+            prec_q[0], prec_q[2]
+        )
+    } else if gate_span >= 28.0 {
+        format!(
+            "Upwind horizon light-gate opening ({:.0}%–{:.0}%) is the decisive swing factor",
+            gate_p10, gate_p90
+        )
+    } else {
+        format!(
+            "Mid/high cloud canvas spread (M {:.0}–{:.0}% · H {:.0}–{:.0}%) across {} models",
+            mid_q[0], mid_q[2], high_q[0], high_q[2], n_models
+        )
+    };
+
+    ProbabilisticForecast {
+        quality_p10,
+        quality_p50,
+        quality_p90,
+        cloud_low_p10_50_90: low_q,
+        cloud_mid_p10_50_90: mid_q,
+        cloud_high_p10_50_90: high_q,
+        precip_mm_p10_50_90: prec_q,
+        gate_trans_p10_50_90: [gate_p10 as f32, gate_p50 as f32, gate_p90 as f32],
+        model_agreement_pct,
+        uncertainty_driver,
+        visual_p10,
+        visual_p50,
+        visual_p90,
     }
 }
 
@@ -904,12 +1264,13 @@ mod tests {
             cloud_total_pcts: vec![85.0, 80.0],
             precip_mm_vals: vec![3.0, 2.5],
             spread_cloud_pct: 5.0,
+            ..Default::default()
         };
         let rain_pt = sample_point(63, 3.2, 8.0);
         let rv = synthesize_verdict(&rain_pt, 1200.0, None, None, &cons, None, None, None, None, None);
         assert_eq!(rv.visual_state.precip_kind, PrecipKind::Rain);
-        assert!(rv.visual_state.rain_intensity > 0.5);
-        assert!(rv.visual_state.surface_wetness > 0.5);
+        assert!(rv.visual_state.rain_intensity > 0.45);
+        assert!(rv.visual_state.surface_wetness > 0.45);
         assert!(rv.hazards.iter().any(|h| h.short_label.contains("Rain")));
         assert!(rv.hazards.iter().any(|h| h.short_label.contains("Gusts")));
 
@@ -935,6 +1296,7 @@ mod tests {
             cloud_total_pcts: vec![100.0],
             precip_mm_vals: vec![0.3],
             spread_cloud_pct: 5.0,
+            ..Default::default()
         };
         let v = synthesize_verdict(&pt, 2690.0, None, None, &cons, None, None, None, None, None);
         assert_eq!(v.light_quality_grade, SunsetQualityGrade::Dud);
@@ -952,6 +1314,7 @@ mod tests {
             cloud_total_pcts: vec![45.0],
             precip_mm_vals: vec![0.0],
             spread_cloud_pct: 5.0,
+            ..Default::default()
         };
         // Classic SF burner: open Pacific horizon gate + 48% high cirrus + 30% broken mid altocumulus, clean air
         let mut burner = sample_point(2, 0.0, 15.0);
@@ -982,5 +1345,47 @@ mod tests {
         );
         assert_eq!(vc.light_quality_grade, SunsetQualityGrade::Good);
         assert!(vb.light_quality_score > vc.light_quality_score + 8);
+    }
+
+    #[test]
+    fn test_probabilistic_p10_p50_p90_distribution_is_continuous_and_ordered() {
+        // 4-model disagreement on SF marine stratus: HRRR & ICON clear, GFS & ECMWF socked in!
+        let mut pt = sample_point(2, 0.0, 14.0);
+        pt.cloud_total_pct = 52.0;
+        pt.cloud_low_pct = 42.0;
+        pt.cloud_mid_pct = 26.0;
+        pt.cloud_high_pct = 45.0;
+        pt.precip_prob_pct = 12.0;
+        pt.rh_pct = 72.0;
+        pt.visibility_m = 20_000.0;
+
+        let split_cons = ModelConsensus {
+            model_names: vec!["HRRR/Best".into(), "ECMWF IFS".into(), "NOAA GFS".into(), "DWD ICON".into()],
+            cloud_total_pcts: vec![22.0, 86.0, 74.0, 28.0],
+            cloud_low_pcts: vec![10.0, 82.0, 68.0, 14.0],
+            cloud_mid_pcts: vec![25.0, 40.0, 35.0, 20.0],
+            cloud_high_pcts: vec![45.0, 50.0, 48.0, 40.0],
+            precip_mm_vals: vec![0.0, 0.4, 0.1, 0.0],
+            spread_cloud_pct: 64.0,
+            ..Default::default()
+        };
+        let v = synthesize_verdict(&pt, 250.0, None, None, &split_cons, None, None, None, None, Some(0.10));
+        let p = &v.probabilistic;
+        assert!(
+            p.quality_p10 < p.quality_p50 && p.quality_p50 < p.quality_p90,
+            "Expected strict ordering p10 ({}) < p50 ({}) < p90 ({}) under split models",
+            p.quality_p10,
+            p.quality_p50,
+            p.quality_p90
+        );
+        assert!(
+            p.visual_p10.cloud_low > p.visual_p50.cloud_low && p.visual_p50.cloud_low > p.visual_p90.cloud_low,
+            "Expected continuous low-stratus progression across p10/p50/p90"
+        );
+        assert!(
+            p.visual_p90.direct_transmittance > p.visual_p50.direct_transmittance
+                && p.visual_p50.direct_transmittance > p.visual_p10.direct_transmittance
+        );
+        assert!(p.uncertainty_driver.contains("low stratus") || p.uncertainty_driver.contains("models"));
     }
 }

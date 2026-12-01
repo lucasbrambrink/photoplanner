@@ -19,8 +19,8 @@ use egui::{Align2, Color32, CornerRadius, Frame, Margin, Pos2, Rect, Stroke, Vec
 use pp_atmosphere::AtmosphereTelemetry;
 use pp_raycast::{CorridorCrossSectionSample, SkyDomeFireReport};
 use pp_render::{
-    CameraMode, CompositionCone, CompositionTelemetry, LensTrioPreset, OfflineRegionPackManifest,
-    SceneCamera, SurfaceStyle, TerrainHit, NESTED_CONE_COLORS_RGB,
+    CameraMode, CompositionCone, CompositionMini3D, CompositionTelemetry, LensTrioPreset,
+    OfflineRegionPackManifest, SceneCamera, SurfaceStyle, TerrainHit, NESTED_CONE_COLORS_RGB,
 };
 use pp_trails::{CrowdTier, CustomTripodAnalysisReport, LightCategory};
 use pp_weather::{
@@ -29,8 +29,8 @@ use pp_weather::{
     geocode::PlaceSearchResult,
     hunt::{HuntPhase, HuntRegion, HuntScope, RegionalHuntReport},
     webcams::{LoadedWebcamFrame, WebcamCandidate},
-    ActionableVerdict, ConfidenceTier, HazardSeverity, LightPhase, PrecipKind, SunsetQualityGrade,
-    TroposphericCorridorSlab, WeatherReport, WeatherVisualState,
+    ActionableVerdict, ConfidenceTier, ForecastQuantile, HazardSeverity, LightPhase, PrecipKind,
+    SunsetQualityGrade, TroposphericCorridorSlab, WeatherReport, WeatherVisualState,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -201,6 +201,13 @@ pub struct HudState {
     pub field_report_outcome: &'static str,
     pub field_report_crowd: &'static str,
     pub field_card_status: Option<String>,
+    /// True shows the interactive 3D rotatable light-cone diorama in the spot/composition card;
+    /// false flips to the 2D 64-point elevation cross-section profile.
+    pub spot_viz_mode_3d: bool,
+    pub mini3d_yaw_deg: f32,
+    pub mini3d_pitch_deg: f32,
+    pub mini3d_zoom: f32,
+    pub mini3d_user_orbited: bool,
 }
 
 impl Default for HudState {
@@ -221,6 +228,11 @@ impl Default for HudState {
             field_report_outcome: "epic",
             field_report_crowd: "empty",
             field_card_status: None,
+            spot_viz_mode_3d: true,
+            mini3d_yaw_deg: 38.0,
+            mini3d_pitch_deg: 32.0,
+            mini3d_zoom: 1.0,
+            mini3d_user_orbited: false,
         }
     }
 }
@@ -255,6 +267,7 @@ pub struct HudActions {
     pub apply_lens_trio: Option<LensTrioPreset>,
     pub preview_composition_shot: bool,
     pub clear_composition_cone: bool,
+    pub set_forecast_quantile: Option<ForecastQuantile>,
 }
 
 pub struct HudContext<'a> {
@@ -270,6 +283,7 @@ pub struct HudContext<'a> {
     pub sun_el_deg: f32,
     pub surface_style: &'a mut SurfaceStyle,
     pub weather_override: &'a mut WeatherOverride,
+    pub forecast_quantile: ForecastQuantile,
     pub shadow_depth: &'a mut f32,
     pub show_trees: &'a mut bool,
     pub show_landmarks: &'a mut bool,
@@ -292,6 +306,7 @@ pub struct HudContext<'a> {
     pub clicked_hit: Option<TerrainHit>,
     pub composition_cone: Option<&'a CompositionCone>,
     pub composition_telemetry: Option<&'a CompositionTelemetry>,
+    pub composition_mini_3d: Option<&'a CompositionMini3D>,
     pub spot_inspection: Option<&'a SpotInspectionReport>,
     pub sightline_report: Option<&'a CustomTripodAnalysisReport>,
     pub sightline_loading: bool,
@@ -939,7 +954,18 @@ pub fn draw_hud(ctx: &egui::Context, hud: &mut HudState, hc: &mut HudContext<'_>
 
                 // INLINE OPEN-ENDED 3D COMPOSITION LIGHT CONE CARD (20-400mm Nested Frustums)
                 if let Some(cone) = hc.composition_cone {
-                    draw_composition_card(ui, cone, hc.composition_telemetry, &mut actions);
+                    draw_composition_card(
+                        ui,
+                        hud,
+                        cone,
+                        hc.composition_telemetry,
+                        if hc.clicked_hit.is_none() {
+                            hc.composition_mini_3d
+                        } else {
+                            None
+                        },
+                        &mut actions,
+                    );
                 }
 
                 // INLINE CLICKED TRAIL-POINT / SPOT SIGHTLINE + BEST TIMES CARD
@@ -1044,8 +1070,10 @@ pub fn draw_hud(ctx: &egui::Context, hud: &mut HudState, hc: &mut HudContext<'_>
 
 fn draw_composition_card(
     ui: &mut egui::Ui,
+    hud: &mut HudState,
     cone: &CompositionCone,
     telemetry: Option<&CompositionTelemetry>,
+    mini_3d_inline: Option<&CompositionMini3D>,
     actions: &mut HudActions,
 ) {
     Frame::NONE
@@ -1216,6 +1244,10 @@ fn draw_composition_card(
                         .color(los_col),
                     );
                 });
+            }
+
+            if let Some(mini) = mini_3d_inline {
+                draw_interactive_mini_3d_cone(ui, hud, mini);
             }
 
             ui.label(
@@ -1420,7 +1452,80 @@ fn draw_clicked_spot_card(
                     );
                 });
 
-                if let Some(rep) = hc.sightline_report {
+                if let Some(mini) = hc.composition_mini_3d {
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 3.5;
+                        if pill_button(ui, "3D Cone", hud.spot_viz_mode_3d)
+                            .on_hover_text("Interactive rotatable 3D light-cone terrain diorama")
+                            .clicked()
+                        {
+                            hud.spot_viz_mode_3d = true;
+                        }
+                        if pill_button(ui, "2D Profile", !hud.spot_viz_mode_3d)
+                            .on_hover_text("64-point 2D sightline elevation profile")
+                            .clicked()
+                        {
+                            hud.spot_viz_mode_3d = false;
+                        }
+                        if hud.spot_viz_mode_3d {
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    let aim_dx = mini.target_norm[0] - mini.origin_norm[0];
+                                    let aim_dz = mini.target_norm[2] - mini.origin_norm[2];
+                                    let aim_bearing = aim_dx.atan2(-aim_dz).to_degrees();
+                                    if ui
+                                        .small_button("POV")
+                                        .on_hover_text("Look over tripod shoulder through light cone")
+                                        .clicked()
+                                    {
+                                        hud.mini3d_yaw_deg = (aim_bearing + 180.0).rem_euclid(360.0);
+                                        hud.mini3d_pitch_deg = 17.0;
+                                        hud.mini3d_zoom = 1.18;
+                                        hud.mini3d_user_orbited = true;
+                                    }
+                                    if ui
+                                        .small_button("Side")
+                                        .on_hover_text("Side elevation view of light cone vs ridges")
+                                        .clicked()
+                                    {
+                                        hud.mini3d_yaw_deg = (aim_bearing + 90.0).rem_euclid(360.0);
+                                        hud.mini3d_pitch_deg = 16.0;
+                                        hud.mini3d_zoom = 1.05;
+                                        hud.mini3d_user_orbited = true;
+                                    }
+                                    if ui
+                                        .small_button("Top")
+                                        .on_hover_text("Top-down footprint map view")
+                                        .clicked()
+                                    {
+                                        hud.mini3d_yaw_deg = 0.0;
+                                        hud.mini3d_pitch_deg = 84.0;
+                                        hud.mini3d_zoom = 0.96;
+                                        hud.mini3d_user_orbited = true;
+                                    }
+                                    if ui
+                                        .small_button("3/4")
+                                        .on_hover_text("Reset to 3/4 sculptural orbit angle")
+                                        .clicked()
+                                    {
+                                        hud.mini3d_yaw_deg = mini.default_yaw_deg;
+                                        hud.mini3d_pitch_deg = 32.0;
+                                        hud.mini3d_zoom = 1.0;
+                                        hud.mini3d_user_orbited = true;
+                                    }
+                                },
+                            );
+                        }
+                    });
+                    if hud.spot_viz_mode_3d {
+                        draw_interactive_mini_3d_cone(ui, hud, mini);
+                    } else if let Some(rep) = hc.sightline_report {
+                        draw_sightline_profile_plot(ui, rep);
+                    } else {
+                        draw_fast_sightline_profile_plot(ui, &spot.profile_64, spot.is_visible);
+                    }
+                } else if let Some(rep) = hc.sightline_report {
                     draw_sightline_profile_plot(ui, rep);
                 } else {
                     draw_fast_sightline_profile_plot(ui, &spot.profile_64, spot.is_visible);
@@ -1557,6 +1662,380 @@ fn draw_clicked_spot_card(
                 });
             }
         });
+}
+
+/// Interactive freely-rotatable 3D miniature terrain & terrain-clipped light-cone diorama
+/// embedded directly inside the HUD card (drag to orbit 360°/tilt, scroll to zoom, zero idle CPU).
+fn draw_interactive_mini_3d_cone(
+    ui: &mut egui::Ui,
+    hud: &mut HudState,
+    mini: &CompositionMini3D,
+) {
+    if !hud.mini3d_user_orbited {
+        hud.mini3d_yaw_deg = mini.default_yaw_deg;
+    }
+
+    let desired = Vec2::new(ui.available_width().clamp(250.0, 358.0), 184.0);
+    let (rect, resp) = ui.allocate_exact_size(desired, egui::Sense::click_and_drag());
+
+    // Handle direct 3D drag orbit, scroll zoom, and double-click reset right inside the card!
+    if resp.dragged() {
+        let d = resp.drag_delta();
+        hud.mini3d_yaw_deg = (hud.mini3d_yaw_deg - d.x * 0.72).rem_euclid(360.0);
+        hud.mini3d_pitch_deg = (hud.mini3d_pitch_deg + d.y * 0.55).clamp(8.0, 86.0);
+        hud.mini3d_user_orbited = true;
+    }
+    if resp.hovered() {
+        let scroll_y = ui.input(|i| i.smooth_scroll_delta.y);
+        if scroll_y.abs() > 0.5 {
+            hud.mini3d_zoom = (hud.mini3d_zoom * (1.0 + scroll_y * 0.0022)).clamp(0.62, 2.25);
+        }
+    }
+    if resp.double_clicked() {
+        hud.mini3d_yaw_deg = mini.default_yaw_deg;
+        hud.mini3d_pitch_deg = 32.0;
+        hud.mini3d_zoom = 1.0;
+        hud.mini3d_user_orbited = false;
+    }
+
+    let p = ui.painter_at(rect);
+    p.rect_filled(
+        rect,
+        CornerRadius::same(7),
+        Color32::from_rgba_unmultiplied(9, 15, 29, 242),
+    );
+    p.rect_stroke(
+        rect,
+        CornerRadius::same(7),
+        Stroke::new(0.8, Color32::from_rgba_unmultiplied(56, 189, 248, 82)),
+        egui::StrokeKind::Inside,
+    );
+
+    // 3D Camera Basis orbiting the diorama center `(0, 0.22, 0)`
+    let yaw = hud.mini3d_yaw_deg.to_radians();
+    let pitch = hud.mini3d_pitch_deg.to_radians();
+    let pivot = [0.0_f32, 0.20, 0.0];
+    let cam_dist = 2.88 / hud.mini3d_zoom.clamp(0.62, 2.25);
+    let cam_dir = [
+        pitch.cos() * yaw.sin(),
+        pitch.sin(),
+        pitch.cos() * yaw.cos(),
+    ];
+    let cam_pos = [
+        pivot[0] + cam_dir[0] * cam_dist,
+        pivot[1] + cam_dir[1] * cam_dist,
+        pivot[2] + cam_dir[2] * cam_dist,
+    ];
+    let cam_fwd = [-cam_dir[0], -cam_dir[1], -cam_dir[2]];
+    let cross3 = |a: [f32; 3], b: [f32; 3]| -> [f32; 3] {
+        [
+            a[1] * b[2] - a[2] * b[1],
+            a[2] * b[0] - a[0] * b[2],
+            a[0] * b[1] - a[1] * b[0],
+        ]
+    };
+    let dot3 = |a: [f32; 3], b: [f32; 3]| -> f32 { a[0] * b[0] + a[1] * b[1] + a[2] * b[2] };
+    let norm3 = |a: [f32; 3]| -> [f32; 3] {
+        let l = (a[0] * a[0] + a[1] * a[1] + a[2] * a[2]).sqrt().max(1e-5);
+        [a[0] / l, a[1] / l, a[2] / l]
+    };
+
+    let raw_right = cross3(cam_fwd, [0.0, 1.0, 0.0]);
+    let cam_right = norm3(raw_right);
+    let cam_up = norm3(cross3(cam_right, cam_fwd));
+    let focal_px = rect.height() * 1.26;
+    let center_px = Pos2::new(rect.center().x, rect.center().y + 6.0);
+
+    let project = |pt: [f32; 3]| -> Option<(Pos2, f32)> {
+        let rel = [pt[0] - cam_pos[0], pt[1] - cam_pos[1], pt[2] - cam_pos[2]];
+        let vz = dot3(rel, cam_fwd);
+        if vz <= 0.14 {
+            return None;
+        }
+        let vx = dot3(rel, cam_right);
+        let vy = dot3(rel, cam_up);
+        Some((
+            Pos2::new(
+                center_px.x + (vx / vz) * focal_px,
+                center_px.y - (vy / vz) * focal_px,
+            ),
+            vz,
+        ))
+    };
+
+    // Pre-project all 28×28 terrain grid vertices once (`784` points)
+    let proj_grid: Vec<Option<(Pos2, f32)>> = mini.grid_pts.iter().map(|&pt| project(pt)).collect();
+
+    // 1. Subtle 3D Topographic Base Plinth Skirts on front-facing edges of the diorama cube
+    let g = mini.grid_res;
+    let base_y = -0.06_f32;
+    let plinth_col = Color32::from_rgba_unmultiplied(18, 27, 45, 225);
+    let plinth_edge = Stroke::new(0.6, Color32::from_rgba_unmultiplied(71, 85, 105, 120));
+    let draw_skirt = |p: &egui::Painter, indices: &[usize]| {
+        for pair in indices.windows(2) {
+            let a = mini.grid_pts[pair[0]];
+            let b = mini.grid_pts[pair[1]];
+            if let (Some((pa, _)), Some((pb, _)), Some((pc, _)), Some((pd, _))) = (
+                project(a),
+                project(b),
+                project([b[0], base_y, b[2]]),
+                project([a[0], base_y, a[2]]),
+            ) {
+                p.add(egui::Shape::convex_polygon(
+                    vec![pa, pb, pc, pd],
+                    plinth_col,
+                    Stroke::NONE,
+                ));
+                p.line_segment([pc, pd], plinth_edge);
+            }
+        }
+    };
+    if cam_pos[2] > 0.0 {
+        let south_edge: Vec<usize> = (0..g).map(|c| (g - 1) * g + c).collect();
+        draw_skirt(&p, &south_edge);
+    } else {
+        let north_edge: Vec<usize> = (0..g).collect();
+        draw_skirt(&p, &north_edge);
+    }
+    if cam_pos[0] > 0.0 {
+        let east_edge: Vec<usize> = (0..g).map(|r| r * g + (g - 1)).collect();
+        draw_skirt(&p, &east_edge);
+    } else {
+        let west_edge: Vec<usize> = (0..g).map(|r| r * g).collect();
+        draw_skirt(&p, &west_edge);
+    }
+
+    // 2. Painter's-algorithm Z-sorted 3D Terrain Mesh with Visible Light-Cone Ground Paint!
+    let mut order: Vec<(usize, f32)> = mini
+        .cells
+        .iter()
+        .enumerate()
+        .filter_map(|(i, c)| {
+            let rel = [
+                c.center[0] - cam_pos[0],
+                c.center[1] - cam_pos[1],
+                c.center[2] - cam_pos[2],
+            ];
+            let vz = dot3(rel, cam_fwd);
+            (vz > 0.14).then_some((i, vz))
+        })
+        .collect();
+    order.sort_by(|a, b| b.1.total_cmp(&a.1));
+
+    let wire_stroke = Stroke::new(0.4, Color32::from_rgba_unmultiplied(15, 23, 42, 42));
+    for (ci, _) in order {
+        let cell = mini.cells[ci];
+        let (Some((p0, _)), Some((p1, _)), Some((p2, _)), Some((p3, _))) = (
+            proj_grid[cell.idx[0] as usize],
+            proj_grid[cell.idx[1] as usize],
+            proj_grid[cell.idx[2] as usize],
+            proj_grid[cell.idx[3] as usize],
+        ) else {
+            continue;
+        };
+
+        let s = cell.shade;
+        let fill = if cell.cone_band >= 0 {
+            let rgb = NESTED_CONE_COLORS_RGB[(cell.cone_band as usize).min(2)];
+            let boost = 0.42 + 0.58 * s;
+            let base_mix = if cell.is_water { 0.72 } else { 0.84 };
+            let r = (rgb[0] * base_mix + 0.14 * (1.0 - base_mix)) * boost;
+            let g_c = (rgb[1] * base_mix + 0.18 * (1.0 - base_mix)) * boost;
+            let b = (rgb[2] * base_mix + 0.24 * (1.0 - base_mix)) * boost;
+            Color32::from_rgb(
+                (r.clamp(0.0, 1.0) * 255.0) as u8,
+                (g_c.clamp(0.0, 1.0) * 255.0) as u8,
+                (b.clamp(0.0, 1.0) * 255.0) as u8,
+            )
+        } else if cell.occluded_in_cone {
+            // Subtle muted dark-violet shadow showing terrain hidden behind a foreground ridge!
+            let boost = 0.45 + 0.55 * s;
+            Color32::from_rgb(
+                (72.0 * boost) as u8,
+                (52.0 * boost) as u8,
+                (76.0 * boost) as u8,
+            )
+        } else if cell.is_water {
+            let w_b = 0.65 + 0.35 * s;
+            Color32::from_rgb(
+                (17.0 * w_b) as u8,
+                (54.0 * w_b) as u8,
+                (86.0 * w_b) as u8,
+            )
+        } else {
+            // Sculpted alpine hypsometric relief (valley pine-slate -> granite crest)
+            let t = cell.elev_t;
+            let r = (34.0 + 96.0 * t) * s;
+            let g_c = (58.0 + 82.0 * t) * s;
+            let b = (68.0 + 78.0 * t) * s;
+            Color32::from_rgb(
+                r.clamp(12.0, 235.0) as u8,
+                g_c.clamp(16.0, 238.0) as u8,
+                b.clamp(22.0, 245.0) as u8,
+            )
+        };
+
+        p.add(egui::Shape::convex_polygon(
+            vec![p0, p1, p2, p3],
+            fill,
+            wire_stroke,
+        ));
+    }
+
+    // 3. Miniature Golden Gate Bridge wireframe (International Orange) when in SF diorama!
+    if !mini.bridge_lines.is_empty() {
+        let gg_stroke = Stroke::new(1.7, Color32::from_rgb(242, 95, 56));
+        for &(a, b) in &mini.bridge_lines {
+            if let (Some((pa, _)), Some((pb, _))) = (project(a), project(b)) {
+                p.line_segment([pa, pb], gg_stroke);
+            }
+        }
+    }
+
+    // 4. Translucent Terrain-Clipped 3D Light-Cone Walls, 4 Corner Rays & Ground-Strike Outline!
+    if let Some((po, _)) = project(mini.origin_norm) {
+        for cone in &mini.cones {
+            let rgb = NESTED_CONE_COLORS_RGB[(cone.slot_idx as usize).min(2)];
+            let r8 = (rgb[0] * 255.0) as u8;
+            let g8 = (rgb[1] * 255.0) as u8;
+            let b8 = (rgb[2] * 255.0) as u8;
+            let wall_fill = Color32::from_rgba_unmultiplied(
+                r8,
+                g8,
+                b8,
+                if cone.is_primary { 34 } else { 17 },
+            );
+            let rim_stroke = Stroke::new(
+                if cone.is_primary { 1.6 } else { 1.0 },
+                Color32::from_rgba_unmultiplied(r8, g8, b8, if cone.is_primary { 225 } else { 145 }),
+            );
+            let corner_stroke = Stroke::new(
+                if cone.is_primary { 1.35 } else { 0.85 },
+                Color32::from_rgba_unmultiplied(r8, g8, b8, if cone.is_primary { 205 } else { 125 }),
+            );
+
+            let n = cone.perim_pts.len();
+            let proj_perim: Vec<Option<(Pos2, f32)>> =
+                cone.perim_pts.iter().map(|&pt| project(pt)).collect();
+
+            // Translucent terrain-clipped frustum wall fans + ground-strike rim
+            for i in 0..n {
+                let j = (i + 1) % n;
+                let a3 = cone.perim_pts[i];
+                let b3 = cone.perim_pts[j];
+                let seg_d = ((a3[0] - b3[0]).powi(2)
+                    + (a3[1] - b3[1]).powi(2)
+                    + (a3[2] - b3[2]).powi(2))
+                .sqrt();
+                if seg_d > 0.65 {
+                    continue;
+                }
+                if let (Some((pa, _)), Some((pb, _))) = (proj_perim[i], proj_perim[j]) {
+                    p.add(egui::Shape::convex_polygon(
+                        vec![po, pa, pb],
+                        wall_fill,
+                        Stroke::NONE,
+                    ));
+                    if cone.perim_hit[i] || cone.perim_hit[j] || cone.is_primary {
+                        p.line_segment([pa, pb], rim_stroke);
+                    }
+                }
+            }
+
+            // 4 crisp corner rays stopping cleanly on the terrain surface
+            for &ci in &cone.corner_idx {
+                if let Some((pc, _)) = proj_perim.get(ci).copied().flatten() {
+                    p.line_segment([po, pc], corner_stroke);
+                }
+            }
+        }
+
+        // 5. Center Sightline (`O -> aim_hit`), Tripod Pin (`O`), and Target Crosshair (`T`)
+        if let Some((pg, _)) = project(mini.origin_ground_norm) {
+            p.line_segment([pg, po], Stroke::new(1.8, Color32::from_rgb(52, 211, 153)));
+        }
+        if let Some((phit, _)) = project(mini.aim_hit_norm) {
+            let aim_col = if mini.target_los_clear {
+                Color32::from_rgba_unmultiplied(254, 240, 138, 225)
+            } else {
+                Color32::from_rgba_unmultiplied(248, 113, 113, 230)
+            };
+            p.line_segment([po, phit], Stroke::new(1.3, aim_col));
+        }
+        p.circle_filled(po, 4.2, Color32::from_rgb(52, 211, 153));
+        p.circle_stroke(po, 4.2, Stroke::new(1.1, Color32::WHITE));
+        p.text(
+            po + Vec2::new(6.0, -7.0),
+            Align2::LEFT_CENTER,
+            "O",
+            egui::FontId::proportional(9.5),
+            Color32::from_rgb(167, 243, 208),
+        );
+    }
+
+    if let Some((pt, _)) = project(mini.target_norm) {
+        p.circle_stroke(pt, 5.2, Stroke::new(1.3, Color32::from_rgb(253, 224, 71)));
+        p.circle_filled(pt, 2.2, Color32::from_rgb(253, 224, 71));
+    }
+
+    // 6. Live Rotating North (`N`) + Sun Direction Mini-Compass Badge (Top-Left of diorama)
+    let badge_c = Pos2::new(rect.left() + 22.0, rect.top() + 20.0);
+    p.circle_filled(badge_c, 13.0, Color32::from_rgba_unmultiplied(15, 23, 42, 195));
+    p.circle_stroke(
+        badge_c,
+        13.0,
+        Stroke::new(0.8, Color32::from_rgba_unmultiplied(148, 163, 184, 95)),
+    );
+    // Project horizontal North `(0, 0, -1)` into camera screen plane
+    let n_sx = dot3([0.0, 0.0, -1.0], cam_right);
+    let n_sy = -dot3([0.0, 0.0, -1.0], cam_up);
+    let n_len = (n_sx * n_sx + n_sy * n_sy).sqrt().max(1e-3);
+    let n_tip = badge_c + Vec2::new(n_sx / n_len * 9.5, n_sy / n_len * 9.5);
+    p.line_segment([badge_c, n_tip], Stroke::new(1.5, Color32::from_rgb(248, 113, 113)));
+    p.text(
+        badge_c + Vec2::new(n_sx / n_len * 11.5, n_sy / n_len * 11.5),
+        Align2::CENTER_CENTER,
+        "N",
+        egui::FontId::proportional(8.0),
+        Color32::from_rgb(254, 202, 202),
+    );
+    // Project live Sun direction vector into compass ring
+    let s_sx = dot3(mini.sun_dir_norm, cam_right);
+    let s_sy = -dot3(mini.sun_dir_norm, cam_up);
+    let s_len = (s_sx * s_sx + s_sy * s_sy).sqrt().max(1e-3);
+    let s_tip = badge_c + Vec2::new(s_sx / s_len * 9.5, s_sy / s_len * 9.5);
+    p.line_segment([badge_c, s_tip], Stroke::new(1.3, Color32::from_rgb(251, 191, 36)));
+    p.circle_filled(s_tip, 2.5, Color32::from_rgb(253, 224, 71));
+
+    // 7. Compact Overlay Telemetry (Top-Right & Bottom Strip)
+    let span_mi = mini.diorama_span_m / 1609.34;
+    let relief_ft = (mini.max_elev_m - mini.min_elev_m) * 3.28084;
+    p.text(
+        Pos2::new(rect.right() - 7.0, rect.top() + 7.0),
+        Align2::RIGHT_TOP,
+        format!("{:.1} mi box · {:.0} ft relief", span_mi, relief_ft),
+        egui::FontId::proportional(9.0),
+        Color32::from_rgb(186, 204, 224),
+    );
+    p.text(
+        Pos2::new(rect.left() + 7.0, rect.bottom() - 5.0),
+        Align2::LEFT_BOTTOM,
+        format!(
+            "Drag to rotate 3D · Scroll zoom · {:.0}% cone visible",
+            mini.visible_cone_cells_pct
+        ),
+        egui::FontId::proportional(8.8),
+        Color32::from_rgb(148, 163, 184),
+    );
+    if !mini.bridge_lines.is_empty() {
+        p.text(
+            Pos2::new(rect.right() - 7.0, rect.bottom() - 5.0),
+            Align2::RIGHT_BOTTOM,
+            "GGB",
+            egui::FontId::proportional(8.8),
+            Color32::from_rgb(242, 95, 56),
+        );
+    }
 }
 
 fn draw_fast_sightline_profile_plot(
@@ -1784,6 +2263,125 @@ fn draw_brief_tab(
                                 .color(Color32::from_rgb(226, 232, 240)),
                         );
                     }
+
+                    // Continuous Multi-Model Probabilistic Distribution (`p10 — p50* — p90`)
+                    let pf = &v.probabilistic;
+                    ui.add_space(3.0);
+                    let bar_w = ui.available_width().clamp(210.0, 344.0);
+                    let (bar_rect, _) =
+                        ui.allocate_exact_size(Vec2::new(bar_w, 16.0), egui::Sense::hover());
+                    let bp = ui.painter_at(bar_rect);
+                    let track_y = bar_rect.center().y;
+                    let x_of = |score: u8| -> f32 {
+                        bar_rect.left()
+                            + 6.0
+                            + (score.min(100) as f32 / 100.0) * (bar_rect.width() - 12.0)
+                    };
+                    // Background 0-100 scale rail
+                    bp.line_segment(
+                        [
+                            Pos2::new(bar_rect.left() + 6.0, track_y),
+                            Pos2::new(bar_rect.right() - 6.0, track_y),
+                        ],
+                        Stroke::new(4.0, Color32::from_rgba_unmultiplied(15, 23, 42, 190)),
+                    );
+                    // Glowing p10..p90 uncertainty interval span
+                    let x10 = x_of(pf.quality_p10);
+                    let x50 = x_of(pf.quality_p50);
+                    let x90 = x_of(pf.quality_p90);
+                    bp.line_segment(
+                        [Pos2::new(x10, track_y), Pos2::new(x90, track_y)],
+                        Stroke::new(5.5, grade_fg.gamma_multiply(0.55)),
+                    );
+                    // Endpoints (p10 & p90) + bright diamond at Best Estimate (p50)
+                    bp.circle_filled(
+                        Pos2::new(x10, track_y),
+                        3.5,
+                        Color32::from_rgb(148, 163, 184),
+                    );
+                    bp.circle_filled(
+                        Pos2::new(x90, track_y),
+                        3.5,
+                        Color32::from_rgb(52, 211, 153),
+                    );
+                    let d = 5.2;
+                    bp.add(egui::Shape::convex_polygon(
+                        vec![
+                            Pos2::new(x50, track_y - d),
+                            Pos2::new(x50 + d, track_y),
+                            Pos2::new(x50, track_y + d),
+                            Pos2::new(x50 - d, track_y),
+                        ],
+                        Color32::from_rgb(253, 224, 71),
+                        Stroke::new(1.0, Color32::from_rgb(15, 23, 42)),
+                    ));
+                    // Active preview marker ring when viewing p10 or p90 in 3D
+                    let active_x = match hc.forecast_quantile {
+                        ForecastQuantile::P10 => x10,
+                        ForecastQuantile::P50 => x50,
+                        ForecastQuantile::P90 => x90,
+                    };
+                    bp.circle_stroke(
+                        Pos2::new(active_x, track_y),
+                        6.8,
+                        Stroke::new(1.2, Color32::WHITE),
+                    );
+
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 4.0;
+                        let is_live = *hc.weather_override == WeatherOverride::Live;
+                        for (q, lbl, tip) in [
+                            (
+                                ForecastQuantile::P10,
+                                format!("p10 {}", pf.quality_p10),
+                                "Preview conservative p10 ensemble outcome in 3D (denser clouds / heavier precip)",
+                            ),
+                            (
+                                ForecastQuantile::P50,
+                                format!("p50* {}", pf.quality_p50),
+                                "Best Estimate continuous physical forecast synthesized across all models",
+                            ),
+                            (
+                                ForecastQuantile::P90,
+                                format!("p90 {}", pf.quality_p90),
+                                "Preview optimistic p90 ensemble outcome in 3D (clearer horizon gate / lighter low deck)",
+                            ),
+                        ] {
+                            let active = is_live && hc.forecast_quantile == q;
+                            if pill_button(ui, &lbl, active).on_hover_text(tip).clicked() {
+                                actions.set_forecast_quantile = Some(q);
+                            }
+                        }
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            ui.label(
+                                egui::RichText::new(format!("{}% agree", pf.model_agreement_pct))
+                                    .size(9.4)
+                                    .color(Color32::from_rgb(186, 204, 224)),
+                            )
+                            .on_hover_text(format!(
+                                "4-model NWP consensus (HRRR/Best, ECMWF IFS, NOAA GFS, DWD ICON)\nLow cld p10/p50/p90: {:.0}/{:.0}/{:.0}%\nHigh cld p10/p50/p90: {:.0}/{:.0}/{:.0}%\nHorizon gate: {:.0}–{:.0}%",
+                                pf.cloud_low_p10_50_90[0],
+                                pf.cloud_low_p10_50_90[1],
+                                pf.cloud_low_p10_50_90[2],
+                                pf.cloud_high_p10_50_90[0],
+                                pf.cloud_high_p10_50_90[1],
+                                pf.cloud_high_p10_50_90[2],
+                                pf.gate_trans_p10_50_90[0],
+                                pf.gate_trans_p10_50_90[2],
+                            ));
+                        });
+                    });
+                    ui.label(
+                        egui::RichText::new(format!(
+                            "Ensemble: {} · Cld {:.0}/{:.0}/{:.0}%",
+                            pf.uncertainty_driver,
+                            pf.cloud_low_p10_50_90[1],
+                            pf.cloud_mid_p10_50_90[1],
+                            pf.cloud_high_p10_50_90[1],
+                        ))
+                        .size(9.3)
+                        .color(Color32::from_rgb(148, 163, 184)),
+                    );
                 });
             ui.add_space(4.0);
 

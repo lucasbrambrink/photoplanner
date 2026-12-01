@@ -546,6 +546,399 @@ fn push_3d_beam_ribbon(
     }
 }
 
+/// One terrain quad cell in the interactive miniature 3D light-cone diorama (`CompositionMini3D`).
+#[derive(Debug, Clone, Copy)]
+pub struct Mini3DCell {
+    /// Four vertex indices into `CompositionMini3D::grid_pts` (CCW)
+    pub idx: [u16; 4],
+    /// Normalized 3D center for painter's-algorithm Z sorting
+    pub center: [f32; 3],
+    /// Lambertian solar + topographic relief shade (`0.0 ..= 1.0`)
+    pub shade: f32,
+    /// Relative elevation normalized (`0.0 ..= 1.0`) for subtle hypsometric tinting
+    pub elev_t: f32,
+    /// True for sea-level bay / ocean water cells
+    pub is_water: bool,
+    /// `-1` = outside cone or ridge-occluded; `0/1/2` = visible inside Wide / Mid / Tight focal cone!
+    pub cone_band: i8,
+    /// True if inside the angular frustum of the outermost cone, but hidden behind a foreground ridge
+    pub occluded_in_cone: bool,
+}
+
+/// One terrain-clipped focal-length light cone inside the interactive miniature 3D diorama.
+#[derive(Debug, Clone)]
+pub struct Mini3DCone {
+    pub slot_idx: u8,
+    pub focal_mm: f32,
+    pub is_primary: bool,
+    /// Normalized 3D perimeter endpoints (24 rays around 3:2 sensor frame, clipped to terrain!)
+    pub perim_pts: Vec<[f32; 3]>,
+    /// True for perimeter rays that struck terrain before `max_range_m`
+    pub perim_hit: Vec<bool>,
+    /// Indices into `perim_pts` corresponding to the 4 sensor frame corners (TL, TR, BR, BL)
+    pub corner_idx: [usize; 4],
+}
+
+/// Self-contained normalized 3D terrain + terrain-clipped light-cone diorama rendered interactively
+/// inside the HUD card (freely rotatable in 3D via drag, zoomable, with `3/4 | Top | Side | POV` presets).
+#[derive(Debug, Clone)]
+pub struct CompositionMini3D {
+    pub grid_res: usize,
+    /// Normalized 3D terrain vertices (`x, z` in `[-1, 1]`, `y` in `[0, ~0.7]`)
+    pub grid_pts: Vec<[f32; 3]>,
+    pub cells: Vec<Mini3DCell>,
+    pub cones: Vec<Mini3DCone>,
+    /// Tripod eye position `O` in normalized diorama coordinates
+    pub origin_norm: [f32; 3],
+    /// Ground point directly beneath Tripod `O`
+    pub origin_ground_norm: [f32; 3],
+    /// Aimed target point `T` in normalized diorama coordinates
+    pub target_norm: [f32; 3],
+    /// Exact raycast hit point along `O -> T`
+    pub aim_hit_norm: [f32; 3],
+    pub target_los_clear: bool,
+    /// Unit vector pointing TOWARD the sun in diorama right-handed coordinates (`+X East, +Y Up, -Z North`)
+    pub sun_dir_norm: [f32; 3],
+    /// Optional miniature Golden Gate Bridge polyline segments `(p0, p1)` if inside diorama bounds
+    pub bridge_lines: Vec<([f32; 3], [f32; 3])>,
+    /// Horizontal world footprint width of the diorama in meters
+    pub diorama_span_m: f32,
+    pub min_elev_m: f32,
+    pub max_elev_m: f32,
+    /// Fraction of cells inside the outer cone that have clear 3D line of sight (`0.0 ..= 100.0`)
+    pub visible_cone_cells_pct: f32,
+    pub default_yaw_deg: f32,
+}
+
+/// Builds an interactive normalized `28 × 28` 3D diorama of the composition light cone, terrain relief,
+/// visible ground footprint (3D LOS-checked), ridge occlusion shadow, and Golden Gate Bridge if present.
+/// Runs in `< 1 ms` on CPU so it updates instantaneously whenever the user clicks or drags the focal slider.
+pub fn build_composition_mini_3d(
+    cone: &CompositionCone,
+    scene: &TerrainSceneData,
+    sun_az_deg: f32,
+    sun_el_deg: f32,
+) -> CompositionMini3D {
+    let (fwd, right, up) = cone.camera_basis();
+    let origin = cone.origin_world;
+    let target = cone.target_world;
+
+    // 1. Sample active cone perimeter rays (24 rays around 3:2 frame) to compute tight world bounds
+    let mut perim_uv: Vec<(f32, f32)> = Vec::with_capacity(24);
+    let mut corner_idx = [0usize; 4];
+    let n_h = 7usize;
+    let n_v = 5usize;
+    corner_idx[0] = perim_uv.len();
+    for i in 0..n_h {
+        perim_uv.push((-1.0 + 2.0 * (i as f32 / n_h as f32), 1.0));
+    }
+    corner_idx[1] = perim_uv.len();
+    for i in 0..n_v {
+        perim_uv.push((1.0, 1.0 - 2.0 * (i as f32 / n_v as f32)));
+    }
+    corner_idx[2] = perim_uv.len();
+    for i in 0..n_h {
+        perim_uv.push((1.0 - 2.0 * (i as f32 / n_h as f32), -1.0));
+    }
+    corner_idx[3] = perim_uv.len();
+    for i in 0..n_v {
+        perim_uv.push((-1.0, -1.0 + 2.0 * (i as f32 / n_v as f32)));
+    }
+
+    let active_specs: Vec<(u8, f32, bool)> = if cone.show_nested {
+        (0..3)
+            .map(|i| (i as u8, cone.nested_focals_mm[i], i as u8 == cone.primary_idx))
+            .collect()
+    } else {
+        vec![(cone.primary_idx.min(2), cone.focal_mm, true)]
+    };
+
+    // World-space bounding box covering origin, target, and clipped cone strikes (clamped reasonably near target)
+    let target_dist = (target - origin).length().max(120.0);
+    let max_box_reach = (target_dist * 1.42).clamp(900.0, cone.max_range_m.min(11_000.0));
+    let mut min_x = origin.x.min(target.x);
+    let mut max_x = origin.x.max(target.x);
+    let mut min_z = origin.z.min(target.z);
+    let mut max_z = origin.z.max(target.z);
+
+    struct RawMiniCone {
+        slot: u8,
+        focal_mm: f32,
+        is_primary: bool,
+        pts: Vec<Vec3>,
+        hits: Vec<bool>,
+    }
+    let mut raw_cones: Vec<RawMiniCone> = Vec::with_capacity(active_specs.len());
+    for &(slot, f_mm, is_primary) in &active_specs {
+        let hx = SENSOR_HALF_W_MM / f_mm.clamp(20.0, 400.0);
+        let hy = SENSOR_HALF_H_MM / f_mm.clamp(20.0, 400.0);
+        let mut pts = Vec::with_capacity(perim_uv.len());
+        let mut hits = Vec::with_capacity(perim_uv.len());
+        for &(sx, sy) in &perim_uv {
+            let dir = (fwd + right * (sx * hx) + up * (sy * hy)).normalize();
+            let plane_max_d = max_box_reach / dir.dot(fwd).max(0.32);
+            let (d_hit, did_hit) = raycast_terrain_clipped(scene, origin, dir, plane_max_d.min(max_box_reach * 1.25));
+            let p = origin + dir * d_hit;
+            // Include ground strikes (and primary cone tips) in diorama horizontal framing
+            if did_hit || is_primary {
+                min_x = min_x.min(p.x);
+                max_x = max_x.max(p.x);
+                min_z = min_z.min(p.z);
+                max_z = max_z.max(p.z);
+            }
+            pts.push(p);
+            hits.push(did_hit);
+        }
+        raw_cones.push(RawMiniCone {
+            slot,
+            focal_mm: f_mm,
+            is_primary,
+            pts,
+            hits,
+        });
+    }
+
+    let cx = 0.5 * (min_x + max_x);
+    let cz = 0.5 * (min_z + max_z);
+    let raw_span = (max_x - min_x).max(max_z - min_z).max(target_dist * 0.95).max(400.0);
+    let scene_span_f32 = scene.span_m as f32;
+    let scene_half = scene_span_f32 * 0.48;
+    let diorama_span_m = (raw_span * 1.24).clamp(500.0, (scene_span_f32 * 0.92).max(500.0));
+    let half_span = diorama_span_m * 0.5;
+
+    // 2. Sample 28×28 terrain heightfield grid inside the diorama square
+    let grid_res = 28usize;
+    let mut world_grid = Vec::with_capacity(grid_res * grid_res);
+    let mut min_elev_m = f32::INFINITY;
+    let mut max_elev_m = f32::NEG_INFINITY;
+
+    for row in 0..grid_res {
+        let vz = -1.0 + 2.0 * (row as f32 / (grid_res - 1) as f32);
+        let wz = (cz + vz * half_span).clamp(-scene_half, scene_half);
+        for col in 0..grid_res {
+            let vx = -1.0 + 2.0 * (col as f32 / (grid_res - 1) as f32);
+            let wx = (cx + vx * half_span).clamp(-scene_half, scene_half);
+            let elev = scene.sample_elev_m(wx as f64, -wz as f64);
+            min_elev_m = min_elev_m.min(elev);
+            max_elev_m = max_elev_m.max(elev);
+            world_grid.push(Vec3::new(wx, elev, wz));
+        }
+    }
+    if !min_elev_m.is_finite() {
+        min_elev_m = 0.0;
+        max_elev_m = 100.0;
+    }
+    let elev_span = (max_elev_m - min_elev_m).max(40.0);
+    // Natural sculptural vertical scale (gentle vertical exaggeration on low coastal hills, true-to-life in high Sierra)
+    let raw_vert_ratio = elev_span / diorama_span_m;
+    let target_max_y = (raw_vert_ratio * 1.55).clamp(0.24, 0.72);
+    let y_scale = target_max_y / elev_span;
+    let xz_scale = 1.0 / half_span;
+
+    let to_norm = |w: Vec3| -> [f32; 3] {
+        [
+            ((w.x - cx) * xz_scale).clamp(-1.35, 1.35),
+            ((w.y - min_elev_m) * y_scale).clamp(-0.12, 1.35),
+            ((w.z - cz) * xz_scale).clamp(-1.35, 1.35),
+        ]
+    };
+
+    let grid_pts: Vec<[f32; 3]> = world_grid.iter().map(|&w| to_norm(w)).collect();
+
+    // Sun direction vector in right-handed diorama coords (`+X East, +Y Up, -Z North`)
+    let az_r = sun_az_deg.to_radians();
+    let el_r = sun_el_deg.clamp(-5.0, 88.0).to_radians();
+    let sun_vec = Vec3::new(
+        el_r.cos() * az_r.sin(),
+        el_r.sin().max(0.18),
+        -el_r.cos() * az_r.cos(),
+    )
+    .normalize();
+
+    // Prepare focal thresholds for per-cell visibility painting
+    let outer_focal = if cone.show_nested {
+        cone.nested_focals_mm[0]
+    } else {
+        cone.focal_mm
+    };
+    let outer_hx = SENSOR_HALF_W_MM / outer_focal.clamp(20.0, 400.0);
+    let outer_hy = SENSOR_HALF_H_MM / outer_focal.clamp(20.0, 400.0);
+
+    // 3. Build shaded + 3D-LOS-painted terrain cells
+    let cell_n = grid_res - 1;
+    let mut cells = Vec::with_capacity(cell_n * cell_n);
+    let mut in_cone_total = 0u32;
+    let mut in_cone_visible = 0u32;
+
+    for row in 0..cell_n {
+        for col in 0..cell_n {
+            let i00 = row * grid_res + col;
+            let i10 = i00 + 1;
+            let i11 = (row + 1) * grid_res + col + 1;
+            let i01 = (row + 1) * grid_res + col;
+
+            let w00 = world_grid[i00];
+            let w10 = world_grid[i10];
+            let w11 = world_grid[i11];
+            let w01 = world_grid[i01];
+            let w_center = (w00 + w10 + w11 + w01) * 0.25;
+
+            let p00 = Vec3::from_array(grid_pts[i00]);
+            let p10 = Vec3::from_array(grid_pts[i10]);
+            let p11 = Vec3::from_array(grid_pts[i11]);
+            let p01 = Vec3::from_array(grid_pts[i01]);
+            let center = ((p00 + p10 + p11 + p01) * 0.25).to_array();
+
+            // World-space surface normal for authentic solar relief shading
+            let n_world = (w01 - w00).cross(w10 - w00).normalize_or_zero();
+            let n_up = if n_world.y < 0.0 { -n_world } else { n_world };
+            let ndotl = n_up.dot(sun_vec).clamp(0.0, 1.0);
+            let shade = (0.28 + 0.72 * ndotl).clamp(0.18, 1.0);
+            let elev_t = ((w_center.y - min_elev_m) / elev_span).clamp(0.0, 1.0);
+            let is_water = w_center.y <= 1.2 && min_elev_m <= 2.5;
+
+            // Check whether cell center falls inside the camera frustum & has clear 3D LOS from Tripod `O`!
+            let rel = w_center - origin;
+            let z_fwd = rel.dot(fwd);
+            let mut cone_band: i8 = -1;
+            let mut occluded_in_cone = false;
+
+            if z_fwd > 12.0 && z_fwd <= cone.max_range_m {
+                let ux = (rel.dot(right) / z_fwd).abs();
+                let uy = (rel.dot(up) / z_fwd).abs();
+                if ux <= outer_hx && uy <= outer_hy {
+                    in_cone_total += 1;
+                    // 20-step 3D terrain LOS check from Tripod eye `origin` to `w_center`
+                    let mut clear = true;
+                    let steps = 20usize;
+                    let dist = rel.length();
+                    let clearance_m = (dist * 0.0028).clamp(3.0, 18.0);
+                    for s in 1..steps {
+                        let t = s as f32 / steps as f32;
+                        let sp = origin + rel * t;
+                        let ground = scene.sample_elev_m(sp.x as f64, -sp.z as f64);
+                        if ground > sp.y + clearance_m {
+                            clear = false;
+                            break;
+                        }
+                    }
+                    if clear {
+                        in_cone_visible += 1;
+                        if cone.show_nested {
+                            let f2_hx = SENSOR_HALF_W_MM / cone.nested_focals_mm[2].clamp(20.0, 400.0);
+                            let f2_hy = SENSOR_HALF_H_MM / cone.nested_focals_mm[2].clamp(20.0, 400.0);
+                            let f1_hx = SENSOR_HALF_W_MM / cone.nested_focals_mm[1].clamp(20.0, 400.0);
+                            let f1_hy = SENSOR_HALF_H_MM / cone.nested_focals_mm[1].clamp(20.0, 400.0);
+                            if ux <= f2_hx && uy <= f2_hy {
+                                cone_band = 2;
+                            } else if ux <= f1_hx && uy <= f1_hy {
+                                cone_band = 1;
+                            } else {
+                                cone_band = 0;
+                            }
+                        } else {
+                            cone_band = cone.primary_idx.min(2) as i8;
+                        }
+                    } else {
+                        occluded_in_cone = true;
+                    }
+                }
+            }
+
+            cells.push(Mini3DCell {
+                idx: [i00 as u16, i10 as u16, i11 as u16, i01 as u16],
+                center,
+                shade,
+                elev_t,
+                is_water,
+                cone_band,
+                occluded_in_cone,
+            });
+        }
+    }
+
+    // 4. Normalize cone perimeter points into diorama space
+    let cones: Vec<Mini3DCone> = raw_cones
+        .into_iter()
+        .map(|rc| {
+            let perim_pts = rc.pts.into_iter().map(&to_norm).collect();
+            Mini3DCone {
+                slot_idx: rc.slot,
+                focal_mm: rc.focal_mm,
+                is_primary: rc.is_primary,
+                perim_pts,
+                perim_hit: rc.hits,
+                corner_idx,
+            }
+        })
+        .collect();
+
+    // 5. Aim raycast & markers
+    let (t_hit, did_hit) = raycast_terrain_clipped(scene, origin, fwd, target_dist);
+    let target_los_clear = !did_hit || t_hit >= target_dist * 0.94;
+    let aim_hit_world = if did_hit { origin + fwd * t_hit } else { target };
+
+    // 6. Optional miniature Golden Gate Bridge wireframe if scene is near San Francisco Bay!
+    let mut bridge_lines = Vec::new();
+    let dlat_sf = (scene.origin_lat - 37.8199).abs();
+    let dlon_sf = (scene.origin_lon - (-122.4783)).abs();
+    if dlat_sf < 0.25 && dlon_sf < 0.30 {
+        let m_per_lon = 111_320.0 * scene.origin_lat.to_radians().cos();
+        let ll_to_w = |lat: f64, lon: f64, y: f32| -> Vec3 {
+            let e = ((lon - scene.origin_lon) * m_per_lon) as f32;
+            let n = ((lat - scene.origin_lat) * 111_320.0) as f32;
+            Vec3::new(e, y, -n)
+        };
+        let s_bot = ll_to_w(37.81394, -122.47746, 0.0);
+        let n_bot = ll_to_w(37.82545, -122.47918, 0.0);
+        let in_box = |w: Vec3| (w.x - cx).abs() <= half_span * 1.05 && (w.z - cz).abs() <= half_span * 1.05;
+        if in_box(s_bot) || in_box(n_bot) {
+            let s_top = Vec3::new(s_bot.x, 227.0, s_bot.z);
+            let n_top = Vec3::new(n_bot.x, 227.0, n_bot.z);
+            let fwd_b = (n_bot - s_bot).normalize_or_zero();
+            let s_anch = s_bot - fwd_b * 343.0 + Vec3::Y * 67.0;
+            let n_anch = n_bot + fwd_b * 343.0 + Vec3::Y * 67.0;
+            let mid_c = (s_bot + n_bot) * 0.5 + Vec3::Y * 78.0;
+            bridge_lines.push((to_norm(s_bot), to_norm(s_top)));
+            bridge_lines.push((to_norm(n_bot), to_norm(n_top)));
+            bridge_lines.push((to_norm(s_anch), to_norm(n_anch)));
+            bridge_lines.push((to_norm(s_anch), to_norm(s_top)));
+            bridge_lines.push((to_norm(s_top), to_norm(mid_c)));
+            bridge_lines.push((to_norm(mid_c), to_norm(n_top)));
+            bridge_lines.push((to_norm(n_top), to_norm(n_anch)));
+        }
+    }
+
+    // Choose a flattering default 3/4 orbit yaw looking diagonally across the light cone from behind-side!
+    let bearing_deg = fwd.x.atan2(-fwd.z).to_degrees();
+    let default_yaw_deg = (bearing_deg + 142.0).rem_euclid(360.0);
+
+    let visible_cone_cells_pct = if in_cone_total > 0 {
+        (in_cone_visible as f32 / in_cone_total as f32) * 100.0
+    } else {
+        0.0
+    };
+
+    CompositionMini3D {
+        grid_res,
+        grid_pts,
+        cells,
+        cones,
+        origin_norm: to_norm(origin),
+        origin_ground_norm: to_norm(Vec3::new(origin.x, cone.origin_elev_m, origin.z)),
+        target_norm: to_norm(target),
+        aim_hit_norm: to_norm(aim_hit_world),
+        target_los_clear,
+        sun_dir_norm: sun_vec.to_array(),
+        bridge_lines,
+        diorama_span_m,
+        min_elev_m,
+        max_elev_m,
+        visible_cone_cells_pct,
+        default_yaw_deg,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -627,5 +1020,46 @@ mod tests {
         assert_eq!(cone.focal_mm, 135.0);
         assert!(cone.nested_focals_mm[0] < cone.nested_focals_mm[1]);
         assert!(cone.nested_focals_mm[1] < cone.nested_focals_mm[2]);
+    }
+
+    #[test]
+    fn test_composition_mini_3d_diorama_has_visible_and_ridge_occluded_cells() {
+        let sc = synthetic_ridge_scene();
+        let origin = Vec3::new(0.0, 140.0, 400.0);
+        let target = Vec3::new(0.0, 580.0, -600.0);
+        let cone = CompositionCone::from_points(
+            origin,
+            target,
+            37.796,
+            -122.4,
+            140.0,
+            37.805,
+            -122.4,
+            580.0,
+            35.0,
+            true,
+            [20.0, 35.0, 70.0],
+            1,
+        );
+
+        let mini = build_composition_mini_3d(&cone, &sc, 245.0, 8.0);
+        assert_eq!(mini.grid_pts.len(), mini.grid_res * mini.grid_res);
+        assert_eq!(mini.cells.len(), (mini.grid_res - 1) * (mini.grid_res - 1));
+        assert_eq!(mini.cones.len(), 3, "Expected all 3 nested cones in mini 3D diorama");
+
+        let vis_count = mini.cells.iter().filter(|c| c.cone_band >= 0).count();
+        let occ_count = mini.cells.iter().filter(|c| c.occluded_in_cone).count();
+        assert!(
+            vis_count > 15,
+            "Expected front face of ridge to have visible painted cells, got {}",
+            vis_count
+        );
+        assert!(
+            occ_count > 5,
+            "Expected back valley behind ridge to be marked occluded, got {}",
+            occ_count
+        );
+        assert!(mini.diorama_span_m >= 500.0);
+        assert!(mini.max_elev_m > mini.min_elev_m + 200.0);
     }
 }

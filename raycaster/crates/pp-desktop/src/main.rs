@@ -18,13 +18,14 @@ use hud::{draw_hud, ClickInspectMode, HudContext, HudState, WeatherOverride};
 use landmarks::{find_preset, LandmarkPreset, PRESET_LANDMARKS};
 use pp_atmosphere::{AtmosphereTelemetry, FluidAtmosphere, GRID_NX, GRID_NY, GRID_NZ};
 use pp_render::{
-    build_city_landmarks_mesh, build_composition_cone_mesh, build_fluid_cloud_volume,
-    build_fluid_cloud_volume_with_sounding, build_streamed_terrain_scene_data,
-    default_srtm_cache_dir, download_offline_region_pack, fetch_osm_buildings_cached,
-    list_offline_region_packs, open_terrain_for_location, render_headless_png, CameraMode,
-    CompositionCone, CompositionTelemetry, FrameParams, OfflineRegionPackManifest,
-    OsmBuildingFootprint, PhotoRenderer, SceneCamera, SurfaceStyle, TerrainHit, TerrainSceneData,
-    TerrariumElevationSurface, TilePyramidCache, DEFAULT_TERRAIN_SPAN_M,
+    build_city_landmarks_mesh, build_composition_cone_mesh, build_composition_mini_3d,
+    build_fluid_cloud_volume, build_fluid_cloud_volume_with_sounding,
+    build_streamed_terrain_scene_data, default_srtm_cache_dir, download_offline_region_pack,
+    fetch_osm_buildings_cached, list_offline_region_packs, open_terrain_for_location,
+    render_headless_png, CameraMode, CompositionCone, CompositionMini3D, CompositionTelemetry,
+    FrameParams, OfflineRegionPackManifest, OsmBuildingFootprint, PhotoRenderer, SceneCamera,
+    SurfaceStyle, TerrainHit, TerrainSceneData, TerrariumElevationSurface, TilePyramidCache,
+    DEFAULT_TERRAIN_SPAN_M,
 };
 use pp_solar::solar_position;
 use pp_terrain::{meters_per_deg_lon, HybridTerrain, METERS_PER_DEG_LAT};
@@ -48,7 +49,7 @@ use pp_weather::{
     webcams::{
         fetch_live_webcam_frame, find_nearest_webcams, LoadedWebcamFrame, WebcamCandidate,
     },
-    TroposphericCorridorSlab, WeatherEngine, WeatherReport, WeatherVisualState,
+    ForecastQuantile, TroposphericCorridorSlab, WeatherEngine, WeatherReport, WeatherVisualState,
 };
 use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver};
@@ -419,6 +420,23 @@ fn run_live_benchmark(cli: &Cli) -> Result<()> {
             w.causal_reason
         );
     }
+    let pf = &rep2.verdict.probabilistic;
+    println!(
+        "[BENCH] Probabilistic Forecast (p10/p50/p90): Quality {}/{}/{} | Agree {}% | Low Cld {:.0}/{:.0}/{:.0}% | High Cld {:.0}/{:.0}/{:.0}% | Gate {:.0}–{:.0}% | Driver: {}",
+        pf.quality_p10,
+        pf.quality_p50,
+        pf.quality_p90,
+        pf.model_agreement_pct,
+        pf.cloud_low_p10_50_90[0],
+        pf.cloud_low_p10_50_90[1],
+        pf.cloud_low_p10_50_90[2],
+        pf.cloud_high_p10_50_90[0],
+        pf.cloud_high_p10_50_90[1],
+        pf.cloud_high_p10_50_90[2],
+        pf.gate_trans_p10_50_90[0],
+        pf.gate_trans_p10_50_90[2],
+        pf.uncertainty_driver
+    );
 
     let surf = TerrariumElevationSurface::new(Arc::new(TilePyramidCache::default()), 12);
     let mut bench_trails = discover_and_enrich_trails(
@@ -923,6 +941,7 @@ struct PhotoPlannerApp {
     grab_anchor: Option<Vec3>,
     surface_style: SurfaceStyle,
     weather_override: WeatherOverride,
+    forecast_quantile: ForecastQuantile,
     shadow_depth: f32,
     show_trees: bool,
     show_landmarks: bool,
@@ -982,6 +1001,7 @@ struct PhotoPlannerApp {
     custom_target: Option<(f64, f64, String)>,
     composition_cone: Option<CompositionCone>,
     composition_telemetry: Option<CompositionTelemetry>,
+    composition_mini_3d: Option<CompositionMini3D>,
     comp_focal_mm: f32,
     comp_show_nested: bool,
     comp_nested_focals: [f32; 3],
@@ -1071,6 +1091,7 @@ impl PhotoPlannerApp {
             grab_anchor: None,
             surface_style: SurfaceStyle::Photoreal,
             weather_override: WeatherOverride::Live,
+            forecast_quantile: ForecastQuantile::P50,
             shadow_depth: 1.24,
             show_trees: true,
             show_landmarks: true,
@@ -1126,6 +1147,7 @@ impl PhotoPlannerApp {
             custom_target: None,
             composition_cone: None,
             composition_telemetry: None,
+            composition_mini_3d: None,
             comp_focal_mm: 35.0,
             comp_show_nested: true,
             comp_nested_focals: [20.0, 35.0, 70.0],
@@ -1192,7 +1214,9 @@ impl PhotoPlannerApp {
             .as_ref()
             .map(|r| {
                 let h = (self.local_hour.round() as usize).min(23);
-                r.verdict_for_hour(h).1.visual_state
+                r.verdict_for_hour(h)
+                    .1
+                    .visual_state_for_quantile(self.forecast_quantile)
             })
             .unwrap_or_default();
         self.weather_override
@@ -1313,13 +1337,16 @@ impl PhotoPlannerApp {
             self.comp_primary_idx,
         );
         self.composition_cone = Some(cone);
+        self.hud.mini3d_user_orbited = false;
+        self.hud.spot_viz_mode_3d = true;
         self.refresh_composition_cone_mesh();
     }
 
-    /// Re-raycasts the 3D terrain-clipped nested frustum cone mesh and updates live composition telemetry.
+    /// Re-raycasts the 3D terrain-clipped nested frustum cone mesh, live telemetry, and interactive 3D mini-diorama.
     fn refresh_composition_cone_mesh(&mut self) {
         let (Some(cone), Some(ref sc)) = (self.composition_cone, &self.scene_arc) else {
             self.composition_telemetry = None;
+            self.composition_mini_3d = None;
             self.renderer.upload_composition_cone(&self.device, &[]);
             self.render_gen = self.render_gen.wrapping_add(1);
             return;
@@ -1330,6 +1357,7 @@ impl PhotoPlannerApp {
         let (sun_az, sun_el) =
             compute_sun(self.lat, self.lon, &self.date_str, self.local_hour, utc_off);
         self.composition_telemetry = Some(cone.compute_telemetry(sc, sun_az, sun_el));
+        self.composition_mini_3d = Some(build_composition_mini_3d(&cone, sc, sun_az, sun_el));
         self.render_gen = self.render_gen.wrapping_add(1);
     }
 
@@ -1365,6 +1393,7 @@ impl PhotoPlannerApp {
         self.custom_target = None;
         self.composition_cone = None;
         self.composition_telemetry = None;
+        self.composition_mini_3d = None;
         self.osm_buildings.clear();
         self.renderer.upload_composition_cone(&self.device, &[]);
         self.start_buildings_fetch(req_id, lat, lon);
@@ -2359,7 +2388,7 @@ impl eframe::App for PhotoPlannerApp {
             .map(|r| r.verdict_for_hour(self.local_hour.round() as usize).1);
         let base_visual = scrubbed_verdict
             .as_ref()
-            .map(|v| v.visual_state)
+            .map(|v| v.visual_state_for_quantile(self.forecast_quantile))
             .unwrap_or_default();
         let active_visual = self
             .weather_override
@@ -2378,7 +2407,7 @@ impl eframe::App for PhotoPlannerApp {
             .map(|r| r.verdict_for_hour(self.local_hour.round() as usize).1);
         let base_visual = scrubbed_verdict
             .as_ref()
-            .map(|v| v.visual_state)
+            .map(|v| v.visual_state_for_quantile(self.forecast_quantile))
             .unwrap_or_default();
         let active_visual = self
             .weather_override
@@ -2417,11 +2446,18 @@ impl eframe::App for PhotoPlannerApp {
             self.start_cloud_wind_step();
         }
 
-        // Re-color 3D trail ribbons smoothly live as user scrubs solar time
-        if (self.local_hour - self.last_trail_recolor_hour).abs() >= 0.12 && !self.trails.is_empty()
+        // Re-color 3D trail ribbons & update composition mini-3D sun shading smoothly as user scrubs solar time
+        if (self.local_hour - self.last_trail_recolor_hour).abs() >= 0.12
+            && (!self.trails.is_empty() || self.composition_cone.is_some())
         {
             self.last_trail_recolor_hour = self.local_hour;
-            self.rebuild_shaded_trails(false);
+            if !self.trails.is_empty() {
+                self.rebuild_shaded_trails(false);
+            }
+            if let (Some(cone), Some(ref sc)) = (self.composition_cone, &self.scene_arc) {
+                self.composition_telemetry = Some(cone.compute_telemetry(sc, sun_az, sun_el));
+                self.composition_mini_3d = Some(build_composition_mini_3d(&cone, sc, sun_az, sun_el));
+            }
         }
 
         // Keyboard map navigation (WASD / Arrows pan, Q/E rotate, R resets view)
@@ -2897,6 +2933,7 @@ impl eframe::App for PhotoPlannerApp {
             sun_el_deg: sun_el,
             surface_style: &mut self.surface_style,
             weather_override: &mut self.weather_override,
+            forecast_quantile: self.forecast_quantile,
             shadow_depth: &mut self.shadow_depth,
             show_trees: &mut self.show_trees,
             show_landmarks: &mut self.show_landmarks,
@@ -2919,6 +2956,7 @@ impl eframe::App for PhotoPlannerApp {
             clicked_hit: self.clicked_hit,
             composition_cone: self.composition_cone.as_ref(),
             composition_telemetry: self.composition_telemetry.as_ref(),
+            composition_mini_3d: self.composition_mini_3d.as_ref(),
             spot_inspection: self.spot_inspection.as_ref(),
             sightline_report: self.sightline_report.as_ref(),
             sightline_loading: self.sightline_loading,
@@ -3227,7 +3265,13 @@ impl eframe::App for PhotoPlannerApp {
         if actions.clear_composition_cone {
             self.composition_cone = None;
             self.composition_telemetry = None;
+            self.composition_mini_3d = None;
             self.renderer.upload_composition_cone(&self.device, &[]);
+            self.render_gen = self.render_gen.wrapping_add(1);
+        }
+        if let Some(q) = actions.set_forecast_quantile {
+            self.forecast_quantile = q;
+            self.weather_override = WeatherOverride::Live;
             self.render_gen = self.render_gen.wrapping_add(1);
         }
 
@@ -3246,7 +3290,7 @@ impl eframe::App for PhotoPlannerApp {
             .map(|r| {
                 r.verdict_for_hour(self.local_hour.round() as usize)
                     .1
-                    .visual_state
+                    .visual_state_for_quantile(self.forecast_quantile)
             })
             .unwrap_or_default();
         let post_active_vis = self

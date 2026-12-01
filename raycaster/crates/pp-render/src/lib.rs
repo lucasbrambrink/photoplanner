@@ -15,8 +15,8 @@ pub use city::{
     build_city_landmarks_mesh, fetch_osm_buildings_cached, LandmarkVertex, OsmBuildingFootprint,
 };
 pub use composition::{
-    build_composition_cone_mesh, CompositionCone, CompositionTelemetry, LensTrioPreset,
-    NESTED_CONE_COLORS_RGB,
+    build_composition_cone_mesh, build_composition_mini_3d, CompositionCone, CompositionMini3D,
+    CompositionTelemetry, LensTrioPreset, Mini3DCell, Mini3DCone, NESTED_CONE_COLORS_RGB,
 };
 pub use imagery::{default_imagery_cache_dir, fetch_nested_imagery, NestedImageryAtlases};
 pub use mesh::{

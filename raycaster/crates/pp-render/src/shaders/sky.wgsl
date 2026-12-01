@@ -106,10 +106,12 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let h_curve = pow(1.0 - up, 4.4);
     var sky = mix(zenith, horizon, h_curve);
 
-    // Subtle Belt of Venus rose-lavender glow low on anti-solar horizon during clear golden hour
+    // Subtle Belt of Venus rose-lavender glow + deep slate-indigo Earth's Shadow rising opposite sunset!
     let anti_sun = clamp(1.0 - sun_az_align, 0.0, 1.0);
-    let venus_band = smoothstep(0.0, 0.08, up) * (1.0 - smoothstep(0.08, 0.28, up)) * pow(anti_sun, 1.5);
-    sky += vec3<f32>(0.34, 0.14, 0.24) * venus_band * (warm_beam_fac * 0.38 + twilight * 0.45 * (1.0 - overcast)) * (1.0 - overcast * 0.95);
+    let earth_shadow = (1.0 - smoothstep(0.015, 0.095, up)) * pow(anti_sun, 1.8) * (golden * 0.45 + twilight * 0.95) * (1.0 - overcast * 0.95);
+    sky = mix(sky, vec3<f32>(0.028, 0.044, 0.105) * (0.25 + 0.75 * day_fac), clamp(earth_shadow * 0.75, 0.0, 0.75));
+    let venus_band = smoothstep(0.03, 0.11, up) * (1.0 - smoothstep(0.11, 0.30, up)) * pow(anti_sun, 1.5);
+    sky += vec3<f32>(0.38, 0.15, 0.26) * venus_band * (warm_beam_fac * 0.42 + twilight * 0.55 * (1.0 - overcast)) * (1.0 - overcast * 0.95);
 
     // Mie forward-scattering solar aureole & crisp sun disc (vanishes cleanly when overcast/snow blocks beam!)
     let collimated = clamp(beam_trans * (1.0 - overcast * 0.90), 0.0, 1.0);
