@@ -1719,6 +1719,7 @@ mod tests {
             corridor_stations: Vec::new(),
             tropospheric_hourly: Vec::new(),
             corridor_slab: None,
+            goes_nowcast: None,
             verdict,
         };
 

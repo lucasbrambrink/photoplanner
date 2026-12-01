@@ -235,8 +235,30 @@ impl TroposphericCorridorSlab {
         target_elev_m: f32,
         sun_el_deg: f32,
     ) -> Self {
+        Self::from_forecast_with_goes(
+            stations,
+            tropospheric_levels,
+            visual,
+            target_elev_m,
+            sun_el_deg,
+            None,
+        )
+    }
+
+    /// Builds the `64 × 32` tropospheric corridor slab with optional live GOES-18 / GOES-19
+    /// advected satellite cloud fusion (`0..4.5 hr` lead window), so 3D clouds & horizon light rays
+    /// reflect real observed offshore cloud decks and clearing edges!
+    pub fn from_forecast_with_goes(
+        stations: &[CorridorStationProfile],
+        tropospheric_levels: &[TroposphericLevel],
+        visual: &WeatherVisualState,
+        target_elev_m: f32,
+        sun_el_deg: f32,
+        goes: Option<&crate::goes::GoesNowcastReport>,
+    ) -> Self {
         let mut sorted_stations = stations.to_vec();
         sorted_stations.sort_by(|a, b| a.distance_km.total_cmp(&b.distance_km));
+        let active_goes = goes.filter(|g| g.fusion_weight > 0.02);
 
         let mut liq_grid = vec![0.0_f32; SLAB_DIST_BINS * SLAB_ALT_BINS];
         let mut ice_grid = vec![0.0_f32; SLAB_DIST_BINS * SLAB_ALT_BINS];
@@ -249,6 +271,7 @@ impl TroposphericCorridorSlab {
             } else {
                 0.0
             };
+            let sat_layers = active_goes.map(|g| (g.fusion_weight, g.sample_advected_corridor(d_km)));
 
             for iy in 0..SLAB_ALT_BINS {
                 let z_m = slab_bin_to_alt_m(iy, SLAB_ALT_BINS, SLAB_MAX_ALT_M);
@@ -264,6 +287,18 @@ impl TroposphericCorridorSlab {
                         liq = liq * (1.0 - sounding_w) + s_liq * sounding_w;
                         ice = ice * (1.0 - sounding_w) + s_ice * sounding_w;
                     }
+                }
+
+                // Fuse live advected GOES-18 / GOES-19 satellite corridor layers into 3D GPU slab!
+                if let Some((sw, (s_low, s_mid, s_high))) = sat_layers {
+                    let f_low = smoothstep(80.0, 420.0, z_m) * (1.0 - smoothstep(1600.0, 2500.0, z_m));
+                    let f_mid = smoothstep(2600.0, 3400.0, z_m) * (1.0 - smoothstep(5500.0, 6600.0, z_m));
+                    let f_high = smoothstep(7000.0, 7900.0, z_m) * (1.0 - smoothstep(10_600.0, 11_800.0, z_m));
+                    let sat_liq = (s_low * f_low * 0.92).max(s_mid * f_mid * 0.68);
+                    let sat_ice = (s_high * f_high * 0.85).max(s_mid * f_mid * 0.35);
+                    let blend = (sw * 0.88).clamp(0.0, 0.78);
+                    liq = liq * (1.0 - blend) + sat_liq * blend;
+                    ice = ice * (1.0 - blend) + sat_ice * blend;
                 }
 
                 // Ensure active NWS-fused rain/snow at origin is never starved of near-field nimbostratus!

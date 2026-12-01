@@ -437,6 +437,38 @@ fn run_live_benchmark(cli: &Cli) -> Result<()> {
         pf.gate_trans_p10_50_90[2],
         pf.uncertainty_driver
     );
+    if let Some(ref g) = rep2.goes_nowcast {
+        let delta_str = pf
+            .satellite_delta
+            .as_ref()
+            .map(|d| format!("Score {} -> {} ({:+} vs models)", d.raw_model_p50_score, d.fused_p50_score, d.score_delta))
+            .unwrap_or_else(|| "Outside 4.5h fusion window".to_string());
+        let edge_str = g
+            .cloud_edge_distance_km
+            .map(|d| {
+                let kind = if g.clearing_approaching == Some(true) { "Clearing" } else { "Cloud wall" };
+                let eta = g.edge_eta_minutes.map(|m| format!(" ETA ~{}m", m)).unwrap_or_default();
+                format!("{} {:.0}km{}", kind, d, eta)
+            })
+            .unwrap_or_else(|| "Uniform sky".to_string());
+        println!(
+            "[BENCH] {} Satellite Nowcast (age {}m, lead {:+.1}h, w={:.0}%): Gate {:.0}% | L/M/H {:.0}/{:.0}/{:.0}% | {} | Motion {:.0} mph ({}) | {}",
+            g.satellite.short_name(),
+            g.scan_age_minutes,
+            g.lead_hours,
+            g.fusion_weight * 100.0,
+            g.gate_transmittance_pct,
+            g.overhead_low_pct,
+            g.overhead_mid_pct,
+            g.overhead_high_pct,
+            edge_str,
+            g.motion.speed_mph,
+            if g.motion.used_optical_flow { "optical-flow" } else { "steering-wind" },
+            delta_str
+        );
+    } else {
+        println!("[BENCH] GOES Satellite Nowcast: unavailable (offline, outside CONUS, or >18h lead)");
+    }
 
     let surf = TerrariumElevationSurface::new(Arc::new(TilePyramidCache::default()), 12);
     let mut bench_trails = discover_and_enrich_trails(
@@ -1010,6 +1042,8 @@ struct PhotoPlannerApp {
     spot_inspection: Option<SpotInspectionReport>,
 
     weather_report: Option<WeatherReport>,
+    use_satellite_nowcast: bool,
+    goes_radar_texture: Option<egui::TextureHandle>,
     weather_error: Option<String>,
 
     place_results: Vec<PlaceSearchResult>,
@@ -1155,6 +1189,8 @@ impl PhotoPlannerApp {
             sightline_report: None,
             spot_inspection: None,
             weather_report: None,
+            use_satellite_nowcast: true,
+            goes_radar_texture: None,
             weather_error: None,
             place_results: Vec::new(),
             place_error: None,
@@ -1214,7 +1250,7 @@ impl PhotoPlannerApp {
             .as_ref()
             .map(|r| {
                 let h = (self.local_hour.round() as usize).min(23);
-                r.verdict_for_hour(h)
+                r.verdict_for_hour_with_sat(h, self.use_satellite_nowcast)
                     .1
                     .visual_state_for_quantile(self.forecast_quantile)
             })
@@ -1404,6 +1440,7 @@ impl PhotoPlannerApp {
         self.webcams.clear();
         self.webcam_frame = None;
         self.webcam_texture = None;
+        self.goes_radar_texture = None;
         self.webcam_error = None;
         self.cloud_solver = None;
         self.cloud_telemetry = None;
@@ -1691,7 +1728,7 @@ impl PhotoPlannerApp {
         sun_el: f32,
     ) {
         let ov_id = match self.weather_override {
-            WeatherOverride::Live => 0u8,
+            WeatherOverride::Live => if self.use_satellite_nowcast { 0u8 } else { 10u8 },
             WeatherOverride::GoldenClear => 1u8,
             WeatherOverride::Rainstorm => 2u8,
             WeatherOverride::Snowstorm => 3u8,
@@ -1721,12 +1758,18 @@ impl PhotoPlannerApp {
             let slab = if self.weather_override == WeatherOverride::Live {
                 if let Some(ref rep) = self.weather_report {
                     let tropo = rep.tropospheric_levels_for_hour(h_idx);
-                    TroposphericCorridorSlab::from_forecast(
+                    let goes_h = if self.use_satellite_nowcast {
+                        rep.goes_for_hour(h_idx)
+                    } else {
+                        None
+                    };
+                    TroposphericCorridorSlab::from_forecast_with_goes(
                         &rep.corridor_stations,
                         tropo,
                         &weather,
                         self.center_elev_m,
                         sun_el,
+                        goes_h.as_ref(),
                     )
                 } else {
                     TroposphericCorridorSlab::from_visual_state(
@@ -2183,6 +2226,19 @@ impl PhotoPlannerApp {
                         self.local_hour = exact_golden_ss;
                     }
                     self.weather_error = None;
+                    if let Some(ref g) = report.goes_nowcast {
+                        let d = g.radar_dim as usize;
+                        if d > 0 && g.radar_rgba.len() == d * d * 4 {
+                            let img = egui::ColorImage::from_rgba_unmultiplied([d, d], &g.radar_rgba);
+                            self.goes_radar_texture = Some(ctx.load_texture(
+                                "pp_goes_corridor_radar",
+                                img,
+                                egui::TextureOptions::LINEAR,
+                            ));
+                        }
+                    } else {
+                        self.goes_radar_texture = None;
+                    }
                     self.weather_report = Some(*report);
                     self.last_slab_sig = None;
                     self.render_gen = self.render_gen.wrapping_add(1);
@@ -2385,7 +2441,13 @@ impl eframe::App for PhotoPlannerApp {
         let scrubbed_verdict = self
             .weather_report
             .as_ref()
-            .map(|r| r.verdict_for_hour(self.local_hour.round() as usize).1);
+            .map(|r| {
+                r.verdict_for_hour_with_sat(
+                    self.local_hour.round() as usize,
+                    self.use_satellite_nowcast,
+                )
+                .1
+            });
         let base_visual = scrubbed_verdict
             .as_ref()
             .map(|v| v.visual_state_for_quantile(self.forecast_quantile))
@@ -2404,7 +2466,17 @@ impl eframe::App for PhotoPlannerApp {
         let scrubbed_verdict = self
             .weather_report
             .as_ref()
-            .map(|r| r.verdict_for_hour(self.local_hour.round() as usize).1);
+            .map(|r| {
+                r.verdict_for_hour_with_sat(
+                    self.local_hour.round() as usize,
+                    self.use_satellite_nowcast,
+                )
+                .1
+            });
+        let active_goes_nowcast = self
+            .weather_report
+            .as_ref()
+            .and_then(|r| r.goes_for_hour(self.local_hour.round() as usize));
         let base_visual = scrubbed_verdict
             .as_ref()
             .map(|v| v.visual_state_for_quantile(self.forecast_quantile))
@@ -2934,6 +3006,9 @@ impl eframe::App for PhotoPlannerApp {
             surface_style: &mut self.surface_style,
             weather_override: &mut self.weather_override,
             forecast_quantile: self.forecast_quantile,
+            use_satellite_nowcast: self.use_satellite_nowcast,
+            active_goes_nowcast: active_goes_nowcast.as_ref(),
+            goes_radar_texture: self.goes_radar_texture.as_ref(),
             shadow_depth: &mut self.shadow_depth,
             show_trees: &mut self.show_trees,
             show_landmarks: &mut self.show_landmarks,
@@ -3274,6 +3349,15 @@ impl eframe::App for PhotoPlannerApp {
             self.weather_override = WeatherOverride::Live;
             self.render_gen = self.render_gen.wrapping_add(1);
         }
+        if let Some(use_sat) = actions.toggle_satellite_nowcast {
+            self.use_satellite_nowcast = use_sat;
+            self.weather_override = WeatherOverride::Live;
+            self.last_slab_sig = None;
+            self.render_gen = self.render_gen.wrapping_add(1);
+            if !self.trails.is_empty() {
+                self.rebuild_shaded_trails(false);
+            }
+        }
 
         // Check if input or HUD controls mutated 3D scene state AFTER render_frame ran on this frame.
         let post_utc_off = self.weather_report.as_ref().map(|r| r.utc_offset_seconds);
@@ -3288,9 +3372,12 @@ impl eframe::App for PhotoPlannerApp {
             .weather_report
             .as_ref()
             .map(|r| {
-                r.verdict_for_hour(self.local_hour.round() as usize)
-                    .1
-                    .visual_state_for_quantile(self.forecast_quantile)
+                r.verdict_for_hour_with_sat(
+                    self.local_hour.round() as usize,
+                    self.use_satellite_nowcast,
+                )
+                .1
+                .visual_state_for_quantile(self.forecast_quantile)
             })
             .unwrap_or_default();
         let post_active_vis = self

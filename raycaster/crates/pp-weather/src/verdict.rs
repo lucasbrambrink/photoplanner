@@ -7,6 +7,7 @@
 //! - Plain-English "Boom-or-bust" swing warning ONLY when `p90 - p10 >= 32 pp`.
 //! - Full `p10 / p50 / p90` & model consensus retained cleanly for the expandable drawer.
 
+use crate::goes::GoesNowcastReport;
 use crate::nws::NwsForecastSummary;
 use crate::open_meteo::{HourlySurfacePoint, ModelConsensus};
 use pp_raycast::{CorridorRayResult, SkyDomeFireReport};
@@ -196,6 +197,20 @@ impl ForecastQuantile {
     }
 }
 
+/// Diagnostic delta comparing live GOES satellite fusion against the raw 4-model NWP baseline.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct SatelliteFusionDelta {
+    pub satellite_label: String,
+    pub scan_age_minutes: u32,
+    pub lead_hours: f32,
+    pub fusion_weight: f32,
+    pub raw_model_p50_score: u8,
+    pub fused_p50_score: u8,
+    pub score_delta: i16,
+    pub gate_trans_sat_pct: f32,
+    pub callout: String,
+}
+
 /// True continuous multi-model `p10 / p50 / p90` joint probabilistic forecast distribution.
 /// Rather than snapping to discrete weather archetypes, each quantile synthesizes a physically
 /// self-consistent combination of cloud layers, horizon gate transmittance, precip phase, and fog.
@@ -217,6 +232,9 @@ pub struct ProbabilisticForecast {
     pub model_agreement_pct: f32,
     /// Human-readable explanation of the primary driver of uncertainty (or model consensus)
     pub uncertainty_driver: String,
+    /// Present when live GOES-18/GOES-19 satellite nowcasting was fused (`0–4.5 hr` lead window)
+    #[serde(default)]
+    pub satellite_delta: Option<SatelliteFusionDelta>,
     /// Continuous 3D visual state for each quantile (`p50` is the default best-estimate render!)
     pub visual_p10: WeatherVisualState,
     pub visual_p50: WeatherVisualState,
@@ -313,6 +331,35 @@ pub fn synthesize_verdict(
     hrrr_is_snow: Option<bool>,
     hrrr_gust_kmh: Option<f64>,
     hrrr_aod: Option<f64>,
+) -> ActionableVerdict {
+    synthesize_verdict_with_satellite(
+        surface,
+        target_elev_m,
+        corridor,
+        sky_dome,
+        consensus,
+        nws,
+        hrrr_precip_mm_hr,
+        hrrr_is_snow,
+        hrrr_gust_kmh,
+        hrrr_aod,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn synthesize_verdict_with_satellite(
+    surface: &HourlySurfacePoint,
+    target_elev_m: f64,
+    corridor: Option<&CorridorRayResult>,
+    sky_dome: Option<&SkyDomeFireReport>,
+    consensus: &ModelConsensus,
+    nws: Option<&NwsForecastSummary>,
+    hrrr_precip_mm_hr: Option<f64>,
+    hrrr_is_snow: Option<bool>,
+    hrrr_gust_kmh: Option<f64>,
+    hrrr_aod: Option<f64>,
+    goes: Option<&GoesNowcastReport>,
 ) -> ActionableVerdict {
     let temp_f = surface.temp_c * 1.8 + 32.0;
     let wind_mph = surface.wind_speed_kmh * 0.621371;
@@ -682,24 +729,34 @@ pub fn synthesize_verdict(
         best_fire_score as f32,
         beam_rgb,
         fog_density,
+        goes,
     );
 
     // Default 3D scene visual state = `p50` continuous Best Estimate across the full distribution!
     let visual_state = probabilistic.visual_p50;
 
     // Continuous Best-Estimate (`p50`) Sunset / Sunrise Quality Grade & causal summary
-    let (raw_light_score, _, light_quality_summary) =
-        evaluate_sunset_quality(
-            surface,
-            target_elev_m,
-            precip_kind,
-            visual_state.direct_transmittance,
-            (visual_state.sky_fire_intensity * 100.0).max(best_fire_score as f32),
-            visual_state.fog_density,
-            aod_val,
-        );
+    let mut s_fused = surface.clone();
+    s_fused.cloud_low_pct = probabilistic.cloud_low_p10_50_90[1] as f64;
+    s_fused.cloud_mid_pct = probabilistic.cloud_mid_p10_50_90[1] as f64;
+    s_fused.cloud_high_pct = probabilistic.cloud_high_p10_50_90[1] as f64;
+    s_fused.cloud_total_pct = s_fused
+        .cloud_low_pct
+        .max(s_fused.cloud_mid_pct)
+        .max(s_fused.cloud_high_pct);
+    let (raw_light_score, _, light_quality_summary) = evaluate_sunset_quality(
+        &s_fused,
+        target_elev_m,
+        precip_kind,
+        visual_state.direct_transmittance,
+        (visual_state.sky_fire_intensity * 100.0).max(best_fire_score as f32),
+        visual_state.fog_density,
+        aod_val,
+    );
     // Keep reported score cleanly anchored inside `[quality_p10, quality_p90]`
-    let light_quality_score = probabilistic.quality_p50.max(raw_light_score.min(probabilistic.quality_p90));
+    let light_quality_score = probabilistic
+        .quality_p50
+        .max(raw_light_score.min(probabilistic.quality_p90));
     let light_quality_grade = SunsetQualityGrade::from_score(light_quality_score);
 
     ActionableVerdict {
@@ -710,9 +767,9 @@ pub fn synthesize_verdict(
         confidence,
         swing_warning,
         hazards,
-        light_p10_pct: p10,
+        light_p10_pct: probabilistic.gate_trans_p10_50_90[0] as f64,
         light_p50_pct: (visual_state.direct_transmittance * 100.0) as f64,
-        light_p90_pct: p90,
+        light_p90_pct: probabilistic.gate_trans_p10_50_90[2] as f64,
         light_quality_score,
         light_quality_grade,
         light_quality_summary,
@@ -912,6 +969,19 @@ fn synthesize_continuous_visual_state(
     (vis, precip_kind)
 }
 
+/// Shifts a `[p10, p50, p90]` quantile triple toward a live satellite observation `obs` with
+/// weight `w` (`0..=0.80`) while narrowing the spread proportionally to observational precision.
+fn fuse_quantile_with_sat(q: [f32; 3], obs: f32, w: f32, min_half_spread: f32, lo: f32, hi: f32) -> [f32; 3] {
+    let w = w.clamp(0.0, 0.85);
+    let shrink = 1.0 - 0.52 * w;
+    let p50 = (q[1] * (1.0 - w) + obs * w).clamp(lo, hi);
+    let half_lo = ((q[1] - q[0]).max(0.0) * shrink).max(min_half_spread);
+    let half_hi = ((q[2] - q[1]).max(0.0) * shrink).max(min_half_spread);
+    let p10 = (p50 - half_lo).clamp(lo, p50);
+    let p90 = (p50 + half_hi).clamp(p50, hi);
+    [p10, p50, p90]
+}
+
 #[allow(clippy::too_many_arguments)]
 fn build_probabilistic_forecast(
     surface: &HourlySurfacePoint,
@@ -930,75 +1000,14 @@ fn build_probabilistic_forecast(
     sky_fire_score: f32,
     beam_rgb: [f32; 3],
     base_fog_density: f32,
+    goes: Option<&GoesNowcastReport>,
 ) -> ProbabilisticForecast {
-    let low_q = ensemble_quantiles(&consensus.cloud_low_pcts, surface.cloud_low_pct, 10.0, 0.0, 100.0);
-    let mid_q = ensemble_quantiles(&consensus.cloud_mid_pcts, surface.cloud_mid_pct, 10.0, 0.0, 100.0);
-    let high_q = ensemble_quantiles(&consensus.cloud_high_pcts, surface.cloud_high_pct, 12.0, 0.0, 100.0);
+    let raw_low_q = ensemble_quantiles(&consensus.cloud_low_pcts, surface.cloud_low_pct, 10.0, 0.0, 100.0);
+    let raw_mid_q = ensemble_quantiles(&consensus.cloud_mid_pcts, surface.cloud_mid_pct, 10.0, 0.0, 100.0);
+    let raw_high_q = ensemble_quantiles(&consensus.cloud_high_pcts, surface.cloud_high_pct, 12.0, 0.0, 100.0);
     let prec_q = ensemble_quantiles(&consensus.precip_mm_vals, precip_mm, 0.0, 0.0, 25.0);
+    let raw_gate_q = [gate_p10 as f32, gate_p50 as f32, gate_p90 as f32];
     let is_thunder = matches!(precip_kind, PrecipKind::Thunderstorm);
-
-    // P10 (Pessimistic 10th percentile for photography light): heavier low/mid clouds & precip, tighter gate
-    let (visual_p10, pk10) = synthesize_continuous_visual_state(
-        surface,
-        target_elev_m,
-        low_q[2],
-        mid_q[2],
-        high_q[2],
-        prec_q[2],
-        (snow_cm as f32) * 1.25,
-        (surface.precip_prob_pct as f32 + 12.0).clamp(0.0, 100.0),
-        gate_p10 as f32,
-        snow_line_m,
-        wind_east_ms,
-        wind_north_ms,
-        (aod_550 * 1.25).min(0.85),
-        sky_fire_score * 0.45,
-        beam_rgb,
-        (base_fog_density * 1.25).min(0.92),
-        is_thunder,
-    );
-
-    // P50 (Best Estimate — Continuous Expected Combination of All Physical Conditions)
-    let (visual_p50, pk50) = synthesize_continuous_visual_state(
-        surface,
-        target_elev_m,
-        low_q[1],
-        mid_q[1],
-        high_q[1],
-        prec_q[1],
-        snow_cm as f32,
-        surface.precip_prob_pct as f32,
-        gate_p50 as f32,
-        snow_line_m,
-        wind_east_ms,
-        wind_north_ms,
-        aod_550,
-        sky_fire_score,
-        beam_rgb,
-        base_fog_density,
-        is_thunder,
-    );
-
-    // P90 (Optimistic 90th percentile for photography light): clearing low stratus, open horizon gate, intact cirrus canvas
-    let (visual_p90, pk90) = synthesize_continuous_visual_state(
-        surface,
-        target_elev_m,
-        low_q[0],
-        mid_q[0],
-        high_q[1].max(high_q[0]),
-        prec_q[0],
-        (snow_cm as f32) * 0.45,
-        (surface.precip_prob_pct as f32 - 18.0).clamp(0.0, 100.0),
-        gate_p90 as f32,
-        snow_line_m,
-        wind_east_ms,
-        wind_north_ms,
-        (aod_550 * 0.85).max(0.04),
-        (sky_fire_score * 1.15).min(100.0),
-        beam_rgb,
-        (base_fog_density * 0.65).clamp(0.0, 0.90),
-        false,
-    );
 
     let eval_with = |vis: &WeatherVisualState, pk: PrecipKind, low: f32, mid: f32, high: f32, pop: f32| -> u8 {
         let mut s_pt = surface.clone();
@@ -1019,6 +1028,118 @@ fn build_probabilistic_forecast(
         .0
     };
 
+    // Baseline raw 4-model NWP p50 score (computed before satellite fusion so we can report exact Δ!)
+    let (raw_vis_p50, raw_pk50) = synthesize_continuous_visual_state(
+        surface,
+        target_elev_m,
+        raw_low_q[1],
+        raw_mid_q[1],
+        raw_high_q[1],
+        prec_q[1],
+        snow_cm as f32,
+        surface.precip_prob_pct as f32,
+        raw_gate_q[1],
+        snow_line_m,
+        wind_east_ms,
+        wind_north_ms,
+        aod_550,
+        sky_fire_score,
+        beam_rgb,
+        base_fog_density,
+        is_thunder,
+    );
+    let raw_model_p50_score = eval_with(
+        &raw_vis_p50,
+        raw_pk50,
+        raw_low_q[1],
+        raw_mid_q[1],
+        raw_high_q[1],
+        surface.precip_prob_pct as f32,
+    );
+
+    // Apply time-decaying Bayesian GOES-18 / GOES-19 satellite fusion when within 0..4.5 hr!
+    let active_goes = goes.filter(|g| g.fusion_weight > 0.02);
+    let (low_q, mid_q, high_q, gate_q, fused_fog_density, sat_w) = if let Some(g) = active_goes {
+        let w = g.fusion_weight.clamp(0.0, 0.80);
+        let lq = fuse_quantile_with_sat(raw_low_q, g.overhead_low_pct, w, 5.0, 0.0, 100.0);
+        let mq = fuse_quantile_with_sat(raw_mid_q, g.overhead_mid_pct, w, 6.0, 0.0, 100.0);
+        let hq = fuse_quantile_with_sat(raw_high_q, g.overhead_high_pct, w, 6.0, 0.0, 100.0);
+        let gq = fuse_quantile_with_sat(raw_gate_q, g.gate_transmittance_pct, w, 5.0, 2.0, 99.0);
+        // Coastal marine fog adjustment: if GOES sees clear low layer at coastal elev, reduce stale fog
+        let sat_fog = if target_elev_m < 1400.0 && g.overhead_low_pct >= 42.0 {
+            ((g.overhead_low_pct - 25.0) / 100.0).clamp(0.12, 0.78)
+        } else {
+            0.0
+        };
+        let fg = (base_fog_density * (1.0 - w * 0.72) + sat_fog * (w * 0.72)).clamp(0.0, 0.92);
+        (lq, mq, hq, gq, fg, w)
+    } else {
+        (raw_low_q, raw_mid_q, raw_high_q, raw_gate_q, base_fog_density, 0.0)
+    };
+
+    // P10 (Pessimistic 10th percentile for photography light): heavier low/mid clouds & precip, tighter gate
+    let (visual_p10, pk10) = synthesize_continuous_visual_state(
+        surface,
+        target_elev_m,
+        low_q[2],
+        mid_q[2],
+        high_q[2],
+        prec_q[2],
+        (snow_cm as f32) * 1.25,
+        (surface.precip_prob_pct as f32 + 12.0 * (1.0 - sat_w * 0.4)).clamp(0.0, 100.0),
+        gate_q[0],
+        snow_line_m,
+        wind_east_ms,
+        wind_north_ms,
+        (aod_550 * 1.25).min(0.85),
+        sky_fire_score * 0.45,
+        beam_rgb,
+        (fused_fog_density * 1.25).min(0.92),
+        is_thunder,
+    );
+
+    // P50 (Best Estimate — Continuous Expected Combination of All Physical Conditions)
+    let (visual_p50, pk50) = synthesize_continuous_visual_state(
+        surface,
+        target_elev_m,
+        low_q[1],
+        mid_q[1],
+        high_q[1],
+        prec_q[1],
+        snow_cm as f32,
+        surface.precip_prob_pct as f32,
+        gate_q[1],
+        snow_line_m,
+        wind_east_ms,
+        wind_north_ms,
+        aod_550,
+        sky_fire_score,
+        beam_rgb,
+        fused_fog_density,
+        is_thunder,
+    );
+
+    // P90 (Optimistic 90th percentile for photography light): clearing low stratus, open horizon gate, intact cirrus canvas
+    let (visual_p90, pk90) = synthesize_continuous_visual_state(
+        surface,
+        target_elev_m,
+        low_q[0],
+        mid_q[0],
+        high_q[1].max(high_q[0]),
+        prec_q[0],
+        (snow_cm as f32) * 0.45,
+        (surface.precip_prob_pct as f32 - 18.0 * (1.0 - sat_w * 0.4)).clamp(0.0, 100.0),
+        gate_q[2],
+        snow_line_m,
+        wind_east_ms,
+        wind_north_ms,
+        (aod_550 * 0.85).max(0.04),
+        (sky_fire_score * 1.15).min(100.0),
+        beam_rgb,
+        (fused_fog_density * 0.65).clamp(0.0, 0.90),
+        false,
+    );
+
     let raw_q10 = eval_with(&visual_p10, pk10, low_q[2], mid_q[2], high_q[2], (surface.precip_prob_pct as f32 + 12.0).min(100.0));
     let raw_q50 = eval_with(&visual_p50, pk50, low_q[1], mid_q[1], high_q[1], surface.precip_prob_pct as f32);
     let raw_q90 = eval_with(&visual_p90, pk90, low_q[0], mid_q[0], high_q[1].max(high_q[0]), (surface.precip_prob_pct as f32 - 18.0).max(0.0));
@@ -1030,14 +1151,53 @@ fn build_probabilistic_forecast(
     // Diagnose model consensus & primary uncertainty driver in plain English
     let low_span = (low_q[2] - low_q[0]).abs();
     let mid_span = (mid_q[2] - mid_q[0]).abs();
-    let gate_span = (gate_p90 - gate_p10).abs() as f32;
+    let gate_span = (gate_q[2] - gate_q[0]).abs();
     let prec_span = (prec_q[2] - prec_q[0]).abs();
-    let model_agreement_pct = (100.0 - consensus.spread_cloud_pct as f32 * 0.72 - gate_span * 0.25)
-        .clamp(22.0, 98.0)
-        .round();
+    let base_agree = 100.0 - consensus.spread_cloud_pct as f32 * 0.72 - gate_span * 0.25;
+    let model_agreement_pct = (base_agree + sat_w * 28.0).clamp(22.0, 98.0).round();
+
+    let satellite_delta = active_goes.map(|g| {
+        let delta = quality_p50 as i16 - raw_model_p50_score as i16;
+        SatelliteFusionDelta {
+            satellite_label: g.satellite.short_name().to_string(),
+            scan_age_minutes: g.scan_age_minutes,
+            lead_hours: g.lead_hours,
+            fusion_weight: sat_w,
+            raw_model_p50_score,
+            fused_p50_score: quality_p50,
+            score_delta: delta,
+            gate_trans_sat_pct: g.gate_transmittance_pct,
+            callout: g.summary_line.clone(),
+        }
+    });
 
     let n_models = consensus.model_names.len().max(1);
-    let uncertainty_driver = if quality_p90.saturating_sub(quality_p10) <= 14 {
+    let uncertainty_driver = if let Some(ref sd) = satellite_delta {
+        if sd.score_delta >= 5 {
+            format!(
+                "{} live nowcast ({:.0}% wt) upgraded light {:+} pts vs {} models",
+                sd.satellite_label,
+                sd.fusion_weight * 100.0,
+                sd.score_delta,
+                n_models
+            )
+        } else if sd.score_delta <= -5 {
+            format!(
+                "{} live nowcast ({:.0}% wt) downgraded light {:+} pts vs {} models",
+                sd.satellite_label,
+                sd.fusion_weight * 100.0,
+                sd.score_delta,
+                n_models
+            )
+        } else {
+            format!(
+                "{} live nowcast ({:.0}% wt) confirms {} model consensus",
+                sd.satellite_label,
+                sd.fusion_weight * 100.0,
+                n_models
+            )
+        }
+    } else if quality_p90.saturating_sub(quality_p10) <= 14 {
         format!(
             "High consensus across {} models ({:.0}% agreement) — narrow outcome range",
             n_models, model_agreement_pct
@@ -1055,7 +1215,7 @@ fn build_probabilistic_forecast(
     } else if gate_span >= 28.0 {
         format!(
             "Upwind horizon light-gate opening ({:.0}%–{:.0}%) is the decisive swing factor",
-            gate_p10, gate_p90
+            gate_q[0], gate_q[2]
         )
     } else {
         format!(
@@ -1072,9 +1232,10 @@ fn build_probabilistic_forecast(
         cloud_mid_p10_50_90: mid_q,
         cloud_high_p10_50_90: high_q,
         precip_mm_p10_50_90: prec_q,
-        gate_trans_p10_50_90: [gate_p10 as f32, gate_p50 as f32, gate_p90 as f32],
+        gate_trans_p10_50_90: gate_q,
         model_agreement_pct,
         uncertainty_driver,
+        satellite_delta,
         visual_p10,
         visual_p50,
         visual_p90,
@@ -1387,5 +1548,128 @@ mod tests {
                 && p.visual_p50.direct_transmittance > p.visual_p10.direct_transmittance
         );
         assert!(p.uncertainty_driver.contains("low stratus") || p.uncertainty_driver.contains("models"));
+    }
+
+    #[test]
+    fn test_goes_nowcast_fusion_shifts_p50_and_narrows_spread() {
+        use crate::goes::{GoesMotionVector, GoesSatellite};
+
+        // Split 4-model forecast where models think SF is heavily overcast with marine stratus
+        let mut pt = sample_point(3, 0.0, 14.0);
+        pt.cloud_total_pct = 86.0;
+        pt.cloud_low_pct = 78.0;
+        pt.cloud_mid_pct = 45.0;
+        pt.cloud_high_pct = 48.0;
+        pt.precip_prob_pct = 15.0;
+        pt.rh_pct = 78.0;
+        pt.visibility_m = 14_000.0;
+
+        let split_cons = ModelConsensus {
+            model_names: vec![
+                "HRRR/Best".into(),
+                "ECMWF IFS".into(),
+                "NOAA GFS".into(),
+                "DWD ICON".into(),
+            ],
+            cloud_total_pcts: vec![42.0, 96.0, 90.0, 50.0],
+            cloud_low_pcts: vec![28.0, 94.0, 88.0, 36.0],
+            cloud_mid_pcts: vec![30.0, 62.0, 55.0, 32.0],
+            cloud_high_pcts: vec![50.0, 55.0, 48.0, 45.0],
+            precip_mm_vals: vec![0.0, 0.2, 0.1, 0.0],
+            spread_cloud_pct: 54.0,
+            ..Default::default()
+        };
+
+        let v_model = synthesize_verdict(
+            &pt,
+            120.0,
+            None,
+            None,
+            &split_cons,
+            None,
+            None,
+            None,
+            None,
+            Some(0.10),
+        );
+
+        // Live GOES-18 confirms the offshore Pacific horizon gate actually CLEARED with high cirrus canvas!
+        let goes = GoesNowcastReport {
+            satellite: GoesSatellite::Goes18West,
+            scan_utc_iso: "2026-12-01T23:45Z".into(),
+            scan_unix_secs: 1_796_168_700,
+            scan_age_minutes: 4,
+            origin_lat: 37.82,
+            origin_lon: -122.48,
+            solar_azimuth_deg: 242.0,
+            solar_elevation_deg: 5.5,
+            overhead_low_pct: 6.0,
+            overhead_mid_pct: 22.0,
+            overhead_high_pct: 52.0,
+            corridor_now: Vec::new(),
+            corridor_advected: Vec::new(),
+            gate_transmittance_pct: 88.0,
+            cloud_edge_distance_km: Some(45.0),
+            clearing_approaching: Some(true),
+            edge_eta_minutes: Some(35),
+            motion: GoesMotionVector {
+                east_ms: 8.0,
+                north_ms: 1.0,
+                speed_mph: 18.0,
+                direction_from_deg: 263.0,
+                used_optical_flow: true,
+            },
+            lead_hours: 0.5,
+            fusion_weight: 0.74,
+            summary_line: "GOES-18 (4m ago): Clearing edge 45 km W · arriving in ~35m".into(),
+            radar_rgba: Vec::new(),
+            radar_dim: 0,
+            decoded_field: None,
+        };
+
+        let v_sat = synthesize_verdict_with_satellite(
+            &pt,
+            120.0,
+            None,
+            None,
+            &split_cons,
+            None,
+            None,
+            None,
+            None,
+            Some(0.10),
+            Some(&goes),
+        );
+
+        let pm = &v_model.probabilistic;
+        let ps = &v_sat.probabilistic;
+        assert!(
+            ps.quality_p10 <= ps.quality_p50 && ps.quality_p50 <= ps.quality_p90,
+            "Monotonicity broken: {}/{}/{}",
+            ps.quality_p10,
+            ps.quality_p50,
+            ps.quality_p90
+        );
+        assert!(
+            ps.quality_p50 > pm.quality_p50 + 12,
+            "Expected GOES clear gate to significantly upgrade p50 ({} -> {})",
+            pm.quality_p50,
+            ps.quality_p50
+        );
+        let low_spread_m = pm.cloud_low_p10_50_90[2] - pm.cloud_low_p10_50_90[0];
+        let low_spread_s = ps.cloud_low_p10_50_90[2] - ps.cloud_low_p10_50_90[0];
+        assert!(
+            low_spread_s < low_spread_m,
+            "Expected GOES observation to narrow low-cloud spread ({:.1} -> {:.1})",
+            low_spread_m,
+            low_spread_s
+        );
+        assert!(ps.model_agreement_pct > pm.model_agreement_pct);
+        let sd = ps
+            .satellite_delta
+            .as_ref()
+            .expect("Expected satellite_delta to be populated");
+        assert_eq!(sd.satellite_label, "GOES-18");
+        assert!(sd.score_delta >= 12);
     }
 }

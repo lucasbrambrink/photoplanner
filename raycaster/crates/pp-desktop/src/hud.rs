@@ -29,8 +29,9 @@ use pp_weather::{
     geocode::PlaceSearchResult,
     hunt::{HuntPhase, HuntRegion, HuntScope, RegionalHuntReport},
     webcams::{LoadedWebcamFrame, WebcamCandidate},
-    ActionableVerdict, ConfidenceTier, ForecastQuantile, HazardSeverity, LightPhase, PrecipKind,
-    SunsetQualityGrade, TroposphericCorridorSlab, WeatherReport, WeatherVisualState,
+    ActionableVerdict, ConfidenceTier, ForecastQuantile, GoesNowcastReport, HazardSeverity,
+    LightPhase, PrecipKind, SunsetQualityGrade, TroposphericCorridorSlab, WeatherReport,
+    WeatherVisualState, GOES_HALF_SPAN_KM,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -268,6 +269,7 @@ pub struct HudActions {
     pub preview_composition_shot: bool,
     pub clear_composition_cone: bool,
     pub set_forecast_quantile: Option<ForecastQuantile>,
+    pub toggle_satellite_nowcast: Option<bool>,
 }
 
 pub struct HudContext<'a> {
@@ -284,6 +286,9 @@ pub struct HudContext<'a> {
     pub surface_style: &'a mut SurfaceStyle,
     pub weather_override: &'a mut WeatherOverride,
     pub forecast_quantile: ForecastQuantile,
+    pub use_satellite_nowcast: bool,
+    pub active_goes_nowcast: Option<&'a GoesNowcastReport>,
+    pub goes_radar_texture: Option<&'a egui::TextureHandle>,
     pub shadow_depth: &'a mut f32,
     pub show_trees: &'a mut bool,
     pub show_landmarks: &'a mut bool,
@@ -2382,6 +2387,79 @@ fn draw_brief_tab(
                         .size(9.3)
                         .color(Color32::from_rgb(148, 163, 184)),
                     );
+
+                    // Live NOAA GOES-18 (West) / GOES-19 (East) Satellite Nowcast Strip + A/B Toggle
+                    if let Some(goes) = hc.active_goes_nowcast {
+                        ui.add_space(2.5);
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 5.0;
+                            let live_dot_col = if hc.use_satellite_nowcast && goes.fusion_weight > 0.02 {
+                                Color32::from_rgb(34, 211, 238)
+                            } else {
+                                Color32::from_rgb(148, 163, 184)
+                            };
+                            let (dr, _) =
+                                ui.allocate_exact_size(Vec2::splat(7.5), egui::Sense::hover());
+                            ui.painter().circle_filled(dr.center(), 3.4, live_dot_col);
+                            ui.label(
+                                egui::RichText::new(format!(
+                                    "{} LIVE · {}m ago",
+                                    goes.satellite.short_name(),
+                                    goes.scan_age_minutes
+                                ))
+                                .strong()
+                                .size(9.5)
+                                .color(live_dot_col),
+                            );
+
+                            if let Some(ref sd) = pf.satellite_delta {
+                                let (d_txt, d_col) = if sd.score_delta >= 3 {
+                                    (
+                                        format!("+{} vs models", sd.score_delta),
+                                        Color32::from_rgb(52, 211, 153),
+                                    )
+                                } else if sd.score_delta <= -3 {
+                                    (
+                                        format!("{} vs models", sd.score_delta),
+                                        Color32::from_rgb(248, 113, 113),
+                                    )
+                                } else {
+                                    (
+                                        "Confirms models".to_string(),
+                                        Color32::from_rgb(125, 211, 252),
+                                    )
+                                };
+                                ui.label(egui::RichText::new(d_txt).strong().size(9.4).color(d_col));
+                            } else if goes.fusion_weight <= 0.02 {
+                                ui.label(
+                                    egui::RichText::new(format!("({:+.1}h >4.5h NWP)", goes.lead_hours))
+                                        .size(9.0)
+                                        .color(Color32::from_rgb(148, 163, 184)),
+                                );
+                            }
+
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                let toggle_lbl = if hc.use_satellite_nowcast {
+                                    "Sat ON"
+                                } else {
+                                    "Models"
+                                };
+                                if pill_button(ui, toggle_lbl, hc.use_satellite_nowcast)
+                                    .on_hover_text(
+                                        "Toggle live GOES-18/19 satellite nowcast fusion vs raw 4-model NWP forecast",
+                                    )
+                                    .clicked()
+                                {
+                                    actions.toggle_satellite_nowcast = Some(!hc.use_satellite_nowcast);
+                                }
+                            });
+                        });
+                        ui.label(
+                            egui::RichText::new(&goes.summary_line)
+                                .size(9.3)
+                                .color(Color32::from_rgb(186, 230, 253)),
+                        );
+                    }
                 });
             ui.add_space(4.0);
 
@@ -2602,6 +2680,12 @@ fn draw_brief_tab(
                             });
                         });
                 }
+            }
+
+            // LIVE GOES-18 / GOES-19 SATELLITE CORRIDOR RADAR (±180 km Offshore Cloud Edge Map)
+            if let Some(goes) = hc.active_goes_nowcast {
+                ui.add_space(5.0);
+                draw_goes_corridor_radar(ui, goes, hc.goes_radar_texture, hc.sun_az_deg, true);
             }
 
             // TOP 3 HIDDEN GEM SHOTS (Lesser-Known Trails + Exact Best Day & Time!)
@@ -3730,8 +3814,223 @@ fn draw_webcams_tab(ui: &mut egui::Ui, hc: &HudContext<'_>, actions: &mut HudAct
     }
 }
 
+/// Renders the live NOAA GOES-18 / GOES-19 Satellite Corridor Radar (`±180 km` around target)
+/// with 50/100/150 km range circles, golden 0->140 km solar horizon corridor ray, cloud motion
+/// velocity arrow, and detected offshore cloud/clearing edge marker!
+fn draw_goes_corridor_radar(
+    ui: &mut egui::Ui,
+    goes: &GoesNowcastReport,
+    radar_tex: Option<&egui::TextureHandle>,
+    sun_az_deg: f32,
+    compact: bool,
+) {
+    Frame::NONE
+        .fill(Color32::from_rgba_unmultiplied(15, 23, 42, 195))
+        .stroke(Stroke::new(
+            0.9,
+            Color32::from_rgba_unmultiplied(34, 211, 238, 86),
+        ))
+        .corner_radius(CornerRadius::same(8))
+        .inner_margin(Margin::symmetric(8, 6))
+        .show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.label(
+                    egui::RichText::new(format!(
+                        "{} CORRIDOR RADAR (±{:.0} km)",
+                        goes.satellite.short_name(),
+                        GOES_HALF_SPAN_KM
+                    ))
+                    .strong()
+                    .size(9.5)
+                    .color(Color32::from_rgb(34, 211, 238)),
+                );
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.label(
+                        egui::RichText::new(format!(
+                            "Gate {:.0}% · w={:.0}%",
+                            goes.gate_transmittance_pct,
+                            goes.fusion_weight * 100.0
+                        ))
+                        .size(9.2)
+                        .color(Color32::from_rgb(253, 224, 71)),
+                    );
+                });
+            });
+            ui.add_space(3.0);
+
+            let map_px = if compact { 124.0 } else { 188.0 };
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 8.0;
+                let (rect, _) = ui.allocate_exact_size(Vec2::splat(map_px), egui::Sense::hover());
+                let p = ui.painter_at(rect);
+
+                // 1. Live GOES-18/19 IR+Visible Cloud Texture Background
+                if let Some(tex) = radar_tex {
+                    p.image(
+                        tex.id(),
+                        rect,
+                        Rect::from_min_max(Pos2::new(0.0, 0.0), Pos2::new(1.0, 1.0)),
+                        Color32::WHITE,
+                    );
+                } else {
+                    p.rect_filled(
+                        rect,
+                        CornerRadius::same(6),
+                        Color32::from_rgb(11, 20, 36),
+                    );
+                }
+                p.rect_stroke(
+                    rect,
+                    CornerRadius::same(6),
+                    Stroke::new(0.8, Color32::from_rgba_unmultiplied(56, 189, 248, 110)),
+                    egui::StrokeKind::Inside,
+                );
+
+                let c = rect.center();
+                let km_to_px = (rect.width() * 0.5) / GOES_HALF_SPAN_KM;
+
+                // 2. Range Circles (50 km, 100 km, 150 km) + Cardinal Letters
+                for &r_km in &[50.0_f32, 100.0, 150.0] {
+                    p.circle_stroke(
+                        c,
+                        r_km * km_to_px,
+                        Stroke::new(0.65, Color32::from_rgba_unmultiplied(148, 163, 184, 72)),
+                    );
+                }
+                p.text(
+                    Pos2::new(c.x, rect.top() + 3.0),
+                    Align2::CENTER_TOP,
+                    "N",
+                    egui::FontId::proportional(8.0),
+                    Color32::from_rgba_unmultiplied(248, 250, 252, 170),
+                );
+                p.text(
+                    Pos2::new(rect.left() + 3.0, c.y),
+                    Align2::LEFT_CENTER,
+                    "W",
+                    egui::FontId::proportional(8.0),
+                    Color32::from_rgba_unmultiplied(248, 250, 252, 150),
+                );
+
+                // 3. Golden 0 -> 140 km Solar Horizon Corridor Ray + 50/100 km Ticks
+                let az_rad = sun_az_deg.to_radians();
+                let dir_x = az_rad.sin();
+                let dir_y = -az_rad.cos(); // North is Up (-y)
+                let ray_end = c + Vec2::new(dir_x, dir_y) * (145.0 * km_to_px);
+                p.line_segment(
+                    [c, ray_end],
+                    Stroke::new(1.7, Color32::from_rgba_unmultiplied(251, 191, 36, 225)),
+                );
+                for &tk in &[50.0_f32, 100.0] {
+                    let tp = c + Vec2::new(dir_x, dir_y) * (tk * km_to_px);
+                    p.circle_filled(tp, 2.0, Color32::from_rgb(253, 224, 71));
+                }
+
+                // 4. Detected Offshore Cloud / Clearing Edge Marker along Solar Ray
+                if let Some(edge_km) = goes.cloud_edge_distance_km {
+                    let ep = c + Vec2::new(dir_x, dir_y) * (edge_km.min(165.0) * km_to_px);
+                    let edge_col = if goes.clearing_approaching == Some(true) {
+                        Color32::from_rgb(52, 211, 153)
+                    } else {
+                        Color32::from_rgb(248, 113, 113)
+                    };
+                    p.circle_stroke(ep, 4.8, Stroke::new(1.4, edge_col));
+                    p.circle_filled(ep, 2.0, edge_col);
+                }
+
+                // 5. Cloud-Motion Velocity Arrow (Top-Right corner of radar box)
+                let m_spd = goes.motion.east_ms.hypot(goes.motion.north_ms);
+                if m_spd > 0.4 {
+                    let ac = Pos2::new(rect.right() - 16.0, rect.top() + 16.0);
+                    let vx = goes.motion.east_ms / m_spd;
+                    let vy = -goes.motion.north_ms / m_spd;
+                    let tip = ac + Vec2::new(vx * 9.5, vy * 9.5);
+                    p.circle_filled(ac, 11.0, Color32::from_rgba_unmultiplied(15, 23, 42, 180));
+                    p.line_segment([ac, tip], Stroke::new(1.5, Color32::from_rgb(56, 189, 248)));
+                    p.circle_filled(tip, 2.1, Color32::from_rgb(125, 211, 252));
+                }
+
+                // 6. Photographer Location Pin at Center
+                p.circle_filled(c, 3.2, Color32::WHITE);
+                p.circle_stroke(c, 3.2, Stroke::new(1.0, Color32::from_rgb(15, 23, 42)));
+
+                // Right-side Live Satellite Metrics & Legend
+                ui.vertical(|ui| {
+                    ui.spacing_mut().item_spacing.y = 3.0;
+                    ui.label(
+                        egui::RichText::new(format!(
+                            "Overhead L/M/H:\n{:.0}% / {:.0}% / {:.0}%",
+                            goes.overhead_low_pct, goes.overhead_mid_pct, goes.overhead_high_pct
+                        ))
+                        .size(9.8)
+                        .color(Color32::from_rgb(226, 232, 240)),
+                    );
+                    let flow_src = if goes.motion.used_optical_flow {
+                        "Optical Flow"
+                    } else {
+                        "Steering Wind"
+                    };
+                    ui.label(
+                        egui::RichText::new(format!(
+                            "Drift: {:.0} mph ({})\nFrom {:.0}° ({})",
+                            goes.motion.speed_mph,
+                            flow_src,
+                            goes.motion.direction_from_deg,
+                            compass_cardinal(goes.motion.direction_from_deg),
+                        ))
+                        .size(9.4)
+                        .color(Color32::from_rgb(148, 163, 184)),
+                    );
+                    if let Some(edge_km) = goes.cloud_edge_distance_km {
+                        let kind = if goes.clearing_approaching == Some(true) {
+                            "Clearing edge"
+                        } else {
+                            "Cloud wall"
+                        };
+                        let eta_s = goes
+                            .edge_eta_minutes
+                            .map(|m| format!(" (~{}m)", m))
+                            .unwrap_or_default();
+                        ui.label(
+                            egui::RichText::new(format!("{}: {:.0} km{}", kind, edge_km, eta_s))
+                                .strong()
+                                .size(9.4)
+                                .color(if goes.clearing_approaching == Some(true) {
+                                    Color32::from_rgb(52, 211, 153)
+                                } else {
+                                    Color32::from_rgb(248, 113, 113)
+                                }),
+                        );
+                    }
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 5.0;
+                        ui.label(
+                            egui::RichText::new("● Low")
+                                .size(8.6)
+                                .color(Color32::from_rgb(129, 175, 204)),
+                        );
+                        ui.label(
+                            egui::RichText::new("● Mid")
+                                .size(8.6)
+                                .color(Color32::from_rgb(175, 204, 244)),
+                        );
+                        ui.label(
+                            egui::RichText::new("● Cirrus")
+                                .size(8.6)
+                                .color(Color32::from_rgb(232, 162, 235)),
+                        );
+                    });
+                });
+            });
+        });
+}
+
 fn draw_raylab_tab(ui: &mut egui::Ui, hc: &HudContext<'_>) {
     egui::ScrollArea::vertical().max_height(460.0).show(ui, |ui| {
+        if let Some(goes) = hc.active_goes_nowcast {
+            draw_goes_corridor_radar(ui, goes, hc.goes_radar_texture, hc.sun_az_deg, false);
+            ui.add_space(8.0);
+        }
         ui.horizontal(|ui| {
             draw_icon(ui, UiIcon::SunRays, 14.0);
             ui.label(

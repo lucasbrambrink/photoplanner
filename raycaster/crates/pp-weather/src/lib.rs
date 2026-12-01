@@ -13,6 +13,7 @@ pub mod cache;
 pub mod calendar;
 pub mod field_card;
 pub mod geocode;
+pub mod goes;
 pub mod hrrr_grib2;
 pub mod hunt;
 pub mod nws;
@@ -34,6 +35,10 @@ use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 use std::time::Instant;
 
+pub use goes::{
+    fetch_goes_nowcast, satellite_fusion_weight, GoesCorridorSample, GoesMotionVector,
+    GoesNowcastReport, GoesSatellite, GOES_GRID_DIM, GOES_HALF_SPAN_KM,
+};
 pub use hrrr_grib2::{
     fetch_hrrr_s3_bracket, fetch_hrrr_s3_corridor, HrrrBracketResult, HrrrCorridorResult,
     HrrrSurfaceSample,
@@ -49,8 +54,9 @@ pub use troposphere::{
     SLAB_MAX_ALT_M, SLAB_MAX_DIST_KM,
 };
 pub use verdict::{
-    synthesize_verdict, ActionableVerdict, ConfidenceTier, ForecastQuantile, HazardBadge,
-    HazardSeverity, PrecipKind, ProbabilisticForecast, SunsetQualityGrade, WeatherVisualState,
+    synthesize_verdict, synthesize_verdict_with_satellite, ActionableVerdict, ConfidenceTier,
+    ForecastQuantile, HazardBadge, HazardSeverity, PrecipKind, ProbabilisticForecast,
+    SatelliteFusionDelta, SunsetQualityGrade, WeatherVisualState,
 };
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -90,13 +96,44 @@ pub struct WeatherReport {
     /// Pre-integrated `64 × 32` tropospheric cloud & `1..100 km` horizon light-casting slab
     #[serde(default)]
     pub corridor_slab: Option<TroposphericCorridorSlab>,
+    /// Live NOAA GOES-18 (West) / GOES-19 (East) satellite nowcast (`0..4.5 hr` offshore corridor fusion)
+    #[serde(default)]
+    pub goes_nowcast: Option<GoesNowcastReport>,
     pub verdict: ActionableVerdict,
 }
 
 impl WeatherReport {
+    /// Dynamically re-advects the cached live GOES-18 / GOES-19 satellite field (`< 0.05 ms`, zero network)
+    /// to any scrubbed `local_hour`, updating `lead_hours`, `fusion_weight`, and offshore cloud edge!
+    pub fn goes_for_hour(&self, local_hour: usize) -> Option<GoesNowcastReport> {
+        let g = self.goes_nowcast.as_ref()?;
+        let naive = NaiveDate::parse_from_str(&self.date_str, "%Y-%m-%d")
+            .unwrap_or_else(|_| Utc::now().date_naive());
+        let valid_utc = Utc.from_utc_datetime(&naive.and_hms_opt(0, 0, 0).unwrap())
+            + chrono::Duration::seconds(
+                (local_hour as i64) * 3600 - self.utc_offset_seconds as i64,
+            );
+        let sp = solar_position(self.lat, self.lon, valid_utc);
+        Some(g.re_advect_for_time(
+            valid_utc,
+            self.target_elev_m as f32,
+            sp.azimuth_deg,
+            sp.apparent_elevation_deg.max(0.5),
+        ))
+    }
+
     /// Instant zero-network hour scrub (`<0.1 ms`): updates `surface` and `verdict`
-    /// cleanly for any hour `0..23` from the cached 24-hour forecast series!
+    /// cleanly for any hour `0..23` with live GOES satellite fusion enabled when within `0..4.5 hr`!
     pub fn verdict_for_hour(&self, local_hour: usize) -> (HourlySurfacePoint, ActionableVerdict) {
+        self.verdict_for_hour_with_sat(local_hour, true)
+    }
+
+    /// Instant zero-network hour scrub with explicit `use_satellite` toggle for live Model-vs-GOES A/B comparison!
+    pub fn verdict_for_hour_with_sat(
+        &self,
+        local_hour: usize,
+        use_satellite: bool,
+    ) -> (HourlySurfacePoint, ActionableVerdict) {
         let idx = local_hour.min(self.hourly.len().saturating_sub(1));
         let pt = self
             .hourly
@@ -105,7 +142,12 @@ impl WeatherReport {
             .unwrap_or_else(|| self.surface.clone());
         let near_center = (local_hour as isize - self.local_hour as isize).abs() <= 1;
         let hour_consensus = self.consensus.for_hour(idx);
-        let v = synthesize_verdict(
+        let advected_goes = if use_satellite {
+            self.goes_for_hour(local_hour)
+        } else {
+            None
+        };
+        let v = synthesize_verdict_with_satellite(
             &pt,
             self.target_elev_m,
             if near_center { self.corridor_ray.as_ref() } else { None },
@@ -116,6 +158,7 @@ impl WeatherReport {
             None,
             None,
             None,
+            advected_goes.as_ref(),
         );
         (pt, v)
     }
@@ -357,7 +400,28 @@ impl WeatherEngine {
             (None, None, None)
         };
 
-        let verdict = synthesize_verdict(
+        let tropo_now: &[TroposphericLevel] = om
+            .tropospheric_hourly
+            .get(h_idx)
+            .map(|v| v.as_slice())
+            .unwrap_or(&[]);
+
+        // Fetch live NOAA GOES-18 (West) / GOES-19 (East) satellite nowcast when within 18h of now
+        let goes_nowcast = fetch_goes_nowcast(
+            lat,
+            lon,
+            target_elev_m as f32,
+            exact_utc,
+            sp_exact.azimuth_deg,
+            sp_exact.apparent_elevation_deg.max(0.5),
+            surface.temp_c as f32,
+            surface.wind_speed_kmh,
+            surface.wind_dir_deg,
+            tropo_now,
+            &self.cache_dir,
+        );
+
+        let verdict = synthesize_verdict_with_satellite(
             &surface,
             target_elev_m,
             corridor_ray.as_ref(),
@@ -368,19 +432,16 @@ impl WeatherEngine {
             None,
             None,
             None,
+            goes_nowcast.as_ref(),
         );
 
-        let tropo_now: &[TroposphericLevel] = om
-            .tropospheric_hourly
-            .get(h_idx)
-            .map(|v| v.as_slice())
-            .unwrap_or(&[]);
-        let corridor_slab = Some(TroposphericCorridorSlab::from_forecast(
+        let corridor_slab = Some(TroposphericCorridorSlab::from_forecast_with_goes(
             &om.corridor_stations,
             tropo_now,
             &verdict.visual_state,
             target_elev_m as f32,
             sp_exact.apparent_elevation_deg as f32,
+            goes_nowcast.as_ref(),
         ));
 
         Ok(WeatherReport {
@@ -409,6 +470,7 @@ impl WeatherEngine {
             corridor_stations: om.corridor_stations,
             tropospheric_hourly: om.tropospheric_hourly,
             corridor_slab,
+            goes_nowcast,
             verdict,
         })
     }
@@ -485,7 +547,7 @@ impl WeatherEngine {
         );
 
         let hs = &hrrr.origin_surface;
-        report.verdict = synthesize_verdict(
+        report.verdict = synthesize_verdict_with_satellite(
             &report.surface,
             report.target_elev_m,
             Some(&cr),
@@ -496,14 +558,16 @@ impl WeatherEngine {
             Some(hs.is_snow),
             Some(hs.wind_gust_kmh),
             Some(hs.aod_550),
+            report.goes_nowcast.as_ref(),
         );
         let tropo_now = report.tropospheric_levels_for_hour(report.local_hour);
-        report.corridor_slab = Some(TroposphericCorridorSlab::from_forecast(
+        report.corridor_slab = Some(TroposphericCorridorSlab::from_forecast_with_goes(
             &stations,
             tropo_now,
             &report.verdict.visual_state,
             report.target_elev_m as f32,
             eval_el as f32,
+            report.goes_nowcast.as_ref(),
         ));
         report.corridor_stations = stations;
         report.used_nested_grid = cr.used_nested_grid;
