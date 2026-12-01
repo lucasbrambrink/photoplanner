@@ -200,25 +200,41 @@ fn vs_main(in: VsIn) -> VsOut {
     let golden = smoothstep(24.0, 3.0, sun_el_deg);
     let blue_hr = smoothstep(3.5, 0.4, sun_el_deg);
     let storm = u.wind_storm.z;
+    let precip_amt = max(u.weather_a.x, u.weather_a.y);
+    let low_mid_cld = clamp(u.weather_b.x * 0.88 + u.weather_b.y * 0.72, 0.0, 1.0);
     var beam_trans = u.sun_beam_rgb.w;
     var gate_warm = 0.35;
     if (u.cloud_params.z > 0.5) {
         let peak_v = clamp(u.terrain_params.w / 13000.0, 0.02, 0.98);
         // Sample 1 km gate (u ≈ 0.085) which already integrates cumulative survival from 100 km horizon!
         let slab_s = textureSampleLevel(t_corridor_slab, s_linear, vec2<f32>(0.085, peak_v), 0.0);
-        beam_trans = mix(beam_trans, slab_s.b, 0.65);
+        beam_trans = min(mix(beam_trans, slab_s.b, 0.72), max(slab_s.b, beam_trans * 0.55));
         gate_warm = slab_s.a;
     }
-    // Keep rays legible even on overcast/stormy days (cool slate-silver) while blazing gold in clear golden hour
-    let weather_vis = mix(0.26, 1.0, clamp(beam_trans * (1.0 - storm * 0.65), 0.0, 1.0));
+    let gate_closed = 1.0 - clamp(beam_trans * 1.15, 0.0, 1.0);
+    let overcast_scatter = clamp(
+        max(storm, max(precip_amt * 0.88, low_mid_cld * (0.35 + 0.65 * gate_closed))),
+        0.0,
+        1.0,
+    );
+    let collimated_beam = clamp(
+        beam_trans * (1.0 - overcast_scatter * 0.88) * (1.0 - precip_amt * 0.75),
+        0.0,
+        1.0,
+    );
+    // In thick snow/overcast (<10% collimated beam), light is scattered omnidirectionally — no crisp laser rays!
+    let weather_vis = smoothstep(0.06, 0.48, collimated_beam);
+    if (weather_vis < 0.01) {
+        return cull_vert();
+    }
 
     let clear_gold = mix(vec3<f32>(1.0, 0.90, 0.56), vec3<f32>(1.0, 0.66, 0.18), clamp(golden * (0.7 + 0.5 * gate_warm), 0.0, 1.0));
     let alpenglow = mix(clear_gold, vec3<f32>(1.0, 0.44, 0.24), blue_hr * 0.72);
     let beam_tint = mix(vec3<f32>(1.0), clamp(u.sun_beam_rgb.rgb * 1.35, vec3<f32>(0.55), vec3<f32>(1.25)), 0.45);
     let storm_col = vec3<f32>(0.68, 0.78, 0.92);
-    let ray_col = mix(alpenglow * beam_tint, storm_col, storm * 0.62);
-    let rim_col = mix(vec3<f32>(1.0, 0.88, 0.34), vec3<f32>(0.76, 0.85, 0.98), storm * 0.55);
-    let term_col = mix(vec3<f32>(1.0, 0.54, 0.14), vec3<f32>(0.58, 0.72, 0.94), storm * 0.55);
+    let ray_col = mix(alpenglow * beam_tint, storm_col, overcast_scatter * 0.75);
+    let rim_col = mix(vec3<f32>(1.0, 0.88, 0.34), vec3<f32>(0.76, 0.85, 0.98), overcast_scatter * 0.70);
+    let term_col = mix(vec3<f32>(1.0, 0.54, 0.14), vec3<f32>(0.58, 0.72, 0.94), overcast_scatter * 0.70);
 
     let kind = i32(round(in.kind));
     let span = u.terrain_params.x;

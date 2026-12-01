@@ -54,9 +54,19 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let golden = smoothstep(-4.0, 2.5, sun_el) * (1.0 - smoothstep(8.0, 20.0, sun_el));
     let twilight = smoothstep(-9.0, -1.0, sun_el) * (1.0 - smoothstep(0.5, 5.5, sun_el));
     let day_fac = smoothstep(-4.5, 6.5, sun_el);
+    let low_sun_dim = smoothstep(-2.0, 14.0, sun_el);
     let storm = u.wind_storm.z;
     let fire = u.wind_storm.w;
     let beam_trans = u.sun_beam_rgb.w;
+    let precip_amt = max(u.weather_a.x, u.weather_a.y);
+    let low_mid_cld = clamp(u.weather_b.x * 0.88 + u.weather_b.y * 0.72, 0.0, 1.0);
+    let gate_closed = 1.0 - clamp(beam_trans * 1.15, 0.0, 1.0);
+    let overcast = clamp(
+        max(storm, max(precip_amt * 0.88, low_mid_cld * (0.35 + 0.65 * gate_closed))),
+        0.0,
+        1.0,
+    );
+    let warm_beam_fac = golden * clamp(beam_trans * 1.25, 0.0, 1.0) * (1.0 - overcast * 0.92);
 
     let up = max(dir.y, 0.0);
     let cos_sun = max(dot(dir, sun_dir), 0.0);
@@ -71,41 +81,42 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let zenith_day = vec3<f32>(0.045, 0.145, 0.42);
     let zenith_gold = vec3<f32>(0.032, 0.095, 0.30);
     let zenith_night = vec3<f32>(0.008, 0.015, 0.042);
-    var zenith = mix(zenith_night, mix(zenith_day, zenith_gold, golden * 0.65 + twilight * 0.8), day_fac);
+    var zenith = mix(zenith_night, mix(zenith_day, zenith_gold, warm_beam_fac * 0.65 + twilight * 0.8), day_fac);
 
-    // Horizon transitions smoothly from cool misty blue away from sun -> luminous peach-gold near sun
+    // Horizon transitions smoothly from cool misty blue away from sun -> luminous peach-gold ONLY when gate is open!
     let horiz_cool = vec3<f32>(0.34, 0.48, 0.72);
     let horiz_warm = mix(vec3<f32>(0.96, 0.52, 0.22), vec3<f32>(1.00, 0.36, 0.18), fire * 0.7);
     let horiz_day_gold = mix(
         horiz_cool,
         horiz_warm,
-        golden * (0.28 + 0.72 * pow(sun_az_align, 1.6)) * (0.25 + 0.75 * beam_trans),
+        warm_beam_fac * (0.28 + 0.72 * pow(sun_az_align, 1.6)),
     );
-    let horiz_twi = mix(vec3<f32>(0.18, 0.16, 0.34), vec3<f32>(0.62, 0.22, 0.28), sun_az_align);
+    let horiz_twi = mix(vec3<f32>(0.18, 0.16, 0.34), vec3<f32>(0.62, 0.22, 0.28), sun_az_align * clamp(beam_trans * 1.3, 0.0, 1.0));
     var horizon = mix(vec3<f32>(0.02, 0.03, 0.06), horiz_day_gold, day_fac);
-    horizon = mix(horizon, horiz_twi, twilight * 0.65);
+    horizon = mix(horizon, horiz_twi, twilight * 0.65 * (1.0 - overcast * 0.85));
 
-    // Overcast/storm background atmospheric scattering turns brooding slate-grey
-    let overcast = max(storm, smoothstep(0.68, 0.96, max(u.weather_b.x, u.weather_b.y)) * 0.65);
-    let storm_zenith = vec3<f32>(0.065, 0.082, 0.115) * (0.25 + 0.75 * day_fac);
-    let storm_horiz = vec3<f32>(0.175, 0.198, 0.238) * (0.28 + 0.72 * day_fac);
-    zenith = mix(zenith, storm_zenith, overcast * 0.86);
-    horizon = mix(horizon, storm_horiz, overcast * 0.88);
+    // Overcast/storm background atmospheric scattering turns dim cool winter slate-grey (exact match to terrain mist!)
+    let winter_dim = clamp(precip_amt * 0.85 + (1.0 - low_sun_dim) * 0.55, 0.0, 1.0);
+    let storm_zenith = mix(vec3<f32>(0.068, 0.084, 0.118), vec3<f32>(0.036, 0.046, 0.068), winter_dim) * (0.18 + 0.82 * day_fac);
+    let storm_horiz = mix(vec3<f32>(0.135, 0.160, 0.205), vec3<f32>(0.082, 0.100, 0.138), winter_dim) * (0.18 + 0.82 * day_fac);
+    zenith = mix(zenith, storm_zenith, overcast * 0.94);
+    horizon = mix(horizon, storm_horiz, overcast * 0.95);
 
     // Crisp Rayleigh horizon curve
     let h_curve = pow(1.0 - up, 4.4);
     var sky = mix(zenith, horizon, h_curve);
 
-    // Subtle Belt of Venus rose-lavender glow low on anti-solar horizon during golden hour
+    // Subtle Belt of Venus rose-lavender glow low on anti-solar horizon during clear golden hour
     let anti_sun = clamp(1.0 - sun_az_align, 0.0, 1.0);
     let venus_band = smoothstep(0.0, 0.08, up) * (1.0 - smoothstep(0.08, 0.28, up)) * pow(anti_sun, 1.5);
-    sky += vec3<f32>(0.34, 0.14, 0.24) * venus_band * (golden * 0.38 + twilight * 0.55) * (1.0 - overcast * 0.90);
+    sky += vec3<f32>(0.34, 0.14, 0.24) * venus_band * (warm_beam_fac * 0.38 + twilight * 0.45 * (1.0 - overcast)) * (1.0 - overcast * 0.95);
 
-    // Mie forward-scattering solar aureole & crisp sun disc (attenuated by upwind corridor gates)
-    let mie_wide = pow(cos_sun, 6.0) * (0.24 + 0.52 * golden) * (1.0 - overcast * 0.85) * (0.25 + 0.75 * beam_trans);
-    let mie_core = pow(cos_sun, 128.0) * 1.15 * (1.0 - overcast * 0.94) * beam_trans;
-    let sun_disc = smoothstep(0.99978, 0.99993, dot(dir, sun_dir)) * 6.0 * (1.0 - overcast * 0.98) * beam_trans;
-    let sun_col = mix(vec3<f32>(1.0, 0.95, 0.85), vec3<f32>(1.0, 0.56, 0.18), golden * 0.88 + twilight * 0.9);
+    // Mie forward-scattering solar aureole & crisp sun disc (vanishes cleanly when overcast/snow blocks beam!)
+    let collimated = clamp(beam_trans * (1.0 - overcast * 0.90), 0.0, 1.0);
+    let mie_wide = pow(cos_sun, 6.0) * (0.24 + 0.52 * golden) * collimated;
+    let mie_core = pow(cos_sun, 128.0) * 1.15 * collimated * (1.0 - overcast * 0.95);
+    let sun_disc = smoothstep(0.99978, 0.99993, dot(dir, sun_dir)) * 6.0 * collimated * (1.0 - overcast * 0.98);
+    let sun_col = mix(vec3<f32>(1.0, 0.95, 0.85), vec3<f32>(1.0, 0.56, 0.18), warm_beam_fac * 0.88 + twilight * 0.9 * (1.0 - overcast));
     sky += sun_col * (mie_wide * 0.55 + mie_core * 0.88 + sun_disc) * day_fac;
 
     // Filmic ACES tonemap + exact linear->sRGB gamma encode

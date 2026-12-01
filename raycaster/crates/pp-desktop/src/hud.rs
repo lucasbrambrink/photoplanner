@@ -26,7 +26,7 @@ use pp_weather::{
     geocode::PlaceSearchResult,
     hunt::{HuntPhase, HuntRegion, HuntScope, RegionalHuntReport},
     webcams::{LoadedWebcamFrame, WebcamCandidate},
-    ActionableVerdict, ConfidenceTier, HazardSeverity, LightPhase, PrecipKind,
+    ActionableVerdict, ConfidenceTier, HazardSeverity, LightPhase, PrecipKind, SunsetQualityGrade,
     TroposphericCorridorSlab, WeatherReport, WeatherVisualState,
 };
 
@@ -83,21 +83,21 @@ impl WeatherOverride {
                 surface_wetness: 0.96,
                 snow_line_m: target_elev_m + 900.0,
                 snow_cover_factor: 0.05,
-                cloud_low: 0.88,
-                cloud_mid: 0.84,
-                cloud_high: 0.68,
-                cloud_base_m: (target_elev_m + 1250.0).clamp(1800.0, 4800.0),
-                cloud_top_m: (target_elev_m + 4100.0).clamp(4800.0, 8200.0),
+                cloud_low: 0.92,
+                cloud_mid: 0.90,
+                cloud_high: 0.72,
+                cloud_base_m: (target_elev_m + 450.0).clamp(1100.0, 4000.0),
+                cloud_top_m: (target_elev_m + 3600.0).clamp(4600.0, 8200.0),
                 fog_base_m: (target_elev_m - 1400.0).max(0.0),
                 fog_top_m: (target_elev_m - 680.0).max(120.0),
-                fog_density: 0.16,
+                fog_density: 0.22,
                 wind_east_ms: 8.5,
                 wind_north_ms: 3.2,
-                aod_550: 0.12,
-                direct_transmittance: 0.22,
-                storm_darkening: 0.68,
+                aod_550: 0.14,
+                direct_transmittance: 0.04,
+                storm_darkening: 0.86,
                 sun_beam_rgb: [0.58, 0.65, 0.76],
-                sky_fire_intensity: 0.12,
+                sky_fire_intensity: 0.0,
             },
             Self::Snowstorm => WeatherVisualState {
                 precip_kind: PrecipKind::Snow,
@@ -106,21 +106,21 @@ impl WeatherOverride {
                 surface_wetness: 0.12,
                 snow_line_m: (target_elev_m - 1200.0).max(300.0),
                 snow_cover_factor: 0.95,
-                cloud_low: 0.90,
-                cloud_mid: 0.86,
-                cloud_high: 0.74,
-                cloud_base_m: (target_elev_m + 1220.0).clamp(1800.0, 4800.0),
-                cloud_top_m: (target_elev_m + 4200.0).clamp(5000.0, 8400.0),
+                cloud_low: 0.94,
+                cloud_mid: 0.92,
+                cloud_high: 0.80,
+                cloud_base_m: (target_elev_m + 420.0).clamp(1100.0, 4000.0),
+                cloud_top_m: (target_elev_m + 3800.0).clamp(4800.0, 8400.0),
                 fog_base_m: (target_elev_m - 1100.0).max(0.0),
                 fog_top_m: (target_elev_m - 420.0).max(150.0),
-                fog_density: 0.18,
+                fog_density: 0.24,
                 wind_east_ms: 6.0,
                 wind_north_ms: -2.5,
-                aod_550: 0.15,
-                direct_transmittance: 0.24,
-                storm_darkening: 0.54,
-                sun_beam_rgb: [0.76, 0.82, 0.92],
-                sky_fire_intensity: 0.18,
+                aod_550: 0.16,
+                direct_transmittance: 0.03,
+                storm_darkening: 0.84,
+                sun_beam_rgb: [0.66, 0.72, 0.82],
+                sky_fire_intensity: 0.0,
             },
             Self::CoastalFog => WeatherVisualState {
                 precip_kind: PrecipKind::None,
@@ -1505,10 +1505,78 @@ fn draw_brief_tab(
 ) {
     if let (Some(rep), Some(v)) = (hc.weather, active_v) {
         egui::ScrollArea::vertical().max_height(440.0).show(ui, |ui| {
+            // Explicit Sunset/Sunrise Quality Verdict + Direct vs Cloud-Scattered Diffuse Ratio!
+            let (grade_bg, grade_fg) = match v.light_quality_grade {
+                SunsetQualityGrade::Spectacular => (
+                    Color32::from_rgba_unmultiplied(245, 158, 11, 46),
+                    Color32::from_rgb(253, 224, 71),
+                ),
+                SunsetQualityGrade::Great => (
+                    Color32::from_rgba_unmultiplied(16, 185, 129, 38),
+                    Color32::from_rgb(52, 211, 153),
+                ),
+                SunsetQualityGrade::Good => (
+                    Color32::from_rgba_unmultiplied(56, 189, 248, 34),
+                    Color32::from_rgb(125, 211, 252),
+                ),
+                SunsetQualityGrade::Fair => (
+                    Color32::from_rgba_unmultiplied(148, 163, 184, 30),
+                    Color32::from_rgb(226, 232, 240),
+                ),
+                SunsetQualityGrade::Dud => (
+                    Color32::from_rgba_unmultiplied(100, 116, 139, 36),
+                    Color32::from_rgb(248, 113, 113),
+                ),
+            };
+            let direct_pct = (100.0 - v.diffuse_fraction_pct).clamp(0.0, 100.0);
+            let shadow_style = if v.diffuse_fraction_pct >= 82.0 {
+                "Shadowless Diffuse"
+            } else if v.diffuse_fraction_pct >= 52.0 {
+                "Soft Filtered Shadows"
+            } else {
+                "Crisp Directional Shadows"
+            };
+            Frame::NONE
+                .fill(grade_bg)
+                .stroke(Stroke::new(0.9, grade_fg.gamma_multiply(0.75)))
+                .corner_radius(CornerRadius::same(8))
+                .inner_margin(Margin::symmetric(8, 5))
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 5.0;
+                        ui.label(
+                            egui::RichText::new(format!(
+                                "LIGHT CALL: {} ({}/100)",
+                                v.light_quality_grade.label().to_uppercase(),
+                                v.light_quality_score
+                            ))
+                            .strong()
+                            .size(11.0)
+                            .color(grade_fg),
+                        );
+                    });
+                    ui.label(
+                        egui::RichText::new(format!(
+                            "{:.0}% Direct / {:.0}% Cloud-Diffuse · {}",
+                            direct_pct, v.diffuse_fraction_pct, shadow_style
+                        ))
+                        .size(9.8)
+                        .color(Color32::from_rgb(186, 204, 224)),
+                    );
+                    if !v.light_quality_summary.is_empty() {
+                        ui.label(
+                            egui::RichText::new(&v.light_quality_summary)
+                                .size(10.2)
+                                .color(Color32::from_rgb(226, 232, 240)),
+                        );
+                    }
+                });
+            ui.add_space(4.0);
+
             ui.label(
                 egui::RichText::new(&v.brief_line)
-                    .size(11.5)
-                    .color(Color32::from_rgb(226, 232, 240)),
+                    .size(11.0)
+                    .color(Color32::from_rgb(203, 213, 225)),
             );
             if let Some(ref sw) = v.swing_warning {
                 ui.add_space(3.0);

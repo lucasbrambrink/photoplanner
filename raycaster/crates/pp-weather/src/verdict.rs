@@ -142,6 +142,30 @@ impl Default for WeatherVisualState {
     }
 }
 
+/// Five-tier photographic sunset/sunrise quality grade answering:
+/// "Will it be a Dud, Fair, Good, Great, or Spectacular sunset/sunrise?"
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum SunsetQualityGrade {
+    Dud,
+    #[default]
+    Fair,
+    Good,
+    Great,
+    Spectacular,
+}
+
+impl SunsetQualityGrade {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Dud => "Dud / Bust",
+            Self::Fair => "Fair",
+            Self::Good => "Good",
+            Self::Great => "Great",
+            Self::Spectacular => "Spectacular",
+        }
+    }
+}
+
 /// Decisive, scannable photographer forecast summary (NWS clarity + optional expandable spread).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ActionableVerdict {
@@ -163,6 +187,18 @@ pub struct ActionableVerdict {
     pub light_p10_pct: f64,
     pub light_p50_pct: f64,
     pub light_p90_pct: f64,
+    /// Explicit sunset/sunrise photographic quality score `0..=100`
+    #[serde(default)]
+    pub light_quality_score: u8,
+    /// Explicit grade (`Dud`, `Fair`, `Good`, `Great`, `Spectacular`)
+    #[serde(default)]
+    pub light_quality_grade: SunsetQualityGrade,
+    /// Plain-English explanation of WHY it will be a Dud / Good / Great / Spectacular sunset
+    #[serde(default)]
+    pub light_quality_summary: String,
+    /// Physical cloud-scattered diffuse light fraction `[0..100%]` (0% = razor shadows, 98% = shadowless snow/overcast)
+    #[serde(default)]
+    pub diffuse_fraction_pct: f32,
     /// Sky-dome fire peak summary (if evaluated)
     pub best_sky_fire_label: Option<String>,
     pub best_sky_fire_score: f64,
@@ -261,13 +297,18 @@ pub fn synthesize_verdict(
             cr.expected_beam_rgb,
         )
     } else {
-        let layer_cloud = surface.cloud_low_pct * 0.65
-            + surface.cloud_mid_pct * 0.45
-            + surface.cloud_high_pct * 0.22;
-        let eff_cloud = layer_cloud
-            .max(surface.cloud_total_pct * 0.90)
-            .clamp(0.0, 100.0);
-        let exp = (100.0 - eff_cloud * 0.88).clamp(4.0, 95.0);
+        let layer_cloud = surface.cloud_low_pct * 0.78
+            + surface.cloud_mid_pct * 0.42
+            + surface.cloud_high_pct * 0.12;
+        let has_layers = surface.cloud_low_pct > 1.0
+            || surface.cloud_mid_pct > 1.0
+            || surface.cloud_high_pct > 1.0;
+        let eff_cloud = if has_layers {
+            layer_cloud.clamp(0.0, 100.0)
+        } else {
+            (surface.cloud_total_pct * 0.85).clamp(0.0, 100.0)
+        };
+        let exp = (100.0 - eff_cloud * 0.90).clamp(4.0, 96.0);
         let half_spread = (10.0 + consensus.spread_cloud_pct * 0.45).clamp(8.0, 36.0);
         (
             (exp - half_spread).clamp(0.0, 100.0),
@@ -551,33 +592,84 @@ pub fn synthesize_verdict(
         0.0
     };
 
-    let storm_darkening = ((rain_intensity * 0.65 + snow_intensity * 0.55)
-        + if matches!(precip_kind, PrecipKind::Thunderstorm) { 0.3 } else { 0.0 })
-        .clamp(0.0, 0.85);
+    let low_frac = (surface.cloud_low_pct / 100.0).clamp(0.0, 1.0) as f32;
+    let mid_frac = (surface.cloud_mid_pct / 100.0).clamp(0.0, 1.0) as f32;
+    let high_frac = (surface.cloud_high_pct / 100.0).clamp(0.0, 1.0) as f32;
+    let total_frac = (surface.cloud_total_pct / 100.0).clamp(0.0, 1.0) as f32;
 
-    // Physical Espy LCL cloud base (`z_base = sfc + 125 * (T - Td)`), anchored cleanly above
-    // valley floors & summit shoulders during rain/snow nimbostratus so clouds crown the skyline!
+    // Effective low/mid overcast optical opacity + closed-corridor transmittance:
+    // Thick clouds & active snow/rain dramatically darken the sky and scatter collimated sunbeams
+    // into soft omnidirectional diffuse light (NOT sharp golden shadows!).
+    let precip_active = rain_intensity > 0.08 || snow_intensity > 0.08 || precip_kind != PrecipKind::None;
+    let effective_p50 = if precip_active && surface.cloud_total_pct >= 80.0 {
+        p50.min(12.0)
+    } else if surface.cloud_total_pct >= 92.0 && (low_frac + mid_frac * 0.8) >= 1.15 {
+        p50.min(18.0)
+    } else {
+        p50
+    };
+    let direct_trans = (effective_p50 / 100.0).clamp(0.01, 1.0) as f32;
+
+    let overcast_blanket = ((low_frac * 0.78 + mid_frac * 0.62 + high_frac * 0.16)
+        .max(total_frac * 0.82))
+    .clamp(0.0, 1.0);
+    let gate_blocked = (1.0 - direct_trans * 1.15).clamp(0.0, 1.0);
+    let overcast_dark = overcast_blanket * (0.38 + 0.62 * gate_blocked);
+    let precip_dark = rain_intensity * 0.78
+        + snow_intensity * 0.76
+        + if matches!(precip_kind, PrecipKind::Thunderstorm) { 0.30 } else { 0.0 }
+        + if precip_active && total_frac >= 0.85 { 0.25 } else { 0.0 };
+    let storm_darkening = precip_dark
+        .max(overcast_dark * 0.82)
+        .clamp(0.0, 0.94);
+
+    // Physical direct vs cloud-scattered diffuse irradiance partition:
+    // Clear sky -> ~12% diffuse (crisp shadows); 100% overcast snow -> ~98% diffuse (shadowless dim winter light!)
+    let diffuse_fraction_pct = ((1.0 - direct_trans * (1.0 - storm_darkening * 0.75)) * 100.0)
+        .clamp(10.0, 99.0)
+        .round();
+
+    // Physical Espy LCL cloud base (`z_base = sfc + 125 * (T - Td)`), hugging upper mountain ridges
+    // during active rain/snow nimbostratus rather than floating artificially high at 12,000+ ft!
     let spread_c = (surface.temp_c - surface.dewpoint_c).max(0.35);
-    let precip_active = rain_intensity > 0.08 || snow_intensity > 0.08;
     let raw_lcl_m = target_elev_m + 125.0 * spread_c;
     let cloud_base_m = if precip_active {
-        let low_ceiling = (target_elev_m + 850.0 + (95.0 * spread_c).min(450.0))
-            .clamp(1200.0, 4800.0);
+        let low_ceiling = (target_elev_m + 340.0 + (80.0 * spread_c).min(380.0))
+            .clamp(950.0, 4200.0);
         low_ceiling as f32
     } else if fog_density > 0.25 {
         (target_elev_m - 600.0).max(40.0) as f32
     } else if surface.cloud_low_pct >= 25.0 {
-        raw_lcl_m.clamp(target_elev_m + 450.0, target_elev_m + 2100.0) as f32
+        raw_lcl_m.clamp(target_elev_m + 380.0, target_elev_m + 1900.0) as f32
     } else {
-        (target_elev_m + 1650.0).clamp(2800.0, 4800.0) as f32
+        (target_elev_m + 1500.0).clamp(2600.0, 4600.0) as f32
     };
     let cloud_top_m = if precip_active {
-        (cloud_base_m + 2800.0 + (rain_intensity.max(snow_intensity)) * 1100.0).clamp(5000.0, 8600.0)
+        (cloud_base_m + 2900.0 + (rain_intensity.max(snow_intensity)) * 1200.0).clamp(4800.0, 8600.0)
     } else if surface.cloud_mid_pct >= 20.0 {
         (cloud_base_m + 2400.0).clamp(4400.0, 7400.0)
     } else {
         (cloud_base_m + 1350.0).clamp(3600.0, 6200.0)
     };
+
+    // Sky-fire is strictly suppressed when the horizon gate is closed or storming!
+    let effective_sky_fire = if precip_active || direct_trans < 0.14 || storm_darkening > 0.65 {
+        0.0_f32
+    } else {
+        ((best_fire_score / 100.0) as f32 * (0.35 + 0.65 * direct_trans)).clamp(0.0, 1.0)
+    };
+
+    // Explicit Sunset / Sunrise Quality Grade ("Will it be a Dud, Fair, Good, Great, or Spectacular sunset?")
+    let (light_quality_score, light_quality_grade, light_quality_summary) =
+        evaluate_sunset_quality(
+            surface,
+            target_elev_m,
+            precip_kind,
+            direct_trans,
+            best_fire_score as f32,
+            fog_density,
+            hrrr_aod.unwrap_or(0.09) as f32,
+        );
 
     let visual_state = WeatherVisualState {
         precip_kind,
@@ -586,9 +678,9 @@ pub fn synthesize_verdict(
         snow_line_m: snow_line_m as f32,
         surface_wetness: (rain_intensity * 0.95 + if surface.precip_prob_pct > 60.0 && !is_snow_here { 0.25 } else { 0.0 }).clamp(0.0, 1.0),
         snow_cover_factor: (0.14 + snow_intensity * 0.65 + if surface.temp_c < 0.0 { 0.25 } else { 0.0 }).clamp(0.0, 1.0),
-        cloud_low: (surface.cloud_low_pct / 100.0).clamp(0.0, 1.0) as f32,
-        cloud_mid: (surface.cloud_mid_pct / 100.0).clamp(0.0, 1.0) as f32,
-        cloud_high: (surface.cloud_high_pct / 100.0).clamp(0.0, 1.0) as f32,
+        cloud_low: low_frac,
+        cloud_mid: mid_frac,
+        cloud_high: high_frac,
         cloud_base_m,
         cloud_top_m,
         fog_base_m: (target_elev_m - 600.0).max(20.0) as f32,
@@ -597,10 +689,14 @@ pub fn synthesize_verdict(
         wind_east_ms,
         wind_north_ms,
         aod_550: hrrr_aod.unwrap_or(0.09).clamp(0.04, 1.0) as f32,
-        direct_transmittance: (p50 / 100.0).clamp(0.02, 1.0) as f32,
+        direct_transmittance: direct_trans,
         storm_darkening,
-        sun_beam_rgb: beam_rgb,
-        sky_fire_intensity: (best_fire_score / 100.0).clamp(0.0, 1.0) as f32,
+        sun_beam_rgb: if storm_darkening > 0.60 {
+            [0.64, 0.70, 0.78]
+        } else {
+            beam_rgb
+        },
+        sky_fire_intensity: effective_sky_fire,
     };
 
     ActionableVerdict {
@@ -612,13 +708,164 @@ pub fn synthesize_verdict(
         swing_warning,
         hazards,
         light_p10_pct: p10,
-        light_p50_pct: p50,
+        light_p50_pct: effective_p50,
         light_p90_pct: p90,
+        light_quality_score,
+        light_quality_grade,
+        light_quality_summary,
+        diffuse_fraction_pct,
         best_sky_fire_label: best_fire_label,
         best_sky_fire_score: best_fire_score,
         nws_excerpt,
         visual_state,
     }
+}
+
+/// Scientifically answers "Will it be a Dud, Fair, Good, Great, or Spectacular sunset/sunrise?"
+/// by combining the 4 decisive atmospheric variables:
+/// 1. Horizon light-gate transmittance (`direct_trans`) — does sunlight pass under clouds from 50–150 km away?
+/// 2. Multi-layer overhead cloud canvas (`low / mid / high`) — high cirrus + broken altocumulus = fire canvas;
+///    0% bluebird = clean golden light only (Good, never Spectacular sky fire); 100% low/mid = overcast dud!
+/// 3. Active precipitation / fog deck blocking vs cloud-sea breakout.
+/// 4. Atmospheric clarity (`AOD 550nm` & `RH%`).
+fn evaluate_sunset_quality(
+    surface: &HourlySurfacePoint,
+    _target_elev_m: f64,
+    precip_kind: PrecipKind,
+    direct_trans: f32,
+    sky_fire_score: f32,
+    fog_density: f32,
+    aod_550: f32,
+) -> (u8, SunsetQualityGrade, String) {
+    let low = surface.cloud_low_pct as f32;
+    let mid = surface.cloud_mid_pct as f32;
+    let high = surface.cloud_high_pct as f32;
+    let total = surface.cloud_total_pct as f32;
+    let gate_pct = (direct_trans * 100.0).clamp(0.0, 100.0);
+
+    // 1. Active storm / snow / heavy rain -> guaranteed Dud (dim diffuse light, zero golden sunset)
+    if matches!(
+        precip_kind,
+        PrecipKind::HeavyRain | PrecipKind::HeavySnow | PrecipKind::Thunderstorm
+    ) {
+        return (
+            10,
+            SunsetQualityGrade::Dud,
+            format!(
+                "Storm ceiling blocks {:.0}% of direct sunlight — dark, shadowless diffuse winter/storm light",
+                100.0 - gate_pct
+            ),
+        );
+    }
+    if precip_kind != PrecipKind::None && total >= 80.0 {
+        let sc = (8.0 + direct_trans * 28.0).clamp(8.0, 26.0).round() as u8;
+        return (
+            sc,
+            SunsetQualityGrade::Dud,
+            format!(
+                "{:.0}% overcast with active precip ({:.0}% beam survival) — muted dim grey dusk, no golden light",
+                total, gate_pct
+            ),
+        );
+    }
+    if fog_density >= 0.60 && direct_trans < 0.25 {
+        return (
+            16,
+            SunsetQualityGrade::Dud,
+            "Socked inside marine/valley fog layer — climb above the inversion top for sunset color".to_string(),
+        );
+    }
+
+    // 2. Score the overhead cloud canvas (high cirrus 25–75% & broken mid altocumulus 15–55% ignite!)
+    let high_canvas = if (22.0..=78.0).contains(&high) {
+        1.0 - ((high - 48.0).abs() / 36.0).clamp(0.0, 0.72)
+    } else if high > 78.0 {
+        0.52
+    } else {
+        (high / 22.0) * 0.42
+    };
+    let mid_canvas = if (15.0..=58.0).contains(&mid) {
+        1.0 - ((mid - 34.0).abs() / 32.0).clamp(0.0, 0.75)
+    } else if mid > 58.0 {
+        (1.0 - (mid - 58.0) / 52.0).clamp(0.08, 0.55)
+    } else {
+        (mid / 15.0) * 0.30
+    };
+    let low_penalty = if low <= 22.0 {
+        0.0
+    } else {
+        ((low - 22.0) / 78.0) * 38.0
+    };
+
+    // Base score: horizon light gate (46 pts) + overhead cloud canvas (42 pts) + clarity (7 pts) + sky-fire confirm (8 pts)
+    let mut score = 10.0 + direct_trans * 46.0;
+    score += (high_canvas * 24.0 + mid_canvas * 18.0) * (0.20 + 0.80 * direct_trans);
+    score += (sky_fire_score / 100.0).clamp(0.0, 1.0) * 8.0 * direct_trans;
+
+    // Clarity bonus: clean post-frontal air (AOD < 0.14, RH < 78%) delivers vivid color saturation!
+    if aod_550 <= 0.14 && surface.rh_pct < 78.0 {
+        score += 7.0;
+    } else if aod_550 >= 0.35 {
+        score -= 6.0;
+    }
+
+    // Bluebird clear sky (0% cloud canvas, open horizon): genuinely GOOD (64-73) for warm alpenglow
+    // on granite/water, but capped below Great/Spectacular because there are no clouds to catch fire!
+    let bluebird = low < 12.0 && mid < 12.0 && high < 15.0 && direct_trans >= 0.65;
+    if bluebird {
+        score = score.clamp(64.0, 73.0);
+    }
+
+    score -= low_penalty;
+    if surface.precip_prob_pct >= 50.0 {
+        score -= ((surface.precip_prob_pct as f32) - 40.0) * 0.55;
+    }
+    if total >= 88.0 && direct_trans < 0.25 {
+        score = score.min(26.0);
+    }
+
+    let final_sc = score.clamp(6.0, 98.0).round() as u8;
+    let grade = match final_sc {
+        86..=100 => SunsetQualityGrade::Spectacular,
+        74..=85 => SunsetQualityGrade::Great,
+        58..=73 => SunsetQualityGrade::Good,
+        35..=57 => SunsetQualityGrade::Fair,
+        _ => SunsetQualityGrade::Dud,
+    };
+
+    let summary = match grade {
+        SunsetQualityGrade::Spectacular => format!(
+            "All-time sky-fire setup: {:.0}% open horizon gate under {:.0}% high / {:.0}% mid cloud canvas",
+            gate_pct, high, mid
+        ),
+        SunsetQualityGrade::Great => format!(
+            "Rich golden/crimson color: {:.0}% horizon beam lighting {:.0}% mid/{:.0}% high clouds",
+            gate_pct, mid, high
+        ),
+        SunsetQualityGrade::Good => {
+            if bluebird {
+                format!(
+                    "Clean bluebird sunset ({:.0}% direct sun) — crisp warm alpenglow on terrain, minimal sky clouds",
+                    gate_pct
+                )
+            } else {
+                format!(
+                    "Pleasant golden breaks ({:.0}% direct beam) with L/M/H {:.0}/{:.0}/{:.0}% clouds",
+                    gate_pct, low, mid, high
+                )
+            }
+        }
+        SunsetQualityGrade::Fair => format!(
+            "Partly veiled sky ({:.0}% beam survival) — muted pastel glow & softer shadows",
+            gate_pct
+        ),
+        SunsetQualityGrade::Dud => format!(
+            "Thick cloud deck blocks {:.0}% of direct sunlight — flat, dim diffuse grey twilight",
+            100.0 - gate_pct
+        ),
+    };
+
+    (final_sc, grade, summary)
 }
 
 #[cfg(test)]
@@ -671,5 +918,69 @@ mod tests {
         assert_eq!(sv.visual_state.precip_kind, PrecipKind::Snow);
         assert!(sv.visual_state.snow_intensity > 0.4);
         assert!(sv.hazards.iter().any(|h| h.short_label.contains("Snow")));
+    }
+
+    #[test]
+    fn test_snow_showers_sunset_is_dark_diffuse_dud_not_golden_sunset() {
+        // Reproduces Half Dome screenshot: 35°F, 100% cloud cover, light snow showers!
+        let mut pt = sample_point(71, 0.3, 1.5);
+        pt.cloud_total_pct = 100.0;
+        pt.cloud_low_pct = 85.0;
+        pt.cloud_mid_pct = 95.0;
+        pt.cloud_high_pct = 90.0;
+        pt.precip_prob_pct = 15.0;
+        pt.snowfall_cm_hr = 0.25;
+        let cons = ModelConsensus {
+            model_names: vec!["HRRR".into()],
+            cloud_total_pcts: vec![100.0],
+            precip_mm_vals: vec![0.3],
+            spread_cloud_pct: 5.0,
+        };
+        let v = synthesize_verdict(&pt, 2690.0, None, None, &cons, None, None, None, None, None);
+        assert_eq!(v.light_quality_grade, SunsetQualityGrade::Dud);
+        assert!(v.light_quality_score <= 26, "Snow overcast sunset must be a Dud, got {}", v.light_quality_score);
+        assert!(v.visual_state.storm_darkening >= 0.70, "Snow overcast must darken scene strongly, got {}", v.visual_state.storm_darkening);
+        assert!(v.visual_state.direct_transmittance <= 0.14);
+        assert!(v.visual_state.sky_fire_intensity <= 0.01);
+        assert!(v.diffuse_fraction_pct >= 88.0, "Snow overcast must be mostly diffuse scattered light, got {}%", v.diffuse_fraction_pct);
+    }
+
+    #[test]
+    fn test_sf_sunset_burner_scores_spectacular_above_bluebird_clear() {
+        let cons = ModelConsensus {
+            model_names: vec!["HRRR".into()],
+            cloud_total_pcts: vec![45.0],
+            precip_mm_vals: vec![0.0],
+            spread_cloud_pct: 5.0,
+        };
+        // Classic SF burner: open Pacific horizon gate + 48% high cirrus + 30% broken mid altocumulus, clean air
+        let mut burner = sample_point(2, 0.0, 15.0);
+        burner.cloud_total_pct = 45.0;
+        burner.cloud_low_pct = 8.0;
+        burner.cloud_mid_pct = 32.0;
+        burner.cloud_high_pct = 50.0;
+        burner.precip_prob_pct = 5.0;
+        burner.rh_pct = 62.0;
+        burner.visibility_m = 32000.0;
+
+        // Bluebird 0% clouds
+        let mut bluebird = burner.clone();
+        bluebird.weather_code = 0;
+        bluebird.cloud_total_pct = 2.0;
+        bluebird.cloud_low_pct = 0.0;
+        bluebird.cloud_mid_pct = 0.0;
+        bluebird.cloud_high_pct = 2.0;
+
+        let vb = synthesize_verdict(&burner, 280.0, None, None, &cons, None, None, None, None, Some(0.08));
+        let vc = synthesize_verdict(&bluebird, 280.0, None, None, &cons, None, None, None, None, Some(0.08));
+
+        assert!(
+            matches!(vb.light_quality_grade, SunsetQualityGrade::Great | SunsetQualityGrade::Spectacular),
+            "Open horizon + cirrus/alto canvas should be Great/Spectacular, got {:?} ({})",
+            vb.light_quality_grade,
+            vb.light_quality_score
+        );
+        assert_eq!(vc.light_quality_grade, SunsetQualityGrade::Good);
+        assert!(vb.light_quality_score > vc.light_quality_score + 8);
     }
 }

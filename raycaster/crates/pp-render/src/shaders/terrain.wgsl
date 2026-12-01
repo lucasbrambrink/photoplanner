@@ -210,12 +210,16 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
 
     let is_ocean = select(0.0, 1.0 - smoothstep(0.4, 2.5, z), min_z < 6.0);
 
-    // 5. O(1) Precomputed 96-Step GPU Compute Shadow Lookup + Live 380 km Corridor Radiative LUT!
+    // 5. Physical Direct vs Cloud-Scattered Diffuse Radiative Transfer + 1..100 km Light Gates!
     let sun_dir = normalize(u.sun_dir.xyz);
     let sun_el = u.sun_dir.w;
-    let day_fac = smoothstep(-3.5, 5.0, sun_el);
+    let day_fac = smoothstep(-3.5, 5.5, sun_el);
+    let low_sun_dim = smoothstep(-2.0, 14.0, sun_el);
     let golden = smoothstep(-2.0, 3.0, sun_el) * (1.0 - smoothstep(9.0, 22.0, sun_el));
     let storm = u.wind_storm.z;
+    let precip_amt = max(u.weather_a.x, u.weather_a.y);
+    let low_mid_cld = clamp(u.weather_b.x * 0.88 + u.weather_b.y * 0.72, 0.0, 1.0);
+
     var beam_trans = u.sun_beam_rgb.w;
     var beam_tint = mix(vec3<f32>(1.0), clamp(u.sun_beam_rgb.rgb * 1.4, vec3<f32>(0.30), vec3<f32>(1.30)), 0.52);
 
@@ -225,8 +229,8 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         let lut_u = az_deg / 360.0;
         let lut_v = pow(clamp(z / 12500.0, 0.0, 1.0), 1.0 / 1.6);
         let lut_s = textureSample(t_corridor_lut, s_linear, vec2<f32>(lut_u, lut_v));
-        let lut_luma = clamp(dot(lut_s.rgb, vec3<f32>(0.55, 0.33, 0.12)), 0.05, 1.25);
-        beam_trans = mix(beam_trans, clamp(lut_luma * 1.15, 0.08, 1.0), 0.55);
+        let lut_luma = clamp(dot(lut_s.rgb, vec3<f32>(0.55, 0.33, 0.12)), 0.02, 1.25);
+        beam_trans = mix(beam_trans, clamp(lut_luma * 1.10, 0.01, 1.0), 0.52);
         beam_tint = mix(beam_tint, clamp(lut_s.rgb / max(lut_luma, 0.08), vec3<f32>(0.45), vec3<f32>(1.35)), 0.45);
     }
 
@@ -241,17 +245,32 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         let slab_s = textureSample(t_corridor_slab, s_linear, vec2<f32>(slab_u, slab_v));
         gate_survival = slab_s.b;
         gate_warmth = slab_s.a;
-        beam_trans = mix(beam_trans, slab_s.b, 0.62);
-        let warm_tint = mix(vec3<f32>(1.0), vec3<f32>(1.24, 0.74, 0.44), slab_s.a * golden);
+        // Take the stricter of forecast transmittance & curved-Earth corridor gate survival so a
+        // blocked 2% storm corridor NEVER leaks clear sunlight!
+        beam_trans = min(mix(beam_trans, slab_s.b, 0.72), max(slab_s.b, beam_trans * 0.55));
+        let warm_tint = mix(vec3<f32>(1.0), vec3<f32>(1.24, 0.74, 0.44), slab_s.a * golden * beam_trans);
         beam_tint = mix(beam_tint, beam_tint * warm_tint, 0.58);
     }
 
-    // Physical 3D cloud shadows: cast a 3-step ray from this terrain fragment along `sun_dir`
-    // directly through the real 3D Navier-Stokes `t_cloud_vol` fluid clouds, seamlessly blending
-    // into synoptic cloud breakup beyond the near-field fluid core!
+    // Overcast & precipitation multiple-scattering index (`0 = crystal clear`, `1 = solid dark snow/rain overcast`)
+    let gate_closed = 1.0 - clamp(beam_trans * 1.15, 0.0, 1.0);
+    let overcast_scatter = clamp(
+        max(storm, max(precip_amt * 0.88, low_mid_cld * (0.35 + 0.65 * gate_closed))),
+        0.0,
+        1.0,
+    );
+    // True collimated direct solar fraction: drops all the way to ZERO in thick snow/overcast (zero fake floor!)
+    let collimated_beam = clamp(
+        beam_trans * (1.0 - overcast_scatter * 0.88) * (1.0 - precip_amt * 0.75),
+        0.0,
+        1.0,
+    );
+    let diffuse_frac = 1.0 - collimated_beam;
+
+    // Physical 3D cloud shadows along `sun_dir` through `t_cloud_vol` (active when collimated sun exists)
     let cloud_cov = max(u.weather_b.x, u.weather_b.y * 0.85);
     var cloud_shadow = 1.0;
-    if (cloud_cov > 0.10 && sun_dir.y > 0.03) {
+    if (cloud_cov > 0.10 && sun_dir.y > 0.03 && collimated_beam > 0.03) {
         let dom_xy = u.ray_params.y;
         let z_b = u.ray_params.z;
         let z_t = max(u.ray_params.w, z_b + 1200.0);
@@ -294,14 +313,16 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let terrain_shadow = sh_sample.r;
     let grazing_edge = sh_sample.g;
     let ndotl = max(dot(N, sun_dir), 0.0);
+    // Razor-sharp shadow ONLY modulates the collimated direct beam; vanishes smoothly in cloud scatter!
     let direct_vis = terrain_shadow * cloud_shadow * smoothstep(0.0, 0.055, ndotl);
 
-    let sun_color_base = mix(vec3<f32>(1.0, 0.96, 0.88), vec3<f32>(1.0, 0.52, 0.18), golden * 0.88);
-    let direct_strength = (2.68 + 0.48 * golden) * (0.20 + 0.80 * beam_trans) * (1.0 - storm * 0.78) * day_fac;
-    // Subtle golden ridge-grazing warmth right along shadow terminators
-    let direct_light = sun_color_base * beam_tint * (ndotl + grazing_edge * 0.14 * golden) * direct_vis * direct_strength;
+    let warm_beam_fac = golden * clamp(beam_trans * 1.25, 0.0, 1.0) * (1.0 - overcast_scatter * 0.92);
+    let sun_color_base = mix(vec3<f32>(1.0, 0.96, 0.88), vec3<f32>(1.0, 0.52, 0.18), warm_beam_fac * 0.88);
+    let direct_strength = (2.72 + 0.50 * golden) * collimated_beam * day_fac;
+    // Subtle golden ridge-grazing warmth strictly when direct collimated golden light exists!
+    let direct_light = sun_color_base * beam_tint * (ndotl + grazing_edge * 0.14 * warm_beam_fac) * direct_vis * direct_strength;
 
-    // GGX specular sheen (glossy wet granite during rain, subtle snow sparkle)
+    // GGX specular sheen (only sharp when direct sun exists; soft diffuse sheen when wet/overcast)
     let view_dir = normalize(u.camera_pos.xyz - in.world_pos);
     let half_vec = normalize(sun_dir + view_dir);
     let ndoth = max(dot(N, half_vec), 0.0);
@@ -310,38 +331,54 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let spec_int = mix(mix(0.03, 0.38, wetness), 0.16, snow_mask);
     let specular = sun_color_base * pow(ndoth, spec_pow) * spec_int * direct_vis * direct_strength * 0.65;
 
-    // Deep, bold, sculptural cool-indigo shadow umbra + warm horizon-gate alpenglow sky bounce!
+    // Omnidirectional sky-hemisphere & cloud-scattered diffuse irradiance:
+    // - Clear golden hour: deep sculptural cool-indigo umbra + subtle open-gate alpenglow bounce.
+    // - Overcast / Snow / Rain: dim, cool steel-slate wrap-around light with soft cavity AO & NO sharp shadows!
     let shadow_depth = clamp(u.render_flags.y, 0.6, 1.6);
-    let alpenglow_bounce = smoothstep(0.32, 0.88, gate_survival) * golden * (1.0 - storm * 0.88) * (0.35 + 0.65 * u.wind_storm.w);
+    let alpenglow_bounce = smoothstep(0.35, 0.88, gate_survival) * warm_beam_fac * (0.35 + 0.65 * u.wind_storm.w);
     let clear_umbra = mix(
         vec3<f32>(0.11, 0.18, 0.36),
         vec3<f32>(0.34, 0.22, 0.26),
         alpenglow_bounce * (0.45 + 0.35 * snow_mask + 0.20 * rel_z),
     );
-    let umbra_tint = mix(
-        clear_umbra,
-        vec3<f32>(0.16, 0.19, 0.24),
-        storm * 0.78,
+    // Cool dim winter-storm cloud-dome color (darker when snowing/raining at low sun elevation!)
+    let storm_dome_col = mix(
+        vec3<f32>(0.32, 0.37, 0.46),
+        vec3<f32>(0.21, 0.25, 0.34),
+        clamp(precip_amt * 0.85 + (1.0 - low_sun_dim) * 0.45, 0.0, 1.0),
     );
-    let sky_hemi = (0.34 + 0.66 * N.y) * clamp(cavity_ao, 0.22, 1.15);
-    let umbra_level = mix(0.115 / shadow_depth, 0.26, storm * 0.72) * (0.12 + 0.88 * day_fac);
-    let ambient_light = umbra_tint * sky_hemi * umbra_level;
+    let umbra_tint = mix(clear_umbra, storm_dome_col, overcast_scatter);
+    let sky_hemi = (0.34 + 0.66 * N.y) * clamp(cavity_ao, 0.24, 1.18);
+    // Very gentle broad-relief shading in diffuse snow/overcast (no razor terminator lines!)
+    let diffuse_relief = mix(1.0, 0.88 + 0.12 * terrain_shadow, overcast_scatter * 0.40);
+    let clear_amb_lvl = (0.115 / shadow_depth) * (0.12 + 0.88 * day_fac);
+    // Physically realistic luminance drop under thick snow/rain clouds near sunset (~26-40% of clear sun,
+    // dim & moody yet preserving snow-vs-dark-granite topographic contrast!)
+    let overcast_amb_lvl = mix(0.68, 0.44, clamp(precip_amt * 0.72 + (1.0 - low_sun_dim) * 0.50, 0.0, 1.0))
+        * (0.12 + 0.88 * day_fac);
+    let ambient_light = umbra_tint * sky_hemi * diffuse_relief * mix(clear_amb_lvl, overcast_amb_lvl, overcast_scatter);
 
     var color = albedo * (ambient_light + direct_light) + specular;
 
+    // Deep sculptural umbra contrast ONLY when collimated sunlight is actually casting sharp shadows!
     let in_shadow = 1.0 - direct_vis;
-    let umbra_scale = mix(1.0, 0.56, in_shadow * (1.0 - storm * 0.72) * day_fac);
+    let sharp_umbra_w = in_shadow * clamp(collimated_beam * 1.35, 0.0, 1.0) * day_fac;
+    let umbra_scale = mix(1.0, 0.56, sharp_umbra_w);
     let shadow_tint = mix(vec3<f32>(0.80, 0.89, 1.12), vec3<f32>(0.92, 0.86, 1.04), alpenglow_bounce * 0.48 * gate_warmth);
-    color *= mix(vec3<f32>(1.0), shadow_tint * umbra_scale, in_shadow * 0.86);
+    color *= mix(vec3<f32>(1.0), shadow_tint * umbra_scale, sharp_umbra_w * 0.86);
 
     // 6. Ocean Water Surface Shading
     if (is_ocean > 0.01) {
         let wave = noise2(in.world_pos.xz * 0.035 + vec2<f32>(u.camera_pos.w * 0.4, -u.camera_pos.w * 0.25));
         let ocean_n = normalize(vec3<f32>((wave - 0.5) * 0.08, 1.0, (gran.z - 0.5) * 0.08));
         let fresnel = pow(1.0 - max(dot(ocean_n, view_dir), 0.0), 4.0);
-        let deep_water = vec3<f32>(0.012, 0.034, 0.078) * (0.25 + 0.75 * day_fac);
-        let sky_refl = mix(vec3<f32>(0.14, 0.24, 0.44), vec3<f32>(0.86, 0.46, 0.22), golden * 0.75) * (1.0 - storm * 0.68);
-        let water_spec = pow(max(dot(ocean_n, half_vec), 0.0), 140.0) * sun_color_base * 2.4 * direct_vis * (1.0 - storm * 0.85);
+        let deep_water = vec3<f32>(0.012, 0.034, 0.078) * (0.20 + 0.80 * day_fac) * (1.0 - overcast_scatter * 0.45);
+        let sky_refl = mix(
+            mix(vec3<f32>(0.14, 0.24, 0.44), vec3<f32>(0.86, 0.46, 0.22), warm_beam_fac * 0.78),
+            vec3<f32>(0.12, 0.145, 0.185),
+            overcast_scatter * 0.90,
+        ) * (0.18 + 0.82 * day_fac);
+        let water_spec = pow(max(dot(ocean_n, half_vec), 0.0), 140.0) * sun_color_base * 2.4 * direct_vis * collimated_beam;
         let ocean_col = mix(deep_water, sky_refl, 0.18 + 0.72 * fresnel) + water_spec;
         color = mix(color, ocean_col, is_ocean);
     }
@@ -363,33 +400,36 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         let fog_wisp = 0.72 + 0.28 * fbm3(in.world_pos.xz * 0.00055 + vec2<f32>(u.camera_pos.w * 0.02));
         let fog_amt = clamp(in_fog * fog_dens * fog_wisp * 0.88, 0.0, 0.90);
         let fog_col = mix(
-            vec3<f32>(0.22, 0.27, 0.36) * (0.25 + 0.75 * day_fac),
+            vec3<f32>(0.14, 0.18, 0.24) * (0.22 + 0.78 * day_fac),
             vec3<f32>(0.88, 0.54, 0.30),
-            golden * 0.65 * terrain_shadow * (1.0 - storm * 0.88),
+            warm_beam_fac * 0.65 * terrain_shadow,
         );
         color = mix(color, fog_col, fog_amt);
     }
 
-    // 9. Physically-Inspired Rayleigh/Mie Aerial Perspective + Exact Sky-Matched Coastal Ocean Melt!
+    // 9. Physically-Coupled Rayleigh/Mie Aerial Perspective (ZERO warm golden haze during snow/overcast!)
     let ray_dir = normalize(in.world_pos - u.camera_pos.xyz);
     let sun_az_align = clamp(dot(normalize(ray_dir.xz + vec2<f32>(1e-5)), normalize(sun_dir.xz + vec2<f32>(1e-5))) * 0.5 + 0.5, 0.0, 1.0);
     let aod = u.fog_params.w;
-    let haze_k = (0.000014 + aod * 0.000072 + storm * 0.000052 + u.weather_a.x * 0.000032 + u.weather_a.y * 0.000045);
+    let haze_k = (0.000014 + aod * 0.000062 + overcast_scatter * 0.000024 + u.weather_a.x * 0.000022 + u.weather_a.y * 0.000032);
     let height_falloff = exp(-max(z - min_z, 0.0) / 3600.0);
     let haze = 1.0 - exp(-cam_dist * haze_k * (0.42 + 0.58 * height_falloff));
 
     let horiz_cool = vec3<f32>(0.34, 0.48, 0.72);
     let horiz_warm = mix(vec3<f32>(0.96, 0.52, 0.22), vec3<f32>(1.00, 0.36, 0.18), u.wind_storm.w * 0.7);
     let cos_sun_h = max(dot(ray_dir, sun_dir), 0.0);
-    let mie_wide_h = pow(cos_sun_h, 6.0) * (0.24 + 0.52 * golden) * (1.0 - storm * 0.82);
-    let sun_col_h = mix(vec3<f32>(1.0, 0.95, 0.85), vec3<f32>(1.0, 0.56, 0.18), golden * 0.88);
-    let horiz_clear = (mix(horiz_cool, horiz_warm, golden * (0.28 + 0.72 * pow(sun_az_align, 1.6))) + sun_col_h * mie_wide_h * 0.55) * (0.14 + 0.86 * day_fac);
-    let haze_col = mix(horiz_clear, vec3<f32>(0.135, 0.160, 0.205) * (0.28 + 0.72 * day_fac), storm * 0.90);
+    let mie_wide_h = pow(cos_sun_h, 6.0) * (0.24 + 0.52 * golden) * collimated_beam;
+    let sun_col_h = mix(vec3<f32>(1.0, 0.95, 0.85), vec3<f32>(1.0, 0.56, 0.18), warm_beam_fac * 0.88);
+    let horiz_clear = (mix(horiz_cool, horiz_warm, warm_beam_fac * (0.28 + 0.72 * pow(sun_az_align, 1.6))) + sun_col_h * mie_wide_h * 0.55) * (0.14 + 0.86 * day_fac);
+    // Dim cool slate winter/storm mist (darker than snow-dusted ridges so peaks read crisply!)
+    let storm_mist = mix(vec3<f32>(0.135, 0.160, 0.205), vec3<f32>(0.082, 0.100, 0.138), clamp(precip_amt * 0.85 + (1.0 - low_sun_dim) * 0.55, 0.0, 1.0))
+        * (0.18 + 0.82 * day_fac);
+    let haze_col = mix(horiz_clear, storm_mist, overcast_scatter * 0.95);
 
     let patch_edge = max(abs(in.uv.x - 0.5), abs(in.uv.y - 0.5));
     // Smoothly dissolve sea-level perimeter into exact sky horizon color (zero corner seams!)
     let ocean_edge_fade = smoothstep(0.32, 0.492, patch_edge) * smoothstep(25.0, 0.0, z - min_z) * select(0.0, 1.0, min_z < 6.0);
-    let total_haze = clamp(max(haze * 0.78, ocean_edge_fade), 0.0, 1.0);
+    let total_haze = clamp(max(haze * mix(0.78, 0.82, overcast_scatter), ocean_edge_fade), 0.0, 1.0);
     color = mix(color, haze_col, total_haze);
 
     let mapped = clamp((color * (2.51 * color + 0.03)) / (color * (2.43 * color + 0.59) + 0.14), vec3<f32>(0.0), vec3<f32>(1.0));

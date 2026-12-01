@@ -123,8 +123,15 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     }
 
     let sun_el = u.sun_dir.w;
-    let day_fac = smoothstep(-3.0, 5.0, sun_el);
+    let day_fac = smoothstep(-3.0, 5.5, sun_el);
+    let low_sun_dim = smoothstep(-2.0, 14.0, sun_el);
     let golden = smoothstep(-1.0, 4.0, sun_el) * (1.0 - smoothstep(10.0, 22.0, sun_el));
+    let beam_trans = u.sun_beam_rgb.w;
+    let storm = u.wind_storm.z;
+    let precip_amt = max(u.weather_a.x, u.weather_a.y);
+    let overcast = clamp(max(storm, precip_amt * 0.85), 0.0, 1.0);
+    let warm_fac = golden * clamp(beam_trans * 1.2, 0.0, 1.0) * (1.0 - overcast * 0.92);
+    let dim_winter = mix(1.0, mix(0.72, 0.44, 1.0 - low_sun_dim), overcast);
 
     if (is_snow > 0.5) {
         let d = length(in.quad_uv);
@@ -132,7 +139,7 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         if (mask < 0.02) {
             discard;
         }
-        let col = mix(vec3<f32>(0.88, 0.93, 0.99), vec3<f32>(1.0, 0.90, 0.80), golden * 0.35) * (0.55 + 0.45 * day_fac);
+        let col = mix(vec3<f32>(0.76, 0.82, 0.90), vec3<f32>(1.0, 0.88, 0.76), warm_fac * 0.45) * (0.35 + 0.65 * day_fac) * dim_winter;
         return vec4<f32>(col, mask * base_alpha * 0.62);
     } else {
         let x_mask = smoothstep(1.0, 0.10, abs(in.quad_uv.x));
@@ -141,7 +148,7 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         if (mask < 0.02) {
             discard;
         }
-        let col = mix(vec3<f32>(0.80, 0.88, 0.98), vec3<f32>(1.0, 0.88, 0.74), golden * 0.30) * (0.55 + 0.45 * day_fac);
+        let col = mix(vec3<f32>(0.66, 0.74, 0.84), vec3<f32>(1.0, 0.86, 0.72), warm_fac * 0.40) * (0.35 + 0.65 * day_fac) * dim_winter;
         return vec4<f32>(col, mask * base_alpha * 0.40);
     }
 }

@@ -1273,7 +1273,11 @@ pub fn recommend_hidden_gem_spots(
                     13.0_f32 // Dramatic Backlit Rim
                 };
                 let sunlit_bonus = if sunlit { 9.0 } else { 2.0 };
-                let fc_score = fc_opt.as_ref().map(|f| f.light_score as f32).unwrap_or(72.0);
+                let fc_score = fc_opt
+                    .as_ref()
+                    .map(|f| f.light_score as f32)
+                    .or_else(|| weather.map(|w| w.verdict.light_quality_score as f32))
+                    .unwrap_or(55.0);
 
                 // Composite ranking: 3D LOS visibility + Hidden-Gem solitude + Solar geometry + 7-Day light forecast!
                 let raw = vis * 26.0
@@ -1336,6 +1340,16 @@ pub fn recommend_hidden_gem_spots(
                             fc.causal_reason.clone(),
                             fc.horizon_gate_open_pct,
                         )
+                    } else if let Some(rep) = weather {
+                        (
+                            format!(
+                                "{} ({})",
+                                rep.verdict.light_quality_grade.label(),
+                                rep.verdict.headline
+                            ),
+                            rep.verdict.light_quality_summary.clone(),
+                            (rep.verdict.visual_state.direct_transmittance * 100.0).round(),
+                        )
                     } else {
                         (
                             format!("{} {}", phase.label(), geom_lbl),
@@ -1344,8 +1358,8 @@ pub fn recommend_hidden_gem_spots(
                         )
                     };
 
-                    // Normalize overall photographic score into a crisp 50..98 display scale
-                    let display_score = ((vis * 24.0
+                    // Normalize overall photographic score into a realistic scale (bust weather caps score honestly!)
+                    let mut display_raw = vis * 24.0
                         + (geom_score / 24.0) * 24.0
                         + (fc_score / 100.0) * 42.0
                         + if tr.crowd_tier == CrowdTier::QuietGem {
@@ -1354,9 +1368,11 @@ pub fn recommend_hidden_gem_spots(
                             5.0
                         } else {
                             2.0
-                        })
-                    .clamp(35.0, 98.0)
-                    .round()) as u8;
+                        };
+                    if fc_score < 32.0 {
+                        display_raw = display_raw.min(fc_score + 18.0);
+                    }
+                    let display_score = display_raw.clamp(15.0, 98.0).round() as u8;
 
                     let spot_label = format!(
                         "Mi {:.1} · {:.0} ft",

@@ -293,33 +293,53 @@ fn fs_raymarch(in: VsOut) -> @location(0) vec4<f32> {
     let golden = smoothstep(20.0, 1.5, sun_el);
     let twilight = smoothstep(-7.0, 1.0, sun_el) * (1.0 - smoothstep(1.0, 6.0, sun_el));
     let day_fac = smoothstep(-5.5, 2.5, sun_el);
+    let low_sun_dim = smoothstep(-2.0, 14.0, sun_el);
     let storm = u.wind_storm.z;
     let precip = max(u.weather_a.x, u.weather_a.y);
+    let low_mid_cld = clamp(u.weather_b.x * 0.88 + u.weather_b.y * 0.72, 0.0, 1.0);
+    let gate_closed = 1.0 - clamp(u.sun_beam_rgb.w * 1.15, 0.0, 1.0);
+    let overcast = clamp(
+        max(storm, max(precip * 0.88, low_mid_cld * (0.35 + 0.65 * gate_closed))),
+        0.0,
+        1.0,
+    );
+    let warm_beam_fac = golden * clamp(u.sun_beam_rgb.w * 1.25, 0.0, 1.0) * (1.0 - overcast * 0.90);
     let cos_th = dot(rd, sun_dir);
     let phase = mix(hg_phase(cos_th, -0.28), hg_phase(cos_th, 0.72), 0.74);
 
-    var base_sun_col = mix(vec3<f32>(1.0, 0.96, 0.90), vec3<f32>(1.0, 0.44, 0.15), golden);
+    var base_sun_col = mix(vec3<f32>(1.0, 0.96, 0.90), vec3<f32>(1.0, 0.44, 0.15), warm_beam_fac);
     let beam_tint = mix(vec3<f32>(1.0), clamp(u.sun_beam_rgb.rgb * 1.35, vec3<f32>(0.45), vec3<f32>(1.35)), 0.48);
-    base_sun_col *= beam_tint * day_fac;
+    base_sun_col *= beam_tint * day_fac * (1.0 - overcast * 0.72);
 
-    // High-contrast volumetric hemisphere shading: luminous sunlit tops vs rich slate-blue brooding undersides!
-    let sky_amb_top = mix(vec3<f32>(0.48, 0.62, 0.86), vec3<f32>(0.38, 0.43, 0.52), max(storm, precip * 0.72))
-        * (0.16 + 0.84 * day_fac);
+    // High-contrast volumetric hemisphere shading: luminous sunlit tops vs dark brooding storm bases!
+    let winter_dim = clamp(precip * 0.85 + (1.0 - low_sun_dim) * 0.55, 0.0, 1.0);
+    let storm_top_col = mix(vec3<f32>(0.34, 0.38, 0.46), vec3<f32>(0.18, 0.21, 0.27), winter_dim);
+    let storm_bot_col = mix(vec3<f32>(0.085, 0.105, 0.145), vec3<f32>(0.048, 0.060, 0.085), winter_dim);
+    let sky_amb_top = mix(vec3<f32>(0.48, 0.62, 0.86), storm_top_col, overcast)
+        * (0.14 + 0.86 * day_fac);
     let sky_amb_bot = mix(
-        mix(vec3<f32>(0.16, 0.21, 0.34), vec3<f32>(0.58, 0.26, 0.18), (golden + twilight * 0.6) * (1.0 - storm * 0.82)),
-        vec3<f32>(0.085, 0.105, 0.145),
-        max(storm * 0.88, precip * 0.82),
-    ) * (0.14 + 0.86 * day_fac);
+        mix(vec3<f32>(0.16, 0.21, 0.34), vec3<f32>(0.58, 0.26, 0.18), (warm_beam_fac + twilight * 0.55 * (1.0 - overcast))),
+        storm_bot_col,
+        overcast,
+    ) * (0.12 + 0.88 * day_fac);
 
     // Horizon aerial perspective color (exact match to sky.wgsl & terrain.wgsl)
     let sun_az_align = clamp(dot(normalize(rd.xz + vec2<f32>(1e-5)), sun_horiz) * 0.5 + 0.5, 0.0, 1.0);
-    let horiz_clear = mix(vec3<f32>(0.34, 0.48, 0.72), vec3<f32>(0.96, 0.52, 0.22), golden * (0.28 + 0.72 * pow(sun_az_align, 1.6)));
-    let overcast = max(storm, smoothstep(0.68, 0.96, max(u.weather_b.x, u.weather_b.y)) * 0.65);
+    let horiz_clear = mix(vec3<f32>(0.34, 0.48, 0.72), vec3<f32>(0.96, 0.52, 0.22), warm_beam_fac * (0.28 + 0.72 * pow(sun_az_align, 1.6)));
+    let storm_horiz = mix(vec3<f32>(0.135, 0.160, 0.205), vec3<f32>(0.082, 0.100, 0.138), winter_dim) * (0.18 + 0.82 * day_fac);
     let horiz_haze = mix(
-        horiz_clear * (0.16 + 0.84 * day_fac),
-        vec3<f32>(0.175, 0.198, 0.238) * (0.28 + 0.72 * day_fac),
-        overcast * 0.88,
+        horiz_clear * (0.14 + 0.86 * day_fac),
+        storm_horiz,
+        overcast * 0.95,
     );
+
+    // When an elevated 3D orbit camera sits ABOVE the storm cloud base looking DOWN at terrain
+    // (`hw_depth < 0.99992`), gently thin the overhead cloud ceiling in front of the mountain
+    // (preserving valley fog below `fog_top` at 100% and sky/horizon clouds at 100%!) so the
+    // snow-dusted dark terrain stays dramatic and readable instead of a flat grey top-down wall!
+    let hit_terrain = hw_depth < 0.99992;
+    let cam_above_ceiling = smoothstep(u.cloud_params.x - 100.0, u.cloud_params.x + 650.0, ro.y)
+        * smoothstep(-0.02, -0.18, rd.y);
 
     // 56 adaptive curved-Earth raymarch steps
     let n_steps = 56;
@@ -345,8 +365,15 @@ fn fs_raymarch(in: VsOut) -> @location(0) vec4<f32> {
         let sample = sample_tropospheric_cloud(p, domain_xy, z_base, z_top, sun_horiz, true);
         // Gentle near-camera clear zone (220..900 m) prevents flat grey soup if camera grazes a cloud base!
         let near_cam_fade = smoothstep(180.0, 920.0, t);
-        let liq = sample.x * near_cam_fade;
-        let ice = sample.y * near_cam_fade;
+        let p_asl = world_to_curved_asl(p);
+        let is_low_fog_layer = select(0.0, smoothstep(u.fog_params.y + 180.0, u.fog_params.y - 40.0, p_asl), has_fog);
+        let orbit_cutaway = select(
+            1.0,
+            mix(1.0, mix(0.16, 1.0, is_low_fog_layer), cam_above_ceiling * smoothstep(u.cloud_params.x - 180.0, u.cloud_params.x + 280.0, p_asl)),
+            hit_terrain,
+        );
+        let liq = sample.x * near_cam_fade * orbit_cutaway;
+        let ice = sample.y * near_cam_fade * orbit_cutaway;
 
         let sigma = liq * 0.0028 + ice * 0.00095;
         if (sigma > 0.00002) {
@@ -362,8 +389,8 @@ fn fs_raymarch(in: VsOut) -> @location(0) vec4<f32> {
             let beer = exp(-sun_od * 1.15);
             let multi_scatter = exp(-sun_od * 0.24) * 0.44;
             let powder = 1.0 - 0.58 * exp(-sigma * dt * 2.6);
-            // Real upwind 100 km -> ... -> 1 km corridor gate survival!
-            let gate_surv = mix(0.16, 1.0, sample.z);
+            // Real upwind 100 km -> ... -> 1 km corridor gate survival (collapses to ~0.04 in closed storms!)
+            let gate_surv = mix(0.04, 1.0, sample.z);
             let sun_vis = max(beer, multi_scatter) * powder * gate_surv;
 
             let z_asl = world_to_curved_asl(p);
@@ -371,22 +398,22 @@ fn fs_raymarch(in: VsOut) -> @location(0) vec4<f32> {
             var amb = mix(sky_amb_bot, sky_amb_top, smoothstep(0.06, 0.78, deck_h));
 
             // Corridor gate spectral warmth + optional 360-deg CorridorRadiativeLut alpenglow
-            let gate_warm = sample.w * (golden + twilight * 0.85);
+            let gate_warm = sample.w * sample.z * (golden + twilight * 0.85) * (1.0 - overcast * 0.90);
             var fire_tint = mix(vec3<f32>(1.0), vec3<f32>(1.42, 0.62, 0.26), clamp(gate_warm * 0.90, 0.0, 1.0));
-            if (u.render_flags.w > 0.5 && z_asl > 2000.0) {
+            if (u.render_flags.w > 0.5 && z_asl > 2000.0 && overcast < 0.75) {
                 let sun_az = atan2(sun_dir.x, -sun_dir.z);
                 let lut_u = fract(sun_az / 6.2831853 + 1.0);
                 let lut_v = pow(clamp(z_asl / 12500.0, 0.0, 1.0), 1.0 / 1.6);
                 let ls = textureSampleLevel(t_corridor_lut, s_linear, vec2<f32>(lut_u, lut_v), 0.0);
-                fire_tint *= mix(vec3<f32>(1.0), clamp(ls.rgb * 1.55, vec3<f32>(0.45), vec3<f32>(1.55)), 0.45);
+                fire_tint *= mix(vec3<f32>(1.0), clamp(ls.rgb * 1.55, vec3<f32>(0.45), vec3<f32>(1.55)), 0.45 * (1.0 - overcast));
             }
 
-            // Fiery sunset/alpenglow underlighting on cloud undersides & cirrus streaks when the 100 km horizon gate is open!
+            // Fiery sunset/alpenglow underlighting ONLY when the 100 km horizon gate is open!
             let cirrus_fire_boost = smoothstep(6200.0, 9500.0, z_asl) * 0.55;
             let under_fire = ((1.0 - deck_h * 0.82) + cirrus_fire_boost)
-                * smoothstep(0.20, 0.92, sample.z)
+                * smoothstep(0.24, 0.92, sample.z)
                 * (golden * 0.80 + twilight * 0.95)
-                * (1.0 - storm * 0.86);
+                * (1.0 - overcast * 0.95);
             let under_col = mix(vec3<f32>(1.32, 0.48, 0.18), vec3<f32>(1.38, 0.34, 0.24), cirrus_fire_boost)
                 * under_fire
                 * (0.45 + 0.55 * u.wind_storm.w);
@@ -396,8 +423,8 @@ fn fs_raymarch(in: VsOut) -> @location(0) vec4<f32> {
                 + under_col;
 
             // Smooth atmospheric aerial perspective into the distant horizon
-            let dist_haze = 1.0 - exp(-t * (0.0000075 + u.fog_params.w * 0.000022 + overcast * 0.000018));
-            let shaded = mix(lit, horiz_haze, clamp(dist_haze * 0.82, 0.0, 0.88));
+            let dist_haze = 1.0 - exp(-t * (0.0000075 + u.fog_params.w * 0.000022 + overcast * 0.000022));
+            let shaded = mix(lit, horiz_haze, clamp(dist_haze * 0.84, 0.0, 0.90));
 
             let step_trans = exp(-sigma * dt);
             accum += trans * shaded * (1.0 - step_trans);

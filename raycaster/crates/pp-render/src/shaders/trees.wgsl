@@ -81,11 +81,26 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
 
     let sun_dir = normalize(u.sun_dir.xyz);
     let sun_el = u.sun_dir.w;
-    let day_fac = smoothstep(-3.5, 5.0, sun_el);
+    let day_fac = smoothstep(-3.5, 5.5, sun_el);
+    let low_sun_dim = smoothstep(-2.0, 14.0, sun_el);
     let golden = smoothstep(-2.0, 3.0, sun_el) * (1.0 - smoothstep(9.0, 22.0, sun_el));
     let storm = u.wind_storm.z;
     let beam_trans = u.sun_beam_rgb.w;
     let wetness = u.weather_a.w;
+    let precip_amt = max(u.weather_a.x, u.weather_a.y);
+    let low_mid_cld = clamp(u.weather_b.x * 0.88 + u.weather_b.y * 0.72, 0.0, 1.0);
+    let gate_closed = 1.0 - clamp(beam_trans * 1.15, 0.0, 1.0);
+    let overcast_scatter = clamp(
+        max(storm, max(precip_amt * 0.88, low_mid_cld * (0.35 + 0.65 * gate_closed))),
+        0.0,
+        1.0,
+    );
+    let collimated_beam = clamp(
+        beam_trans * (1.0 - overcast_scatter * 0.88) * (1.0 - precip_amt * 0.75),
+        0.0,
+        1.0,
+    );
+    let warm_beam_fac = golden * clamp(beam_trans * 1.25, 0.0, 1.0) * (1.0 - overcast_scatter * 0.92);
 
     let bark_col = vec3<f32>(0.052, 0.036, 0.024);
     let pine_base = vec3<f32>(0.024 + in.hue_jitter * 0.014, 0.068 + in.hue_jitter * 0.020, 0.030);
@@ -116,32 +131,43 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let view_dir = normalize(u.camera_pos.xyz - in.world_pos);
     let rim = pow(max(dot(-view_dir, sun_dir), 0.0), 4.0) * is_foliage * 0.35;
 
-    let sun_col = mix(vec3<f32>(1.0, 0.95, 0.86), vec3<f32>(1.0, 0.54, 0.19), golden * 0.86);
-    let direct_str = (2.55 + 0.45 * golden) * (0.22 + 0.78 * beam_trans) * (1.0 - storm * 0.78) * day_fac;
+    let sun_col = mix(vec3<f32>(1.0, 0.95, 0.86), vec3<f32>(1.0, 0.54, 0.19), warm_beam_fac * 0.86);
+    let direct_str = (2.58 + 0.45 * golden) * collimated_beam * day_fac;
     let direct = sun_col * (ndotl + rim) * shadow * direct_str;
 
     let shadow_depth = clamp(u.render_flags.y, 0.6, 1.6);
-    let umbra_tint = mix(vec3<f32>(0.11, 0.18, 0.36), vec3<f32>(0.16, 0.19, 0.24), storm * 0.78);
-    let ambient = umbra_tint * (0.16 + 0.28 * in.foliage_ao) * (0.13 / shadow_depth) * (0.14 + 0.86 * day_fac);
+    let storm_dome = mix(
+        vec3<f32>(0.32, 0.37, 0.46),
+        vec3<f32>(0.21, 0.25, 0.34),
+        clamp(precip_amt * 0.85 + (1.0 - low_sun_dim) * 0.45, 0.0, 1.0),
+    );
+    let umbra_tint = mix(vec3<f32>(0.11, 0.18, 0.36), storm_dome, overcast_scatter);
+    let clear_amb = (0.13 / shadow_depth) * (0.14 + 0.86 * day_fac);
+    let overcast_amb = mix(0.68, 0.44, clamp(precip_amt * 0.72 + (1.0 - low_sun_dim) * 0.50, 0.0, 1.0))
+        * (0.12 + 0.88 * day_fac);
+    let ambient = umbra_tint * (0.18 + 0.34 * in.foliage_ao) * mix(clear_amb, overcast_amb, overcast_scatter);
 
     var color = albedo * (ambient + direct);
-    color *= mix(1.0, 0.58, (1.0 - shadow) * (1.0 - storm * 0.72) * day_fac);
+    let sharp_sh = (1.0 - shadow) * clamp(collimated_beam * 1.35, 0.0, 1.0) * day_fac;
+    color *= mix(1.0, 0.58, sharp_sh);
 
     let fog_dens = u.fog_params.z;
     if (fog_dens > 0.02) {
         let in_fog = smoothstep(u.fog_params.y + 95.0, u.fog_params.y - 85.0, in.world_pos.y)
             * smoothstep(u.fog_params.x - 180.0, u.fog_params.x + 40.0, in.world_pos.y);
-        let fog_col = mix(vec3<f32>(0.22, 0.27, 0.36) * (0.25 + 0.75 * day_fac), vec3<f32>(0.88, 0.54, 0.30), golden * 0.60 * shadow * (1.0 - storm * 0.88));
+        let fog_col = mix(vec3<f32>(0.14, 0.18, 0.24) * (0.22 + 0.78 * day_fac), vec3<f32>(0.88, 0.54, 0.30), warm_beam_fac * 0.60 * shadow);
         color = mix(color, fog_col, clamp(in_fog * fog_dens * 0.85, 0.0, 0.90));
     }
 
     let ray_dir = normalize(in.world_pos - u.camera_pos.xyz);
     let sun_az_align = clamp(dot(normalize(ray_dir.xz + vec2<f32>(1e-5)), normalize(sun_dir.xz + vec2<f32>(1e-5))) * 0.5 + 0.5, 0.0, 1.0);
-    let haze_k = (0.000014 + u.fog_params.w * 0.000072 + storm * 0.000052 + u.weather_a.x * 0.000032 + u.weather_a.y * 0.000045);
+    let haze_k = (0.000014 + u.fog_params.w * 0.000062 + overcast_scatter * 0.000024 + u.weather_a.x * 0.000022 + u.weather_a.y * 0.000032);
     let haze = 1.0 - exp(-cam_dist * haze_k);
-    let haze_clear = mix(vec3<f32>(0.34, 0.48, 0.72), vec3<f32>(0.96, 0.52, 0.22), golden * (0.28 + 0.72 * pow(sun_az_align, 1.6))) * (0.14 + 0.86 * day_fac);
-    let haze_col = mix(haze_clear, vec3<f32>(0.135, 0.160, 0.205) * (0.28 + 0.72 * day_fac), storm * 0.90);
-    color = mix(color, haze_col, clamp(haze * 0.78, 0.0, 0.85));
+    let haze_clear = mix(vec3<f32>(0.34, 0.48, 0.72), vec3<f32>(0.96, 0.52, 0.22), warm_beam_fac * (0.28 + 0.72 * pow(sun_az_align, 1.6))) * (0.14 + 0.86 * day_fac);
+    let storm_mist = mix(vec3<f32>(0.135, 0.160, 0.205), vec3<f32>(0.082, 0.100, 0.138), clamp(precip_amt * 0.85 + (1.0 - low_sun_dim) * 0.55, 0.0, 1.0))
+        * (0.18 + 0.82 * day_fac);
+    let haze_col = mix(haze_clear, storm_mist, overcast_scatter * 0.95);
+    color = mix(color, haze_col, clamp(haze * mix(0.78, 0.82, overcast_scatter), 0.0, 0.84));
 
     let mapped = clamp((color * (2.51 * color + 0.03)) / (color * (2.43 * color + 0.59) + 0.14), vec3<f32>(0.0), vec3<f32>(1.0));
     return vec4<f32>(linear_to_srgb(mapped), 1.0);

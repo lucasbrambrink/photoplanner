@@ -50,7 +50,7 @@ pub use troposphere::{
 };
 pub use verdict::{
     synthesize_verdict, ActionableVerdict, ConfidenceTier, HazardBadge, HazardSeverity, PrecipKind,
-    WeatherVisualState,
+    SunsetQualityGrade, WeatherVisualState,
 };
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

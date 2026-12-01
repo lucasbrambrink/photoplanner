@@ -56,6 +56,18 @@ pub const PRESET_LANDMARKS: &[LandmarkPreset] = &[
         default_sunset_hour: 17.7,
     },
     LandmarkPreset {
+        slug: "san-francisco",
+        name: "San Francisco",
+        region: "Golden Gate / Twin Peaks, CA",
+        lat: 37.8199,
+        lon: -122.4783,
+        elev_m: 227.0,
+        default_yaw_deg: 140.0,
+        default_pitch_deg: 16.0,
+        default_dist_m: 5600.0,
+        default_sunset_hour: 17.5,
+    },
+    LandmarkPreset {
         slug: "grand-teton",
         name: "Grand Teton",
         region: "Teton Range, WY",
