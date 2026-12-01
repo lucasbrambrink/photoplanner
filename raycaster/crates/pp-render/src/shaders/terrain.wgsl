@@ -20,6 +20,11 @@ struct SceneUniforms {
     render_flags: vec4<f32>,    // x=style, y=shadow_depth, z=has_imagery, w=has_corridor_lut
     ray_params: vec4<f32>,      // x=ray_opacity, y=cloud_domain_m, z=cloud_z_base_m, w=cloud_z_top_m
     cloud_params: vec4<f32>,    // x=cloud_base_m, y=cloud_top_m, z=has_corridor_slab, w=slab_max_dist_km
+    comp_origin: vec4<f32>,     // xyz=tripod eye world pos, w=active (>0.5)
+    comp_forward: vec4<f32>,    // xyz=aim forward, w=max_range_m
+    comp_right: vec4<f32>,      // xyz=camera right, w=target_dist_m
+    comp_up: vec4<f32>,         // xyz=camera up, w=num_cones (1 or 3)
+    comp_focals: vec4<f32>,     // x=wide_mm, y=mid_mm, z=tight_mm, w=primary_idx
 };
 
 @group(0) @binding(0) var<uniform> u: SceneUniforms;
@@ -431,6 +436,107 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let ocean_edge_fade = smoothstep(0.32, 0.492, patch_edge) * smoothstep(25.0, 0.0, z - min_z) * select(0.0, 1.0, min_z < 6.0);
     let total_haze = clamp(max(haze * mix(0.78, 0.82, overcast_scatter), ocean_edge_fade), 0.0, 1.0);
     color = mix(color, haze_col, total_haze);
+
+    // 10. Open-Ended Composition Frustum: GPU-Raycasted Visible Ground Footprint (Nested 20–400mm!)
+    // Projects the photographer's exact 2D camera sensor slice onto 3D terrain, masking out any
+    // valleys or slopes occluded behind foreground ridges via an exact 40-step 3D LOS check!
+    if (u.comp_origin.w > 0.5) {
+        let O = u.comp_origin.xyz;
+        let F = u.comp_forward.xyz;
+        let R = u.comp_right.xyz;
+        let U = u.comp_up.xyz;
+        let max_r = u.comp_forward.w;
+        let V = in.world_pos - O;
+        let z_cam = dot(V, F);
+        if (z_cam > 12.0 && z_cam < max_r) {
+            let nx = dot(V, R) / z_cam;
+            let ny = dot(V, U) / z_cam;
+            let f_outer = max(u.comp_focals.x, 12.0);
+            let hx_out = 18.0 / f_outer;
+            let hy_out = 12.0 / f_outer;
+            if (abs(nx) <= hx_out * 1.02 && abs(ny) <= hy_out * 1.02) {
+                // Exact 40-step 3D Line-of-Sight occlusion test from Tripod `O` to ground pixel `world_pos`
+                let span_m = u.terrain_params.x;
+                let half_m = span_m * 0.5;
+                var visible = 1.0;
+                for (var s = 1; s <= 40; s = s + 1) {
+                    let frac = (f32(s) - 0.35) / 41.0;
+                    let sp = mix(O, in.world_pos, frac);
+                    let suv = vec2<f32>((sp.x + half_m) / span_m, (-sp.z + half_m) / span_m);
+                    if (suv.x > 0.002 && suv.x < 0.998 && suv.y > 0.002 && suv.y < 0.998) {
+                        let h_t = sample_height_m(suv);
+                        // Scale clearance gently with distance to prevent self-shadowing on steep slopes
+                        let tol = 2.8 + frac * (1.0 - frac) * 14.0;
+                        if (h_t > sp.y + tol) {
+                            visible = 0.0;
+                            break;
+                        }
+                    }
+                }
+
+                if (visible > 0.5) {
+                    let num_cones = u.comp_up.w;
+                    let prim_idx = i32(round(u.comp_focals.w));
+                    var focals = array<f32, 3>(
+                        max(u.comp_focals.x, 12.0),
+                        max(u.comp_focals.y, 12.0),
+                        max(u.comp_focals.z, 12.0),
+                    );
+                    var cone_cols = array<vec3<f32>, 3>(
+                        vec3<f32>(0.12, 0.72, 0.98), // Outer / Wide (e.g. 20mm): Cyan
+                        vec3<f32>(0.98, 0.72, 0.12), // Middle (e.g. 35mm): Warm Gold
+                        vec3<f32>(0.98, 0.36, 0.48), // Inner / Tight (e.g. 70mm): Coral/Rose
+                    );
+                    let dist_fade = 1.0 - smoothstep(max_r * 0.84, max_r, z_cam);
+                    var paint_col = vec3<f32>(0.0);
+                    var paint_w = 0.0;
+                    var border_col = vec3<f32>(0.0);
+                    var border_w = 0.0;
+
+                    let n_loop = select(1, 3, num_cones > 1.5);
+                    for (var k = 0; k < n_loop; k = k + 1) {
+                        let fk = focals[k];
+                        let hxk = 18.0 / fk;
+                        let hyk = 12.0 / fk;
+                        let sx = abs(nx) / hxk;
+                        let sy = abs(ny) / hyk;
+                        let box_d = max(sx, sy);
+                        if (box_d <= 1.015) {
+                            let ck = cone_cols[k];
+                            let is_prim = (k == prim_idx) || (n_loop == 1);
+                            if (box_d <= 1.0) {
+                                // Layered translucent ground visibility fill (nested inner lenses get richer tint!)
+                                let fill_w = select(0.14, 0.24, is_prim) * (0.78 + 0.22 * smoothstep(0.4, 1.0, box_d));
+                                paint_col = mix(paint_col, ck, select(0.55, 0.78, is_prim));
+                                paint_w = max(paint_w, fill_w);
+                            }
+                            // Crisp projected 3:2 frame border painted right on the visible hillside!
+                            let bw = select(0.014, 0.020, is_prim);
+                            let edge_line = 1.0 - smoothstep(bw * 0.35, bw, abs(box_d - 1.0));
+                            if (edge_line > border_w) {
+                                border_w = edge_line * select(0.72, 0.96, is_prim);
+                                border_col = mix(ck, vec3<f32>(1.0, 1.0, 1.0), select(0.15, 0.35, is_prim));
+                            }
+                            // Delicate rule-of-thirds composition lines inside the active primary lens
+                            if (is_prim && box_d < 0.98) {
+                                let t_x = 1.0 - smoothstep(0.002, 0.006, abs(sx - 0.3333));
+                                let t_y = 1.0 - smoothstep(0.002, 0.006, abs(sy - 0.3333));
+                                let thirds = max(t_x, t_y) * 0.22;
+                                if (thirds > border_w) {
+                                    border_w = thirds;
+                                    border_col = vec3<f32>(1.0, 0.98, 0.90);
+                                }
+                            }
+                        }
+                    }
+
+                    // Apply visible ground footprint wash + crisp projected frame lines (bright enough to read in dusk too!)
+                    color = mix(color, color * 0.72 + paint_col * 0.58, paint_w * dist_fade);
+                    color = mix(color, border_col * 1.15, border_w * dist_fade);
+                }
+            }
+        }
+    }
 
     let mapped = clamp((color * (2.51 * color + 0.03)) / (color * (2.43 * color + 0.59) + 0.14), vec3<f32>(0.0), vec3<f32>(1.0));
     return vec4<f32>(linear_to_srgb(mapped), 1.0);

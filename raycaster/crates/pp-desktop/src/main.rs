@@ -18,11 +18,13 @@ use hud::{draw_hud, ClickInspectMode, HudContext, HudState, WeatherOverride};
 use landmarks::{find_preset, LandmarkPreset, PRESET_LANDMARKS};
 use pp_atmosphere::{AtmosphereTelemetry, FluidAtmosphere, GRID_NX, GRID_NY, GRID_NZ};
 use pp_render::{
-    build_fluid_cloud_volume, build_fluid_cloud_volume_with_sounding,
-    build_streamed_terrain_scene_data, default_srtm_cache_dir, download_offline_region_pack, list_offline_region_packs,
-    open_terrain_for_location, render_headless_png, CameraMode, FrameParams,
-    OfflineRegionPackManifest, PhotoRenderer, SceneCamera, SurfaceStyle, TerrainHit,
-    TerrainSceneData, TerrariumElevationSurface, TilePyramidCache, DEFAULT_TERRAIN_SPAN_M,
+    build_city_landmarks_mesh, build_composition_cone_mesh, build_fluid_cloud_volume,
+    build_fluid_cloud_volume_with_sounding, build_streamed_terrain_scene_data,
+    default_srtm_cache_dir, download_offline_region_pack, fetch_osm_buildings_cached,
+    list_offline_region_packs, open_terrain_for_location, render_headless_png, CameraMode,
+    CompositionCone, CompositionTelemetry, FrameParams, OfflineRegionPackManifest,
+    OsmBuildingFootprint, PhotoRenderer, SceneCamera, SurfaceStyle, TerrainHit, TerrainSceneData,
+    TerrariumElevationSurface, TilePyramidCache, DEFAULT_TERRAIN_SPAN_M,
 };
 use pp_solar::solar_position;
 use pp_terrain::{meters_per_deg_lon, HybridTerrain, METERS_PER_DEG_LAT};
@@ -67,7 +69,7 @@ struct Cli {
     /// Headless screenshot mode: render one frame to this PNG path and exit
     #[arg(long)]
     screenshot: Option<PathBuf>,
-    /// Starting landmark preset slug (half-dome, el-capitan, mt-tam, grand-teton, mt-rainier, moab)
+    /// Starting landmark preset slug (half-dome, el-capitan, mt-tam, san-francisco, grand-teton, mt-rainier, moab)
     #[arg(long, default_value = "half-dome")]
     landmark: String,
     /// Optional custom latitude (overrides --landmark for any US/global coordinate!)
@@ -103,6 +105,24 @@ struct Cli {
     /// Disable 3D volumetric fluid cloud raymarching (enabled by default)
     #[arg(long)]
     no_clouds: bool,
+    /// Render nested 20/35/70mm open-ended composition light cones + visible ground footprint in screenshot
+    #[arg(long)]
+    compose_demo: bool,
+    /// Primary focal length in mm (20..400) for --compose-demo or --tripod-lat/--aim-lat
+    #[arg(long, default_value_t = 35.0)]
+    focal_mm: f32,
+    /// Optional explicit tripod latitude for headless composition cone render
+    #[arg(long, allow_hyphen_values = true)]
+    tripod_lat: Option<f64>,
+    /// Optional explicit tripod longitude for headless composition cone render
+    #[arg(long, allow_hyphen_values = true)]
+    tripod_lon: Option<f64>,
+    /// Optional explicit aim target latitude for headless composition cone render
+    #[arg(long, allow_hyphen_values = true)]
+    aim_lat: Option<f64>,
+    /// Optional explicit aim target longitude for headless composition cone render
+    #[arg(long, allow_hyphen_values = true)]
+    aim_lon: Option<f64>,
     /// Light-ray vector field intensity multiplier (0.0..2.0)
     #[arg(long, default_value_t = 1.0)]
     ray_opacity: f32,
@@ -663,6 +683,76 @@ fn run_headless_screenshot(cli: &Cli, out_path: &std::path::Path) -> Result<()> 
         Vec::new()
     };
 
+    let mut composition_cone = None;
+    let want_compose = cli.compose_demo
+        || (cli.tripod_lat.is_some()
+            && cli.tripod_lon.is_some()
+            && cli.aim_lat.is_some()
+            && cli.aim_lon.is_some());
+    if want_compose {
+        let (t_lat, t_lon, a_lat, a_lon) = if let (Some(tl), Some(tlo), Some(al), Some(alo)) =
+            (cli.tripod_lat, cli.tripod_lon, cli.aim_lat, cli.aim_lon)
+        {
+            (tl, tlo, al, alo)
+        } else if preset.slug == "san-francisco" {
+            // Iconic SF Composition: Hawk Hill Trail vantage -> Golden Gate Bridge & Downtown SF skyline!
+            (37.8271, -122.4995, 37.8178, -122.4782)
+        } else if preset.slug == "half-dome" {
+            // Iconic Yosemite Composition: Glacier Point / Panorama Ridge -> Half Dome & Clouds Rest!
+            (37.7285, -119.5735, 37.7459, -119.5332)
+        } else {
+            (lat - 0.018, lon - 0.022, lat, lon)
+        };
+        let m_per_lon = meters_per_deg_lon(scene_data.origin_lat).max(100.0);
+        let oe = ((t_lon - scene_data.origin_lon) * m_per_lon) as f32;
+        let on = ((t_lat - scene_data.origin_lat) * METERS_PER_DEG_LAT) as f32;
+        let oz = scene_data.sample_elev_m(oe as f64, on as f64);
+        let ae = ((a_lon - scene_data.origin_lon) * m_per_lon) as f32;
+        let an = ((a_lat - scene_data.origin_lat) * METERS_PER_DEG_LAT) as f32;
+        let az_raw = scene_data.sample_elev_m(ae as f64, an as f64);
+        let az = smart_aim_elev_m(a_lat, a_lon, az_raw);
+
+        let mut cone = CompositionCone::from_points(
+            Vec3::new(oe, oz, -on),
+            Vec3::new(ae, az, -an),
+            t_lat,
+            t_lon,
+            oz,
+            a_lat,
+            a_lon,
+            az,
+            cli.focal_mm,
+            true,
+            [20.0, 35.0, 70.0],
+            1,
+        );
+        cone.set_focal_mm(cli.focal_mm);
+        let tel = cone.compute_telemetry(&scene_data, sun_az, eval_el);
+        println!(
+            "[COMPOSE] {:.0}mm (nested {:.0}/{:.0}/{:.0}mm) | {:.2} mi · {:.0}° · {} · {:.0}% visible ground",
+            cone.focal_mm,
+            cone.nested_focals_mm[0],
+            cone.nested_focals_mm[1],
+            cone.nested_focals_mm[2],
+            tel.distance_m / 1609.34,
+            tel.bearing_deg,
+            tel.light_label,
+            tel.visible_ground_pct
+        );
+        if cli.viewfinder {
+            stand_camera_at_latlon(
+                &mut camera,
+                &scene_data,
+                t_lat,
+                t_lon,
+                a_lat,
+                a_lon,
+                cone.focal_mm,
+            );
+        }
+        composition_cone = Some(cone);
+    }
+
     let params = FrameParams {
         sun_azimuth_deg: sun_az,
         sun_elevation_deg: eval_el,
@@ -670,11 +760,13 @@ fn run_headless_screenshot(cli: &Cli, out_path: &std::path::Path) -> Result<()> 
         surface_style: parse_surface_style(&cli.surface),
         shadow_depth: 1.24,
         show_trees: true,
+        show_landmarks: true,
         show_precip: true,
         show_trails: cli.show_trails,
         show_light_rays: !cli.no_light_rays,
         light_ray_opacity: cli.ray_opacity,
         show_volumetric_clouds: !cli.no_clouds,
+        composition_cone: if cli.viewfinder { None } else { composition_cone },
         weather: visual,
     };
 
@@ -784,6 +876,20 @@ enum BgMessage {
     OfflinePackSaved {
         result: Result<OfflineRegionPackManifest, String>,
     },
+    BuildingsReady {
+        req_id: u64,
+        buildings: Vec<OsmBuildingFootprint>,
+    },
+}
+
+/// When clicking an aim point right over the Golden Gate Bridge strait (sea level < 6 m),
+/// gently elevates the aim onto the bridge deck/tower midsection (~108 m ASL) so light cones
+/// frame the bridge naturally instead of pointing down at the water beneath it.
+fn smart_aim_elev_m(lat: f64, lon: f64, raw_elev_m: f32) -> f32 {
+    if raw_elev_m < 8.0 && (37.808..=37.832).contains(&lat) && (-122.484..=-122.473).contains(&lon) {
+        return 108.0;
+    }
+    raw_elev_m
 }
 
 type CachedGoldenHours = (i64, i64, String, Option<i32>, (f32, f32));
@@ -819,6 +925,7 @@ struct PhotoPlannerApp {
     weather_override: WeatherOverride,
     shadow_depth: f32,
     show_trees: bool,
+    show_landmarks: bool,
     show_precip: bool,
     show_trails: bool,
     show_light_rays: bool,
@@ -862,6 +969,7 @@ struct PhotoPlannerApp {
 
     center_elev_m: f32,
     tree_count: usize,
+    osm_buildings: Vec<OsmBuildingFootprint>,
     terrain_arc: Option<Arc<HybridTerrain>>,
     scene_arc: Option<Arc<TerrainSceneData>>,
     cloud_solver: Option<Arc<Mutex<FluidAtmosphere>>>,
@@ -872,6 +980,12 @@ struct PhotoPlannerApp {
     hidden_gems: Vec<HiddenGemRecommendation>,
     clicked_hit: Option<TerrainHit>,
     custom_target: Option<(f64, f64, String)>,
+    composition_cone: Option<CompositionCone>,
+    composition_telemetry: Option<CompositionTelemetry>,
+    comp_focal_mm: f32,
+    comp_show_nested: bool,
+    comp_nested_focals: [f32; 3],
+    comp_primary_idx: u8,
     sightline_report: Option<CustomTripodAnalysisReport>,
     spot_inspection: Option<SpotInspectionReport>,
 
@@ -959,6 +1073,7 @@ impl PhotoPlannerApp {
             weather_override: WeatherOverride::Live,
             shadow_depth: 1.24,
             show_trees: true,
+            show_landmarks: true,
             show_precip: true,
             show_trails: true,
             show_light_rays: true,
@@ -999,6 +1114,7 @@ impl PhotoPlannerApp {
             offline_packs,
             center_elev_m: start_preset.elev_m as f32,
             tree_count: 0,
+            osm_buildings: Vec::new(),
             terrain_arc: None,
             scene_arc: None,
             cloud_solver: None,
@@ -1008,6 +1124,12 @@ impl PhotoPlannerApp {
             hidden_gems: Vec::new(),
             clicked_hit: None,
             custom_target: None,
+            composition_cone: None,
+            composition_telemetry: None,
+            comp_focal_mm: 35.0,
+            comp_show_nested: true,
+            comp_nested_focals: [20.0, 35.0, 70.0],
+            comp_primary_idx: 1,
             sightline_report: None,
             spot_inspection: None,
             weather_report: None,
@@ -1149,6 +1271,68 @@ impl PhotoPlannerApp {
         self.spot_inspection = Some(rep);
     }
 
+    /// Rebuilds & uploads 3D architectural landmarks (Golden Gate Bridge, SF skyline icons,
+    /// and any cached/fetched real OSM buildings) onto the GPU.
+    fn rebuild_city_landmarks(&mut self) {
+        let Some(ref sc) = self.scene_arc else {
+            return;
+        };
+        let verts = build_city_landmarks_mesh(sc, &self.osm_buildings);
+        self.renderer.upload_landmarks(&self.device, &verts);
+        self.render_gen = self.render_gen.wrapping_add(1);
+    }
+
+    /// Background OSM Overpass fetch for real 3D skyline buildings within 9 km (disk-cached!).
+    fn start_buildings_fetch(&self, req_id: u64, lat: f64, lon: f64) {
+        let tx = self.bg_tx.clone();
+        let ctx_bg = self.egui_ctx.clone();
+        std::thread::spawn(move || {
+            let buildings = fetch_osm_buildings_cached(lat, lon, 9_000.0);
+            if !buildings.is_empty() {
+                let _ = tx.send(BgMessage::BuildingsReady { req_id, buildings });
+                ctx_bg.request_repaint();
+            }
+        });
+    }
+
+    /// Builds & uploads open-ended 3D terrain-clipped nested light cones from Tripod `origin` -> Aim `target`.
+    fn set_composition_from_hits(&mut self, origin: TerrainHit, target: TerrainHit) {
+        let aim_elev = smart_aim_elev_m(target.lat, target.lon, target.elev_m);
+        let cone = CompositionCone::from_points(
+            Vec3::new(origin.east_m, origin.elev_m, -origin.north_m),
+            Vec3::new(target.east_m, aim_elev, -target.north_m),
+            origin.lat,
+            origin.lon,
+            origin.elev_m,
+            target.lat,
+            target.lon,
+            aim_elev,
+            self.comp_focal_mm,
+            self.comp_show_nested,
+            self.comp_nested_focals,
+            self.comp_primary_idx,
+        );
+        self.composition_cone = Some(cone);
+        self.refresh_composition_cone_mesh();
+    }
+
+    /// Re-raycasts the 3D terrain-clipped nested frustum cone mesh and updates live composition telemetry.
+    fn refresh_composition_cone_mesh(&mut self) {
+        let (Some(cone), Some(ref sc)) = (self.composition_cone, &self.scene_arc) else {
+            self.composition_telemetry = None;
+            self.renderer.upload_composition_cone(&self.device, &[]);
+            self.render_gen = self.render_gen.wrapping_add(1);
+            return;
+        };
+        let verts = build_composition_cone_mesh(&cone, sc);
+        self.renderer.upload_composition_cone(&self.device, &verts);
+        let utc_off = self.weather_report.as_ref().map(|r| r.utc_offset_seconds);
+        let (sun_az, sun_el) =
+            compute_sun(self.lat, self.lon, &self.date_str, self.local_hour, utc_off);
+        self.composition_telemetry = Some(cone.compute_telemetry(sc, sun_az, sun_el));
+        self.render_gen = self.render_gen.wrapping_add(1);
+    }
+
     fn start_location_load(
         &mut self,
         lat: f64,
@@ -1179,6 +1363,11 @@ impl PhotoPlannerApp {
         self.webcams_loading = false;
         self.clicked_hit = None;
         self.custom_target = None;
+        self.composition_cone = None;
+        self.composition_telemetry = None;
+        self.osm_buildings.clear();
+        self.renderer.upload_composition_cone(&self.device, &[]);
+        self.start_buildings_fetch(req_id, lat, lon);
         self.sightline_report = None;
         self.spot_inspection = None;
         self.grab_anchor = None;
@@ -1854,6 +2043,7 @@ impl PhotoPlannerApp {
                         .upload_terrain_scene(&self.device, &self.queue, &scene);
                     self.render_gen = self.render_gen.wrapping_add(1);
                     self.scene_arc = Some(scene);
+                    self.rebuild_city_landmarks();
                     self.rebuild_shaded_trails(true);
                     self.terrain_loading = false;
                     need_cloud_build = true;
@@ -1877,7 +2067,11 @@ impl PhotoPlannerApp {
                             .upload_terrain_scene(&self.device, &self.queue, &scene);
                         self.render_gen = self.render_gen.wrapping_add(1);
                         self.scene_arc = Some(scene);
+                        self.rebuild_city_landmarks();
                         self.rebuild_shaded_trails(true);
+                        if self.composition_cone.is_some() {
+                            self.refresh_composition_cone_mesh();
+                        }
                     }
                     self.terrain_arc = Some(terrain);
                     self.terrain_loading = false;
@@ -1896,11 +2090,21 @@ impl PhotoPlannerApp {
                     let delta_east = ((new_lon - old_lon) * m_per_lon) as f32;
                     let delta_north = ((new_lat - old_lat) * METERS_PER_DEG_LAT) as f32;
 
-                    // Atomically rebase camera, grab anchor, and GPU terrain in the EXACT same frame -> ZERO jump!
+                    // Atomically rebase camera, grab anchor, active composition cone, and GPU terrain -> ZERO jump!
                     self.camera.shift_origin(delta_east, delta_north);
                     if let Some(ref mut anchor) = self.grab_anchor {
                         anchor.x -= delta_east;
                         anchor.z += delta_north;
+                    }
+                    if let Some(ref mut hit) = self.clicked_hit {
+                        hit.east_m -= delta_east;
+                        hit.north_m -= delta_north;
+                    }
+                    if let Some(ref mut cone) = self.composition_cone {
+                        cone.origin_world.x -= delta_east;
+                        cone.origin_world.z += delta_north;
+                        cone.target_world.x -= delta_east;
+                        cone.target_world.z += delta_north;
                     }
                     self.lat = new_lat;
                     self.lon = new_lon;
@@ -1911,8 +2115,16 @@ impl PhotoPlannerApp {
                         .upload_terrain_scene(&self.device, &self.queue, &scene);
                     self.render_gen = self.render_gen.wrapping_add(1);
                     self.scene_arc = Some(scene);
+                    self.rebuild_city_landmarks();
                     self.rebuild_shaded_trails(true);
+                    if self.composition_cone.is_some() {
+                        self.refresh_composition_cone_mesh();
+                    }
                     self.stream_in_flight = false;
+                }
+                BgMessage::BuildingsReady { req_id, buildings } if req_id == self.req_seq => {
+                    self.osm_buildings = buildings;
+                    self.rebuild_city_landmarks();
                 }
                 BgMessage::TrailsReady { req_id, trails } if req_id == self.req_seq => {
                     self.trails_loading = false;
@@ -2303,6 +2515,11 @@ impl eframe::App for PhotoPlannerApp {
                     }
                 }
 
+                let visible_comp_cone = if self.camera.mode == CameraMode::Viewfinder {
+                    None
+                } else {
+                    self.composition_cone
+                };
                 let params = FrameParams {
                     sun_azimuth_deg: sun_az,
                     sun_elevation_deg: sun_el,
@@ -2310,11 +2527,13 @@ impl eframe::App for PhotoPlannerApp {
                     surface_style: self.surface_style,
                     shadow_depth: self.shadow_depth,
                     show_trees: self.show_trees,
+                    show_landmarks: self.show_landmarks,
                     show_precip: self.show_precip,
                     show_trails: self.show_trails,
                     show_light_rays: self.show_light_rays,
                     light_ray_opacity: self.light_ray_opacity,
                     show_volumetric_clouds: self.show_volumetric_clouds,
+                    composition_cone: visible_comp_cone,
                     weather: active_visual,
                 };
                 // Skip full 3D wgpu pass (terrain + 31k trees + 50k trail verts + volumetric cloud raymarch)
@@ -2348,7 +2567,7 @@ impl eframe::App for PhotoPlannerApp {
                         ctx.set_cursor_icon(egui::CursorIcon::Grab);
                     }
 
-                    // Click any trail or ridge -> snap to trail + instant 3D LOS + conditions-aware Best Times!
+                    // Primary click: place Tripod Origin on trail/terrain (or set Target if Target mode toggled)
                     if resp.clicked() {
                         if let (Some(pos), Some(sc)) =
                             (resp.interact_pointer_pos(), self.scene_arc.clone())
@@ -2387,17 +2606,69 @@ impl eframe::App for PhotoPlannerApp {
                                         self.clicked_hit = Some(hit);
                                         self.refresh_spot_inspection(trail_snap);
                                         self.start_sightline_analysis(hit.lat, hit.lon);
+                                        // If an open-ended composition aim already exists, keep cones live from the new tripod!
+                                        if let Some(prev_cone) = self.composition_cone {
+                                            let prev_target = TerrainHit {
+                                                east_m: prev_cone.target_world.x,
+                                                elev_m: prev_cone.target_elev_m,
+                                                north_m: -prev_cone.target_world.z,
+                                                lat: prev_cone.target_lat,
+                                                lon: prev_cone.target_lon,
+                                                slope_deg: 0.0,
+                                            };
+                                            self.set_composition_from_hits(hit, prev_target);
+                                        }
                                     }
                                     ClickInspectMode::Target => {
-                                        let lbl = format!("{:.0} ft Peak", hit.elev_m * 3.28084);
+                                        let lbl = format!("{:.0} ft Aim", hit.elev_m * 3.28084);
                                         self.custom_target = Some((hit.lat, hit.lon, lbl));
                                         self.hud.click_mode = ClickInspectMode::Tripod;
                                         self.rebuild_shaded_trails(true);
                                         if let Some(prev) = self.clicked_hit {
+                                            self.set_composition_from_hits(prev, hit);
                                             self.refresh_spot_inspection(None);
                                             self.start_sightline_analysis(prev.lat, prev.lon);
                                         }
                                     }
+                                }
+                            }
+                        }
+                    }
+
+                    // 2-Finger Click / Right-Click anywhere on terrain -> open-ended Composition Aim Point!
+                    // Casts 3D terrain-clipped nested focal-length light cones (20–400mm) + visible ground footprint!
+                    if resp.secondary_clicked() {
+                        if let (Some(pos), Some(sc)) =
+                            (resp.interact_pointer_pos(), self.scene_arc.clone())
+                        {
+                            let uv_x =
+                                ((pos.x - rect.left()) / rect.width().max(1.0)).clamp(0.0, 1.0);
+                            let uv_y =
+                                ((pos.y - rect.top()) / rect.height().max(1.0)).clamp(0.0, 1.0);
+                            let (orig, dir) = self.camera.screen_ray(uv_x, uv_y, aspect);
+                            if let Some(aim_hit) = sc.raycast_world(orig, dir) {
+                                let lbl = format!("{:.0} ft Aim", aim_hit.elev_m * 3.28084);
+                                self.custom_target = Some((aim_hit.lat, aim_hit.lon, lbl));
+                                if let Some(tripod) = self.clicked_hit {
+                                    self.set_composition_from_hits(tripod, aim_hit);
+                                    self.refresh_spot_inspection(None);
+                                    self.start_sightline_analysis(tripod.lat, tripod.lon);
+                                } else {
+                                    // If user right-clicked before dropping a tripod, anchor tripod to the
+                                    // camera's current ground-projected vantage or wait cleanly for their left-click
+                                    let eye = self.camera.eye_position();
+                                    let ez = sc.sample_elev_m(eye.x as f64, -eye.z as f64);
+                                    let m_per_lon = meters_per_deg_lon(sc.origin_lat).max(100.0);
+                                    let auto_tripod = TerrainHit {
+                                        east_m: eye.x,
+                                        elev_m: ez,
+                                        north_m: -eye.z,
+                                        lat: sc.origin_lat + (-eye.z as f64) / METERS_PER_DEG_LAT,
+                                        lon: sc.origin_lon + (eye.x as f64) / m_per_lon,
+                                        slope_deg: 0.0,
+                                    };
+                                    self.clicked_hit = Some(auto_tripod);
+                                    self.set_composition_from_hits(auto_tripod, aim_hit);
                                 }
                             }
                         }
@@ -2628,6 +2899,8 @@ impl eframe::App for PhotoPlannerApp {
             weather_override: &mut self.weather_override,
             shadow_depth: &mut self.shadow_depth,
             show_trees: &mut self.show_trees,
+            show_landmarks: &mut self.show_landmarks,
+            osm_buildings_count: self.osm_buildings.len(),
             show_precip: &mut self.show_precip,
             show_trails: &mut self.show_trails,
             show_light_rays: &mut self.show_light_rays,
@@ -2644,6 +2917,8 @@ impl eframe::App for PhotoPlannerApp {
             hidden_gems: &self.hidden_gems,
             trails_loading: self.trails_loading,
             clicked_hit: self.clicked_hit,
+            composition_cone: self.composition_cone.as_ref(),
+            composition_telemetry: self.composition_telemetry.as_ref(),
             spot_inspection: self.spot_inspection.as_ref(),
             sightline_report: self.sightline_report.as_ref(),
             sightline_loading: self.sightline_loading,
@@ -2909,6 +3184,53 @@ impl eframe::App for PhotoPlannerApp {
             }
         }
 
+        // Open-Ended Composition Light Cone HUD Actions (20–400 mm focal slider, nested trio, Preview Lens!)
+        if let Some(f_mm) = actions.set_composition_focal_mm {
+            if let Some(ref mut cone) = self.composition_cone {
+                cone.set_focal_mm(f_mm);
+                self.comp_focal_mm = cone.focal_mm;
+                self.comp_nested_focals = cone.nested_focals_mm;
+                self.comp_primary_idx = cone.primary_idx;
+                self.refresh_composition_cone_mesh();
+            }
+        }
+        if let Some(nested) = actions.set_composition_nested {
+            self.comp_show_nested = nested;
+            if let Some(ref mut cone) = self.composition_cone {
+                cone.show_nested = nested;
+                self.refresh_composition_cone_mesh();
+            }
+        }
+        if let Some(preset) = actions.apply_lens_trio {
+            if let Some(ref mut cone) = self.composition_cone {
+                cone.apply_trio_preset(preset);
+                self.comp_focal_mm = cone.focal_mm;
+                self.comp_show_nested = cone.show_nested;
+                self.comp_nested_focals = cone.nested_focals_mm;
+                self.comp_primary_idx = cone.primary_idx;
+                self.refresh_composition_cone_mesh();
+            }
+        }
+        if actions.preview_composition_shot {
+            if let (Some(cone), Some(ref sc)) = (self.composition_cone, &self.scene_arc) {
+                stand_camera_at_latlon(
+                    &mut self.camera,
+                    sc,
+                    cone.origin_lat,
+                    cone.origin_lon,
+                    cone.target_lat,
+                    cone.target_lon,
+                    cone.focal_mm,
+                );
+            }
+        }
+        if actions.clear_composition_cone {
+            self.composition_cone = None;
+            self.composition_telemetry = None;
+            self.renderer.upload_composition_cone(&self.device, &[]);
+            self.render_gen = self.render_gen.wrapping_add(1);
+        }
+
         // Check if input or HUD controls mutated 3D scene state AFTER render_frame ran on this frame.
         let post_utc_off = self.weather_report.as_ref().map(|r| r.utc_offset_seconds);
         let (post_sun_az, post_sun_el) = compute_sun(
@@ -2930,6 +3252,11 @@ impl eframe::App for PhotoPlannerApp {
         let post_active_vis = self
             .weather_override
             .visual_state_override(post_base_vis, self.center_elev_m);
+        let post_comp_cone = if self.camera.mode == CameraMode::Viewfinder {
+            None
+        } else {
+            self.composition_cone
+        };
         let post_params = FrameParams {
             sun_azimuth_deg: post_sun_az,
             sun_elevation_deg: post_sun_el,
@@ -2937,11 +3264,13 @@ impl eframe::App for PhotoPlannerApp {
             surface_style: self.surface_style,
             shadow_depth: self.shadow_depth,
             show_trees: self.show_trees,
+            show_landmarks: self.show_landmarks,
             show_precip: self.show_precip,
             show_trails: self.show_trails,
             show_light_rays: self.show_light_rays,
             light_ray_opacity: self.light_ray_opacity,
             show_volumetric_clouds: self.show_volumetric_clouds,
+            composition_cone: post_comp_cone,
             weather: post_active_vis,
         };
         let post_fp = self.compute_frame_fingerprint(
@@ -3037,11 +3366,29 @@ fn compute_scene_fingerprint(
     (params.surface_style as u8).hash(&mut h);
     params.shadow_depth.to_bits().hash(&mut h);
     params.show_trees.hash(&mut h);
+    params.show_landmarks.hash(&mut h);
     params.show_precip.hash(&mut h);
     params.show_trails.hash(&mut h);
     params.show_light_rays.hash(&mut h);
     params.light_ray_opacity.to_bits().hash(&mut h);
     params.show_volumetric_clouds.hash(&mut h);
+    if let Some(c) = params.composition_cone {
+        1u8.hash(&mut h);
+        c.origin_world.x.to_bits().hash(&mut h);
+        c.origin_world.y.to_bits().hash(&mut h);
+        c.origin_world.z.to_bits().hash(&mut h);
+        c.target_world.x.to_bits().hash(&mut h);
+        c.target_world.y.to_bits().hash(&mut h);
+        c.target_world.z.to_bits().hash(&mut h);
+        c.focal_mm.to_bits().hash(&mut h);
+        c.show_nested.hash(&mut h);
+        c.primary_idx.hash(&mut h);
+        for f in c.nested_focals_mm {
+            f.to_bits().hash(&mut h);
+        }
+    } else {
+        0u8.hash(&mut h);
+    }
     let w = &params.weather;
     w.rain_intensity.to_bits().hash(&mut h);
     w.snow_intensity.to_bits().hash(&mut h);

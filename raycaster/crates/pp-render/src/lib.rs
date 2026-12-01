@@ -2,6 +2,8 @@
 //! GPU Compute Shadows, Sky, and Rain/Snow Precipitation Engine (`pp-render`).
 
 pub mod camera;
+pub mod city;
+pub mod composition;
 pub mod imagery;
 pub mod mesh;
 pub mod renderer;
@@ -9,6 +11,13 @@ pub mod terrain_data;
 pub mod tiles;
 
 pub use camera::{CameraMode, SceneCamera};
+pub use city::{
+    build_city_landmarks_mesh, fetch_osm_buildings_cached, LandmarkVertex, OsmBuildingFootprint,
+};
+pub use composition::{
+    build_composition_cone_mesh, CompositionCone, CompositionTelemetry, LensTrioPreset,
+    NESTED_CONE_COLORS_RGB,
+};
 pub use imagery::{default_imagery_cache_dir, fetch_nested_imagery, NestedImageryAtlases};
 pub use mesh::{
     build_conifer_mesh, build_warped_terrain_mesh, TerrainVertex, TrailVertex, TreeInstance,

@@ -8,6 +8,8 @@
 //! - Shared offscreen RGBA8 + Depth32F target powers both interactive `eframe`/`egui` AND headless PNG QA.
 
 use crate::camera::SceneCamera;
+use crate::city::{build_city_landmarks_mesh, LandmarkVertex};
+use crate::composition::{build_composition_cone_mesh, CompositionCone};
 use crate::mesh::{
     build_conifer_mesh, build_light_ray_field_mesh, build_warped_terrain_mesh, LightRayVertex,
     TerrainVertex, TrailVertex, TreeInstance, TreeVertex,
@@ -40,6 +42,8 @@ pub struct FrameParams {
     /// Shadow darkness multiplier (`1.22` = crisp deep mountain umbra)
     pub shadow_depth: f32,
     pub show_trees: bool,
+    /// Draw 3D city landmarks, bridges (e.g. Golden Gate Bridge) & extruded OSM buildings
+    pub show_landmarks: bool,
     pub show_precip: bool,
     pub show_trails: bool,
     /// Draw 3D GPU vector field of light rays, directional arrowheads & shadow-casting boundaries
@@ -48,6 +52,8 @@ pub struct FrameParams {
     pub light_ray_opacity: f32,
     /// Draw half-res depth-aware 3D volumetric fluid clouds (`pp-atmosphere` -> `clouds.wgsl`)
     pub show_volumetric_clouds: bool,
+    /// Optional open-ended 2-point Composition Frustum (nested 20–400mm light cones + GPU ground footprint!)
+    pub composition_cone: Option<CompositionCone>,
     pub weather: WeatherVisualState,
 }
 
@@ -60,11 +66,13 @@ impl Default for FrameParams {
             surface_style: SurfaceStyle::Photoreal,
             shadow_depth: 1.24,
             show_trees: true,
+            show_landmarks: true,
             show_precip: true,
             show_trails: true,
             show_light_rays: true,
             light_ray_opacity: 1.0,
             show_volumetric_clouds: true,
+            composition_cone: None,
             weather: WeatherVisualState::default(),
         }
     }
@@ -86,6 +94,11 @@ struct SceneUniforms {
     render_flags: [f32; 4],
     ray_params: [f32; 4],
     cloud_params: [f32; 4],
+    comp_origin: [f32; 4],
+    comp_forward: [f32; 4],
+    comp_right: [f32; 4],
+    comp_up: [f32; 4],
+    comp_focals: [f32; 4],
 }
 
 #[repr(C)]
@@ -116,6 +129,7 @@ pub struct PhotoRenderer {
     sky_pipeline: wgpu::RenderPipeline,
     terrain_pipeline: wgpu::RenderPipeline,
     trees_pipeline: wgpu::RenderPipeline,
+    landmarks_pipeline: wgpu::RenderPipeline,
     trails_pipeline: wgpu::RenderPipeline,
     clouds_raymarch_pipeline: wgpu::RenderPipeline,
     clouds_comp_pipeline: wgpu::RenderPipeline,
@@ -132,8 +146,14 @@ pub struct PhotoRenderer {
     tree_instance_buf: Option<wgpu::Buffer>,
     tree_instance_count: u32,
 
+    landmark_vb: Option<wgpu::Buffer>,
+    landmark_vert_count: u32,
+
     trail_vb: Option<wgpu::Buffer>,
     trail_vert_count: u32,
+
+    comp_cone_vb: Option<wgpu::Buffer>,
+    comp_cone_vert_count: u32,
 
     light_rays_vb: wgpu::Buffer,
     light_rays_vert_count: u32,
@@ -361,6 +381,11 @@ impl PhotoRenderer {
             render_flags: [0.0, 1.24, 1.0, 0.0],
             ray_params: [1.0, 0.0, 0.0, 0.0],
             cloud_params: [2400.0, 5800.0, 0.0, pp_weather::SLAB_MAX_DIST_KM],
+            comp_origin: [0.0; 4],
+            comp_forward: [0.0, 0.0, -1.0, 0.0],
+            comp_right: [1.0, 0.0, 0.0, 0.0],
+            comp_up: [0.0, 1.0, 0.0, 0.0],
+            comp_focals: [20.0, 35.0, 70.0, 1.0],
         };
         let uniform_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("pp_scene_uniforms"),
@@ -654,6 +679,10 @@ impl PhotoRenderer {
             label: Some("trees.wgsl"),
             source: wgpu::ShaderSource::Wgsl(include_str!("shaders/trees.wgsl").into()),
         });
+        let landmarks_mod = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("landmarks.wgsl"),
+            source: wgpu::ShaderSource::Wgsl(include_str!("shaders/landmarks.wgsl").into()),
+        });
         let trails_mod = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("trails.wgsl"),
             source: wgpu::ShaderSource::Wgsl(include_str!("shaders/trails.wgsl").into()),
@@ -804,6 +833,50 @@ impl PhotoRenderer {
             },
             fragment: Some(wgpu::FragmentState {
                 module: &trees_mod,
+                entry_point: Some("fs_main"),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: target_format,
+                    blend: Some(wgpu::BlendState::REPLACE),
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+                compilation_options: Default::default(),
+            }),
+            primitive: wgpu::PrimitiveState {
+                topology: wgpu::PrimitiveTopology::TriangleList,
+                cull_mode: None,
+                ..Default::default()
+            },
+            depth_stencil: Some(wgpu::DepthStencilState {
+                format: wgpu::TextureFormat::Depth32Float,
+                depth_write_enabled: Some(true),
+                depth_compare: Some(wgpu::CompareFunction::Less),
+                stencil: Default::default(),
+                bias: Default::default(),
+            }),
+            multisample: Default::default(),
+            multiview_mask: None,
+            cache: None,
+        });
+
+        let landmarks_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("pp_landmarks_pipeline"),
+            layout: Some(&terrain_pl),
+            vertex: wgpu::VertexState {
+                module: &landmarks_mod,
+                entry_point: Some("vs_main"),
+                buffers: &[Some(wgpu::VertexBufferLayout {
+                    array_stride: std::mem::size_of::<LandmarkVertex>() as wgpu::BufferAddress,
+                    step_mode: wgpu::VertexStepMode::Vertex,
+                    attributes: &[
+                        wgpu::VertexAttribute { offset: 0, shader_location: 0, format: wgpu::VertexFormat::Float32x3 },
+                        wgpu::VertexAttribute { offset: 12, shader_location: 1, format: wgpu::VertexFormat::Float32x3 },
+                        wgpu::VertexAttribute { offset: 24, shader_location: 2, format: wgpu::VertexFormat::Float32x4 },
+                    ],
+                })],
+                compilation_options: Default::default(),
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &landmarks_mod,
                 entry_point: Some("fs_main"),
                 targets: &[Some(wgpu::ColorTargetState {
                     format: target_format,
@@ -1218,6 +1291,7 @@ impl PhotoRenderer {
             sky_pipeline,
             terrain_pipeline,
             trees_pipeline,
+            landmarks_pipeline,
             trails_pipeline,
             clouds_raymarch_pipeline,
             clouds_comp_pipeline,
@@ -1231,8 +1305,12 @@ impl PhotoRenderer {
             tree_index_count: c_idx.len() as u32,
             tree_instance_buf: None,
             tree_instance_count: 0,
+            landmark_vb: None,
+            landmark_vert_count: 0,
             trail_vb: None,
             trail_vert_count: 0,
+            comp_cone_vb: None,
+            comp_cone_vert_count: 0,
             light_rays_vb,
             light_rays_vert_count,
             sampler_linear,
@@ -1438,6 +1516,36 @@ impl PhotoRenderer {
         }
     }
 
+    /// Uploads 3D architectural landmarks (Golden Gate Bridge, skyline heroes, extruded OSM buildings).
+    pub fn upload_landmarks(&mut self, device: &wgpu::Device, verts: &[LandmarkVertex]) {
+        if verts.is_empty() {
+            self.landmark_vb = None;
+            self.landmark_vert_count = 0;
+        } else {
+            self.landmark_vb = Some(device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("pp_landmarks_vb"),
+                contents: bytemuck::cast_slice(verts),
+                usage: wgpu::BufferUsages::VERTEX,
+            }));
+            self.landmark_vert_count = verts.len() as u32;
+        }
+    }
+
+    /// Uploads 3D terrain-clipped nested focal-length composition light cone geometry.
+    pub fn upload_composition_cone(&mut self, device: &wgpu::Device, verts: &[TrailVertex]) {
+        if verts.is_empty() {
+            self.comp_cone_vb = None;
+            self.comp_cone_vert_count = 0;
+        } else {
+            self.comp_cone_vb = Some(device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("pp_comp_cone_vb"),
+                contents: bytemuck::cast_slice(verts),
+                usage: wgpu::BufferUsages::VERTEX,
+            }));
+            self.comp_cone_vert_count = verts.len() as u32;
+        }
+    }
+
     /// Uploads DEM heightmap, normal/cavity-AO map, nested satellite atlases, GPU shadow storage texture, and 3D conifers.
     pub fn upload_terrain_scene(
         &mut self,
@@ -1612,6 +1720,26 @@ impl PhotoRenderer {
                 if params.show_volumetric_clouds { self.has_corridor_slab } else { 0.0 },
                 self.corridor_slab_max_dist_km,
             ],
+            comp_origin: params
+                .composition_cone
+                .map(|c| c.gpu_uniform_pack().0)
+                .unwrap_or([0.0; 4]),
+            comp_forward: params
+                .composition_cone
+                .map(|c| c.gpu_uniform_pack().1)
+                .unwrap_or([0.0, 0.0, -1.0, 0.0]),
+            comp_right: params
+                .composition_cone
+                .map(|c| c.gpu_uniform_pack().2)
+                .unwrap_or([1.0, 0.0, 0.0, 0.0]),
+            comp_up: params
+                .composition_cone
+                .map(|c| c.gpu_uniform_pack().3)
+                .unwrap_or([0.0, 1.0, 0.0, 0.0]),
+            comp_focals: params
+                .composition_cone
+                .map(|c| c.gpu_uniform_pack().4)
+                .unwrap_or([20.0, 35.0, 70.0, 1.0]),
         };
         queue.write_buffer(&self.uniform_buf, 0, bytemuck::bytes_of(&uniforms));
 
@@ -1648,7 +1776,7 @@ impl PhotoRenderer {
             }
         }
 
-        // Pass 1: Opaque Sky, Terrain, Conifer Forest & Ground-Draped Trail Ribbons (populates hardware depth!)
+        // Pass 1: Opaque Sky, Terrain, Conifer Forest, 3D City Landmarks & Ground-Draped Trail Ribbons (populates hardware depth!)
         {
             let mut rpass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("pp_main_pass"),
@@ -1679,7 +1807,7 @@ impl PhotoRenderer {
             rpass.set_bind_group(0, &self.sky_bg, &[]);
             rpass.draw(0..3, 0..1);
 
-            // 2. Photorealistic Mountain Terrain (O(1) shadows + LUT + Corridor Slab + triplanar PBR)
+            // 2. Photorealistic Mountain Terrain (O(1) shadows + LUT + Corridor Slab + triplanar PBR + GPU composition footprint)
             if let Some(ref t_bg) = self.terrain_bg {
                 rpass.set_pipeline(&self.terrain_pipeline);
                 rpass.set_bind_group(0, t_bg, &[]);
@@ -1697,6 +1825,16 @@ impl PhotoRenderer {
                     rpass.set_vertex_buffer(1, inst_buf.slice(..));
                     rpass.set_index_buffer(self.tree_ib.slice(..), wgpu::IndexFormat::Uint32);
                     rpass.draw_indexed(0..self.tree_index_count, 0, 0..self.tree_instance_count);
+                }
+            }
+
+            // 3b. 3D City Features & Architectural Landmarks (Golden Gate Bridge, SF Skyline, extruded OSM buildings!)
+            if params.show_landmarks && self.landmark_vert_count > 0 {
+                if let (Some(ref t_bg), Some(ref l_vb)) = (&self.terrain_bg, &self.landmark_vb) {
+                    rpass.set_pipeline(&self.landmarks_pipeline);
+                    rpass.set_bind_group(0, t_bg, &[]);
+                    rpass.set_vertex_buffer(0, l_vb.slice(..));
+                    rpass.draw(0..self.landmark_vert_count, 0..1);
                 }
             }
 
@@ -1736,12 +1874,13 @@ impl PhotoRenderer {
             cpass.draw(0..3, 0..1);
         }
 
-        // Pass 3: Atmospheric Overlays (Volumetric Cloud Composite -> Light-Ray Vector Field -> Rain/Snow)
+        // Pass 3: Atmospheric & Composition Overlays (Cloud Composite -> Light Rays -> Terrain-Clipped Composition Cones -> Rain/Snow)
         let render_rays =
             params.show_light_rays && params.light_ray_opacity > 0.01 && self.light_rays_vert_count > 0;
+        let render_comp_cone = params.composition_cone.is_some() && self.comp_cone_vert_count > 0;
         let render_precip =
             params.show_precip && (w.rain_intensity > 0.03 || w.snow_intensity > 0.03);
-        if render_clouds || render_rays || render_precip {
+        if render_clouds || render_rays || render_comp_cone || render_precip {
             let mut opass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("pp_overlay_pass"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
@@ -1780,6 +1919,16 @@ impl PhotoRenderer {
                     opass.set_bind_group(0, t_bg, &[]);
                     opass.set_vertex_buffer(0, self.light_rays_vb.slice(..));
                     opass.draw(0..self.light_rays_vert_count, 0..1);
+                }
+            }
+
+            // 6b. Open-Ended 3D Terrain-Clipped Nested Focal-Length Composition Light Cones!
+            if render_comp_cone {
+                if let Some(ref cc_vb) = self.comp_cone_vb {
+                    opass.set_pipeline(&self.trails_pipeline);
+                    opass.set_bind_group(0, &self.sky_bg, &[]);
+                    opass.set_vertex_buffer(0, cc_vb.slice(..));
+                    opass.draw(0..self.comp_cone_vert_count, 0..1);
                 }
             }
 
@@ -2012,6 +2161,16 @@ pub fn render_headless_png(
 
     let mut renderer = PhotoRenderer::new(&device, &queue, width, height);
     renderer.upload_terrain_scene(&device, &queue, terrain_data);
+    if params.show_landmarks {
+        let landmark_verts = build_city_landmarks_mesh(terrain_data, &[]);
+        if !landmark_verts.is_empty() {
+            renderer.upload_landmarks(&device, &landmark_verts);
+        }
+    }
+    if let Some(ref cone) = params.composition_cone {
+        let cone_verts = build_composition_cone_mesh(cone, terrain_data);
+        renderer.upload_composition_cone(&device, &cone_verts);
+    }
     if !trails.is_empty() {
         renderer.upload_trails(&device, trails);
     }

@@ -18,7 +18,10 @@ use crate::trails::{HiddenGemRecommendation, PhotoTrail, SpotInspectionReport};
 use egui::{Align2, Color32, CornerRadius, Frame, Margin, Pos2, Rect, Stroke, Vec2};
 use pp_atmosphere::AtmosphereTelemetry;
 use pp_raycast::{CorridorCrossSectionSample, SkyDomeFireReport};
-use pp_render::{CameraMode, OfflineRegionPackManifest, SceneCamera, SurfaceStyle, TerrainHit};
+use pp_render::{
+    CameraMode, CompositionCone, CompositionTelemetry, LensTrioPreset, OfflineRegionPackManifest,
+    SceneCamera, SurfaceStyle, TerrainHit, NESTED_CONE_COLORS_RGB,
+};
 use pp_trails::{CrowdTier, CustomTripodAnalysisReport, LightCategory};
 use pp_weather::{
     calendar::AstroCalendarReport,
@@ -247,6 +250,11 @@ pub struct HudActions {
     pub rebuild_clouds: bool,
     pub save_offline_pack: bool,
     pub sync_weather_here: bool,
+    pub set_composition_focal_mm: Option<f32>,
+    pub set_composition_nested: Option<bool>,
+    pub apply_lens_trio: Option<LensTrioPreset>,
+    pub preview_composition_shot: bool,
+    pub clear_composition_cone: bool,
 }
 
 pub struct HudContext<'a> {
@@ -264,6 +272,8 @@ pub struct HudContext<'a> {
     pub weather_override: &'a mut WeatherOverride,
     pub shadow_depth: &'a mut f32,
     pub show_trees: &'a mut bool,
+    pub show_landmarks: &'a mut bool,
+    pub osm_buildings_count: usize,
     pub show_precip: &'a mut bool,
     pub show_trails: &'a mut bool,
     pub show_light_rays: &'a mut bool,
@@ -280,6 +290,8 @@ pub struct HudContext<'a> {
     pub hidden_gems: &'a [HiddenGemRecommendation],
     pub trails_loading: bool,
     pub clicked_hit: Option<TerrainHit>,
+    pub composition_cone: Option<&'a CompositionCone>,
+    pub composition_telemetry: Option<&'a CompositionTelemetry>,
     pub spot_inspection: Option<&'a SpotInspectionReport>,
     pub sightline_report: Option<&'a CustomTripodAnalysisReport>,
     pub sightline_loading: bool,
@@ -925,6 +937,11 @@ pub fn draw_hud(ctx: &egui::Context, hud: &mut HudState, hc: &mut HudContext<'_>
                     }
                 }
 
+                // INLINE OPEN-ENDED 3D COMPOSITION LIGHT CONE CARD (20-400mm Nested Frustums)
+                if let Some(cone) = hc.composition_cone {
+                    draw_composition_card(ui, cone, hc.composition_telemetry, &mut actions);
+                }
+
                 // INLINE CLICKED TRAIL-POINT / SPOT SIGHTLINE + BEST TIMES CARD
                 if let Some(hit) = hc.clicked_hit {
                     draw_clicked_spot_card(ui, hud, hc, hit, &mut actions);
@@ -1025,6 +1042,193 @@ pub fn draw_hud(ctx: &egui::Context, hud: &mut HudState, hc: &mut HudContext<'_>
     actions
 }
 
+fn draw_composition_card(
+    ui: &mut egui::Ui,
+    cone: &CompositionCone,
+    telemetry: Option<&CompositionTelemetry>,
+    actions: &mut HudActions,
+) {
+    Frame::NONE
+        .fill(Color32::from_rgba_unmultiplied(18, 28, 46, 212))
+        .stroke(Stroke::new(
+            1.0,
+            Color32::from_rgba_unmultiplied(56, 189, 248, 130),
+        ))
+        .corner_radius(CornerRadius::same(8))
+        .inner_margin(Margin::symmetric(8, 6))
+        .show(ui, |ui| {
+            ui.spacing_mut().item_spacing.y = 4.0;
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 5.0;
+                draw_icon(ui, UiIcon::Camera, 13.0);
+                ui.label(
+                    egui::RichText::new(format!("COMPOSITION CONE · {:.0}mm", cone.focal_mm))
+                        .strong()
+                        .size(11.0)
+                        .color(Color32::from_rgb(125, 211, 252)),
+                );
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui
+                        .small_button("x")
+                        .on_hover_text("Clear composition light cones")
+                        .clicked()
+                    {
+                        actions.clear_composition_cone = true;
+                    }
+                    if icon_pill_button(ui, UiIcon::Camera, "Preview Lens", true)
+                        .on_hover_text(
+                            "Teleport 3D Viewfinder to your tripod aiming at your target at this exact focal length",
+                        )
+                        .clicked()
+                    {
+                        actions.preview_composition_shot = true;
+                    }
+                });
+            });
+
+            // Continuous Focal Length Slider (20mm - 400mm) + Nested Lenses Toggle
+            ui.horizontal(|ui| {
+                let mut f_mm = cone.focal_mm;
+                let resp = ui.add(
+                    egui::Slider::new(&mut f_mm, 20.0..=400.0)
+                        .logarithmic(true)
+                        .fixed_decimals(0)
+                        .suffix(" mm"),
+                );
+                if resp.changed() {
+                    actions.set_composition_focal_mm = Some(f_mm);
+                }
+                let mut nested = cone.show_nested;
+                if ui
+                    .checkbox(&mut nested, "3 Nested")
+                    .on_hover_text("Paint 3 nested focal-length cones & ground footprints simultaneously")
+                    .changed()
+                {
+                    actions.set_composition_nested = Some(nested);
+                }
+            });
+
+            // Quick standard focal length chips (20..400 mm)
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = Vec2::new(3.0, 3.0);
+                for fl in [20.0_f32, 35.0, 50.0, 70.0, 135.0, 200.0, 400.0] {
+                    let active = (cone.focal_mm - fl).abs() <= 2.0;
+                    if pill_button(ui, &format!("{:.0}", fl), active).clicked() {
+                        actions.set_composition_focal_mm = Some(fl);
+                    }
+                }
+            });
+
+            // Nested Trio Presets + Color Legend matching the 3D cones & GPU visible ground paint!
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 4.0;
+                for preset in [
+                    LensTrioPreset::Wide20_35_70,
+                    LensTrioPreset::Mid35_70_135,
+                    LensTrioPreset::Tele70_200_400,
+                ] {
+                    let p_f = preset.focals_mm();
+                    let active = cone.show_nested
+                        && (cone.nested_focals_mm[0] - p_f[0]).abs() < 2.0
+                        && (cone.nested_focals_mm[1] - p_f[1]).abs() < 2.0
+                        && (cone.nested_focals_mm[2] - p_f[2]).abs() < 2.0;
+                    if pill_button(ui, preset.label(), active).clicked() {
+                        actions.apply_lens_trio = Some(preset);
+                    }
+                }
+            });
+
+            if cone.show_nested {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 8.0;
+                    for (i, &f) in cone.nested_focals_mm.iter().enumerate() {
+                        let rgb = NESTED_CONE_COLORS_RGB[i];
+                        let col = Color32::from_rgb(
+                            (rgb[0] * 255.0) as u8,
+                            (rgb[1] * 255.0) as u8,
+                            (rgb[2] * 255.0) as u8,
+                        );
+                        let is_p = i as u8 == cone.primary_idx;
+                        let lbl = if is_p {
+                            format!("● {:.0}mm*", f)
+                        } else {
+                            format!("● {:.0}mm", f)
+                        };
+                        let mut rt = egui::RichText::new(lbl).size(9.8).color(col);
+                        if is_p {
+                            rt = rt.strong();
+                        }
+                        if ui
+                            .add(egui::Label::new(rt).sense(egui::Sense::click()))
+                            .on_hover_text("Click to select this lens as primary")
+                            .clicked()
+                        {
+                            actions.set_composition_focal_mm = Some(f);
+                        }
+                    }
+                });
+            }
+
+            if let Some(tel) = telemetry {
+                let dist_mi = tel.distance_m / 1609.34;
+                let frame_w_mi = tel.frame_width_at_target_m / 1609.34;
+                let frame_w_str = if tel.frame_width_at_target_m >= 1600.0 {
+                    format!("{:.2} mi", frame_w_mi)
+                } else {
+                    format!("{:.0} m", tel.frame_width_at_target_m)
+                };
+                let los_col = if tel.target_los_clear {
+                    Color32::from_rgb(52, 211, 153)
+                } else {
+                    Color32::from_rgb(248, 113, 113)
+                };
+                ui.label(
+                    egui::RichText::new(format!(
+                        "{:.2} mi · {} {:.0}° · Pitch {:+.1}° · Frame {} wide ({:.0}° HFOV)",
+                        dist_mi,
+                        compass_cardinal(tel.bearing_deg),
+                        tel.bearing_deg,
+                        tel.pitch_deg,
+                        frame_w_str,
+                        tel.hfov_deg,
+                    ))
+                    .size(9.8)
+                    .color(Color32::from_rgb(203, 213, 225)),
+                );
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    ui.label(
+                        egui::RichText::new(format!(
+                            "{} · {:.0}% ground in frame",
+                            tel.light_label, tel.visible_ground_pct
+                        ))
+                        .size(9.8)
+                        .color(Color32::from_rgb(253, 224, 71)),
+                    );
+                    ui.label(
+                        egui::RichText::new(if tel.target_los_clear {
+                            "LOS Clear"
+                        } else {
+                            "Ridge Blocks Aim"
+                        })
+                        .strong()
+                        .size(9.6)
+                        .color(los_col),
+                    );
+                });
+            }
+
+            ui.label(
+                egui::RichText::new(
+                    "Left-click trail/ridge = move tripod · 2-finger click / right-click = re-aim",
+                )
+                .size(9.2)
+                .color(Color32::from_rgb(148, 163, 184)),
+            );
+        });
+    ui.add_space(3.0);
+}
+
 fn draw_clicked_spot_card(
     ui: &mut egui::Ui,
     hud: &mut HudState,
@@ -1117,6 +1321,16 @@ fn draw_clicked_spot_card(
                         .color(Color32::from_rgb(186, 230, 253)),
                     );
                 }
+            }
+
+            if hc.composition_cone.is_none() {
+                ui.label(
+                    egui::RichText::new(
+                        "2-finger click (right-click) anywhere on terrain to cast 3D lens cones (20-400mm)",
+                    )
+                    .size(9.5)
+                    .color(Color32::from_rgb(125, 211, 252)),
+                );
             }
 
             if let Some(tgt) = hc.custom_target_name {
@@ -3020,6 +3234,15 @@ fn draw_scene_tab(ui: &mut egui::Ui, hc: &mut HudContext<'_>, actions: &mut HudA
         ui.add(egui::Slider::new(hc.light_ray_opacity, 0.25..=1.8).text("Light Ray Intensity"));
     }
     ui.add(egui::Slider::new(hc.shadow_depth, 0.7..=1.55).text("Shadow Darkness"));
+    let landmark_lbl = if hc.osm_buildings_count > 0 {
+        format!(
+            "3D City Landmarks & Bridges ({} OSM bldgs)",
+            hc.osm_buildings_count
+        )
+    } else {
+        "3D City Landmarks & Bridges (Golden Gate / Skyline)".to_string()
+    };
+    ui.checkbox(hc.show_landmarks, landmark_lbl);
     ui.checkbox(hc.show_trees, "3D Instanced Conifer Forests");
     ui.checkbox(hc.show_trails, "3D Viewpoint & Light-Shaded Trails");
     ui.checkbox(hc.show_precip, "3D Rain & Snow Precipitation");
