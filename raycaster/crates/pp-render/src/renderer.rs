@@ -25,6 +25,9 @@ use wgpu::util::DeviceExt;
 
 pub const PRECIP_PARTICLE_COUNT: u32 = 9_500;
 pub const TERRAIN_GRID_N: u32 = 512;
+/// Fixed 3:2 full-frame DSLR aspect ratio offscreen target for Live Camera POV Picture-in-Picture.
+pub const PIP_WIDTH: u32 = 420;
+pub const PIP_HEIGHT: u32 = 280;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SurfaceStyle {
@@ -124,6 +127,8 @@ pub struct PhotoRenderer {
     shadow_cs_bg: Option<wgpu::BindGroup>,
     cloud_raymarch_bg: wgpu::BindGroup,
     cloud_comp_bg: wgpu::BindGroup,
+    pip_cloud_raymarch_bg: wgpu::BindGroup,
+    pip_cloud_comp_bg: wgpu::BindGroup,
 
     shadow_compute_pipeline: wgpu::ComputePipeline,
     sky_pipeline: wgpu::RenderPipeline,
@@ -200,8 +205,12 @@ pub struct PhotoRenderer {
     depth_view: wgpu::TextureView,
     cloud_half_tex: wgpu::Texture,
     cloud_half_view: wgpu::TextureView,
+
+    // Fixed 420x280 (3:2 DSLR) Picture-in-Picture Camera POV offscreen targets (zero-copy egui texture)
+    pip_targets: RenderTargets,
 }
 
+#[allow(dead_code)]
 struct RenderTargets {
     color_tex: wgpu::Texture,
     color_view: wgpu::TextureView,
@@ -1071,6 +1080,7 @@ impl PhotoRenderer {
         let light_rays_vert_count = lr_verts.len() as u32;
 
         let targets = create_targets(device, width, height);
+        let pip_targets = create_targets(device, PIP_WIDTH, PIP_HEIGHT);
 
         // 5. Half-Res Depth-Aware 3D Volumetric Cloud Raymarch & Composite Pipelines
         let cloud_raymarch_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -1272,6 +1282,28 @@ impl PhotoRenderer {
                 wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::Sampler(&sampler_linear) },
             ],
         });
+        let pip_cloud_raymarch_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("pp_pip_cloud_raymarch_bg"),
+            layout: &cloud_raymarch_bgl,
+            entries: &[
+                wgpu::BindGroupEntry { binding: 0, resource: uniform_buf.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&cloud_vol_view) },
+                wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(&detail_noise_3d_view) },
+                wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::TextureView(&pip_targets.depth_view) },
+                wgpu::BindGroupEntry { binding: 4, resource: wgpu::BindingResource::TextureView(&corridor_lut_view) },
+                wgpu::BindGroupEntry { binding: 5, resource: wgpu::BindingResource::Sampler(&sampler_linear) },
+                wgpu::BindGroupEntry { binding: 6, resource: wgpu::BindingResource::Sampler(&sampler_repeat) },
+                wgpu::BindGroupEntry { binding: 7, resource: wgpu::BindingResource::TextureView(&corridor_slab_view) },
+            ],
+        });
+        let pip_cloud_comp_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("pp_pip_cloud_comp_bg"),
+            layout: &cloud_comp_bgl,
+            entries: &[
+                wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&pip_targets.cloud_half_view) },
+                wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::Sampler(&sampler_linear) },
+            ],
+        });
 
         Self {
             uniform_buf,
@@ -1287,6 +1319,8 @@ impl PhotoRenderer {
             shadow_cs_bg: None,
             cloud_raymarch_bg,
             cloud_comp_bg,
+            pip_cloud_raymarch_bg,
+            pip_cloud_comp_bg,
             shadow_compute_pipeline,
             sky_pipeline,
             terrain_pipeline,
@@ -1346,7 +1380,13 @@ impl PhotoRenderer {
             depth_view: targets.depth_view,
             cloud_half_tex: targets.cloud_half_tex,
             cloud_half_view: targets.cloud_half_view,
+            pip_targets,
         }
+    }
+
+    /// Returns the fixed `420 × 280` (3:2) offscreen color texture view for zero-copy `egui` PiP display.
+    pub fn pip_color_view(&self) -> &wgpu::TextureView {
+        &self.pip_targets.color_view
     }
 
     fn rebuild_cloud_bind_groups(&mut self, device: &wgpu::Device) {
@@ -1369,6 +1409,28 @@ impl PhotoRenderer {
             layout: &self.cloud_comp_bgl,
             entries: &[
                 wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&self.cloud_half_view) },
+                wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::Sampler(&self.sampler_linear) },
+            ],
+        });
+        self.pip_cloud_raymarch_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("pp_pip_cloud_raymarch_bg"),
+            layout: &self.cloud_raymarch_bgl,
+            entries: &[
+                wgpu::BindGroupEntry { binding: 0, resource: self.uniform_buf.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&self.cloud_vol_view) },
+                wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(&self.detail_noise_3d_view) },
+                wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::TextureView(&self.pip_targets.depth_view) },
+                wgpu::BindGroupEntry { binding: 4, resource: wgpu::BindingResource::TextureView(&self.corridor_lut_view) },
+                wgpu::BindGroupEntry { binding: 5, resource: wgpu::BindingResource::Sampler(&self.sampler_linear) },
+                wgpu::BindGroupEntry { binding: 6, resource: wgpu::BindingResource::Sampler(&self.sampler_repeat) },
+                wgpu::BindGroupEntry { binding: 7, resource: wgpu::BindingResource::TextureView(&self.corridor_slab_view) },
+            ],
+        });
+        self.pip_cloud_comp_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("pp_pip_cloud_comp_bg"),
+            layout: &self.cloud_comp_bgl,
+            entries: &[
+                wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&self.pip_targets.cloud_half_view) },
                 wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::Sampler(&self.sampler_linear) },
             ],
         });
@@ -1655,7 +1717,39 @@ impl PhotoRenderer {
         camera: &SceneCamera,
         params: &FrameParams,
     ) {
-        let aspect = self.width as f32 / self.height.max(1) as f32;
+        self.render_into_target(device, queue, camera, params, false);
+    }
+
+    /// Renders a clean photorealistic Camera POV (`420 × 280`, 3:2 DSLR aspect) into `self.pip_targets`
+    /// without debug cones, trails, or light-ray overlays, reusing the cached 96-step compute shadow map!
+    pub fn render_pip_pov(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        pov_camera: &SceneCamera,
+        params: &FrameParams,
+    ) {
+        let mut clean = params.clone();
+        clean.composition_cone = None;
+        clean.show_trails = false;
+        clean.show_light_rays = false;
+        self.render_into_target(device, queue, pov_camera, &clean, true);
+    }
+
+    fn render_into_target(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        camera: &SceneCamera,
+        params: &FrameParams,
+        is_pip: bool,
+    ) {
+        let (target_w, target_h) = if is_pip {
+            (PIP_WIDTH, PIP_HEIGHT)
+        } else {
+            (self.width, self.height)
+        };
+        let aspect = target_w as f32 / target_h.max(1) as f32;
         let vp = camera.view_proj(aspect);
         let inv_vp = vp.inverse();
         let eye = camera.eye_position();
@@ -1752,7 +1846,7 @@ impl PhotoRenderer {
         };
 
         let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-            label: Some("pp_frame_encoder"),
+            label: Some(if is_pip { "pp_pip_encoder" } else { "pp_frame_encoder" }),
         });
 
         // 0. Cached 96-step GPU Compute Shadow Map Pass (only runs when sun angle changes!)
@@ -1776,12 +1870,30 @@ impl PhotoRenderer {
             }
         }
 
+        let (color_view, depth_view, cloud_half_view, cloud_rm_bg, cloud_comp_bg) = if is_pip {
+            (
+                &self.pip_targets.color_view,
+                &self.pip_targets.depth_view,
+                &self.pip_targets.cloud_half_view,
+                &self.pip_cloud_raymarch_bg,
+                &self.pip_cloud_comp_bg,
+            )
+        } else {
+            (
+                &self.color_view,
+                &self.depth_view,
+                &self.cloud_half_view,
+                &self.cloud_raymarch_bg,
+                &self.cloud_comp_bg,
+            )
+        };
+
         // Pass 1: Opaque Sky, Terrain, Conifer Forest, 3D City Landmarks & Ground-Draped Trail Ribbons (populates hardware depth!)
         {
             let mut rpass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("pp_main_pass"),
+                label: Some(if is_pip { "pp_pip_main_pass" } else { "pp_main_pass" }),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: &self.color_view,
+                    view: color_view,
                     depth_slice: None,
                     resolve_target: None,
                     ops: wgpu::Operations {
@@ -1790,7 +1902,7 @@ impl PhotoRenderer {
                     },
                 })],
                 depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
-                    view: &self.depth_view,
+                    view: depth_view,
                     depth_ops: Some(wgpu::Operations {
                         load: wgpu::LoadOp::Clear(1.0),
                         store: wgpu::StoreOp::Store,
@@ -1854,9 +1966,9 @@ impl PhotoRenderer {
             params.show_volumetric_clouds && (self.cloud_domain_m > 500.0 || self.has_corridor_slab > 0.5);
         if render_clouds {
             let mut cpass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("pp_clouds_half_pass"),
+                label: Some(if is_pip { "pp_pip_clouds_half_pass" } else { "pp_clouds_half_pass" }),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: &self.cloud_half_view,
+                    view: cloud_half_view,
                     depth_slice: None,
                     resolve_target: None,
                     ops: wgpu::Operations {
@@ -1870,7 +1982,7 @@ impl PhotoRenderer {
                 multiview_mask: None,
             });
             cpass.set_pipeline(&self.clouds_raymarch_pipeline);
-            cpass.set_bind_group(0, &self.cloud_raymarch_bg, &[]);
+            cpass.set_bind_group(0, cloud_rm_bg, &[]);
             cpass.draw(0..3, 0..1);
         }
 
@@ -1882,9 +1994,9 @@ impl PhotoRenderer {
             params.show_precip && (w.rain_intensity > 0.03 || w.snow_intensity > 0.03);
         if render_clouds || render_rays || render_comp_cone || render_precip {
             let mut opass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("pp_overlay_pass"),
+                label: Some(if is_pip { "pp_pip_overlay_pass" } else { "pp_overlay_pass" }),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: &self.color_view,
+                    view: color_view,
                     depth_slice: None,
                     resolve_target: None,
                     ops: wgpu::Operations {
@@ -1893,7 +2005,7 @@ impl PhotoRenderer {
                     },
                 })],
                 depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
-                    view: &self.depth_view,
+                    view: depth_view,
                     depth_ops: Some(wgpu::Operations {
                         load: wgpu::LoadOp::Load,
                         store: wgpu::StoreOp::Store,
@@ -1908,7 +2020,7 @@ impl PhotoRenderer {
             // 5. Bilinear Half-Res 3D Volumetric Cloud Composite
             if render_clouds {
                 opass.set_pipeline(&self.clouds_comp_pipeline);
-                opass.set_bind_group(0, &self.cloud_comp_bg, &[]);
+                opass.set_bind_group(0, cloud_comp_bg, &[]);
                 opass.draw(0..3, 0..1);
             }
 
@@ -1949,11 +2061,38 @@ impl PhotoRenderer {
         queue: &wgpu::Queue,
         out_path: &Path,
     ) -> Result<()> {
+        Self::save_texture_png(&self.color_tex, self.width, self.height, device, queue, out_path)
+    }
+
+    pub fn save_pip_frame_png(
+        &self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        out_path: &Path,
+    ) -> Result<()> {
+        Self::save_texture_png(
+            &self.pip_targets.color_tex,
+            PIP_WIDTH,
+            PIP_HEIGHT,
+            device,
+            queue,
+            out_path,
+        )
+    }
+
+    fn save_texture_png(
+        texture: &wgpu::Texture,
+        width: u32,
+        height: u32,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        out_path: &Path,
+    ) -> Result<()> {
         let bytes_per_pixel = 4u32;
-        let unpadded_row = self.width * bytes_per_pixel;
+        let unpadded_row = width * bytes_per_pixel;
         let align = wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
         let padded_row = unpadded_row.div_ceil(align) * align;
-        let buf_size = (padded_row * self.height) as u64;
+        let buf_size = (padded_row * height) as u64;
 
         let readback = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("pp_png_readback"),
@@ -1967,7 +2106,7 @@ impl PhotoRenderer {
         });
         encoder.copy_texture_to_buffer(
             wgpu::TexelCopyTextureInfo {
-                texture: &self.color_tex,
+                texture,
                 mip_level: 0,
                 origin: wgpu::Origin3d::ZERO,
                 aspect: wgpu::TextureAspect::All,
@@ -1977,10 +2116,10 @@ impl PhotoRenderer {
                 layout: wgpu::TexelCopyBufferLayout {
                     offset: 0,
                     bytes_per_row: Some(padded_row),
-                    rows_per_image: Some(self.height),
+                    rows_per_image: Some(height),
                 },
             },
-            wgpu::Extent3d { width: self.width, height: self.height, depth_or_array_layers: 1 },
+            wgpu::Extent3d { width, height, depth_or_array_layers: 1 },
         );
         queue.submit(std::iter::once(encoder.finish()));
 
@@ -2000,8 +2139,8 @@ impl PhotoRenderer {
         let data = slice
             .get_mapped_range()
             .map_err(|e| anyhow!("GPU mapped range error: {:?}", e))?;
-        let mut pixels = Vec::with_capacity((self.width * self.height * 4) as usize);
-        for row in 0..self.height as usize {
+        let mut pixels = Vec::with_capacity((width * height * 4) as usize);
+        for row in 0..height as usize {
             let start = row * padded_row as usize;
             pixels.extend_from_slice(&data[start..start + unpadded_row as usize]);
         }
@@ -2011,7 +2150,7 @@ impl PhotoRenderer {
         if let Some(parent) = out_path.parent() {
             let _ = std::fs::create_dir_all(parent);
         }
-        image::save_buffer(out_path, &pixels, self.width, self.height, image::ColorType::Rgba8)?;
+        image::save_buffer(out_path, &pixels, width, height, image::ColorType::Rgba8)?;
         Ok(())
     }
 }
@@ -2135,6 +2274,33 @@ pub fn render_headless_png(
     height: u32,
     out_path: &Path,
 ) -> Result<()> {
+    render_headless_scene_and_pip(
+        terrain_data,
+        camera,
+        params,
+        trails,
+        corridor_lut,
+        width,
+        height,
+        out_path,
+        None,
+    )
+}
+
+/// Renders the main scene frame AND (when `pip` is `Some((pov_cam, pip_path))`) also renders the
+/// `420 × 280` 3:2 Camera POV Picture-in-Picture reusing the exact same cached compute shadow map!
+#[allow(clippy::too_many_arguments)]
+pub fn render_headless_scene_and_pip(
+    terrain_data: &TerrainSceneData,
+    camera: &SceneCamera,
+    params: &FrameParams,
+    trails: &[TrailVertex],
+    corridor_lut: Option<&CorridorRadiativeLut>,
+    width: u32,
+    height: u32,
+    out_path: &Path,
+    pip: Option<(&SceneCamera, &Path)>,
+) -> Result<()> {
     let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
     let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
         power_preference: wgpu::PowerPreference::HighPerformance,
@@ -2203,5 +2369,15 @@ pub fn render_headless_png(
         );
     }
     renderer.render_frame(&device, &queue, camera, params);
-    renderer.save_current_frame_png(&device, &queue, out_path)
+    renderer.save_current_frame_png(&device, &queue, out_path)?;
+    if let Some((pov_cam, pip_path)) = pip {
+        let shadows_before = renderer.shadow_dispatches;
+        renderer.render_pip_pov(&device, &queue, pov_cam, params);
+        debug_assert_eq!(
+            renderer.shadow_dispatches, shadows_before,
+            "PiP POV pass must reuse cached compute shadow map without extra dispatch"
+        );
+        renderer.save_pip_frame_png(&device, &queue, pip_path)?;
+    }
+    Ok(())
 }

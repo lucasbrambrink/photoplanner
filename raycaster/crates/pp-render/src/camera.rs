@@ -274,6 +274,44 @@ impl SceneCamera {
         (p_near, (p_far - p_near).normalize())
     }
 
+    /// Constructs an exact ground-level `CameraMode::Viewfinder` pose standing at `eye`
+    /// aimed directly at `target` using full-frame 35mm `focal_length_mm` (`14..=400 mm`).
+    pub fn viewfinder_from_points(eye: Vec3, target: Vec3, focal_length_mm: f32) -> Self {
+        let delta = target - eye;
+        let dir = delta.normalize_or_zero();
+        let (look_az_deg, look_pitch_deg) = if dir.length_squared() > 1e-6 {
+            let horiz = (dir.x * dir.x + dir.z * dir.z).sqrt();
+            let pitch = dir.y.atan2(horiz).to_degrees().clamp(-75.0, 75.0);
+            let az = dir.x.atan2(-dir.z).to_degrees().rem_euclid(360.0);
+            (az, pitch)
+        } else {
+            (0.0, 0.0)
+        };
+        Self {
+            mode: CameraMode::Viewfinder,
+            target,
+            eye_pos: eye,
+            look_az_deg,
+            look_pitch_deg,
+            focal_length_mm: focal_length_mm.clamp(14.0, 400.0),
+            ..Default::default()
+        }
+    }
+
+    /// Projects a world-space 3D position into normalized viewport coordinates `(u, v, ndc_z)`
+    /// where `(0, 0)` is top-left and `(1, 1)` is bottom-right. Returns `None` if behind the camera.
+    pub fn project_world_to_uv(&self, world_pos: Vec3, aspect: f32) -> Option<(f32, f32, f32)> {
+        let clip =
+            self.view_proj(aspect) * glam::Vec4::new(world_pos.x, world_pos.y, world_pos.z, 1.0);
+        if clip.w <= 1e-4 {
+            return None;
+        }
+        let ndc = clip.truncate() / clip.w;
+        let u = ndc.x * 0.5 + 0.5;
+        let v = 0.5 - ndc.y * 0.5;
+        Some((u, v, ndc.z))
+    }
+
     /// Prevents the camera eye from dipping underneath terrain elevation at its horizontal location.
     pub fn clamp_above_terrain(&mut self, ground_elev_at_eye_m: f32) {
         match self.mode {
@@ -327,5 +365,33 @@ mod tests {
         assert!(cam.target.z.abs() < 1e-3);
         let rel_after = cam.eye_position() - cam.target;
         assert!((rel_before - rel_after).length() < 1e-3);
+    }
+
+    #[test]
+    fn test_viewfinder_from_points_and_project_world_to_uv() {
+        let eye = Vec3::new(-1800.0, 280.0, -650.0);
+        let target = Vec3::new(620.0, 120.0, 950.0);
+        let cam = SceneCamera::viewfinder_from_points(eye, target, 50.0);
+        assert_eq!(cam.mode, CameraMode::Viewfinder);
+        assert!((cam.focal_length_mm - 50.0).abs() < 1e-4);
+
+        // Aimed target must project dead-center (0.5, 0.5)
+        let (u, v, z) = cam
+            .project_world_to_uv(target, 1.5)
+            .expect("target should project in front of camera");
+        assert!(
+            (u - 0.5).abs() < 1e-3 && (v - 0.5).abs() < 1e-3,
+            "Expected target at screen center (0.5, 0.5), got ({:.4}, {:.4})",
+            u,
+            v
+        );
+        assert!((0.0..=1.0).contains(&z));
+
+        // Point directly behind camera must return None
+        let behind = eye - (target - eye);
+        assert!(
+            cam.project_world_to_uv(behind, 1.5).is_none(),
+            "Point behind camera must not project"
+        );
     }
 }

@@ -22,6 +22,7 @@ use pp_render::{
     CameraMode, CompositionCone, CompositionMini3D, CompositionTelemetry, LensTrioPreset,
     OfflineRegionPackManifest, SceneCamera, SurfaceStyle, TerrainHit, NESTED_CONE_COLORS_RGB,
 };
+use pp_solar::{CelestialAlignmentMatch, CelestialBody, SkyArcPoint};
 use pp_trails::{CrowdTier, CustomTripodAnalysisReport, LightCategory};
 use pp_weather::{
     calendar::AstroCalendarReport,
@@ -185,6 +186,16 @@ pub enum TrailCrowdFilter {
     LowCrowd,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SpotVizMode {
+    /// Live GPU-rendered 3:2 DSLR Camera Viewfinder Picture-in-Picture from `O -> T`
+    CameraPov,
+    /// Interactive freely-rotatable 3D terrain & light-cone miniature diorama
+    Mini3DCone,
+    /// 64-point 2D sightline elevation cross-section profile
+    Profile2D,
+}
+
 #[derive(Debug)]
 pub struct HudState {
     pub panel_collapsed: bool,
@@ -202,9 +213,8 @@ pub struct HudState {
     pub field_report_outcome: &'static str,
     pub field_report_crowd: &'static str,
     pub field_card_status: Option<String>,
-    /// True shows the interactive 3D rotatable light-cone diorama in the spot/composition card;
-    /// false flips to the 2D 64-point elevation cross-section profile.
-    pub spot_viz_mode_3d: bool,
+    /// Active visualization tab inside the Spot / Composition HUD card.
+    pub spot_viz_mode: SpotVizMode,
     pub mini3d_yaw_deg: f32,
     pub mini3d_pitch_deg: f32,
     pub mini3d_zoom: f32,
@@ -229,7 +239,7 @@ impl Default for HudState {
             field_report_outcome: "epic",
             field_report_crowd: "empty",
             field_card_status: None,
-            spot_viz_mode_3d: true,
+            spot_viz_mode: SpotVizMode::CameraPov,
             mini3d_yaw_deg: 38.0,
             mini3d_pitch_deg: 32.0,
             mini3d_zoom: 1.0,
@@ -296,6 +306,7 @@ pub struct HudContext<'a> {
     pub show_precip: &'a mut bool,
     pub show_trails: &'a mut bool,
     pub show_light_rays: &'a mut bool,
+    pub show_sky_arc: &'a mut bool,
     pub light_ray_opacity: &'a mut f32,
     pub show_volumetric_clouds: &'a mut bool,
     pub live_wind_evolution: &'a mut bool,
@@ -312,6 +323,14 @@ pub struct HudContext<'a> {
     pub composition_cone: Option<&'a CompositionCone>,
     pub composition_telemetry: Option<&'a CompositionTelemetry>,
     pub composition_mini_3d: Option<&'a CompositionMini3D>,
+    pub pip_tex_id: Option<egui::TextureId>,
+    pub sun_arc: &'a [SkyArcPoint],
+    pub moon_arc: &'a [SkyArcPoint],
+    pub moon_az_deg: f32,
+    pub moon_el_deg: f32,
+    pub moon_illum_frac: f32,
+    pub moon_phase_name: &'a str,
+    pub composition_alignments: &'a [CelestialAlignmentMatch],
     pub spot_inspection: Option<&'a SpotInspectionReport>,
     pub sightline_report: Option<&'a CustomTripodAnalysisReport>,
     pub sightline_loading: bool,
@@ -396,6 +415,285 @@ fn compass_cardinal(deg: f32) -> &'static str {
     }
 }
 
+/// Converts celestial horizontal `(azimuth_deg, elevation_deg)` to scene ENU unit direction
+/// (`+X = East`, `+Y = Up`, `-Z = North`), matching `PhotoRenderer` and `SceneCamera`.
+fn celestial_unit_dir(az_deg: f64, el_deg: f64) -> glam::Vec3 {
+    let az = (az_deg as f32).to_radians();
+    let el = (el_deg as f32).to_radians();
+    glam::Vec3::new(el.cos() * az.sin(), el.sin(), -el.cos() * az.cos())
+}
+
+/// Projects a celestial `(azimuth_deg, elevation_deg)` point onto an arbitrary screen `rect`
+/// using `camera` on a `65,000 m` celestial sphere centered at `camera.eye_position()`.
+fn project_celestial_to_rect(
+    camera: &SceneCamera,
+    rect: Rect,
+    az_deg: f64,
+    el_deg: f64,
+) -> Option<Pos2> {
+    let aspect = rect.width() / rect.height().max(1.0);
+    let world_pt = camera.eye_position() + celestial_unit_dir(az_deg, el_deg) * 65_000.0;
+    let (u, v, _) = camera.project_world_to_uv(world_pt, aspect)?;
+    if !(-0.25..=1.25).contains(&u) || !(-0.25..=1.25).contains(&v) {
+        return None;
+    }
+    Some(Pos2::new(
+        rect.left() + u * rect.width(),
+        rect.top() + v * rect.height(),
+    ))
+}
+
+/// Draws a phase-aware Moon disc at `center` with `radius` and illumination fraction `[0..1]`.
+fn draw_moon_disc(painter: &egui::Painter, center: Pos2, radius: f32, illum_frac: f32) {
+    let dark = Color32::from_rgba_unmultiplied(30, 41, 59, 220);
+    let lit = Color32::from_rgba_unmultiplied(233, 213, 255, 240);
+    let glow = Color32::from_rgba_unmultiplied(196, 181, 253, (48.0 + 75.0 * illum_frac) as u8);
+    painter.circle_filled(center, radius + 3.5, glow);
+    painter.circle_filled(center, radius, dark);
+    // Approximate illuminated crescent/gibbous fraction via clipped crescent offset
+    if illum_frac >= 0.90 {
+        painter.circle_filled(center, radius, lit);
+    } else if illum_frac >= 0.12 {
+        let lit_r = radius * (0.45 + 0.55 * illum_frac);
+        let shift = (1.0 - illum_frac) * radius * 0.42;
+        painter.circle_filled(Pos2::new(center.x + shift, center.y), lit_r, lit);
+    }
+    painter.circle_stroke(center, radius, Stroke::new(1.1, Color32::from_rgb(245, 243, 255)));
+}
+
+/// Projects today's 49-point Sun (gold) & Moon (silver-lavender) celestial trajectories onto the
+/// 3D viewport (both 3D Orbit and Ground Lens Viewfinder), with glowing live discs and clickable
+/// hourly/horizon time ticks that jump solar time immediately!
+fn draw_sky_arc_overlay(
+    ctx: &egui::Context,
+    hc: &HudContext<'_>,
+    actions: &mut HudActions,
+) {
+    if !*hc.show_sky_arc || hc.camera.mode == CameraMode::Map2D {
+        return;
+    }
+    if hc.sun_arc.len() < 2 && hc.moon_arc.len() < 2 {
+        return;
+    }
+    let screen = ctx.content_rect();
+    if screen.width() < 200.0 || screen.height() < 150.0 {
+        return;
+    }
+    let painter = ctx.layer_painter(egui::LayerId::new(
+        egui::Order::Middle,
+        egui::Id::unique("pp_sky_arc_overlay"),
+    ));
+    let max_seg_px = screen.width() * 0.55;
+
+    // 1. Draw Moon trajectory arc (silver-lavender)
+    let moon_glow = Stroke::new(4.2, Color32::from_rgba_unmultiplied(196, 181, 253, 30));
+    let moon_core = Stroke::new(1.45, Color32::from_rgba_unmultiplied(216, 180, 254, 145));
+    for w in hc.moon_arc.windows(2) {
+        if w[0].elevation_deg < -1.5 && w[1].elevation_deg < -1.5 {
+            continue;
+        }
+        if let (Some(p0), Some(p1)) = (
+            project_celestial_to_rect(hc.camera, screen, w[0].azimuth_deg, w[0].elevation_deg),
+            project_celestial_to_rect(hc.camera, screen, w[1].azimuth_deg, w[1].elevation_deg),
+        ) {
+            if p0.distance(p1) <= max_seg_px {
+                painter.line_segment([p0, p1], moon_glow);
+                painter.line_segment([p0, p1], moon_core);
+            }
+        }
+    }
+
+    // 2. Draw Sun trajectory arc (warm gold)
+    let sun_glow = Stroke::new(5.2, Color32::from_rgba_unmultiplied(251, 191, 36, 40));
+    let sun_core = Stroke::new(2.0, Color32::from_rgba_unmultiplied(253, 224, 71, 190));
+    for w in hc.sun_arc.windows(2) {
+        if w[0].elevation_deg < -1.5 && w[1].elevation_deg < -1.5 {
+            continue;
+        }
+        if let (Some(p0), Some(p1)) = (
+            project_celestial_to_rect(hc.camera, screen, w[0].azimuth_deg, w[0].elevation_deg),
+            project_celestial_to_rect(hc.camera, screen, w[1].azimuth_deg, w[1].elevation_deg),
+        ) {
+            if p0.distance(p1) <= max_seg_px {
+                painter.line_segment([p0, p1], sun_glow);
+                painter.line_segment([p0, p1], sun_core);
+            }
+        }
+    }
+
+    // 3. Collect clickable time ticks (Sunrise, Sunset, even solar hours above +3°, Moonrise/set)
+    let mut ticks: Vec<(Pos2, f32, String, String, bool)> = Vec::new();
+    let safe_margin = Rect::from_min_max(
+        Pos2::new(screen.left() + 408.0, screen.top() + 36.0),
+        Pos2::new(screen.right() - 56.0, screen.bottom() - 48.0),
+    );
+
+    // Horizon crossings for Sun (Sunrise / Sunset)
+    for w in hc.sun_arc.windows(2) {
+        let rising = w[0].elevation_deg <= 0.0 && w[1].elevation_deg > 0.0;
+        let setting = w[0].elevation_deg >= 0.0 && w[1].elevation_deg < 0.0;
+        if rising || setting {
+            let frac = ((-w[0].elevation_deg) / (w[1].elevation_deg - w[0].elevation_deg))
+                .clamp(0.0, 1.0);
+            let hr = w[0].local_hour + (w[1].local_hour - w[0].local_hour) * frac as f32;
+            let daz = ((w[1].azimuth_deg - w[0].azimuth_deg + 540.0).rem_euclid(360.0)) - 180.0;
+            let az = (w[0].azimuth_deg + daz * frac).rem_euclid(360.0);
+            if let Some(pos) = project_celestial_to_rect(hc.camera, screen, az, 0.2) {
+                if safe_margin.contains(pos) {
+                    let lbl = if rising {
+                        format!("SR {}", fmt_hour_hhmm(hr))
+                    } else {
+                        format!("SS {}", fmt_hour_hhmm(hr))
+                    };
+                    let tip = if rising {
+                        format!("Click to jump to Sunrise ({}, Az {:.0}°)", fmt_hour_hhmm(hr), az)
+                    } else {
+                        format!("Click to jump to Sunset ({}, Az {:.0}°)", fmt_hour_hhmm(hr), az)
+                    };
+                    ticks.push((pos, hr, lbl, tip, true));
+                }
+            }
+        }
+    }
+
+    // Even solar hours (e.g. 08:00, 10:00, 12:00, 14:00, 16:00, 18:00)
+    for pt in hc.sun_arc {
+        let is_even_hr = (pt.local_hour - pt.local_hour.round()).abs() < 0.01
+            && (pt.local_hour.round() as i32) % 2 == 0;
+        if is_even_hr && pt.elevation_deg > 3.5 {
+            if let Some(pos) =
+                project_celestial_to_rect(hc.camera, screen, pt.azimuth_deg, pt.elevation_deg)
+            {
+                if safe_margin.contains(pos)
+                    && ticks.iter().all(|(p, _, _, _, _)| p.distance(pos) > 54.0)
+                {
+                    ticks.push((
+                        pos,
+                        pt.local_hour,
+                        fmt_hour_hhmm(pt.local_hour),
+                        format!(
+                            "Click to jump to {} (Sun {:.0}° az / {:.1}° el)",
+                            fmt_hour_hhmm(pt.local_hour),
+                            pt.azimuth_deg,
+                            pt.elevation_deg
+                        ),
+                        true,
+                    ));
+                }
+            }
+        }
+    }
+
+    // Moonrise / Moonset horizon ticks
+    for w in hc.moon_arc.windows(2) {
+        let rising = w[0].elevation_deg <= 0.0 && w[1].elevation_deg > 0.0;
+        let setting = w[0].elevation_deg >= 0.0 && w[1].elevation_deg < 0.0;
+        if rising || setting {
+            let frac = ((-w[0].elevation_deg) / (w[1].elevation_deg - w[0].elevation_deg))
+                .clamp(0.0, 1.0);
+            let hr = w[0].local_hour + (w[1].local_hour - w[0].local_hour) * frac as f32;
+            let daz = ((w[1].azimuth_deg - w[0].azimuth_deg + 540.0).rem_euclid(360.0)) - 180.0;
+            let az = (w[0].azimuth_deg + daz * frac).rem_euclid(360.0);
+            if let Some(pos) = project_celestial_to_rect(hc.camera, screen, az, 0.2) {
+                if safe_margin.contains(pos)
+                    && ticks.iter().all(|(p, _, _, _, _)| p.distance(pos) > 50.0)
+                {
+                    let lbl = if rising {
+                        format!("MR {}", fmt_hour_hhmm(hr))
+                    } else {
+                        format!("MS {}", fmt_hour_hhmm(hr))
+                    };
+                    let tip = if rising {
+                        format!(
+                            "Click to jump to Moonrise ({}, {:.0}% {})",
+                            fmt_hour_hhmm(hr),
+                            w[1].illuminated_fraction * 100.0,
+                            hc.moon_phase_name
+                        )
+                    } else {
+                        format!(
+                            "Click to jump to Moonset ({}, {:.0}% {})",
+                            fmt_hour_hhmm(hr),
+                            w[0].illuminated_fraction * 100.0,
+                            hc.moon_phase_name
+                        )
+                    };
+                    ticks.push((pos, hr, lbl, tip, false));
+                }
+            }
+        }
+    }
+
+    // Render interactive clickable time tick pills on the sky!
+    for (idx, (pos, hr, lbl, tip, is_sun)) in ticks.into_iter().take(10).enumerate() {
+        let dot_col = if is_sun {
+            Color32::from_rgb(253, 224, 71)
+        } else {
+            Color32::from_rgb(216, 180, 254)
+        };
+        painter.circle_filled(pos, 3.3, dot_col);
+        egui::Area::new(egui::Id::unique(("pp_sky_tick", idx)))
+            .order(egui::Order::Middle)
+            .fixed_pos(Pos2::new(pos.x + 6.0, pos.y - 9.0))
+            .show(ctx, |ui| {
+                let btn = egui::Button::new(
+                    egui::RichText::new(lbl)
+                        .monospace()
+                        .size(9.5)
+                        .color(if is_sun {
+                            Color32::from_rgb(254, 249, 195)
+                        } else {
+                            Color32::from_rgb(243, 232, 255)
+                        }),
+                )
+                .fill(Color32::from_rgba_unmultiplied(11, 17, 29, 175))
+                .stroke(Stroke::new(0.8, dot_col.gamma_multiply(0.75)))
+                .corner_radius(CornerRadius::same(6));
+                if ui.add(btn).on_hover_text(tip).clicked() {
+                    actions.jump_hour = Some(hr);
+                }
+            });
+    }
+
+    // 4. Current live Sun & Moon discs on the 3D sky
+    if hc.sun_el_deg > -1.5 {
+        if let Some(sp) = project_celestial_to_rect(
+            hc.camera,
+            screen,
+            hc.sun_az_deg as f64,
+            hc.sun_el_deg as f64,
+        ) {
+            painter.circle_filled(sp, 14.0, Color32::from_rgba_unmultiplied(251, 191, 36, 48));
+            painter.circle_filled(sp, 7.5, Color32::from_rgb(253, 224, 71));
+            painter.circle_filled(sp, 4.2, Color32::from_rgb(255, 254, 240));
+            painter.text(
+                Pos2::new(sp.x, sp.y - 16.0),
+                Align2::CENTER_BOTTOM,
+                format!("SUN {:+.1}°", hc.sun_el_deg),
+                egui::FontId::monospace(9.5),
+                Color32::from_rgb(254, 240, 138),
+            );
+        }
+    }
+    if hc.moon_el_deg > -1.5 {
+        if let Some(mp) = project_celestial_to_rect(
+            hc.camera,
+            screen,
+            hc.moon_az_deg as f64,
+            hc.moon_el_deg as f64,
+        ) {
+            draw_moon_disc(&painter, mp, 6.8, hc.moon_illum_frac);
+            painter.text(
+                Pos2::new(mp.x, mp.y - 14.0),
+                Align2::CENTER_BOTTOM,
+                format!("MOON {:.0}%", hc.moon_illum_frac * 100.0),
+                egui::FontId::monospace(9.2),
+                Color32::from_rgb(233, 213, 255),
+            );
+        }
+    }
+}
+
 /// Draws photographer framing guides (Rule of Thirds + Lens Focal Length + Compass Azimuth)
 /// directly over the 3D scene when Ground Viewfinder mode is active.
 pub fn draw_viewfinder_overlay(
@@ -475,6 +773,7 @@ pub fn draw_hud(ctx: &egui::Context, hud: &mut HudState, hc: &mut HudContext<'_>
     let mut actions = HudActions::default();
 
     draw_viewfinder_overlay(ctx, hc.camera, hc.sun_az_deg, hc.sun_el_deg);
+    draw_sky_arc_overlay(ctx, hc, &mut actions);
 
     let active_v = hc.scrubbed_verdict.or_else(|| hc.weather.map(|r| &r.verdict));
     let screen_h = ctx.content_rect().height().max(520.0);
@@ -724,7 +1023,7 @@ pub fn draw_hud(ctx: &egui::Context, hud: &mut HudState, hc: &mut HudContext<'_>
 
                 // ROW 3: Camera Mode + Layer Toggles + Surface Style
                 ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 3.5;
+                    ui.spacing_mut().item_spacing.x = 3.0;
                     for (mode, lbl, tip) in [
                         (CameraMode::Map2D, "2D", "Top-down north-up 2D map"),
                         (CameraMode::Orbit, "3D", "3D free-orbit terrain"),
@@ -755,6 +1054,12 @@ pub fn draw_hud(ctx: &egui::Context, hud: &mut HudState, hc: &mut HudContext<'_>
                         .clicked()
                     {
                         *hc.show_trails = !*hc.show_trails;
+                    }
+                    if pill_button(ui, "Arc", *hc.show_sky_arc)
+                        .on_hover_text("Toggle 3D Sun & Moon Sky Trajectory Arcs with clickable time ticks")
+                        .clicked()
+                    {
+                        *hc.show_sky_arc = !*hc.show_sky_arc;
                     }
                     ui.separator();
                     for (st, lbl) in [
@@ -1457,22 +1762,43 @@ fn draw_clicked_spot_card(
                     );
                 });
 
-                if let Some(mini) = hc.composition_mini_3d {
+                if let (Some(cone), Some(mini)) = (hc.composition_cone, hc.composition_mini_3d) {
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = 3.5;
-                        if pill_button(ui, "3D Cone", hud.spot_viz_mode_3d)
+                        if pill_button(ui, "Camera POV", hud.spot_viz_mode == SpotVizMode::CameraPov)
+                            .on_hover_text(
+                                "Live GPU 3:2 DSLR Camera Viewfinder from tripod O toward target T",
+                            )
+                            .clicked()
+                        {
+                            hud.spot_viz_mode = SpotVizMode::CameraPov;
+                        }
+                        if pill_button(ui, "3D Cone", hud.spot_viz_mode == SpotVizMode::Mini3DCone)
                             .on_hover_text("Interactive rotatable 3D light-cone terrain diorama")
                             .clicked()
                         {
-                            hud.spot_viz_mode_3d = true;
+                            hud.spot_viz_mode = SpotVizMode::Mini3DCone;
                         }
-                        if pill_button(ui, "2D Profile", !hud.spot_viz_mode_3d)
+                        if pill_button(ui, "2D Profile", hud.spot_viz_mode == SpotVizMode::Profile2D)
                             .on_hover_text("64-point 2D sightline elevation profile")
                             .clicked()
                         {
-                            hud.spot_viz_mode_3d = false;
+                            hud.spot_viz_mode = SpotVizMode::Profile2D;
                         }
-                        if hud.spot_viz_mode_3d {
+                        if hud.spot_viz_mode == SpotVizMode::CameraPov {
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    if ui
+                                        .small_button("Fullscreen")
+                                        .on_hover_text("Jump main 3D viewport into this exact camera lens")
+                                        .clicked()
+                                    {
+                                        actions.preview_composition_shot = true;
+                                    }
+                                },
+                            );
+                        } else if hud.spot_viz_mode == SpotVizMode::Mini3DCone {
                             ui.with_layout(
                                 egui::Layout::right_to_left(egui::Align::Center),
                                 |ui| {
@@ -1523,13 +1849,23 @@ fn draw_clicked_spot_card(
                             );
                         }
                     });
-                    if hud.spot_viz_mode_3d {
-                        draw_interactive_mini_3d_cone(ui, hud, mini);
-                    } else if let Some(rep) = hc.sightline_report {
-                        draw_sightline_profile_plot(ui, rep);
-                    } else {
-                        draw_fast_sightline_profile_plot(ui, &spot.profile_64, spot.is_visible);
+                    match hud.spot_viz_mode {
+                        SpotVizMode::CameraPov => {
+                            draw_camera_pov_pip(ui, hc, cone, actions);
+                        }
+                        SpotVizMode::Mini3DCone => {
+                            draw_interactive_mini_3d_cone(ui, hud, mini);
+                        }
+                        SpotVizMode::Profile2D => {
+                            if let Some(rep) = hc.sightline_report {
+                                draw_sightline_profile_plot(ui, rep);
+                            } else {
+                                draw_fast_sightline_profile_plot(ui, &spot.profile_64, spot.is_visible);
+                            }
+                        }
                     }
+                    // Reverse Sun & Moon Alignment Finder (365-day O -> T calendar chips)
+                    draw_alignment_finder_section(ui, hc, actions);
                 } else if let Some(rep) = hc.sightline_report {
                     draw_sightline_profile_plot(ui, rep);
                 } else {
@@ -1667,6 +2003,415 @@ fn draw_clicked_spot_card(
                 });
             }
         });
+}
+
+/// Formats `"YYYY-MM-DD"` as a compact `"Nov 19"` calendar label for alignment chips.
+fn fmt_short_date(date_str: &str) -> String {
+    let mut parts = date_str.split('-');
+    let _y = parts.next();
+    let m: usize = parts.next().and_then(|s| s.parse().ok()).unwrap_or(0);
+    let d: u32 = parts.next().and_then(|s| s.parse().ok()).unwrap_or(0);
+    const MONTHS: [&str; 12] = [
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+    ];
+    if (1..=12).contains(&m) && d > 0 {
+        format!("{} {}", MONTHS[m - 1], d)
+    } else {
+        date_str.to_string()
+    }
+}
+
+/// Estimates golden-hour/daylight/twilight `EV100` and recommended `f/8` shutter + ISO from solar elevation & weather.
+fn estimate_exposure_readout(
+    sun_el_deg: f32,
+    direct_transmittance: f32,
+    storm_darkening: f32,
+) -> (f32, String, u32) {
+    let base_ev = if sun_el_deg >= 18.0 {
+        14.7
+    } else if sun_el_deg >= 6.0 {
+        12.3 + (sun_el_deg - 6.0) / 12.0 * 2.4
+    } else if sun_el_deg >= 0.0 {
+        9.8 + (sun_el_deg / 6.0) * 2.5
+    } else if sun_el_deg >= -6.0 {
+        4.2 + ((sun_el_deg + 6.0) / 6.0) * 5.6
+    } else if sun_el_deg >= -12.0 {
+        -1.2 + ((sun_el_deg + 12.0) / 6.0) * 5.4
+    } else {
+        -2.0
+    };
+    let att = (0.18 + 0.82 * direct_transmittance.clamp(0.0, 1.0))
+        * (1.0 - 0.52 * storm_darkening.clamp(0.0, 1.0));
+    let ev100 = (base_ev + att.max(0.06).log2()).clamp(-3.0, 16.0);
+    let iso: u32 = if ev100 < 2.5 {
+        1600
+    } else if ev100 < 6.8 {
+        400
+    } else {
+        100
+    };
+    let ev_iso = ev100 + (iso as f32 / 100.0).log2();
+    let shutter_s = 64.0 / 2.0_f32.powf(ev_iso); // f/8 => N^2 = 64
+    let shutter_str = if shutter_s < 0.35 {
+        let denom = (1.0 / shutter_s).max(1.0);
+        const STOPS: [f32; 13] = [
+            4.0, 8.0, 15.0, 30.0, 60.0, 125.0, 250.0, 500.0, 1000.0, 2000.0, 4000.0, 8000.0,
+            16000.0,
+        ];
+        let snapped = STOPS
+            .iter()
+            .copied()
+            .min_by(|a, b| (a - denom).abs().partial_cmp(&(b - denom).abs()).unwrap())
+            .unwrap_or(125.0);
+        format!("1/{:.0}s", snapped)
+    } else if shutter_s < 9.5 {
+        format!("{:.1}s", shutter_s)
+    } else {
+        format!("{:.0}s", shutter_s.min(60.0))
+    };
+    (ev100, shutter_str, iso)
+}
+
+/// Live Zero-Copy GPU 3:2 DSLR Camera Viewfinder Picture-in-Picture (`420 × 280` offscreen target)
+/// with Rule-of-Thirds, Leica-style nested focal-length crop frames, projected Sun/Moon sky arc,
+/// and hyperfocal + EV exposure telemetry.
+fn draw_camera_pov_pip(
+    ui: &mut egui::Ui,
+    hc: &HudContext<'_>,
+    cone: &CompositionCone,
+    actions: &mut HudActions,
+) {
+    let w = ui.available_width().clamp(250.0, 358.0);
+    let h = (w * 2.0 / 3.0).round();
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, h), egui::Sense::click());
+    if resp.double_clicked() {
+        actions.preview_composition_shot = true;
+    }
+    resp.on_hover_text("Live GPU 3:2 Camera Viewfinder · Double-click for Fullscreen Lens");
+
+    let p = ui.painter_at(rect);
+    p.rect_filled(
+        rect,
+        CornerRadius::same(7),
+        Color32::from_rgba_unmultiplied(9, 15, 29, 248),
+    );
+
+    if let Some(tid) = hc.pip_tex_id {
+        p.image(
+            tid,
+            rect,
+            Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+            Color32::WHITE,
+        );
+    } else {
+        p.text(
+            rect.center(),
+            Align2::CENTER_CENTER,
+            "Rendering Camera POV...",
+            egui::FontId::proportional(11.0),
+            Color32::from_rgb(148, 163, 184),
+        );
+    }
+
+    // 1. Subtle Rule-of-Thirds & center gold focus bracket
+    let rot_stroke = Stroke::new(0.65, Color32::from_rgba_unmultiplied(248, 250, 252, 46));
+    for frac in [1.0 / 3.0, 2.0 / 3.0] {
+        p.line_segment(
+            [
+                Pos2::new(rect.left() + rect.width() * frac, rect.top() + 6.0),
+                Pos2::new(rect.left() + rect.width() * frac, rect.bottom() - 6.0),
+            ],
+            rot_stroke,
+        );
+        p.line_segment(
+            [
+                Pos2::new(rect.left() + 6.0, rect.top() + rect.height() * frac),
+                Pos2::new(rect.right() - 6.0, rect.top() + rect.height() * frac),
+            ],
+            rot_stroke,
+        );
+    }
+    let c = rect.center();
+    let ret_s = Stroke::new(1.0, Color32::from_rgba_unmultiplied(253, 224, 71, 160));
+    p.line_segment([Pos2::new(c.x - 7.0, c.y), Pos2::new(c.x + 7.0, c.y)], ret_s);
+    p.line_segment([Pos2::new(c.x, c.y - 7.0), Pos2::new(c.x, c.y + 7.0)], ret_s);
+
+    // 2. Leica-style nested focal-length inner crop frames (exact pinhole ratio f_active / f_inner)
+    if cone.show_nested {
+        for slot in 0..3 {
+            let f_inner = cone.nested_focals_mm[slot];
+            if f_inner > cone.focal_mm + 1.5 {
+                let scale = (cone.focal_mm / f_inner).clamp(0.08, 0.96);
+                let crop_size = Vec2::new(rect.width() * scale, rect.height() * scale);
+                let crop_rect = Rect::from_center_size(c, crop_size);
+                let rgb = NESTED_CONE_COLORS_RGB[slot];
+                let col = Color32::from_rgba_unmultiplied(
+                    (rgb[0] * 255.0) as u8,
+                    (rgb[1] * 255.0) as u8,
+                    (rgb[2] * 255.0) as u8,
+                    195,
+                );
+                p.rect_stroke(
+                    crop_rect,
+                    CornerRadius::same(2),
+                    Stroke::new(1.1, col),
+                    egui::StrokeKind::Inside,
+                );
+                p.text(
+                    Pos2::new(crop_rect.left() + 3.0, crop_rect.top() + 2.0),
+                    Align2::LEFT_TOP,
+                    format!("{:.0}mm", f_inner),
+                    egui::FontId::monospace(8.5),
+                    col,
+                );
+            }
+        }
+    }
+
+    // 3. Projected Sun & Moon Sky Arc inside the PiP Camera Viewfinder!
+    let pov_cam =
+        SceneCamera::viewfinder_from_points(cone.origin_world, cone.target_world, cone.focal_mm);
+    let max_pip_seg = rect.width() * 0.6;
+    if hc.moon_arc.len() >= 2 {
+        let m_stroke = Stroke::new(1.2, Color32::from_rgba_unmultiplied(216, 180, 254, 155));
+        for w_pts in hc.moon_arc.windows(2) {
+            if w_pts[0].elevation_deg < -1.0 && w_pts[1].elevation_deg < -1.0 {
+                continue;
+            }
+            if let (Some(p0), Some(p1)) = (
+                project_celestial_to_rect(&pov_cam, rect, w_pts[0].azimuth_deg, w_pts[0].elevation_deg),
+                project_celestial_to_rect(&pov_cam, rect, w_pts[1].azimuth_deg, w_pts[1].elevation_deg),
+            ) {
+                if p0.distance(p1) <= max_pip_seg {
+                    p.line_segment([p0, p1], m_stroke);
+                }
+            }
+        }
+    }
+    if hc.sun_arc.len() >= 2 {
+        let s_stroke = Stroke::new(1.5, Color32::from_rgba_unmultiplied(253, 224, 71, 185));
+        for w_pts in hc.sun_arc.windows(2) {
+            if w_pts[0].elevation_deg < -1.0 && w_pts[1].elevation_deg < -1.0 {
+                continue;
+            }
+            if let (Some(p0), Some(p1)) = (
+                project_celestial_to_rect(&pov_cam, rect, w_pts[0].azimuth_deg, w_pts[0].elevation_deg),
+                project_celestial_to_rect(&pov_cam, rect, w_pts[1].azimuth_deg, w_pts[1].elevation_deg),
+            ) {
+                if p0.distance(p1) <= max_pip_seg {
+                    p.line_segment([p0, p1], s_stroke);
+                }
+            }
+        }
+    }
+    if hc.sun_el_deg > -1.2 {
+        if let Some(sp) = project_celestial_to_rect(
+            &pov_cam,
+            rect,
+            hc.sun_az_deg as f64,
+            hc.sun_el_deg as f64,
+        ) {
+            if rect.contains(sp) {
+                p.circle_filled(sp, 8.0, Color32::from_rgba_unmultiplied(251, 191, 36, 60));
+                p.circle_filled(sp, 4.2, Color32::from_rgb(253, 224, 71));
+                p.circle_filled(sp, 2.2, Color32::WHITE);
+            }
+        }
+    }
+    if hc.moon_el_deg > -1.2 {
+        if let Some(mp) = project_celestial_to_rect(
+            &pov_cam,
+            rect,
+            hc.moon_az_deg as f64,
+            hc.moon_el_deg as f64,
+        ) {
+            if rect.contains(mp) {
+                draw_moon_disc(&p, mp, 4.4, hc.moon_illum_frac);
+            }
+        }
+    }
+
+    // 4. Crisp top-left lens badge + bottom-right 3:2 frame badge + outer glass stroke
+    let top_tag = format!(
+        "{:.0}mm · {:.0}° {} · {:+.1}°",
+        cone.focal_mm,
+        pov_cam.look_az_deg,
+        compass_cardinal(pov_cam.look_az_deg),
+        pov_cam.look_pitch_deg
+    );
+    let galley = p.layout_no_wrap(
+        top_tag,
+        egui::FontId::monospace(9.3),
+        Color32::from_rgb(254, 249, 195),
+    );
+    let tag_rect = Rect::from_min_size(
+        Pos2::new(rect.left() + 6.0, rect.top() + 5.0),
+        Vec2::new(galley.size().x + 8.0, galley.size().y + 3.0),
+    );
+    p.rect_filled(
+        tag_rect,
+        CornerRadius::same(4),
+        Color32::from_rgba_unmultiplied(9, 15, 29, 185),
+    );
+    p.galley(
+        Pos2::new(tag_rect.left() + 4.0, tag_rect.top() + 1.5),
+        galley,
+        Color32::WHITE,
+    );
+
+    p.rect_stroke(
+        rect,
+        CornerRadius::same(7),
+        Stroke::new(0.9, Color32::from_rgba_unmultiplied(251, 191, 36, 105)),
+        egui::StrokeKind::Inside,
+    );
+
+    // 5. Compact Exposure & Hyperfocal Telemetry Strip underneath the 3:2 frame
+    let (ev100, shutter_s, iso) = estimate_exposure_readout(
+        hc.sun_el_deg,
+        hc.active_visual.direct_transmittance,
+        hc.active_visual.storm_darkening,
+    );
+    let f_mm = cone.focal_mm.clamp(14.0, 400.0);
+    let hf_ft = ((f_mm * f_mm) / (8.0 * 0.030 * 1000.0) + f_mm / 1000.0) * 3.28084;
+    let hf_str = if hf_ft >= 100.0 {
+        format!("{:.0} ft", hf_ft)
+    } else {
+        format!("{:.1} ft", hf_ft)
+    };
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 6.0;
+        ui.label(
+            egui::RichText::new(format!(
+                "f/8 · {} · ISO {} · EV {:.1} · Hyperfocal {}",
+                shutter_s, iso, ev100, hf_str
+            ))
+            .monospace()
+            .size(9.3)
+            .color(Color32::from_rgb(186, 204, 224)),
+        );
+    });
+}
+
+/// Renders clickable 365-day Sun & bright Moon (`>= 65%`) alignment chips directly behind the
+/// aimed composition target `T`, jumping both calendar date and exact minute on click!
+fn draw_alignment_finder_section(
+    ui: &mut egui::Ui,
+    hc: &HudContext<'_>,
+    actions: &mut HudActions,
+) {
+    ui.add_space(3.0);
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 4.5;
+        draw_icon(ui, UiIcon::Midday, 11.5);
+        ui.label(
+            egui::RichText::new("SUN & MOON ALIGNMENTS BEHIND TARGET (365d)")
+                .strong()
+                .size(9.3)
+                .color(Color32::from_rgb(148, 163, 184)),
+        );
+    });
+
+    if hc.composition_alignments.is_empty() {
+        ui.label(
+            egui::RichText::new(
+                "No Sun/Moon passes within ±1.25° of this bearing & pitch (try aiming nearer horizon).",
+            )
+            .size(9.5)
+            .color(Color32::from_rgb(120, 134, 154)),
+        );
+        return;
+    }
+
+    // Prioritize showing a balanced mix (up to 2 Sun + 4 Moon, max 6 total) in chronological order
+    let mut picked: Vec<&CelestialAlignmentMatch> = Vec::new();
+    let mut sun_n = 0usize;
+    let mut moon_n = 0usize;
+    for m in hc.composition_alignments {
+        match m.body {
+            CelestialBody::Sun if sun_n < 2 => {
+                sun_n += 1;
+                picked.push(m);
+            }
+            CelestialBody::Moon if moon_n < 4 => {
+                moon_n += 1;
+                picked.push(m);
+            }
+            _ => {}
+        }
+        if picked.len() >= 6 {
+            break;
+        }
+    }
+
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = Vec2::new(4.0, 3.5);
+        for m in picked {
+            let is_sun = m.body == CelestialBody::Sun;
+            let (bg, stroke_col, txt_col) = if is_sun {
+                (
+                    Color32::from_rgba_unmultiplied(245, 158, 11, 36),
+                    Color32::from_rgb(251, 191, 36),
+                    Color32::from_rgb(254, 243, 199),
+                )
+            } else {
+                (
+                    Color32::from_rgba_unmultiplied(139, 92, 246, 36),
+                    Color32::from_rgb(196, 181, 253),
+                    Color32::from_rgb(243, 232, 255),
+                )
+            };
+            let is_active =
+                m.date_str == hc.date_str && (m.local_hour - *hc.local_hour).abs() < 0.08;
+            let chip_lbl = if is_sun {
+                format!(
+                    "Sun · {} · {}",
+                    fmt_short_date(&m.date_str),
+                    m.local_time_str
+                )
+            } else {
+                format!(
+                    "Moon {:.0}% · {} · {}",
+                    m.illuminated_pct.unwrap_or(100.0),
+                    fmt_short_date(&m.date_str),
+                    m.local_time_str
+                )
+            };
+            let tip = if is_sun {
+                format!(
+                    "{} on {} at {} (Az {:.1}° · El {:+.1}° · Δ {:.2}°)\nClick to jump date & time straight to alignment!",
+                    m.phase_label,
+                    m.date_str,
+                    m.local_time_str,
+                    m.body_az_deg,
+                    m.body_el_deg,
+                    m.angular_error_deg
+                )
+            } else {
+                format!(
+                    "{} ({:.0}% lit) on {} at {} (Az {:.1}° · El {:+.1}° · Δ {:.2}°)\nClick to jump date & time straight to alignment!",
+                    m.phase_label,
+                    m.illuminated_pct.unwrap_or(100.0),
+                    m.date_str,
+                    m.local_time_str,
+                    m.body_az_deg,
+                    m.body_el_deg,
+                    m.angular_error_deg
+                )
+            };
+            let btn = egui::Button::new(egui::RichText::new(chip_lbl).size(9.8).color(txt_col))
+                .fill(if is_active {
+                    stroke_col.gamma_multiply(0.35)
+                } else {
+                    bg
+                })
+                .stroke(Stroke::new(if is_active { 1.3 } else { 0.8 }, stroke_col))
+                .corner_radius(CornerRadius::same(7));
+            if ui.add(btn).on_hover_text(tip).clicked() {
+                actions.jump_date_hour = Some((m.date_str.clone(), m.local_hour));
+            }
+        }
+    });
 }
 
 /// Interactive freely-rotatable 3D miniature terrain & terrain-clipped light-cone diorama

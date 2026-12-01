@@ -220,6 +220,7 @@ pub fn annual_solar_azimuth_windows(lat_deg: f64) -> ((f64, f64), (f64, f64)) {
 
 /// Searches across a given year (or range of days) to find exact timestamps when the sun
 /// passes through a terrain Light Notch defined by `(notch_az_deg, notch_width_deg, floor_elev_deg, wall_elev_deg)`.
+#[allow(clippy::too_many_arguments)]
 pub fn find_notch_solar_alignments(
     lat_deg: f64,
     lon_deg: f64,
@@ -294,7 +295,7 @@ pub fn find_notch_solar_alignments(
 
                 let score = (half_w - az_diff.abs())
                     + (wall_elev_deg - pos.apparent_elevation_deg).min(2.0);
-                if best_sample.as_ref().map_or(true, |b| score > b.2) {
+                if best_sample.as_ref().is_none_or(|b| score > b.2) {
                     best_sample = Some((t, pos, score));
                 }
             }
@@ -573,6 +574,332 @@ pub fn galactic_core_position(lat_deg: f64, lon_deg: f64, dt: DateTime<Utc>) -> 
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum CelestialBody {
+    Sun,
+    Moon,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+pub struct SkyArcPoint {
+    /// Local clock hour in `[0.0, 24.0]`
+    pub local_hour: f32,
+    /// Azimuth in degrees clockwise from True North `[0.0, 360.0)`
+    pub azimuth_deg: f64,
+    /// Apparent elevation above horizon in degrees (includes atmospheric refraction)
+    pub elevation_deg: f64,
+    /// Illuminated fraction (`1.0` for Sun, `0.0..=1.0` for Moon)
+    pub illuminated_fraction: f32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CelestialAlignmentMatch {
+    pub body: CelestialBody,
+    /// Local calendar date `"YYYY-MM-DD"`
+    pub date_str: String,
+    /// Local clock hour `[0.0, 24.0)`
+    pub local_hour: f32,
+    /// Formatted local time `"HH:MM"`
+    pub local_time_str: String,
+    pub body_az_deg: f64,
+    pub body_el_deg: f64,
+    /// 2D great-circle angular separation between target `(az, el)` and celestial body center (deg)
+    pub angular_error_deg: f64,
+    /// Event label (e.g. `"Sunrise"`, `"Sunset"`, `"Sun"`, or lunar phase like `"Full Moon"`)
+    pub phase_label: String,
+    /// Lunar illumination percentage (`0.0..=100.0`) when `body == CelestialBody::Moon`
+    pub illuminated_pct: Option<f32>,
+}
+
+fn local_date_hour_to_utc(
+    date: NaiveDate,
+    local_hour: f64,
+    utc_offset_seconds: i32,
+) -> DateTime<Utc> {
+    let base_utc = Utc.from_utc_datetime(&date.and_hms_opt(0, 0, 0).unwrap());
+    let delta_secs = (local_hour * 3600.0).round() as i64 - utc_offset_seconds as i64;
+    base_utc + chrono::Duration::seconds(delta_secs)
+}
+
+fn spherical_angular_sep_deg(az1_deg: f64, el1_deg: f64, az2_deg: f64, el2_deg: f64) -> f64 {
+    let daz = ((az1_deg - az2_deg + 540.0).rem_euclid(360.0) - 180.0).to_radians();
+    let el1 = el1_deg.to_radians();
+    let el2 = el2_deg.to_radians();
+    let cos_sep = (el1.sin() * el2.sin() + el1.cos() * el2.cos() * daz.cos()).clamp(-1.0, 1.0);
+    cos_sep.acos().to_degrees()
+}
+
+fn format_local_hour_hhmm(local_hour: f32) -> String {
+    let total_mins = (local_hour.rem_euclid(24.0) * 60.0).round() as u32 % (24 * 60);
+    format!("{:02}:{:02}", total_mins / 60, total_mins % 60)
+}
+
+/// Computes 49 half-hour samples (`0.0, 0.5, ..., 24.0`) of today's Sun & Moon sky arcs
+/// for the given location, date `"YYYY-MM-DD"`, and local UTC offset in seconds.
+pub fn compute_day_sky_arcs(
+    lat_deg: f64,
+    lon_deg: f64,
+    date_str: &str,
+    utc_offset_seconds: i32,
+) -> (Vec<SkyArcPoint>, Vec<SkyArcPoint>) {
+    let date = NaiveDate::parse_from_str(date_str, "%Y-%m-%d")
+        .unwrap_or_else(|_| Utc::now().date_naive());
+    let mut sun_arc = Vec::with_capacity(49);
+    let mut moon_arc = Vec::with_capacity(49);
+
+    for step in 0..=48 {
+        let local_hour = step as f32 * 0.5;
+        let dt = local_date_hour_to_utc(date, local_hour as f64, utc_offset_seconds);
+        let sp = solar_position(lat_deg, lon_deg, dt);
+        let mp = lunar_position(lat_deg, lon_deg, dt);
+
+        sun_arc.push(SkyArcPoint {
+            local_hour,
+            azimuth_deg: sp.azimuth_deg,
+            elevation_deg: sp.apparent_elevation_deg,
+            illuminated_fraction: 1.0,
+        });
+        moon_arc.push(SkyArcPoint {
+            local_hour,
+            azimuth_deg: mp.azimuth_deg,
+            elevation_deg: mp.apparent_elevation_deg,
+            illuminated_fraction: mp.illuminated_fraction as f32,
+        });
+    }
+
+    (sun_arc, moon_arc)
+}
+
+/// Searches `days_ahead` days starting from `start_date` (`"YYYY-MM-DD"`) to find exact dates and
+/// local minutes when the Sun or a bright Gibbous/Full Moon (`illuminated_fraction >= min_moon_illum`)
+/// aligns within `tolerance_deg` of the aimed `(target_az_deg, target_el_deg)` composition vector.
+///
+/// Deduplicates multi-day passages to keep the single tightest day per seasonal Sun pass or lunar
+/// lunation, returning results sorted chronologically.
+#[allow(clippy::too_many_arguments)]
+pub fn find_composition_alignments(
+    lat_deg: f64,
+    lon_deg: f64,
+    start_date: &str,
+    utc_offset_seconds: i32,
+    target_az_deg: f64,
+    target_el_deg: f64,
+    tolerance_deg: f64,
+    days_ahead: i32,
+    min_moon_illum: f64,
+    max_results: usize,
+) -> Vec<CelestialAlignmentMatch> {
+    if max_results == 0 || days_ahead <= 0 || target_el_deg < -1.5 || target_el_deg > 88.0 {
+        return Vec::new();
+    }
+
+    let base_date = NaiveDate::parse_from_str(start_date, "%Y-%m-%d")
+        .unwrap_or_else(|_| Utc::now().date_naive());
+    let tol = tolerance_deg.clamp(0.2, 8.0);
+    let target_az = target_az_deg.rem_euclid(360.0);
+
+    // Spherical declination of the aimed target vector: sin(dec) = sin(lat)sin(el) + cos(lat)cos(el)cos(az)
+    let lat_r = lat_deg.to_radians();
+    let el_r = target_el_deg.to_radians();
+    let az_r = target_az.to_radians();
+    let sin_dec = (lat_r.sin() * el_r.sin() + lat_r.cos() * el_r.cos() * az_r.cos()).clamp(-1.0, 1.0);
+    let target_dec_deg = sin_dec.asin().to_degrees();
+
+    let sun_feasible = target_dec_deg.abs() <= 23.46 + tol + 1.5;
+    let moon_feasible = target_dec_deg.abs() <= 29.0 + tol + 1.5;
+    if !sun_feasible && !moon_feasible {
+        return Vec::new();
+    }
+
+    let coarse_gate_deg = tol + 4.8; // 30-min coarse step moves <= 7.5° -> half-step <= 3.75° + margin
+    let mut raw_sun: Vec<(i32, CelestialAlignmentMatch)> = Vec::new();
+    let mut raw_moon: Vec<(i32, CelestialAlignmentMatch)> = Vec::new();
+
+    for day_idx in 0..days_ahead {
+        let Some(date) = base_date.checked_add_days(chrono::Days::new(day_idx as u64)) else {
+            break;
+        };
+        let date_s = date.format("%Y-%m-%d").to_string();
+
+        // --- 1. Solar alignment scan ---
+        if sun_feasible {
+            let mut best_coarse_min: Option<i32> = None;
+            let mut best_coarse_err = f64::INFINITY;
+            for step in 0..48 {
+                let mins = step * 30;
+                let dt = local_date_hour_to_utc(date, mins as f64 / 60.0, utc_offset_seconds);
+                let sp = solar_position(lat_deg, lon_deg, dt);
+                if sp.apparent_elevation_deg < -2.5 {
+                    continue;
+                }
+                let err = spherical_angular_sep_deg(
+                    sp.azimuth_deg,
+                    sp.apparent_elevation_deg,
+                    target_az,
+                    target_el_deg,
+                );
+                if err <= coarse_gate_deg && err < best_coarse_err {
+                    best_coarse_err = err;
+                    best_coarse_min = Some(mins);
+                }
+            }
+
+            if let Some(center_min) = best_coarse_min {
+                let m_lo = (center_min - 32).max(0);
+                let m_hi = (center_min + 32).min(24 * 60 - 1);
+                let mut best: Option<(i32, SolarPosition, f64)> = None;
+                for m in m_lo..=m_hi {
+                    let dt = local_date_hour_to_utc(date, m as f64 / 60.0, utc_offset_seconds);
+                    let sp = solar_position(lat_deg, lon_deg, dt);
+                    if sp.apparent_elevation_deg < -1.2 {
+                        continue;
+                    }
+                    let err = spherical_angular_sep_deg(
+                        sp.azimuth_deg,
+                        sp.apparent_elevation_deg,
+                        target_az,
+                        target_el_deg,
+                    );
+                    if err <= tol && best.as_ref().is_none_or(|b| err < b.2) {
+                        best = Some((m, sp, err));
+                    }
+                }
+                if let Some((best_m, sp, err)) = best {
+                    let local_hour = best_m as f32 / 60.0;
+                    let phase_label = if sp.apparent_elevation_deg <= 8.0 {
+                        if sp.azimuth_deg < 180.0 {
+                            "Sunrise".to_string()
+                        } else {
+                            "Sunset".to_string()
+                        }
+                    } else {
+                        "Sun".to_string()
+                    };
+                    raw_sun.push((
+                        day_idx,
+                        CelestialAlignmentMatch {
+                            body: CelestialBody::Sun,
+                            date_str: date_s.clone(),
+                            local_hour,
+                            local_time_str: format_local_hour_hhmm(local_hour),
+                            body_az_deg: (sp.azimuth_deg * 100.0).round() / 100.0,
+                            body_el_deg: (sp.apparent_elevation_deg * 100.0).round() / 100.0,
+                            angular_error_deg: (err * 100.0).round() / 100.0,
+                            phase_label,
+                            illuminated_pct: None,
+                        },
+                    ));
+                }
+            }
+        }
+
+        // --- 2. Bright Lunar alignment scan ---
+        if moon_feasible {
+            // Fast daily illumination pre-filter (lunar illumination shifts <= 0.07 over 12h)
+            let noon_dt = local_date_hour_to_utc(date, 12.0, utc_offset_seconds);
+            let noon_moon = lunar_position(lat_deg, lon_deg, noon_dt);
+            if noon_moon.illuminated_fraction + 0.08 >= min_moon_illum {
+                let mut best_coarse_min: Option<i32> = None;
+                let mut best_coarse_err = f64::INFINITY;
+                for step in 0..48 {
+                    let mins = step * 30;
+                    let dt = local_date_hour_to_utc(date, mins as f64 / 60.0, utc_offset_seconds);
+                    let mp = lunar_position(lat_deg, lon_deg, dt);
+                    if mp.apparent_elevation_deg < -2.5 || mp.illuminated_fraction < min_moon_illum - 0.03 {
+                        continue;
+                    }
+                    let err = spherical_angular_sep_deg(
+                        mp.azimuth_deg,
+                        mp.apparent_elevation_deg,
+                        target_az,
+                        target_el_deg,
+                    );
+                    if err <= coarse_gate_deg && err < best_coarse_err {
+                        best_coarse_err = err;
+                        best_coarse_min = Some(mins);
+                    }
+                }
+
+                if let Some(center_min) = best_coarse_min {
+                    let m_lo = (center_min - 32).max(0);
+                    let m_hi = (center_min + 32).min(24 * 60 - 1);
+                    let mut best: Option<(i32, LunarPosition, f64)> = None;
+                    for m in m_lo..=m_hi {
+                        let dt = local_date_hour_to_utc(date, m as f64 / 60.0, utc_offset_seconds);
+                        let mp = lunar_position(lat_deg, lon_deg, dt);
+                        if mp.apparent_elevation_deg < -1.2 || mp.illuminated_fraction < min_moon_illum {
+                            continue;
+                        }
+                        let err = spherical_angular_sep_deg(
+                            mp.azimuth_deg,
+                            mp.apparent_elevation_deg,
+                            target_az,
+                            target_el_deg,
+                        );
+                        if err <= tol && best.as_ref().is_none_or(|b| err < b.2) {
+                            best = Some((m, mp, err));
+                        }
+                    }
+                    if let Some((best_m, mp, err)) = best {
+                        let local_hour = best_m as f32 / 60.0;
+                        raw_moon.push((
+                            day_idx,
+                            CelestialAlignmentMatch {
+                                body: CelestialBody::Moon,
+                                date_str: date_s,
+                                local_hour,
+                                local_time_str: format_local_hour_hhmm(local_hour),
+                                body_az_deg: (mp.azimuth_deg * 100.0).round() / 100.0,
+                                body_el_deg: (mp.apparent_elevation_deg * 100.0).round() / 100.0,
+                                angular_error_deg: (err * 100.0).round() / 100.0,
+                                phase_label: mp.phase_name,
+                                illuminated_pct: Some((mp.illuminated_fraction * 100.0).round() as f32),
+                            },
+                        ));
+                    }
+                }
+            }
+        }
+    }
+
+    // Deduplicate consecutive days within the same passage/lunation, keeping tightest angular error
+    fn dedup_passages(
+        raw: Vec<(i32, CelestialAlignmentMatch)>,
+        max_gap_days: i32,
+    ) -> Vec<(i32, CelestialAlignmentMatch)> {
+        let mut out: Vec<(i32, CelestialAlignmentMatch)> = Vec::new();
+        let mut cluster_last_day: Option<i32> = None;
+        for (day, item) in raw {
+            if let Some(last_day) = cluster_last_day {
+                if day - last_day <= max_gap_days {
+                    cluster_last_day = Some(day);
+                    if let Some(prev) = out.last_mut() {
+                        if item.angular_error_deg < prev.1.angular_error_deg {
+                            *prev = (day, item);
+                        }
+                    }
+                    continue;
+                }
+            }
+            cluster_last_day = Some(day);
+            out.push((day, item));
+        }
+        out
+    }
+
+    let mut combined = dedup_passages(raw_sun, 8);
+    combined.extend(dedup_passages(raw_moon, 4));
+    combined.sort_by(|a, b| {
+        a.0.cmp(&b.0).then_with(|| {
+            a.1.local_hour
+                .partial_cmp(&b.1.local_hour)
+                .unwrap_or(std::cmp::Ordering::Equal)
+        })
+    });
+    combined.truncate(max_results);
+    combined.into_iter().map(|(_, m)| m).collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -621,6 +948,97 @@ mod tests {
             (350_000.0..=410_000.0).contains(&moon.distance_km),
             "Unexpected lunar distance: {} km",
             moon.distance_km
+        );
+    }
+
+    #[test]
+    fn test_day_sky_arcs_cover_sunrise_noon_sunset_and_moon() {
+        // San Francisco, summer solstice — Sun peaks high around local noon (~13:00 PDT)
+        let (sun_arc, moon_arc) = compute_day_sky_arcs(37.8266, -122.4995, "2026-06-21", -7 * 3600);
+        assert_eq!(sun_arc.len(), 49);
+        assert_eq!(moon_arc.len(), 49);
+        assert!((sun_arc[0].local_hour - 0.0).abs() < 1e-4);
+        assert!((sun_arc[48].local_hour - 24.0).abs() < 1e-4);
+
+        let peak_sun = sun_arc
+            .iter()
+            .max_by(|a, b| a.elevation_deg.partial_cmp(&b.elevation_deg).unwrap())
+            .unwrap();
+        assert!(
+            peak_sun.elevation_deg > 70.0 && (11.5..=14.5).contains(&peak_sun.local_hour),
+            "Expected summer solar noon peak >70° around 13:00 PDT, got {:.1}° at {:.1}h",
+            peak_sun.elevation_deg,
+            peak_sun.local_hour
+        );
+        assert!(sun_arc[0].elevation_deg < -10.0, "Expected midnight sun below horizon");
+        assert!(
+            moon_arc
+                .iter()
+                .all(|p| (0.0..=1.0).contains(&p.illuminated_fraction)),
+            "Moon illuminated fraction out of bounds"
+        );
+    }
+
+    #[test]
+    fn test_find_composition_alignments_finds_golden_gate_sun_and_moon() {
+        // Hawk Hill aiming ESE across the Golden Gate Bridge toward SF skyline (~117° az, +2.0° el)
+        let t0 = std::time::Instant::now();
+        let matches = find_composition_alignments(
+            37.8266,
+            -122.4995,
+            "2026-01-01",
+            -8 * 3600,
+            117.0,
+            2.0,
+            1.25,
+            365,
+            0.65,
+            12,
+        );
+        let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+
+        let sun_matches: Vec<_> = matches
+            .iter()
+            .filter(|m| m.body == CelestialBody::Sun)
+            .collect();
+        let moon_matches: Vec<_> = matches
+            .iter()
+            .filter(|m| m.body == CelestialBody::Moon)
+            .collect();
+
+        assert!(
+            !sun_matches.is_empty(),
+            "Expected at least one winter sunrise alignment across Golden Gate Bridge at az=117°, el=2°"
+        );
+        assert!(
+            !moon_matches.is_empty(),
+            "Expected at least one bright Moonrise alignment across Golden Gate Bridge at az=117°, el=2°"
+        );
+        assert!(
+            sun_matches.iter().all(|m| m.angular_error_deg < 0.8),
+            "Expected tight Sun alignment (<0.8°), got {:?}",
+            sun_matches
+        );
+        assert!(
+            moon_matches
+                .iter()
+                .all(|m| m.illuminated_pct.unwrap_or(0.0) >= 65.0),
+            "Expected bright Moon matches >= 65%, got {:?}",
+            moon_matches
+        );
+        // Chronological order check
+        for pair in matches.windows(2) {
+            assert!(
+                pair[0].date_str <= pair[1].date_str,
+                "Matches should be sorted chronologically: {:?} vs {:?}",
+                pair[0].date_str,
+                pair[1].date_str
+            );
+        }
+        assert!(
+            elapsed_ms < 250.0,
+            "Alignment search should be fast, took {:.1} ms",
+            elapsed_ms
         );
     }
 }

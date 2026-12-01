@@ -14,7 +14,7 @@ use anyhow::Result;
 use chrono::{Duration as ChronoDuration, Local, NaiveDate, TimeZone, Utc};
 use clap::Parser;
 use glam::Vec3;
-use hud::{draw_hud, ClickInspectMode, HudContext, HudState, WeatherOverride};
+use hud::{draw_hud, ClickInspectMode, HudContext, HudState, SpotVizMode, WeatherOverride};
 use landmarks::{find_preset, LandmarkPreset, PRESET_LANDMARKS};
 use pp_atmosphere::{AtmosphereTelemetry, FluidAtmosphere, GRID_NX, GRID_NY, GRID_NZ};
 use pp_render::{
@@ -22,12 +22,15 @@ use pp_render::{
     build_fluid_cloud_volume, build_fluid_cloud_volume_with_sounding,
     build_streamed_terrain_scene_data, default_srtm_cache_dir, download_offline_region_pack,
     fetch_osm_buildings_cached, list_offline_region_packs, open_terrain_for_location,
-    render_headless_png, CameraMode, CompositionCone, CompositionMini3D, CompositionTelemetry,
-    FrameParams, OfflineRegionPackManifest, OsmBuildingFootprint, PhotoRenderer, SceneCamera,
-    SurfaceStyle, TerrainHit, TerrainSceneData, TerrariumElevationSurface, TilePyramidCache,
-    DEFAULT_TERRAIN_SPAN_M,
+    render_headless_scene_and_pip, CameraMode, CompositionCone, CompositionMini3D,
+    CompositionTelemetry, FrameParams, OfflineRegionPackManifest, OsmBuildingFootprint,
+    PhotoRenderer, SceneCamera, SurfaceStyle, TerrainHit, TerrainSceneData,
+    TerrariumElevationSurface, TilePyramidCache, DEFAULT_TERRAIN_SPAN_M, PIP_HEIGHT, PIP_WIDTH,
 };
-use pp_solar::solar_position;
+use pp_solar::{
+    compute_day_sky_arcs, find_composition_alignments, lunar_position, solar_position,
+    CelestialAlignmentMatch, SkyArcPoint,
+};
 use pp_terrain::{meters_per_deg_lon, HybridTerrain, METERS_PER_DEG_LAT};
 use pp_trails::{
     analyze_custom_tripod_point, open_default_recreation_db, CustomTripodAnalysisReport,
@@ -70,6 +73,9 @@ struct Cli {
     /// Headless screenshot mode: render one frame to this PNG path and exit
     #[arg(long)]
     screenshot: Option<PathBuf>,
+    /// Optional 420x280 3:2 Camera POV PiP PNG output path (when used with --screenshot & --compose-demo)
+    #[arg(long)]
+    pip_out: Option<PathBuf>,
     /// Starting landmark preset slug (half-dome, el-capitan, mt-tam, san-francisco, grand-teton, mt-rainier, moab)
     #[arg(long, default_value = "half-dome")]
     landmark: String,
@@ -187,6 +193,28 @@ fn compute_sun(
         + chrono::Duration::seconds(secs - offset_s as i64);
     let sp = solar_position(lat, lon, dt);
     (sp.azimuth_deg as f32, sp.apparent_elevation_deg as f32)
+}
+
+fn compute_moon(
+    lat: f64,
+    lon: f64,
+    date_str: &str,
+    local_hour: f32,
+    utc_offset_secs: Option<i32>,
+) -> (f32, f32, f32, String) {
+    let naive = NaiveDate::parse_from_str(date_str, "%Y-%m-%d")
+        .unwrap_or_else(|_| Utc::now().date_naive());
+    let offset_s = utc_offset_secs.unwrap_or_else(|| ((lon / 15.0).round() as i32) * 3600);
+    let secs = (local_hour as f64 * 3600.0).round() as i64;
+    let dt = Utc.from_utc_datetime(&naive.and_hms_opt(0, 0, 0).unwrap())
+        + chrono::Duration::seconds(secs - offset_s as i64);
+    let mp = lunar_position(lat, lon, dt);
+    (
+        mp.azimuth_deg as f32,
+        mp.apparent_elevation_deg as f32,
+        mp.illuminated_fraction as f32,
+        mp.phase_name,
+    )
 }
 
 /// Computes exact local golden-hour times `(sunrise_golden_h, sunset_golden_h)` for `(lat, lon, date_str)`:
@@ -307,6 +335,37 @@ fn stand_camera_at_latlon(
     camera.look_az_deg = az_deg;
     camera.look_pitch_deg = pitch_deg;
     camera.focal_length_mm = focal_mm;
+}
+
+/// Builds a clean cliff- & tree-canopy-cleared ground `Viewfinder` camera for a `CompositionCone`,
+/// preventing immediate foreground conifer branches or sheer cliff lips from clipping the near plane.
+fn pov_camera_for_composition_cone(cone: &CompositionCone, scene: &TerrainSceneData) -> SceneCamera {
+    let east = cone.origin_world.x as f64;
+    let north = (-cone.origin_world.z) as f64;
+    let ground_z = scene.sample_elev_m(east, north);
+
+    let de = cone.target_world.x as f64 - east;
+    let dn = (-cone.target_world.z) as f64 - north;
+    let dist_h = de.hypot(dn).max(1.0);
+    let ux = de / dist_h;
+    let un = dn / dist_h;
+
+    let z_side_l = scene.sample_elev_m(east - un * 18.0, north + ux * 18.0);
+    let z_side_r = scene.sample_elev_m(east + un * 18.0, north - ux * 18.0);
+    let z_ahead = scene.sample_elev_m(east + ux * 28.0, north + un * 28.0);
+    let steep_cliff = (z_side_l - ground_z).abs().max((z_side_r - ground_z).abs()) > 8.0;
+    let step_fwd = if steep_cliff { 22.0 } else { 0.0 };
+    let eye_e = east + ux * step_fwd;
+    let eye_n = north + un * step_fwd;
+    let eye_ground = scene.sample_elev_m(eye_e, eye_n);
+    // Lift cleanly above immediate 3D conifer crowns (14-20m) & steep rock lips while preserving framing
+    let eye_y = eye_ground
+        .max(ground_z)
+        .max(z_ahead - 4.0)
+        + if steep_cliff { 24.0 } else { 16.0 };
+
+    let eye = Vec3::new(eye_e as f32, eye_y, -eye_n as f32);
+    SceneCamera::viewfinder_from_points(eye, cone.target_world, cone.focal_mm)
 }
 
 fn snap_camera_to_webcam(camera: &mut SceneCamera, scene: &TerrainSceneData, cam: &WebcamCandidate) {
@@ -803,6 +862,42 @@ fn run_headless_screenshot(cli: &Cli, out_path: &std::path::Path) -> Result<()> 
         composition_cone = Some(cone);
     }
 
+    let pip_cam = composition_cone.map(|c| {
+        let pov = pov_camera_for_composition_cone(&c, &scene_data);
+        let offset_s = ((c.origin_lon / 15.0).round() as i32) * 3600;
+        let search_el = (pov.look_pitch_deg as f64).max(0.8);
+        let matches = find_composition_alignments(
+            c.origin_lat,
+            c.origin_lon,
+            &date_str,
+            offset_s,
+            pov.look_az_deg as f64,
+            search_el,
+            1.25,
+            365,
+            0.65,
+            6,
+        );
+        if !matches.is_empty() {
+            println!(
+                "[ALIGNMENTS] {} upcoming Sun/Moon passes behind target (az={:.1}°, el={:+.1}°):",
+                matches.len(),
+                pov.look_az_deg,
+                search_el
+            );
+            for m in &matches {
+                println!(
+                    "   {:?} | {} {} | {} ({:?}%) | err={:.2}°",
+                    m.body, m.date_str, m.local_time_str, m.phase_label, m.illuminated_pct, m.angular_error_deg
+                );
+            }
+        }
+        pov
+    });
+    let pip_arg = pip_cam
+        .as_ref()
+        .zip(cli.pip_out.as_deref());
+
     let params = FrameParams {
         sun_azimuth_deg: sun_az,
         sun_elevation_deg: eval_el,
@@ -820,7 +915,7 @@ fn run_headless_screenshot(cli: &Cli, out_path: &std::path::Path) -> Result<()> 
         weather: visual,
     };
 
-    render_headless_png(
+    render_headless_scene_and_pip(
         &scene_data,
         &camera,
         &params,
@@ -829,7 +924,18 @@ fn run_headless_screenshot(cli: &Cli, out_path: &std::path::Path) -> Result<()> 
         cli.width,
         cli.height,
         out_path,
+        pip_arg,
     )?;
+    if let Some(pp) = cli.pip_out.as_ref() {
+        if pip_arg.is_some() {
+            println!(
+                "[PIP] Rendered {}x{} 3:2 Camera POV -> {}",
+                PIP_WIDTH,
+                PIP_HEIGHT,
+                pp.display()
+            );
+        }
+    }
     let label = if custom_coords {
         format!("{:.4}, {:.4}", lat, lon)
     } else {
@@ -943,6 +1049,7 @@ fn smart_aim_elev_m(lat: f64, lon: f64, raw_elev_m: f32) -> f32 {
 }
 
 type CachedGoldenHours = (i64, i64, String, Option<i32>, (f32, f32));
+type CachedSkyArcs = (i64, i64, String, i32, Vec<SkyArcPoint>, Vec<SkyArcPoint>);
 type CloudSig = (u64, u8, u8, u8, u8, u8, u8);
 type SlabSig = (u64, u8, u8, u8, u8, u8, i16);
 
@@ -950,6 +1057,7 @@ struct PhotoPlannerApp {
     egui_ctx: egui::Context,
     renderer: PhotoRenderer,
     tex_id: Option<egui::TextureId>,
+    pip_tex_id: Option<egui::TextureId>,
     device: wgpu::Device,
     queue: wgpu::Queue,
     tile_cache: Arc<TilePyramidCache>,
@@ -968,6 +1076,7 @@ struct PhotoPlannerApp {
     user_scrubbed_time: bool,
     last_trail_recolor_hour: f32,
     cached_golden_hours: Option<CachedGoldenHours>,
+    cached_sky_arcs: Option<CachedSkyArcs>,
 
     camera: SceneCamera,
     grab_anchor: Option<Vec3>,
@@ -980,6 +1089,7 @@ struct PhotoPlannerApp {
     show_precip: bool,
     show_trails: bool,
     show_light_rays: bool,
+    show_sky_arc: bool,
     light_ray_opacity: f32,
     show_volumetric_clouds: bool,
     live_wind_evolution: bool,
@@ -990,6 +1100,7 @@ struct PhotoPlannerApp {
     frozen_anim_time_sec: f32,
     render_gen: u64,
     last_render_fingerprint: Option<u64>,
+    last_pip_fingerprint: Option<u64>,
     last_cloud_sig: Option<CloudSig>,
     last_slab_sig: Option<SlabSig>,
     req_seq: u64,
@@ -1034,6 +1145,7 @@ struct PhotoPlannerApp {
     composition_cone: Option<CompositionCone>,
     composition_telemetry: Option<CompositionTelemetry>,
     composition_mini_3d: Option<CompositionMini3D>,
+    composition_alignments: Vec<CelestialAlignmentMatch>,
     comp_focal_mm: f32,
     comp_show_nested: bool,
     comp_nested_focals: [f32; 3],
@@ -1072,13 +1184,19 @@ impl PhotoPlannerApp {
         let queue = render_state.queue.clone();
 
         let renderer = PhotoRenderer::new(&device, &queue, 1280, 720);
-        let tex_id = {
+        let (tex_id, pip_tex_id) = {
             let mut egui_r = render_state.renderer.write();
-            Some(egui_r.register_native_texture(
+            let main_tid = egui_r.register_native_texture(
                 &device,
                 &renderer.color_view,
                 wgpu::FilterMode::Linear,
-            ))
+            );
+            let pip_tid = egui_r.register_native_texture(
+                &device,
+                renderer.pip_color_view(),
+                wgpu::FilterMode::Linear,
+            );
+            (Some(main_tid), Some(pip_tid))
         };
         let (bg_tx, bg_rx) = mpsc::channel();
         let tile_cache = Arc::new(TilePyramidCache::default());
@@ -1098,6 +1216,7 @@ impl PhotoPlannerApp {
             egui_ctx: cc.egui_ctx.clone(),
             renderer,
             tex_id,
+            pip_tex_id,
             device,
             queue,
             tile_cache,
@@ -1121,6 +1240,7 @@ impl PhotoPlannerApp {
                 None,
                 (golden_sr, golden_ss),
             )),
+            cached_sky_arcs: None,
             camera: start_preset.default_camera(start_preset.elev_m as f32),
             grab_anchor: None,
             surface_style: SurfaceStyle::Photoreal,
@@ -1132,6 +1252,7 @@ impl PhotoPlannerApp {
             show_precip: true,
             show_trails: true,
             show_light_rays: true,
+            show_sky_arc: true,
             light_ray_opacity: 1.0,
             show_volumetric_clouds: true,
             live_wind_evolution: false,
@@ -1141,6 +1262,7 @@ impl PhotoPlannerApp {
             frozen_anim_time_sec: 0.0,
             render_gen: 1,
             last_render_fingerprint: None,
+            last_pip_fingerprint: None,
             last_cloud_sig: None,
             last_slab_sig: None,
             req_seq: 0,
@@ -1182,6 +1304,7 @@ impl PhotoPlannerApp {
             composition_cone: None,
             composition_telemetry: None,
             composition_mini_3d: None,
+            composition_alignments: Vec::new(),
             comp_focal_mm: 35.0,
             comp_show_nested: true,
             comp_nested_focals: [20.0, 35.0, 70.0],
@@ -1214,6 +1337,27 @@ impl PhotoPlannerApp {
             None,
         );
         app
+    }
+
+    fn ensure_day_sky_arcs_cached(&mut self, utc_offset_secs: Option<i32>) {
+        let lat_k = (self.lat * 1000.0).round() as i64;
+        let lon_k = (self.lon * 1000.0).round() as i64;
+        let offset_s = utc_offset_secs.unwrap_or_else(|| ((self.lon / 15.0).round() as i32) * 3600);
+        if let Some((cl, co, ref cd, coff, _, _)) = self.cached_sky_arcs {
+            if cl == lat_k && co == lon_k && cd == &self.date_str && coff == offset_s {
+                return;
+            }
+        }
+        let (sun_arc, moon_arc) =
+            compute_day_sky_arcs(self.lat, self.lon, &self.date_str, offset_s);
+        self.cached_sky_arcs = Some((
+            lat_k,
+            lon_k,
+            self.date_str.clone(),
+            offset_s,
+            sun_arc,
+            moon_arc,
+        ));
     }
 
     fn golden_hours_cached(&mut self, utc_offset_secs: Option<i32>) -> (f32, f32) {
@@ -1374,8 +1518,41 @@ impl PhotoPlannerApp {
         );
         self.composition_cone = Some(cone);
         self.hud.mini3d_user_orbited = false;
-        self.hud.spot_viz_mode_3d = true;
+        self.hud.spot_viz_mode = SpotVizMode::CameraPov;
+        self.last_pip_fingerprint = None;
         self.refresh_composition_cone_mesh();
+        self.refresh_composition_alignments();
+    }
+
+    /// Computes upcoming 365-day Sun & bright Moon (`>= 65%`) alignments behind the active composition aim point `T`.
+    fn refresh_composition_alignments(&mut self) {
+        let Some(cone) = self.composition_cone else {
+            self.composition_alignments.clear();
+            return;
+        };
+        let pov = SceneCamera::viewfinder_from_points(
+            cone.origin_world,
+            cone.target_world,
+            cone.focal_mm,
+        );
+        let offset_s = self
+            .weather_report
+            .as_ref()
+            .map(|r| r.utc_offset_seconds)
+            .unwrap_or_else(|| ((cone.origin_lon / 15.0).round() as i32) * 3600);
+        let search_el = (pov.look_pitch_deg as f64).max(0.8);
+        self.composition_alignments = find_composition_alignments(
+            cone.origin_lat,
+            cone.origin_lon,
+            &self.date_str,
+            offset_s,
+            pov.look_az_deg as f64,
+            search_el,
+            1.25,
+            365,
+            0.65,
+            16,
+        );
     }
 
     /// Re-raycasts the 3D terrain-clipped nested frustum cone mesh, live telemetry, and interactive 3D mini-diorama.
@@ -1383,6 +1560,7 @@ impl PhotoPlannerApp {
         let (Some(cone), Some(ref sc)) = (self.composition_cone, &self.scene_arc) else {
             self.composition_telemetry = None;
             self.composition_mini_3d = None;
+            self.composition_alignments.clear();
             self.renderer.upload_composition_cone(&self.device, &[]);
             self.render_gen = self.render_gen.wrapping_add(1);
             return;
@@ -1430,6 +1608,8 @@ impl PhotoPlannerApp {
         self.composition_cone = None;
         self.composition_telemetry = None;
         self.composition_mini_3d = None;
+        self.composition_alignments.clear();
+        self.last_pip_fingerprint = None;
         self.osm_buildings.clear();
         self.renderer.upload_composition_cone(&self.device, &[]);
         self.start_buildings_fetch(req_id, lat, lon);
@@ -1448,6 +1628,7 @@ impl PhotoPlannerApp {
         self.last_cloud_sig = None;
         self.last_slab_sig = None;
         self.cached_golden_hours = None;
+        self.cached_sky_arcs = None;
         self.hud.field_card_status = None;
         self.last_interaction = Instant::now();
 
@@ -2653,6 +2834,42 @@ impl eframe::App for PhotoPlannerApp {
                     self.last_render_fingerprint = Some(fp);
                 }
 
+                // Zero-copy 420x280 (3:2 DSLR) Live Camera POV Picture-in-Picture pass:
+                // reuses the cached 96-step compute shadow map and skips completely when idle!
+                if let Some(cone) = self.composition_cone {
+                    if self.hud.spot_viz_mode == SpotVizMode::CameraPov {
+                        let pov_cam = if let Some(ref sc) = self.scene_arc {
+                            pov_camera_for_composition_cone(&cone, sc)
+                        } else {
+                            SceneCamera::viewfinder_from_points(
+                                cone.origin_world,
+                                cone.target_world,
+                                cone.focal_mm,
+                            )
+                        };
+                        let mut pip_params = params.clone();
+                        pip_params.composition_cone = None;
+                        pip_params.show_trails = false;
+                        pip_params.show_light_rays = false;
+                        let pip_fp = compute_scene_fingerprint(
+                            self.render_gen,
+                            PIP_WIDTH,
+                            PIP_HEIGHT,
+                            &pov_cam,
+                            &pip_params,
+                        );
+                        if self.last_pip_fingerprint != Some(pip_fp) {
+                            self.renderer.render_pip_pov(
+                                &self.device,
+                                &self.queue,
+                                &pov_cam,
+                                &pip_params,
+                            );
+                            self.last_pip_fingerprint = Some(pip_fp);
+                        }
+                    }
+                }
+
                 if let Some(tid) = self.tex_id {
                     let resp = ui.add(
                         egui::Image::new(egui::load::SizedTexture::new(tid, avail))
@@ -2978,6 +3195,14 @@ impl eframe::App for PhotoPlannerApp {
 
         // Unified Single-Panel Translucent Glass HUD
         let (sunrise_golden_h, sunset_golden_h) = self.golden_hours_cached(utc_off);
+        self.ensure_day_sky_arcs_cached(utc_off);
+        let (sun_arc_slice, moon_arc_slice): (&[SkyArcPoint], &[SkyArcPoint]) = self
+            .cached_sky_arcs
+            .as_ref()
+            .map(|c| (c.4.as_slice(), c.5.as_slice()))
+            .unwrap_or((&[], &[]));
+        let (moon_az, moon_el, moon_illum, moon_phase_name) =
+            compute_moon(self.lat, self.lon, &self.date_str, self.local_hour, utc_off);
         let custom_tgt_name = self.custom_target.as_ref().map(|t| t.2.as_str());
         let drifted_km = approx_distance_km(
             self.lat,
@@ -3016,6 +3241,7 @@ impl eframe::App for PhotoPlannerApp {
             show_precip: &mut self.show_precip,
             show_trails: &mut self.show_trails,
             show_light_rays: &mut self.show_light_rays,
+            show_sky_arc: &mut self.show_sky_arc,
             light_ray_opacity: &mut self.light_ray_opacity,
             show_volumetric_clouds: &mut self.show_volumetric_clouds,
             live_wind_evolution: &mut self.live_wind_evolution,
@@ -3032,6 +3258,14 @@ impl eframe::App for PhotoPlannerApp {
             composition_cone: self.composition_cone.as_ref(),
             composition_telemetry: self.composition_telemetry.as_ref(),
             composition_mini_3d: self.composition_mini_3d.as_ref(),
+            pip_tex_id: self.pip_tex_id,
+            sun_arc: sun_arc_slice,
+            moon_arc: moon_arc_slice,
+            moon_az_deg: moon_az,
+            moon_el_deg: moon_el,
+            moon_illum_frac: moon_illum,
+            moon_phase_name: &moon_phase_name,
+            composition_alignments: &self.composition_alignments,
             spot_inspection: self.spot_inspection.as_ref(),
             sightline_report: self.sightline_report.as_ref(),
             sightline_loading: self.sightline_loading,
@@ -3341,6 +3575,8 @@ impl eframe::App for PhotoPlannerApp {
             self.composition_cone = None;
             self.composition_telemetry = None;
             self.composition_mini_3d = None;
+            self.composition_alignments.clear();
+            self.last_pip_fingerprint = None;
             self.renderer.upload_composition_cone(&self.device, &[]);
             self.render_gen = self.render_gen.wrapping_add(1);
         }
