@@ -30,8 +30,9 @@ use pp_render::{
     DEFAULT_TERRAIN_SPAN_M, PIP_HEIGHT, PIP_WIDTH,
 };
 use pp_solar::{
-    compute_day_sky_arcs, find_composition_alignments, lunar_position, solar_position,
-    CelestialAlignmentMatch, SkyArcPoint,
+    best_milky_way_hour_for_date, compute_day_sky_arcs, find_composition_alignments,
+    galactic_frame_world_axes, lunar_position, solar_position, CelestialAlignmentMatch,
+    SkyArcPoint,
 };
 use pp_terrain::{meters_per_deg_lon, HybridTerrain, METERS_PER_DEG_LAT};
 use pp_trails::{
@@ -95,9 +96,15 @@ struct Cli {
     /// Terrain streaming viewport span in kilometers (default 28 km; try 52 or 80 for wide ranges)
     #[arg(long)]
     span_km: Option<f64>,
-    /// Local hour of day (5.0..21.0)
+    /// Optional calendar date (YYYY-MM-DD, defaults to today) for solar/lunar/Milky Way ephemeris
+    #[arg(long)]
+    date: Option<String>,
+    /// Local hour of day (0.0..23.95)
     #[arg(long)]
     hour: Option<f32>,
+    /// Optional upward sky pitch offset in degrees (e.g. 22) for --viewfinder or --compose-demo astro framing
+    #[arg(long, allow_hyphen_values = true)]
+    sky_tilt: Option<f32>,
     /// Weather preset override (live, clear, rain, snow, fog)
     #[arg(long, default_value = "live")]
     weather: String,
@@ -221,6 +228,36 @@ fn compute_moon(
         mp.apparent_elevation_deg as f32,
         mp.illuminated_fraction as f32,
         mp.phase_name,
+    )
+}
+
+/// Computes exact night-sky astronomical uniforms in right-handed world `(+X East, +Y Up, +Z South)`:
+/// `(moon_dir_world, moon_illum_frac, gal_center_world, gal_east_world, gal_north_world)`.
+fn compute_astro_frame(
+    lat: f64,
+    lon: f64,
+    date_str: &str,
+    local_hour: f32,
+    utc_offset_secs: Option<i32>,
+) -> ([f32; 3], f32, [f32; 3], [f32; 3], [f32; 3]) {
+    let naive = NaiveDate::parse_from_str(date_str, "%Y-%m-%d")
+        .unwrap_or_else(|_| Utc::now().date_naive());
+    let offset_s = utc_offset_secs.unwrap_or_else(|| ((lon / 15.0).round() as i32) * 3600);
+    let secs = (local_hour as f64 * 3600.0).round() as i64;
+    let dt = Utc.from_utc_datetime(&naive.and_hms_opt(0, 0, 0).unwrap())
+        + chrono::Duration::seconds(secs - offset_s as i64);
+    let mp = lunar_position(lat, lon, dt);
+    let az_r = (mp.azimuth_deg as f32).to_radians();
+    let el_r = (mp.apparent_elevation_deg as f32).to_radians();
+    let ce = el_r.cos();
+    let moon_dir = [ce * az_r.sin(), el_r.sin(), -ce * az_r.cos()];
+    let (gal_c, gal_e, gal_n) = galactic_frame_world_axes(lat, lon, dt);
+    (
+        moon_dir,
+        (mp.illuminated_fraction as f32).clamp(0.0, 1.0),
+        gal_c,
+        gal_e,
+        gal_n,
     )
 }
 
@@ -376,6 +413,22 @@ fn pov_camera_for_composition_cone(cone: &CompositionCone, scene: &TerrainSceneD
 
     let eye = Vec3::new(eye_e as f32, eye_y, -eye_n as f32);
     SceneCamera::viewfinder_from_points(eye, cone.target_world, cone.focal_mm)
+}
+
+/// Ensures an upward-tilted `CameraMode::Orbit` eye (`pitch_deg < 6°`) never drops below local terrain
+/// or foreground ridges, smoothly lifting `camera.target.y` so the user gazes UP over the peaks into the sky.
+fn clamp_orbit_above_terrain(camera: &mut SceneCamera, scene: &TerrainSceneData) {
+    if camera.mode != CameraMode::Orbit || camera.pitch_deg >= 6.0 {
+        return;
+    }
+    let eye = camera.eye_position();
+    let p_mid = eye.lerp(camera.target, 0.22);
+    let g_eye = scene.sample_elev_m(eye.x as f64, (-eye.z) as f64) + 75.0;
+    let g_mid = scene.sample_elev_m(p_mid.x as f64, (-p_mid.z) as f64) + 40.0;
+    let min_eye_y = g_eye.max(g_mid);
+    if eye.y < min_eye_y {
+        camera.target.y += min_eye_y - eye.y;
+    }
 }
 
 fn snap_camera_to_webcam(camera: &mut SceneCamera, scene: &TerrainSceneData, cam: &WebcamCandidate) {
@@ -712,10 +765,15 @@ fn run_headless_screenshot(cli: &Cli, out_path: &std::path::Path) -> Result<()> 
         .span_km
         .map(|k| k.clamp(10.0, 120.0) * 1000.0)
         .unwrap_or(DEFAULT_TERRAIN_SPAN_M);
-    let date_str = Local::now().format("%Y-%m-%d").to_string();
+    let date_str = cli
+        .date
+        .clone()
+        .unwrap_or_else(|| Local::now().format("%Y-%m-%d").to_string());
     let (_, golden_ss) = compute_solar_golden_hours(lat, lon, &date_str, None);
     let local_hour = cli.hour.unwrap_or(golden_ss);
     let (sun_az, sun_el) = compute_sun(lat, lon, &date_str, local_hour, None);
+    let (moon_dir_world, moon_illum_frac, gal_center_world, gal_east_world, gal_north_world) =
+        compute_astro_frame(lat, lon, &date_str, local_hour, None);
 
     let tile_cache = Arc::new(TilePyramidCache::default());
     let srtm_dir = default_srtm_cache_dir();
@@ -759,7 +817,13 @@ fn run_headless_screenshot(cli: &Cli, out_path: &std::path::Path) -> Result<()> 
         camera.pitch_deg = 28.0;
     }
 
-    let eval_el = if sun_el < 1.5 { 6.5 } else { sun_el };
+    let eval_el = if cli.hour.is_some() {
+        sun_el
+    } else if sun_el < 1.5 {
+        6.5
+    } else {
+        sun_el
+    };
     let mut discovered_trails = if cli.show_trails || cli.viewfinder || cli.gem.is_some() {
         let surf = TerrariumElevationSurface::new(Arc::clone(&tile_cache), 12);
         let api_url = configured_api_base_url();
@@ -813,7 +877,24 @@ fn run_headless_screenshot(cli: &Cli, out_path: &std::path::Path) -> Result<()> 
             );
         }
     } else if cli.viewfinder {
-        if let Some(first_t) = discovered_trails.first() {
+        if let (Some(tl), Some(tlo), Some(al), Some(alo)) =
+            (cli.tripod_lat, cli.tripod_lon, cli.aim_lat, cli.aim_lon)
+        {
+            stand_camera_at_latlon(
+                &mut camera,
+                &scene_data,
+                tl,
+                tlo,
+                al,
+                alo,
+                cli.focal_mm.clamp(14.0, 200.0),
+            );
+        } else if let Some(first_t) = discovered_trails.first() {
+            let vf_focal = if cli.sky_tilt.is_some() {
+                cli.focal_mm.clamp(14.0, 200.0)
+            } else {
+                50.0
+            };
             stand_camera_at_latlon(
                 &mut camera,
                 &scene_data,
@@ -821,8 +902,16 @@ fn run_headless_screenshot(cli: &Cli, out_path: &std::path::Path) -> Result<()> 
                 first_t.vantage_lon,
                 lat,
                 lon,
-                50.0,
+                vf_focal,
             );
+        }
+    }
+    if let Some(tilt) = cli.sky_tilt {
+        if camera.mode == CameraMode::Viewfinder {
+            camera.look_pitch_deg = (camera.look_pitch_deg + tilt).clamp(-75.0, 85.0);
+        } else {
+            camera.pitch_deg = (-tilt).clamp(-32.0, 84.0);
+            clamp_orbit_above_terrain(&mut camera, &scene_data);
         }
     }
 
@@ -907,12 +996,18 @@ fn run_headless_screenshot(cli: &Cli, out_path: &std::path::Path) -> Result<()> 
                 a_lon,
                 cone.focal_mm,
             );
+            if let Some(tilt) = cli.sky_tilt {
+                camera.look_pitch_deg = (camera.look_pitch_deg + tilt).clamp(-75.0, 85.0);
+            }
         }
         composition_cone = Some(cone);
     }
 
     let pip_cam = composition_cone.map(|c| {
-        let pov = pov_camera_for_composition_cone(&c, &scene_data);
+        let mut pov = pov_camera_for_composition_cone(&c, &scene_data);
+        if let Some(tilt) = cli.sky_tilt {
+            pov.look_pitch_deg = (pov.look_pitch_deg + tilt).clamp(-75.0, 85.0);
+        }
         let offset_s = ((c.origin_lon / 15.0).round() as i32) * 3600;
         let search_el = (pov.look_pitch_deg as f64).max(0.8);
         let matches = find_composition_alignments(
@@ -963,6 +1058,11 @@ fn run_headless_screenshot(cli: &Cli, out_path: &std::path::Path) -> Result<()> 
         composition_cone: if cli.viewfinder { None } else { composition_cone },
         sky_fire_rgb: [1.0, 0.44, 0.20],
         alpenglow_fire_boost: visual.sky_fire_intensity * 0.85,
+        moon_dir_world,
+        moon_illum_frac,
+        gal_center_world,
+        gal_east_world,
+        gal_north_world,
         weather: visual,
     };
 
@@ -3132,6 +3232,24 @@ impl eframe::App for PhotoPlannerApp {
                         )
                     })
                     .unwrap_or(([1.0, 0.44, 0.20], active_visual.sky_fire_intensity * 0.72));
+                // Orbit upward-tilt ground-clearance guard: allow tilting smoothly UP into the night sky
+                // (`pitch_deg < 6°`) without the camera eye ever clipping underground or into foreground ridges!
+                if let Some(ref sc) = self.scene_arc {
+                    clamp_orbit_above_terrain(&mut self.camera, sc);
+                }
+                let (
+                    moon_dir_world,
+                    moon_illum_frac,
+                    gal_center_world,
+                    gal_east_world,
+                    gal_north_world,
+                ) = compute_astro_frame(
+                    self.lat,
+                    self.lon,
+                    &self.date_str,
+                    self.local_hour,
+                    utc_off,
+                );
                 let params = FrameParams {
                     sun_azimuth_deg: sun_az,
                     sun_elevation_deg: sun_el,
@@ -3148,6 +3266,11 @@ impl eframe::App for PhotoPlannerApp {
                     composition_cone: visible_comp_cone,
                     sky_fire_rgb,
                     alpenglow_fire_boost,
+                    moon_dir_world,
+                    moon_illum_frac,
+                    gal_center_world,
+                    gal_east_world,
+                    gal_north_world,
                     weather: active_visual,
                 };
                 // Skip full 3D wgpu pass (terrain + 31k trees + 50k trail verts + volumetric cloud raymarch)
@@ -3163,7 +3286,7 @@ impl eframe::App for PhotoPlannerApp {
                 // reuses the cached 96-step compute shadow map and skips completely when idle!
                 if let Some(cone) = self.composition_cone {
                     if self.hud.spot_viz_mode == SpotVizMode::CameraPov {
-                        let pov_cam = if let Some(ref sc) = self.scene_arc {
+                        let mut pov_cam = if let Some(ref sc) = self.scene_arc {
                             pov_camera_for_composition_cone(&cone, sc)
                         } else {
                             SceneCamera::viewfinder_from_points(
@@ -3172,6 +3295,8 @@ impl eframe::App for PhotoPlannerApp {
                                 cone.focal_mm,
                             )
                         };
+                        pov_cam.look_pitch_deg =
+                            (pov_cam.look_pitch_deg + self.hud.pov_sky_tilt_deg).clamp(-75.0, 85.0);
                         let mut pip_params = params.clone();
                         pip_params.composition_cone = None;
                         pip_params.show_trails = false;
@@ -3747,6 +3872,31 @@ impl eframe::App for PhotoPlannerApp {
                 self.rebuild_shaded_trails(false);
             }
         }
+        if actions.jump_milky_way {
+            let off_s = utc_off.unwrap_or_else(|| ((self.lon / 15.0).round() as i32) * 3600);
+            let (mw_hr, mw_az, mw_el) =
+                best_milky_way_hour_for_date(self.lat, self.lon, &self.date_str, off_s);
+            self.local_hour = mw_hr;
+            self.user_scrubbed_time = true;
+            self.timelapse_playing = false;
+            if self.camera.mode == CameraMode::Viewfinder {
+                self.camera.look_az_deg = mw_az;
+                self.camera.look_pitch_deg = (mw_el * 0.65).clamp(12.0, 48.0);
+                self.camera.focal_length_mm = self.camera.focal_length_mm.min(20.0);
+            } else {
+                self.camera.set_mode(CameraMode::Orbit);
+                self.camera.yaw_deg = (-mw_az).rem_euclid(360.0);
+                self.camera.pitch_deg = -14.0;
+                if self.composition_cone.is_some() {
+                    self.hud.pov_sky_tilt_deg = 22.0;
+                    self.hud.spot_viz_mode = SpotVizMode::CameraPov;
+                }
+            }
+            if !self.trails.is_empty() {
+                self.last_trail_recolor_hour = mw_hr;
+                self.rebuild_shaded_trails(false);
+            }
+        }
         if let Some(hit) = actions.stand_at_hit {
             if let Some(ref sc) = self.scene_arc {
                 let (t_lat, t_lon) = self
@@ -3908,6 +4058,8 @@ impl eframe::App for PhotoPlannerApp {
                     cone.target_lon,
                     cone.focal_mm,
                 );
+                self.camera.look_pitch_deg =
+                    (self.camera.look_pitch_deg + self.hud.pov_sky_tilt_deg).clamp(-75.0, 85.0);
             }
         }
         if actions.clear_composition_cone {
@@ -4140,6 +4292,19 @@ impl eframe::App for PhotoPlannerApp {
         } else {
             self.composition_cone
         };
+        let (
+            post_moon_dir,
+            post_moon_illum,
+            post_gal_center,
+            post_gal_east,
+            post_gal_north,
+        ) = compute_astro_frame(
+            self.lat,
+            self.lon,
+            &self.date_str,
+            self.local_hour,
+            post_utc_off,
+        );
         let post_params = FrameParams {
             sun_azimuth_deg: post_sun_az,
             sun_elevation_deg: post_sun_el,
@@ -4156,6 +4321,11 @@ impl eframe::App for PhotoPlannerApp {
             composition_cone: post_comp_cone,
             sky_fire_rgb: [1.0, 0.44, 0.20],
             alpenglow_fire_boost: post_active_vis.sky_fire_intensity * 0.72,
+            moon_dir_world: post_moon_dir,
+            moon_illum_frac: post_moon_illum,
+            gal_center_world: post_gal_center,
+            gal_east_world: post_gal_east,
+            gal_north_world: post_gal_north,
             weather: post_active_vis,
         };
         let post_fp = self.compute_frame_fingerprint(
@@ -4287,6 +4457,13 @@ fn compute_scene_fingerprint(
     w.fog_density.to_bits().hash(&mut h);
     w.storm_darkening.to_bits().hash(&mut h);
     w.direct_transmittance.to_bits().hash(&mut h);
+    for v in params.moon_dir_world {
+        v.to_bits().hash(&mut h);
+    }
+    params.moon_illum_frac.to_bits().hash(&mut h);
+    for v in params.gal_center_world {
+        v.to_bits().hash(&mut h);
+    }
     h.finish()
 }
 

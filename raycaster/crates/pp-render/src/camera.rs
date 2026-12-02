@@ -99,7 +99,7 @@ impl SceneCamera {
                 let pitch = if self.mode == CameraMode::Map2D {
                     84.5_f32.to_radians()
                 } else {
-                    self.pitch_deg.clamp(3.0, 84.0).to_radians()
+                    self.pitch_deg.clamp(-32.0, 84.0).to_radians()
                 };
                 let horiz = self.distance_m * pitch.cos();
                 let offset = Vec3::new(
@@ -118,7 +118,7 @@ impl SceneCamera {
             CameraMode::Orbit | CameraMode::Map2D => (self.target - self.eye_position()).normalize_or_zero(),
             CameraMode::Viewfinder => {
                 let az = self.look_az_deg.to_radians();
-                let pitch = self.look_pitch_deg.clamp(-75.0, 75.0).to_radians();
+                let pitch = self.look_pitch_deg.clamp(-75.0, 85.0).to_radians();
                 // Scene axes: +X = East, +Y = Up, -Z = North
                 Vec3::new(
                     pitch.cos() * az.sin(),
@@ -149,7 +149,8 @@ impl SceneCamera {
             CameraMode::Viewfinder => eye + self.forward_dir() * 1000.0,
         };
         let f = (center - eye).normalize();
-        let s = f.cross(Vec3::Y).normalize();
+        let world_up = if f.y.abs() > 0.996 { Vec3::NEG_Z } else { Vec3::Y };
+        let s = f.cross(world_up).normalize();
         let u = s.cross(f);
         Mat4::from_cols_array(&[
             s.x, u.x, -f.x, 0.0,
@@ -182,7 +183,7 @@ impl SceneCamera {
         match self.mode {
             CameraMode::Orbit => {
                 self.yaw_deg = (self.yaw_deg - dx * 0.32).rem_euclid(360.0);
-                self.pitch_deg = (self.pitch_deg + dy * 0.25).clamp(4.0, 82.0);
+                self.pitch_deg = (self.pitch_deg + dy * 0.25).clamp(-32.0, 84.0);
             }
             CameraMode::Map2D => {
                 // Allow horizontal compass rotation in 2D map mode while staying top-down
@@ -190,7 +191,7 @@ impl SceneCamera {
             }
             CameraMode::Viewfinder => {
                 self.look_az_deg = (self.look_az_deg + dx * 0.22).rem_euclid(360.0);
-                self.look_pitch_deg = (self.look_pitch_deg - dy * 0.22).clamp(-65.0, 65.0);
+                self.look_pitch_deg = (self.look_pitch_deg - dy * 0.22).clamp(-75.0, 85.0);
             }
         }
     }
@@ -256,7 +257,7 @@ impl SceneCamera {
             }
             CameraMode::Viewfinder => {
                 let factor = (1.0 + delta * 0.0012).clamp(0.85, 1.18);
-                self.focal_length_mm = (self.focal_length_mm * factor).clamp(16.0, 200.0);
+                self.focal_length_mm = (self.focal_length_mm * factor).clamp(14.0, 200.0);
             }
         }
     }

@@ -120,7 +120,7 @@ impl CompositionCone {
             target_lat,
             target_lon,
             target_elev_m,
-            focal_mm: focal_mm.clamp(20.0, 400.0),
+            focal_mm: focal_mm.clamp(14.0, 400.0),
             show_nested,
             nested_focals_mm,
             primary_idx: primary_idx.min(2),
@@ -132,7 +132,7 @@ impl CompositionCone {
 
     /// Updates primary focal length (`20..=400 mm`) while keeping `nested_focals_mm` cleanly sorted.
     pub fn set_focal_mm(&mut self, mm: f32) {
-        let f = mm.clamp(20.0, 400.0);
+        let f = mm.clamp(14.0, 400.0);
         self.focal_mm = f;
         // If close to an existing nested slot, snap primary index to that slot cleanly
         for (i, &nf) in self.nested_focals_mm.iter().enumerate() {
@@ -168,7 +168,7 @@ impl CompositionCone {
 
     fn normalize_focals(&mut self) {
         for f in &mut self.nested_focals_mm {
-            *f = f.clamp(20.0, 400.0);
+            *f = f.clamp(14.0, 400.0);
         }
         // Ensure strictly ascending order (`wide < mid < tight`)
         if self.nested_focals_mm[1] <= self.nested_focals_mm[0] + 2.0 {
@@ -231,7 +231,7 @@ impl CompositionCone {
         // World coords: +X East, -Z North -> azimuth clockwise from North = atan2(East, North)
         let bearing_deg = delta.x.atan2(-delta.z).to_degrees().rem_euclid(360.0);
 
-        let f = self.focal_mm.clamp(20.0, 400.0);
+        let f = self.focal_mm.clamp(14.0, 400.0);
         let hx = SENSOR_HALF_W_MM / f;
         let hy = SENSOR_HALF_H_MM / f;
         let hfov_deg = 2.0 * hx.atan().to_degrees();
@@ -302,7 +302,7 @@ fn snap_nice_focal(mm: f32) -> f32 {
             best_d = d;
         }
     }
-    best.clamp(20.0, 400.0)
+    best.clamp(14.0, 400.0)
 }
 
 /// Raycasts from `origin` along `dir` up to `max_dist`, returning `(hit_dist_m, hit_ground)`.
@@ -383,8 +383,8 @@ pub fn build_composition_cone_mesh(
 
     for (slot_idx, f_mm, is_primary) in active_cones {
         let rgb = NESTED_CONE_COLORS_RGB[slot_idx.min(2)];
-        let hx = SENSOR_HALF_W_MM / f_mm.clamp(20.0, 400.0);
-        let hy = SENSOR_HALF_H_MM / f_mm.clamp(20.0, 400.0);
+        let hx = SENSOR_HALF_W_MM / f_mm.clamp(14.0, 400.0);
+        let hy = SENSOR_HALF_H_MM / f_mm.clamp(14.0, 400.0);
 
         let mut end_pts = Vec::with_capacity(n_perim);
         let mut hit_flags = Vec::with_capacity(n_perim);
@@ -670,8 +670,8 @@ pub fn build_composition_mini_3d(
     }
     let mut raw_cones: Vec<RawMiniCone> = Vec::with_capacity(active_specs.len());
     for &(slot, f_mm, is_primary) in &active_specs {
-        let hx = SENSOR_HALF_W_MM / f_mm.clamp(20.0, 400.0);
-        let hy = SENSOR_HALF_H_MM / f_mm.clamp(20.0, 400.0);
+        let hx = SENSOR_HALF_W_MM / f_mm.clamp(14.0, 400.0);
+        let hy = SENSOR_HALF_H_MM / f_mm.clamp(14.0, 400.0);
         let mut pts = Vec::with_capacity(perim_uv.len());
         let mut hits = Vec::with_capacity(perim_uv.len());
         for &(sx, sy) in &perim_uv {
@@ -761,8 +761,8 @@ pub fn build_composition_mini_3d(
     } else {
         cone.focal_mm
     };
-    let outer_hx = SENSOR_HALF_W_MM / outer_focal.clamp(20.0, 400.0);
-    let outer_hy = SENSOR_HALF_H_MM / outer_focal.clamp(20.0, 400.0);
+    let outer_hx = SENSOR_HALF_W_MM / outer_focal.clamp(14.0, 400.0);
+    let outer_hy = SENSOR_HALF_H_MM / outer_focal.clamp(14.0, 400.0);
 
     // 3. Build shaded + 3D-LOS-painted terrain cells
     let cell_n = grid_res - 1;
@@ -825,10 +825,10 @@ pub fn build_composition_mini_3d(
                     if clear {
                         in_cone_visible += 1;
                         if cone.show_nested {
-                            let f2_hx = SENSOR_HALF_W_MM / cone.nested_focals_mm[2].clamp(20.0, 400.0);
-                            let f2_hy = SENSOR_HALF_H_MM / cone.nested_focals_mm[2].clamp(20.0, 400.0);
-                            let f1_hx = SENSOR_HALF_W_MM / cone.nested_focals_mm[1].clamp(20.0, 400.0);
-                            let f1_hy = SENSOR_HALF_H_MM / cone.nested_focals_mm[1].clamp(20.0, 400.0);
+                            let f2_hx = SENSOR_HALF_W_MM / cone.nested_focals_mm[2].clamp(14.0, 400.0);
+                            let f2_hy = SENSOR_HALF_H_MM / cone.nested_focals_mm[2].clamp(14.0, 400.0);
+                            let f1_hx = SENSOR_HALF_W_MM / cone.nested_focals_mm[1].clamp(14.0, 400.0);
+                            let f1_hy = SENSOR_HALF_H_MM / cone.nested_focals_mm[1].clamp(14.0, 400.0);
                             if ux <= f2_hx && uy <= f2_hy {
                                 cone_band = 2;
                             } else if ux <= f1_hx && uy <= f1_hy {

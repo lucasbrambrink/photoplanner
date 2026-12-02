@@ -61,6 +61,14 @@ pub struct FrameParams {
     pub sky_fire_rgb: [f32; 3],
     /// Normalized directional sky-fire boost `[0.0 ..= 1.0]` from `SkyDomeFireReport` / Burn Index
     pub alpenglow_fire_boost: f32,
+    /// Unit vector pointing toward the Moon in world axes `(+X East, +Y Up, +Z South)`
+    pub moon_dir_world: [f32; 3],
+    /// Lunar illuminated fraction `[0.0 ..= 1.0]`
+    pub moon_illum_frac: f32,
+    /// Orthonormal Galactic coordinate basis in world axes `(+X East, +Y Up, +Z South)`
+    pub gal_center_world: [f32; 3],
+    pub gal_east_world: [f32; 3],
+    pub gal_north_world: [f32; 3],
     pub weather: WeatherVisualState,
 }
 
@@ -82,6 +90,11 @@ impl Default for FrameParams {
             composition_cone: None,
             sky_fire_rgb: [1.0, 0.44, 0.20],
             alpenglow_fire_boost: 0.0,
+            moon_dir_world: [0.0, -1.0, 0.0],
+            moon_illum_frac: 0.0,
+            gal_center_world: [0.0, 0.42, 0.9075],
+            gal_east_world: [1.0, 0.0, 0.0],
+            gal_north_world: [0.0, 0.9075, -0.42],
             weather: WeatherVisualState::default(),
         }
     }
@@ -109,6 +122,10 @@ struct SceneUniforms {
     comp_up: [f32; 4],
     comp_focals: [f32; 4],
     sky_fire_color: [f32; 4],
+    moon_dir: [f32; 4],
+    gal_center: [f32; 4],
+    gal_east: [f32; 4],
+    gal_north: [f32; 4],
 }
 
 #[repr(C)]
@@ -403,6 +420,10 @@ impl PhotoRenderer {
             comp_up: [0.0, 1.0, 0.0, 0.0],
             comp_focals: [20.0, 35.0, 70.0, 1.0],
             sky_fire_color: [1.0, 0.44, 0.20, 0.0],
+            moon_dir: [0.0, -1.0, 0.0, 0.0],
+            gal_center: [0.0, 0.42, 0.9075, 0.0],
+            gal_east: [1.0, 0.0, 0.0, 0.0],
+            gal_north: [0.0, 0.9075, -0.42, 0.0],
         };
         let uniform_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("pp_scene_uniforms"),
@@ -1847,6 +1868,30 @@ impl PhotoRenderer {
                 params.sky_fire_rgb[1],
                 params.sky_fire_rgb[2],
                 params.alpenglow_fire_boost.clamp(0.0, 1.0),
+            ],
+            moon_dir: [
+                params.moon_dir_world[0],
+                params.moon_dir_world[1],
+                params.moon_dir_world[2],
+                params.moon_illum_frac.clamp(0.0, 1.0),
+            ],
+            gal_center: [
+                params.gal_center_world[0],
+                params.gal_center_world[1],
+                params.gal_center_world[2],
+                0.0,
+            ],
+            gal_east: [
+                params.gal_east_world[0],
+                params.gal_east_world[1],
+                params.gal_east_world[2],
+                0.0,
+            ],
+            gal_north: [
+                params.gal_north_world[0],
+                params.gal_north_world[1],
+                params.gal_north_world[2],
+                0.0,
             ],
         };
         queue.write_buffer(&self.uniform_buf, 0, bytemuck::bytes_of(&uniforms));

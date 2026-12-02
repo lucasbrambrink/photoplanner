@@ -26,6 +26,10 @@ struct SceneUniforms {
     comp_up: vec4<f32>,         // xyz=camera up, w=num_cones (1 or 3)
     comp_focals: vec4<f32>,     // x=wide_mm, y=mid_mm, z=tight_mm, w=primary_idx
     sky_fire_color: vec4<f32>,  // rgb=SkyDomeFireReport alpenglow RGB, w=fire_boost [0..1]
+    moon_dir: vec4<f32>,        // xyz=normalized moon dir, w=illuminated_fraction [0..1]
+    gal_center: vec4<f32>,
+    gal_east: vec4<f32>,
+    gal_north: vec4<f32>,
 };
 
 @group(0) @binding(0) var<uniform> u: SceneUniforms;
@@ -380,6 +384,20 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         * (0.35 + 0.65 * direct_vis)
         * (1.0 - overcast_scatter * 0.92);
     color += albedo * peak_fire_rgb * summit_alpenglow * 0.24;
+
+    // Night illumination: faint crisp starlight ambient floor + directional cool-silver Moonlight
+    // so ridges, granite faces, and snowfields stay sculptural & legible for astro framing.
+    let night_f = smoothstep(0.0, -9.0, sun_el);
+    if (night_f > 0.005) {
+        let moon_v = normalize(u.moon_dir.xyz + vec3<f32>(0.0, 1e-6, 0.0));
+        let moon_el_f = smoothstep(-0.02, 0.14, moon_v.y)
+            * clamp(u.moon_dir.w, 0.0, 1.0)
+            * (1.0 - overcast_scatter * 0.80);
+        let moon_ndotl = max(dot(N, moon_v), 0.0);
+        let starlight_amb = vec3<f32>(0.016, 0.024, 0.048) * sky_hemi * (1.0 - overcast_scatter * 0.45);
+        let moonlight_col = vec3<f32>(0.15, 0.19, 0.28) * (0.28 + 0.72 * moon_ndotl) * moon_el_f;
+        color += albedo * (starlight_amb + moonlight_col) * night_f;
+    }
 
     // Deep sculptural umbra contrast ONLY when collimated sunlight is actually casting sharp shadows!
     let in_shadow = 1.0 - direct_vis;

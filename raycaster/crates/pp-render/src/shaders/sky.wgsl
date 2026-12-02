@@ -23,6 +23,10 @@ struct SceneUniforms {
     comp_up: vec4<f32>,
     comp_focals: vec4<f32>,
     sky_fire_color: vec4<f32>,  // rgb = SkyDomeFireReport fire/alpenglow RGB, w = fire_boost [0..1]
+    moon_dir: vec4<f32>,        // xyz = normalized moon dir, w = illuminated_fraction [0..1]
+    gal_center: vec4<f32>,      // xyz = Sagittarius A* (l=0, b=0) world dir
+    gal_east: vec4<f32>,        // xyz = Cygnus (l=+90, b=0) world dir
+    gal_north: vec4<f32>,       // xyz = North Galactic Pole (b=+90) world dir
 };
 
 @group(0) @binding(0) var<uniform> u: SceneUniforms;
@@ -47,6 +51,72 @@ fn vs_main(@builtin(vertex_index) vid: u32) -> VsOut {
 
 fn linear_to_srgb(c: vec3<f32>) -> vec3<f32> {
     return pow(clamp(c, vec3<f32>(0.0), vec3<f32>(1.0)), vec3<f32>(1.0 / 2.2));
+}
+
+// 3D celestial-sphere hash & value noise (locked to Galactic coordinates -> ZERO camera-pan swimming!)
+fn hash31(p: vec3<f32>) -> f32 {
+    var p3 = fract(p * 0.1031);
+    p3 += dot(p3, p3.yzx + vec3<f32>(33.33));
+    return fract((p3.x + p3.y) * p3.z);
+}
+
+fn hash33(p: vec3<f32>) -> vec3<f32> {
+    var p3 = fract(p * vec3<f32>(0.1031, 0.1030, 0.0973));
+    p3 += dot(p3, p3.yxz + vec3<f32>(33.33));
+    return fract((p3.xxy + p3.yxx) * p3.zyx);
+}
+
+fn vnoise3(p: vec3<f32>) -> f32 {
+    let i = floor(p);
+    let f = fract(p);
+    let u3 = f * f * (3.0 - 2.0 * f);
+    return mix(
+        mix(
+            mix(hash31(i + vec3<f32>(0.0, 0.0, 0.0)), hash31(i + vec3<f32>(1.0, 0.0, 0.0)), u3.x),
+            mix(hash31(i + vec3<f32>(0.0, 1.0, 0.0)), hash31(i + vec3<f32>(1.0, 1.0, 0.0)), u3.x),
+            u3.y,
+        ),
+        mix(
+            mix(hash31(i + vec3<f32>(0.0, 0.0, 1.0)), hash31(i + vec3<f32>(1.0, 0.0, 1.0)), u3.x),
+            mix(hash31(i + vec3<f32>(0.0, 1.0, 1.0)), hash31(i + vec3<f32>(1.0, 1.0, 1.0)), u3.x),
+            u3.y,
+        ),
+        u3.z,
+    );
+}
+
+fn fbm3_sky(p_in: vec3<f32>) -> f32 {
+    var p = p_in;
+    var acc = 0.0;
+    var amp = 0.52;
+    for (var i = 0; i < 5; i = i + 1) {
+        acc += amp * vnoise3(p);
+        p = p * 2.07 + vec3<f32>(13.1, 7.7, 5.3);
+        amp *= 0.50;
+    }
+    return acc;
+}
+
+// Crisp single-layer 3D Voronoi starfield on the celestial sphere with Planck blackbody star colors
+fn star_layer(g_dir: vec3<f32>, cell_scale: f32, threshold: f32, brightness: f32, radius: f32) -> vec3<f32> {
+    let p = g_dir * cell_scale;
+    let id = floor(p);
+    let f = fract(p);
+    let rnd = hash33(id);
+    if (rnd.x < threshold) {
+        return vec3<f32>(0.0);
+    }
+    let center = vec3<f32>(0.18) + rnd * 0.64;
+    let d = length(f - center);
+    let core = exp(-(d * d) / max(radius * radius, 0.0004));
+    // Power-law stellar magnitude distribution (a few dazzling 1st-mag stars, many faint pinpoint stars)
+    let mag_u = (rnd.x - threshold) / max(1.0 - threshold, 0.01);
+    let mag = pow(mag_u, 2.8) * brightness;
+    // Realistic star temperature palette: blue-white O/B -> crisp white A/F -> warm golden K/M
+    let temp = rnd.y;
+    var star_col = mix(vec3<f32>(0.68, 0.82, 1.0), vec3<f32>(1.0, 0.98, 0.94), smoothstep(0.0, 0.58, temp));
+    star_col = mix(star_col, vec3<f32>(1.0, 0.78, 0.52), smoothstep(0.58, 1.0, temp));
+    return star_col * core * mag;
 }
 
 @fragment
@@ -84,10 +154,10 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         1.0,
     );
 
-    // Rich deep alpine cobalt zenith
+    // Rich deep alpine cobalt zenith (darkens cleanly into astronomical midnight indigo)
     let zenith_day = vec3<f32>(0.045, 0.145, 0.42);
     let zenith_gold = vec3<f32>(0.032, 0.095, 0.30);
-    let zenith_night = vec3<f32>(0.008, 0.015, 0.042);
+    let zenith_night = vec3<f32>(0.005, 0.010, 0.026);
     var zenith = mix(zenith_night, mix(zenith_day, zenith_gold, warm_beam_fac * 0.65 + twilight * 0.8), day_fac);
 
     // Horizon transitions smoothly from cool misty blue away from sun -> luminous peach/crimson fire when gate is open!
@@ -100,7 +170,7 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         warm_beam_fac * (0.28 + 0.72 * pow(sun_az_align, 1.6)),
     );
     let horiz_twi = mix(vec3<f32>(0.18, 0.16, 0.34), mix(vec3<f32>(0.62, 0.22, 0.28), fire_rgb * 0.82, u.sky_fire_color.w * 0.48), sun_az_align * clamp(beam_trans * 1.3, 0.0, 1.0));
-    var horizon = mix(vec3<f32>(0.02, 0.03, 0.06), horiz_day_gold, day_fac);
+    var horizon = mix(vec3<f32>(0.012, 0.020, 0.044), horiz_day_gold, day_fac);
     horizon = mix(horizon, horiz_twi, twilight * 0.65 * (1.0 - overcast * 0.85));
 
     // Overcast/storm background atmospheric scattering turns dim cool winter slate-grey (exact match to terrain mist!)
@@ -129,6 +199,105 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let sun_disc = smoothstep(0.99978, 0.99993, dot(dir, sun_dir)) * 6.0 * collimated * (1.0 - overcast * 0.98);
     let sun_col = mix(vec3<f32>(1.0, 0.95, 0.85), vec3<f32>(1.0, 0.56, 0.18), warm_beam_fac * 0.88 + twilight * 0.9 * (1.0 - overcast));
     sky += sun_col * (mie_wide * 0.55 + mie_core * 0.88 + sun_disc) * day_fac;
+
+    // -------------------------------------------------------------------------
+    // Astronomically Exact Night Sky: Milky Way Core, Great Rift Dust Lanes,
+    // 3D Starfield, Subtle Airglow & Phase-Lit Moon Disc!
+    // -------------------------------------------------------------------------
+    let night_vis = smoothstep(-2.5, -12.5, sun_el);
+    let clear_sky = 1.0 - clamp(overcast * 0.92 + u.weather_b.z * 0.18, 0.0, 0.96);
+    let horizon_ext = smoothstep(-0.02, 0.15, dir.y);
+
+    // Physical lunar sky-wash & real phase-lit Moon disc (visible from late golden hour through night)
+    let moon_vec = normalize(u.moon_dir.xyz + vec3<f32>(0.0, 1e-6, 0.0));
+    let moon_illum = clamp(u.moon_dir.w, 0.0, 1.0);
+    let moon_up = smoothstep(-0.02, 0.10, moon_vec.y);
+    let moon_wash = moon_up * moon_illum * (1.0 - overcast * 0.65);
+
+    if (night_vis > 0.01 && dir.y > -0.02) {
+        // Transform world ray into exact Galactic coordinates (gx=l0/Core, gy=l+90/Cygnus, gz=NGP)
+        let gx = dot(dir, u.gal_center.xyz);
+        let gy = dot(dir, u.gal_east.xyz);
+        let gz = dot(dir, u.gal_north.xyz);
+        let g_dir = normalize(vec3<f32>(gx, gy, gz));
+        let gal_lat = asin(clamp(g_dir.z, -1.0, 1.0));   // [-pi/2, +pi/2]
+        let gal_lon = atan2(g_dir.y, g_dir.x);            // [-pi, +pi], 0 = Sagittarius A* Core
+
+        // Subtle green-teal natural atmospheric airglow near low dark horizons
+        let airglow_band = smoothstep(0.01, 0.09, dir.y) * (1.0 - smoothstep(0.10, 0.34, dir.y));
+        sky += vec3<f32>(0.008, 0.022, 0.018) * airglow_band * night_vis * clear_sky * (1.0 - moon_wash * 0.5);
+
+        // Soft lunar sky-dome wash (bright Moon gently raises background blue & dims faint Milky Way dust)
+        let cos_moon = max(dot(dir, moon_vec), 0.0);
+        sky += vec3<f32>(0.016, 0.024, 0.045) * moon_wash * night_vis * (0.35 + 0.65 * pow(cos_moon, 2.0));
+
+        // 1. Milky Way Galactic Plane + Sagittarius A* Bulge + Cygnus/Carina Star Clouds
+        let mw_darkness = clamp(1.0 - moon_wash * 0.68, 0.22, 1.0);
+        let plane_broad = exp(-(gal_lat * gal_lat) / 0.056);
+        let plane_spine = exp(-(gal_lat * gal_lat) / 0.011);
+        // Core bulge centered at Sagittarius A* (gal_lon = 0, gal_lat = 0)
+        let core_lon = exp(-(gal_lon * gal_lon) / 0.30);
+        let core_bulge = core_lon * exp(-(gal_lat * gal_lat) / 0.022);
+        // Secondary Cygnus star cloud (l ≈ +1.30 rad / +75°) and Carina (l ≈ -1.22 rad / -70°)
+        let cyg_d = gal_lon - 1.30;
+        let car_d = gal_lon + 1.22;
+        let arm_clouds = 0.56 * exp(-(cyg_d * cyg_d) / 0.42) + 0.48 * exp(-(car_d * car_d) / 0.40);
+        let lon_profile = 0.30 + 0.88 * core_lon + arm_clouds;
+
+        // Multi-scale billowing stellar clouds & crisp dark Great Rift / Dark Horse dust lanes
+        let cloud_n = fbm3_sky(g_dir * 5.2 + vec3<f32>(1.7, -2.3, 0.9));
+        let detail_n = fbm3_sky(g_dir * 15.5 - vec3<f32>(4.1, 2.8, 1.4));
+        let rift_n = fbm3_sky(g_dir * 8.4 + vec3<f32>(0.0, gal_lat * 5.5, 2.4));
+        let dust_fine = fbm3_sky(g_dir * 19.0 + vec3<f32>(2.9, -1.7, 3.8));
+        // Great Rift dark dust lane hugs the galactic equator (`|b| < 4.5°`), strongest near Core -> Cygnus
+        let rift_offset = (rift_n - 0.5) * 0.078 + (dust_fine - 0.5) * 0.022;
+        let rift_band = exp(-((gal_lat - rift_offset) * (gal_lat - rift_offset)) / 0.0019);
+        let rift_mask = smoothstep(0.32, 0.68, rift_n * 0.72 + dust_fine * 0.28)
+            * rift_band
+            * (0.62 + 0.38 * smoothstep(-0.6, 1.5, gal_lon));
+        // Secondary Dark Horse / Pipe Nebula silhouette flanking the Galactic Core
+        let dark_horse = exp(-(((gal_lat - 0.062) * (gal_lat - 0.062)) / 0.0014 + ((gal_lon - 0.08) * (gal_lon - 0.08)) / 0.045))
+            * smoothstep(0.36, 0.66, dust_fine);
+        let dust_trans = 1.0 - clamp(rift_mask * 0.92 + dark_horse * 0.74, 0.0, 0.92);
+
+        // Photorealistic Milky Way color palette: deep indigo halo -> golden-amber core -> subtle H-alpha rose
+        let outer_halo_col = vec3<f32>(0.085, 0.125, 0.22) * plane_broad * (0.48 + 0.78 * cloud_n) * lon_profile;
+        let star_cloud_col = mix(vec3<f32>(0.36, 0.44, 0.60), vec3<f32>(0.90, 0.60, 0.34), core_lon * 0.86)
+            * plane_spine * (0.38 + 1.08 * cloud_n * detail_n * 1.48) * lon_profile;
+        let core_glow_col = vec3<f32>(0.96, 0.62, 0.32) * core_bulge * (0.55 + 0.85 * detail_n);
+        let h_alpha = vec3<f32>(0.68, 0.14, 0.28) * core_bulge * smoothstep(0.55, 0.79, detail_n) * 0.30;
+
+        let milky_way = (outer_halo_col * 0.38 * mix(1.0, dust_trans, 0.68)
+            + (star_cloud_col * 0.30 + core_glow_col * 0.30 + h_alpha) * dust_trans)
+            * night_vis * clear_sky * horizon_ext * mw_darkness;
+        sky += milky_way;
+
+        // 2. Three-tier 3D Celestial-Sphere Starfield (denser along the Milky Way band, crisp through dust gaps!)
+        let mw_star_boost = 1.0 + plane_broad * 1.85 * (0.35 + 0.65 * dust_trans);
+        let stars_bright = star_layer(g_dir, 58.0, 0.905, 1.95, 0.068);
+        let stars_med = star_layer(g_dir, 128.0, 0.86 - plane_broad * 0.09, 0.95 * mw_star_boost, 0.088);
+        let stars_fine = star_layer(g_dir, 240.0, 0.82 - plane_spine * 0.13, 0.50 * mw_star_boost, 0.105);
+        let star_vis = night_vis * clear_sky * smoothstep(-0.01, 0.11, dir.y);
+        sky += (stars_bright + (stars_med + stars_fine) * (0.45 + 0.55 * mw_darkness)) * star_vis;
+    }
+
+    // 3. Real Phase-Lit Moon Disc & Lunar Aureole (renders whenever Moon is above horizon!)
+    if (moon_vec.y > -0.02 && moon_illum > 0.02 && clear_sky > 0.08) {
+        let cos_m = dot(dir, moon_vec);
+        // Slightly magnified photographic 0.58° lunar angular radius so Moon reads crisply on wide lenses
+        let moon_ang_cos = 0.999935;
+        let moon_aureole = pow(max(cos_m, 0.0), 48.0) * 0.18 * moon_illum * (0.25 + 0.75 * night_vis) * clear_sky;
+        let moon_glow = pow(max(cos_m, 0.0), 650.0) * 0.55 * moon_illum * (0.25 + 0.75 * night_vis) * clear_sky;
+        sky += vec3<f32>(0.76, 0.83, 0.96) * (moon_aureole + moon_glow);
+        if (cos_m > moon_ang_cos - 0.00004) {
+            let disc = smoothstep(moon_ang_cos - 0.000035, moon_ang_cos + 0.00001, cos_m);
+            // Subtle lunar maria shading + phase limb brightness
+            let maria = 0.78 + 0.22 * vnoise3(dir * 95.0);
+            let lit_moon = vec3<f32>(0.94, 0.95, 0.98) * maria * (0.35 + 0.65 * moon_illum);
+            let moon_strength = mix(0.28, 1.85, night_vis + twilight * 0.6);
+            sky = mix(sky, lit_moon * moon_strength, disc * clear_sky);
+        }
+    }
 
     // Filmic ACES tonemap + exact linear->sRGB gamma encode
     let mapped = clamp((sky * (2.51 * sky + 0.03)) / (sky * (2.43 * sky + 0.59) + 0.14), vec3<f32>(0.0), vec3<f32>(1.0));

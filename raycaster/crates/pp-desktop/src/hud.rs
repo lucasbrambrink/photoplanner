@@ -211,6 +211,8 @@ pub struct HudState {
     pub advanced_pro_mode: bool,
     /// Inline ND filter stop density (`0`, `3`, `6`, `10` stops) on the Camera POV exposure bar.
     pub nd_filter_stops: u8,
+    /// Upward sky-pitch offset (`-15°..=+55°`) applied to the Camera POV PiP for astro / Milky Way framing.
+    pub pov_sky_tilt_deg: f32,
     pub shot_name_draft: String,
     pub show_custom_coords: bool,
     pub custom_lat_str: String,
@@ -240,6 +242,7 @@ impl Default for HudState {
             active_drawer: Some(HudDrawer::Brief),
             advanced_pro_mode: false,
             nd_filter_stops: 0,
+            pov_sky_tilt_deg: 0.0,
             shot_name_draft: String::new(),
             show_custom_coords: false,
             custom_lat_str: String::new(),
@@ -273,6 +276,7 @@ pub struct HudActions {
     pub step_day: i32,
     pub refresh_weather: bool,
     pub jump_hour: Option<f32>,
+    pub jump_milky_way: bool,
     pub stand_at_hit: Option<TerrainHit>,
     pub jump_to_trail_vantage: Option<(f64, f64)>,
     pub clear_clicked_hit: bool,
@@ -1018,9 +1022,9 @@ pub fn draw_hud(ctx: &egui::Context, hud: &mut HudState, hc: &mut HudContext<'_>
                             .size(11.5)
                             .color(Color32::from_rgb(254, 249, 195)),
                     );
-                    ui.spacing_mut().slider_width = 102.0;
+                    ui.spacing_mut().slider_width = 84.0;
                     ui.add(
-                        egui::Slider::new(hc.local_hour, 0.0..=23.5)
+                        egui::Slider::new(hc.local_hour, 0.0..=23.95)
                             .show_value(false)
                             .step_by(0.05),
                     );
@@ -1053,6 +1057,14 @@ pub fn draw_hud(ctx: &egui::Context, hud: &mut HudState, hc: &mut HudContext<'_>
                     .clicked()
                     {
                         actions.jump_hour = Some(hc.sunset_golden_hour);
+                    }
+                    if icon_pill_button(ui, UiIcon::Moon, "", hc.sun_el_deg < -10.0)
+                        .on_hover_text(
+                            "Jump to tonight's best dark-sky Milky Way hour & tilt up into the night sky",
+                        )
+                        .clicked()
+                    {
+                        actions.jump_milky_way = true;
                     }
                     let play_lbl = if hc.timelapse_playing {
                         "⏸"
@@ -1679,11 +1691,11 @@ fn draw_composition_card(
                 });
             });
 
-            // Continuous Focal Length Slider (20mm - 400mm) + Nested Lenses Toggle
+            // Continuous Focal Length Slider (14mm - 400mm) + Nested Lenses Toggle
             ui.horizontal(|ui| {
                 let mut f_mm = cone.focal_mm;
                 let resp = ui.add(
-                    egui::Slider::new(&mut f_mm, 20.0..=400.0)
+                    egui::Slider::new(&mut f_mm, 14.0..=400.0)
                         .logarithmic(true)
                         .fixed_decimals(0)
                         .suffix(" mm"),
@@ -1701,10 +1713,10 @@ fn draw_composition_card(
                 }
             });
 
-            // Quick standard focal length chips (20..400 mm)
+            // Quick standard focal length chips (14..400 mm, including 14mm ultra-wide astro)
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing = Vec2::new(3.0, 3.0);
-                for fl in [20.0_f32, 35.0, 50.0, 70.0, 135.0, 200.0, 400.0] {
+                for fl in [14.0_f32, 20.0, 35.0, 50.0, 70.0, 135.0, 200.0, 400.0] {
                     let active = (cone.focal_mm - fl).abs() <= 2.0;
                     if pill_button(ui, &format!("{:.0}", fl), active).clicked() {
                         actions.set_composition_focal_mm = Some(fl);
@@ -2470,11 +2482,19 @@ fn draw_camera_pov_pip(
 ) {
     let w = ui.available_width().clamp(250.0, 358.0);
     let h = (w * 2.0 / 3.0).round();
-    let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, h), egui::Sense::click());
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, h), egui::Sense::click_and_drag());
+    if resp.dragged() {
+        let dy = resp.drag_delta().y;
+        if dy.abs() > 0.01 {
+            hud.pov_sky_tilt_deg = (hud.pov_sky_tilt_deg - dy * 0.28).clamp(-15.0, 55.0);
+        }
+    }
     if resp.double_clicked() {
         actions.preview_composition_shot = true;
     }
-    resp.on_hover_text("Live GPU 3:2 Camera Viewfinder · Double-click for Fullscreen Lens");
+    resp.on_hover_text(
+        "Live GPU 3:2 Camera Viewfinder · Drag up/down to tilt into the sky · Double-click for Fullscreen Lens",
+    );
 
     let p = ui.painter_at(rect);
     p.rect_filled(
@@ -2555,9 +2575,10 @@ fn draw_camera_pov_pip(
         }
     }
 
-    // 3. Projected Sun & Moon Sky Arc inside the PiP Camera Viewfinder!
-    let pov_cam =
+    // 3. Projected Sun & Moon Sky Arc inside the PiP Camera Viewfinder (matching active Sky Tilt)!
+    let mut pov_cam =
         SceneCamera::viewfinder_from_points(cone.origin_world, cone.target_world, cone.focal_mm);
+    pov_cam.look_pitch_deg = (pov_cam.look_pitch_deg + hud.pov_sky_tilt_deg).clamp(-75.0, 85.0);
     let max_pip_seg = rect.width() * 0.6;
     if hc.moon_arc.len() >= 2 {
         let m_stroke = Stroke::new(1.2, Color32::from_rgba_unmultiplied(216, 180, 254, 155));
@@ -2619,12 +2640,18 @@ fn draw_camera_pov_pip(
     }
 
     // 4. Crisp top-left lens badge + outer glass stroke
+    let tilt_tag = if hud.pov_sky_tilt_deg.abs() >= 0.5 {
+        format!(" · Sky {:+.0}°", hud.pov_sky_tilt_deg)
+    } else {
+        String::new()
+    };
     let top_tag = format!(
-        "{:.0}mm · {:.0}° {} · {:+.1}°",
+        "{:.0}mm · {:.0}° {} · {:+.1}°{}",
         cone.focal_mm,
         pov_cam.look_az_deg,
         compass_cardinal(pov_cam.look_az_deg),
-        pov_cam.look_pitch_deg
+        pov_cam.look_pitch_deg,
+        tilt_tag
     );
     let galley = p.layout_no_wrap(
         top_tag,
@@ -2653,53 +2680,90 @@ fn draw_camera_pov_pip(
         egui::StrokeKind::Inside,
     );
 
-    // 5. Compact Exposure + Inline ND Filter (0/3/6/10 stops) + Hyperfocal Strip
-    let (ev100, shutter_s, iso) = estimate_exposure_readout(
-        hc.sun_el_deg,
-        hc.active_visual.direct_transmittance,
-        hc.active_visual.storm_darkening,
-        hud.nd_filter_stops,
-    );
+    // 5. Compact Exposure (auto-switches to NPF / 500-Rule Astro Exposure at night!) + Sky Tilt + ND Strip
     let f_mm = cone.focal_mm.clamp(14.0, 400.0);
-    let hf_ft = ((f_mm * f_mm) / (8.0 * 0.030 * 1000.0) + f_mm / 1000.0) * 3.28084;
-    let hf_str = if hf_ft >= 100.0 {
-        format!("{:.0} ft", hf_ft)
+    if hc.sun_el_deg < -6.0 {
+        // NPF rule (45MP FF 4.35µm pixel pitch, f/2.0 wide-open astro glass) for pinpoint stars
+        let npf_s = ((35.0 * 2.0 + 30.0 * 4.35) / f_mm).clamp(0.5, 30.0);
+        let rule500_s = (500.0 / f_mm).clamp(1.0, 30.0);
+        let astro_iso = if hc.moon_el_deg > 8.0 && hc.moon_illum_frac > 0.35 {
+            1600
+        } else {
+            3200
+        };
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 4.0;
+            ui.label(
+                egui::RichText::new(format!(
+                    "Astro f/2.0 · {:.0}s (NPF) / {:.0}s (500) · ISO {} · {:.0}mm",
+                    npf_s, rule500_s, astro_iso, f_mm
+                ))
+                .monospace()
+                .size(9.1)
+                .color(Color32::from_rgb(196, 181, 253)),
+            );
+        });
     } else {
-        format!("{:.1} ft", hf_ft)
-    };
-    let nd_tag = if hud.nd_filter_stops > 0 {
-        format!(" (ND{})", hud.nd_filter_stops)
-    } else {
-        String::new()
-    };
-    ui.horizontal(|ui| {
-        ui.spacing_mut().item_spacing.x = 4.0;
-        ui.label(
-            egui::RichText::new(format!(
-                "f/8 · {}{} · ISO {} · EV {:.1} · HF {}",
-                shutter_s, nd_tag, iso, ev100, hf_str
-            ))
-            .monospace()
-            .size(9.1)
-            .color(if hud.nd_filter_stops > 0 {
-                Color32::from_rgb(125, 211, 252)
-            } else {
-                Color32::from_rgb(186, 204, 224)
-            }),
+        let (ev100, shutter_s, iso) = estimate_exposure_readout(
+            hc.sun_el_deg,
+            hc.active_visual.direct_transmittance,
+            hc.active_visual.storm_darkening,
+            hud.nd_filter_stops,
         );
-    });
+        let hf_ft = ((f_mm * f_mm) / (8.0 * 0.030 * 1000.0) + f_mm / 1000.0) * 3.28084;
+        let hf_str = if hf_ft >= 100.0 {
+            format!("{:.0} ft", hf_ft)
+        } else {
+            format!("{:.1} ft", hf_ft)
+        };
+        let nd_tag = if hud.nd_filter_stops > 0 {
+            format!(" (ND{})", hud.nd_filter_stops)
+        } else {
+            String::new()
+        };
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 4.0;
+            ui.label(
+                egui::RichText::new(format!(
+                    "f/8 · {}{} · ISO {} · EV {:.1} · HF {}",
+                    shutter_s, nd_tag, iso, ev100, hf_str
+                ))
+                .monospace()
+                .size(9.1)
+                .color(if hud.nd_filter_stops > 0 {
+                    Color32::from_rgb(125, 211, 252)
+                } else {
+                    Color32::from_rgb(186, 204, 224)
+                }),
+            );
+        });
+    }
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 3.0;
+        ui.label(
+            egui::RichText::new("Sky Tilt:")
+                .size(9.2)
+                .color(Color32::from_rgb(148, 163, 184)),
+        );
+        for (deg, lbl) in [(0.0_f32, "0°"), (15.0, "+15°"), (30.0, "+30°"), (45.0, "+45°")] {
+            if pill_button(ui, lbl, (hud.pov_sky_tilt_deg - deg).abs() < 2.5)
+                .on_hover_text("Tilt Camera POV upward into the sky (or drag vertically on the preview)")
+                .clicked()
+            {
+                hud.pov_sky_tilt_deg = deg;
+            }
+        }
+        ui.separator();
         ui.label(
             egui::RichText::new("ND:")
                 .size(9.2)
                 .color(Color32::from_rgb(148, 163, 184)),
         );
         for (stops, lbl, tip) in [
-            (0u8, "Off", "No ND filter (native exposure)"),
-            (3, "3-stop", "ND8 (8× shutter — silky streams)"),
-            (6, "6-stop", "ND64 (64× shutter — smooth ocean/clouds)"),
-            (10, "10-stop", "ND1000 (1024× shutter — glassy water & streaked clouds)"),
+            (0u8, "0", "No ND filter (native exposure)"),
+            (3, "3", "ND8 (8× shutter — silky streams)"),
+            (6, "6", "ND64 (64× shutter — smooth ocean/clouds)"),
+            (10, "10", "ND1000 (1024× shutter — glassy water & streaked clouds)"),
         ] {
             if pill_button(ui, lbl, hud.nd_filter_stops == stops)
                 .on_hover_text(tip)
@@ -5566,6 +5630,12 @@ fn draw_astro_tab(ui: &mut egui::Ui, hc: &HudContext<'_>, actions: &mut HudActio
             if icon_pill_button(ui, UiIcon::Refresh, "Recompute", false).clicked() {
                 actions.request_astro_calendar = true;
             }
+            if pill_button(ui, "Preview Sky", hc.sun_el_deg < -10.0)
+                .on_hover_text("Jump to tonight's peak dark-sky Milky Way hour and tilt up into the night sky")
+                .clicked()
+            {
+                actions.jump_milky_way = true;
+            }
             if hc.astro_loading {
                 ui.spinner();
             }
@@ -6038,7 +6108,7 @@ fn draw_scene_tab(ui: &mut egui::Ui, hc: &mut HudContext<'_>, actions: &mut HudA
     if hc.camera.mode == CameraMode::Viewfinder {
         ui.add_space(4.0);
         ui.horizontal_wrapped(|ui| {
-            for fl in [16.0, 24.0, 35.0, 50.0, 85.0, 135.0, 200.0] {
+            for fl in [14.0, 20.0, 24.0, 35.0, 50.0, 85.0, 135.0, 200.0] {
                 if pill_button(
                     ui,
                     &format!("{:.0}mm", fl),
@@ -6050,6 +6120,18 @@ fn draw_scene_tab(ui: &mut egui::Ui, hc: &mut HudContext<'_>, actions: &mut HudA
                 }
             }
         });
+        ui.add(
+            egui::Slider::new(&mut hc.camera.look_pitch_deg, -65.0..=85.0)
+                .suffix("°")
+                .text("Sky Pitch (tilt up to zenith)"),
+        );
+    } else if hc.camera.mode == CameraMode::Orbit {
+        ui.add_space(3.0);
+        ui.add(
+            egui::Slider::new(&mut hc.camera.pitch_deg, -32.0..=84.0)
+                .suffix("°")
+                .text("Orbit Tilt (negative = look up into sky)"),
+        );
     }
 
     ui.add_space(6.0);

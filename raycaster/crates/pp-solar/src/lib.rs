@@ -574,6 +574,146 @@ pub fn galactic_core_position(lat_deg: f64, lon_deg: f64, dt: DateTime<Utc>) -> 
     }
 }
 
+/// Converts J2000 equatorial `(ra_deg, dec_deg)` with first-order precession to a unit vector
+/// in PhotoPlanner's right-handed world frame `(+X East, +Y Up, +Z South)` for `(lat, lon, dt)`.
+fn equatorial_j2000_to_world_eus(
+    ra0_deg: f64,
+    dec0_deg: f64,
+    lat_deg: f64,
+    lon_deg: f64,
+    dt: DateTime<Utc>,
+) -> [f64; 3] {
+    let jd = julian_day(dt);
+    let t = (jd - 2451545.0) / 36525.0;
+    let years = t * 100.0;
+    let ra0_rad = ra0_deg.to_radians();
+    let dec0_rad = dec0_deg.to_radians();
+    let d_ra_deg = (0.012812 + 0.005567 * ra0_rad.sin() * dec0_rad.tan()) * years;
+    let d_dec_deg = 0.005567 * ra0_rad.cos() * years;
+
+    let ra_deg = (ra0_deg + d_ra_deg).rem_euclid(360.0);
+    let dec_rad = (dec0_deg + d_dec_deg).to_radians();
+    let gmst_deg = (280.46061837
+        + 360.98564736629 * (jd - 2451545.0)
+        + 0.000387933 * t * t)
+        .rem_euclid(360.0);
+    let lst_deg = (gmst_deg + lon_deg).rem_euclid(360.0);
+    let ha_rad = ((lst_deg - ra_deg + 540.0).rem_euclid(360.0) - 180.0).to_radians();
+    let lat_rad = lat_deg.to_radians();
+
+    let east = -dec_rad.cos() * ha_rad.sin();
+    let up = lat_rad.sin() * dec_rad.sin() + lat_rad.cos() * dec_rad.cos() * ha_rad.cos();
+    let south = lat_rad.sin() * dec_rad.cos() * ha_rad.cos() - lat_rad.cos() * dec_rad.sin();
+    let len = (east * east + up * up + south * south).sqrt().max(1e-12);
+    [east / len, up / len, south / len]
+}
+
+/// Returns the exact orthonormal Galactic coordinate basis `(gal_center, gal_east, gal_north)`
+/// in PhotoPlanner's right-handed world axes `(+X East, +Y Up, +Z South)` at `(lat, lon, dt)`:
+/// - `gal_center`: `(l = 0°, b = 0°)` Sagittarius A* Galactic Core
+/// - `gal_east`:   `(l = +90°, b = 0°)` Cygnus arm along the Galactic Plane
+/// - `gal_north`:  `(b = +90°)` North Galactic Pole
+pub fn galactic_frame_world_axes(
+    lat_deg: f64,
+    lon_deg: f64,
+    dt: DateTime<Utc>,
+) -> ([f32; 3], [f32; 3], [f32; 3]) {
+    let gc = equatorial_j2000_to_world_eus(266.4168, -29.0078, lat_deg, lon_deg, dt);
+    let ngp_raw = equatorial_j2000_to_world_eus(192.8595, 27.1283, lat_deg, lon_deg, dt);
+    // Gram-Schmidt orthogonalize NGP against GC (removes sub-arcminute J2000 rounding)
+    let dot_gn = gc[0] * ngp_raw[0] + gc[1] * ngp_raw[1] + gc[2] * ngp_raw[2];
+    let gn_u = [
+        ngp_raw[0] - dot_gn * gc[0],
+        ngp_raw[1] - dot_gn * gc[1],
+        ngp_raw[2] - dot_gn * gc[2],
+    ];
+    let gn_len = (gn_u[0] * gn_u[0] + gn_u[1] * gn_u[1] + gn_u[2] * gn_u[2])
+        .sqrt()
+        .max(1e-12);
+    let gn = [gn_u[0] / gn_len, gn_u[1] / gn_len, gn_u[2] / gn_len];
+    // Right-handed cross product: gn x gc = (l = +90°, b = 0°) Cygnus
+    let ge = [
+        gn[1] * gc[2] - gn[2] * gc[1],
+        gn[2] * gc[0] - gn[0] * gc[2],
+        gn[0] * gc[1] - gn[1] * gc[0],
+    ];
+    (
+        [gc[0] as f32, gc[1] as f32, gc[2] as f32],
+        [ge[0] as f32, ge[1] as f32, ge[2] as f32],
+        [gn[0] as f32, gn[1] as f32, gn[2] as f32],
+    )
+}
+
+/// Scans tonight's astronomical dark hours (`sun_el < -11°`) in 15-min steps to find the peak
+/// Milky Way composition hour, returning `(best_local_hour, aim_az_deg, aim_el_deg)`.
+/// Prefers the Galactic Core when it rises above horizon; during winter (when Sgr A* stays below
+/// horizon at mid-northern latitudes), aims at the highest bright Milky Way plane sector instead!
+pub fn best_milky_way_hour_for_date(
+    lat_deg: f64,
+    lon_deg: f64,
+    date_str: &str,
+    utc_offset_seconds: i32,
+) -> (f32, f32, f32) {
+    let naive = NaiveDate::parse_from_str(date_str, "%Y-%m-%d")
+        .unwrap_or_else(|_| Utc::now().date_naive());
+    let mut best_score = f64::NEG_INFINITY;
+    let mut best_hr = 22.5_f32;
+    let mut best_az = 180.0_f32;
+    let mut best_el = 25.0_f32;
+
+    // Scan all 96 quarter-hours (00:00 .. 23:45)
+    for q in 0..96 {
+        let hr = q as f64 * 0.25;
+        let dt = local_date_hour_to_utc(naive, hr, utc_offset_seconds);
+        let sp = solar_position(lat_deg, lon_deg, dt);
+        if sp.apparent_elevation_deg > -11.0 {
+            continue;
+        }
+        let mp = lunar_position(lat_deg, lon_deg, dt);
+        let moon_penalty = if mp.apparent_elevation_deg > 0.0 {
+            mp.illuminated_fraction * 22.0
+        } else {
+            0.0
+        };
+        let gc = galactic_core_position(lat_deg, lon_deg, dt);
+        if gc.apparent_elevation_deg > 3.0 {
+            // Core is visible above horizon: strongly reward optimal 12°..38° framing height!
+            let sc = 100.0 + gc.apparent_elevation_deg.min(42.0) * 1.4 - moon_penalty;
+            if sc > best_score {
+                best_score = sc;
+                best_hr = hr as f32;
+                best_az = gc.azimuth_deg as f32;
+                best_el = (gc.apparent_elevation_deg as f32).clamp(12.0, 48.0);
+            }
+        } else {
+            // Winter / off-core night: pick the highest bright Cygnus/Perseus/Orion Milky Way plane point!
+            let (gc_v, ge_v, _) = galactic_frame_world_axes(lat_deg, lon_deg, dt);
+            let mut best_plane_el = -90.0_f32;
+            let mut best_plane_az = 180.0_f32;
+            for step in 0..16 {
+                let l = (step as f32) * (std::f32::consts::TAU / 16.0);
+                let px = gc_v[0] * l.cos() + ge_v[0] * l.sin();
+                let py = gc_v[1] * l.cos() + ge_v[1] * l.sin();
+                let pz = gc_v[2] * l.cos() + ge_v[2] * l.sin();
+                let el = py.clamp(-1.0, 1.0).asin().to_degrees();
+                if el > best_plane_el && el < 58.0 {
+                    best_plane_el = el;
+                    best_plane_az = px.atan2(-pz).to_degrees().rem_euclid(360.0);
+                }
+            }
+            let evening_pref = if !(2.0..=5.0).contains(&hr) { 6.0 } else { 0.0 };
+            let sc = 30.0 + best_plane_el as f64 * 0.6 + evening_pref - moon_penalty;
+            if sc > best_score {
+                best_score = sc;
+                best_hr = hr as f32;
+                best_az = best_plane_az;
+                best_el = best_plane_el.clamp(16.0, 45.0);
+            }
+        }
+    }
+    (best_hr, best_az, best_el)
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum CelestialBody {
     Sun,
@@ -1039,6 +1179,49 @@ mod tests {
             elapsed_ms < 250.0,
             "Alignment search should be fast, took {:.1} ms",
             elapsed_ms
+        );
+    }
+
+    #[test]
+    fn test_galactic_frame_world_axes_matches_galactic_core_position() {
+        // Summer solstice dark night in Yosemite (June 15, 2026 07:00 UTC = 00:00 PDT): Core high in South!
+        let dt = Utc.with_ymd_and_hms(2026, 6, 15, 7, 0, 0).unwrap();
+        let (gc, ge, gn) = galactic_frame_world_axes(37.7459, -119.5332, dt);
+        let pos = galactic_core_position(37.7459, -119.5332, dt);
+
+        // Verify orthonormal basis
+        let dot = |a: [f32; 3], b: [f32; 3]| a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+        assert!((dot(gc, gc) - 1.0).abs() < 1e-4);
+        assert!((dot(ge, ge) - 1.0).abs() < 1e-4);
+        assert!((dot(gn, gn) - 1.0).abs() < 1e-4);
+        assert!(dot(gc, ge).abs() < 1e-4);
+        assert!(dot(gc, gn).abs() < 1e-4);
+        assert!(dot(ge, gn).abs() < 1e-4);
+
+        // Verify gc world vector matches galactic_core_position (az, geometric elev) within 0.1 deg!
+        let el_deg = gc[1].clamp(-1.0, 1.0).asin().to_degrees() as f64;
+        let az_deg = (gc[0].atan2(-gc[2]).to_degrees().rem_euclid(360.0)) as f64;
+        assert!(
+            (el_deg - pos.geometric_elevation_deg).abs() < 0.15,
+            "Galactic center elev mismatch: {:.2} vs {:.2}",
+            el_deg,
+            pos.geometric_elevation_deg
+        );
+        let daz = ((az_deg - pos.azimuth_deg + 540.0).rem_euclid(360.0) - 180.0).abs();
+        assert!(
+            daz < 0.15,
+            "Galactic center azimuth mismatch: {:.2} vs {:.2}",
+            az_deg,
+            pos.azimuth_deg
+        );
+
+        // Best Milky Way hour in mid-June Yosemite should find high southern core!
+        let (hr, az, el) = best_milky_way_hour_for_date(37.7459, -119.5332, "2026-06-15", -7 * 3600);
+        assert!(el > 18.0, "Expected high June Galactic Core (>18°), got {:.1}° at {:.2}h", el, hr);
+        assert!(
+            (130.0..=230.0).contains(&az),
+            "Expected Southern sky Galactic Core azimuth, got {:.1}°",
+            az
         );
     }
 }
