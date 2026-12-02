@@ -61,10 +61,10 @@ use std::sync::mpsc::{self, Receiver};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 use trails::{
-    build_shaded_trail_inputs, compute_trail_visibilities, discover_and_enrich_trails,
-    inspect_clicked_spot, recommend_hidden_gem_spots, refresh_trail_light_categories,
-    snap_click_to_nearest_trail, HiddenGemRecommendation, HikeDistanceRange, HikingPace,
-    PhotoTrail, SpotInspectionReport,
+    build_shaded_trail_inputs, build_trail_hike_profile, compute_trail_visibilities,
+    discover_and_enrich_trails, export_trail_gpx, inspect_clicked_spot, recommend_hidden_gem_spots,
+    refresh_trail_light_categories, snap_click_to_nearest_trail, HiddenGemRecommendation,
+    HikeDistanceRange, HikingPace, PhotoTrail, SpotInspectionReport, TrailHikeProfile,
 };
 use trip_packs::{
     load_saved_shots, load_trip_bundle, save_saved_shots, write_trip_bundle, OfflineTripBundle,
@@ -272,6 +272,7 @@ fn compute_solar_golden_hours(
     (sr_golden, ss_golden)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_trails_geometry(
     scene: &TerrainSceneData,
     trails: &[PhotoTrail],
@@ -280,6 +281,7 @@ fn build_trails_geometry(
     sun_az_deg: f32,
     sun_el_deg: f32,
     sky_transmittance: f32,
+    selected_trail_name: Option<&str>,
 ) -> Vec<pp_render::TrailVertex> {
     let inputs = build_shaded_trail_inputs(
         trails,
@@ -288,6 +290,7 @@ fn build_trails_geometry(
         sun_az_deg,
         sun_el_deg,
         sky_transmittance,
+        selected_trail_name,
     );
     scene.build_colored_trail_ribbons(&inputs)
 }
@@ -832,6 +835,7 @@ fn run_headless_screenshot(cli: &Cli, out_path: &std::path::Path) -> Result<()> 
             sun_az,
             eval_el,
             visual.direct_transmittance,
+            None,
         )
     } else {
         Vec::new()
@@ -957,6 +961,8 @@ fn run_headless_screenshot(cli: &Cli, out_path: &std::path::Path) -> Result<()> 
         light_ray_opacity: cli.ray_opacity,
         show_volumetric_clouds: !cli.no_clouds,
         composition_cone: if cli.viewfinder { None } else { composition_cone },
+        sky_fire_rgb: [1.0, 0.44, 0.20],
+        alpenglow_fire_boost: visual.sky_fire_intensity * 0.85,
         weather: visual,
     };
 
@@ -1187,6 +1193,13 @@ struct PhotoPlannerApp {
     hidden_gems: Vec<HiddenGemRecommendation>,
     hiking_pace: HikingPace,
     hike_distance_range: HikeDistanceRange,
+    selected_trail_name: Option<String>,
+    selected_trail_profile: Option<TrailHikeProfile>,
+    gpx_export_status: Option<String>,
+    timelapse_playing: bool,
+    timelapse_speed_idx: u8,
+    timelapse_range: (f32, f32),
+    last_timelapse_tick: Instant,
     target_light_cutoff: Option<TerrainLightCutoff>,
     cached_cutoff_sig: Option<(u64, i64, i64, String)>,
     saved_shots: Vec<SavedShot>,
@@ -1353,6 +1366,13 @@ impl PhotoPlannerApp {
             hidden_gems: Vec::new(),
             hiking_pace: HikingPace::Standard,
             hike_distance_range: HikeDistanceRange::ANY,
+            selected_trail_name: None,
+            selected_trail_profile: None,
+            gpx_export_status: None,
+            timelapse_playing: false,
+            timelapse_speed_idx: 0,
+            timelapse_range: (15.5, 18.0),
+            last_timelapse_tick: now,
             target_light_cutoff: None,
             cached_cutoff_sig: None,
             saved_shots: load_saved_shots(),
@@ -1503,9 +1523,57 @@ impl PhotoPlannerApp {
         }
         refresh_trail_light_categories(&mut self.trails, t_lat, t_lon, sun_az as f64, sun_el as f64);
         let trans = self.current_sky_transmittance();
-        let verts = build_trails_geometry(&scene, &self.trails, t_lat, t_lon, sun_az, sun_el, trans);
+        let verts = build_trails_geometry(
+            &scene,
+            &self.trails,
+            t_lat,
+            t_lon,
+            sun_az,
+            sun_el,
+            trans,
+            self.selected_trail_name.as_deref(),
+        );
         self.renderer.upload_trails(&self.device, &verts);
         self.render_gen = self.render_gen.wrapping_add(1);
+    }
+
+    /// Rebuilds the mile-by-mile elevation, Fog/LCL breakout, and Snow-line profile for `self.selected_trail_name`.
+    fn refresh_selected_trail_profile(&mut self) {
+        let (Some(ref name), Some(ref sc)) = (&self.selected_trail_name, &self.scene_arc) else {
+            self.selected_trail_profile = None;
+            return;
+        };
+        let Some(tr) = self.trails.iter().find(|t| &t.name == name) else {
+            self.selected_trail_profile = None;
+            return;
+        };
+        let cloud_base_m = self
+            .cloud_telemetry
+            .as_ref()
+            .map(|t| t.lcl_altitude_m)
+            .or_else(|| {
+                self.weather_report
+                    .as_ref()
+                    .map(|r| r.verdict.visual_state.fog_top_m)
+                    .filter(|&m| m > 30.0)
+            });
+        let freezing_level_m = self
+            .cloud_telemetry
+            .as_ref()
+            .map(|t| t.freezing_level_m)
+            .or_else(|| {
+                self.weather_report
+                    .as_ref()
+                    .map(|r| r.verdict.visual_state.snow_line_m)
+                    .filter(|&m| m > 50.0)
+            });
+        self.selected_trail_profile = Some(build_trail_hike_profile(
+            tr,
+            sc,
+            cloud_base_m,
+            freezing_level_m,
+            self.hiking_pace,
+        ));
     }
 
     /// Recomputes instant 64-pt Line of Sight + Conditions-Aware Best Time(s) of Day for `self.clicked_hit`.
@@ -1765,6 +1833,10 @@ impl PhotoPlannerApp {
         self.target_light_cutoff = None;
         self.cached_cutoff_sig = None;
         self.loaded_offline_pack_note = None;
+        self.selected_trail_name = None;
+        self.selected_trail_profile = None;
+        self.gpx_export_status = None;
+        self.timelapse_playing = false;
         self.hud.field_card_status = None;
         self.last_interaction = Instant::now();
 
@@ -2793,6 +2865,34 @@ impl eframe::App for PhotoPlannerApp {
         }
         let window_focused = ctx.input(|i| i.viewport().focused).unwrap_or(true);
 
+        // Smooth Golden-Window Shadow-Sweep Time-Lapse (0% idle CPU/GPU when paused!)
+        if self.timelapse_playing {
+            let now_t = Instant::now();
+            let dt = (now_t - self.last_timelapse_tick)
+                .as_secs_f32()
+                .clamp(0.0, 0.25);
+            self.last_timelapse_tick = now_t;
+            let hrs_per_sec = match self.timelapse_speed_idx {
+                1 => 0.60, // 2x (36 min/sec)
+                2 => 1.20, // 4x (72 min/sec)
+                _ => 0.30, // 1x (18 min/sec)
+            };
+            let (lo, hi) = self.timelapse_range;
+            let span = (hi - lo).max(0.25);
+            let mut next_h = self.local_hour + dt * hrs_per_sec;
+            if next_h > hi || next_h < lo - 0.05 {
+                next_h = lo + (next_h - lo).rem_euclid(span);
+            }
+            self.local_hour = next_h.clamp(0.0, 23.95);
+            self.user_scrubbed_time = true;
+            self.last_interaction = now_t;
+            if (self.local_hour - self.last_trail_recolor_hour).abs() >= 0.12 && !self.trails.is_empty() {
+                self.last_trail_recolor_hour = self.local_hour;
+                self.rebuild_shaded_trails(false);
+            }
+            ctx.request_repaint_after(std::time::Duration::from_millis(33));
+        }
+
         let utc_off = self.weather_report.as_ref().map(|r| r.utc_offset_seconds);
         let (sun_az, sun_el) =
             compute_sun(self.lat, self.lon, &self.date_str, self.local_hour, utc_off);
@@ -2987,6 +3087,51 @@ impl eframe::App for PhotoPlannerApp {
                 } else {
                     self.composition_cone
                 };
+                let (sky_fire_rgb, alpenglow_fire_boost) = self
+                    .weather_report
+                    .as_ref()
+                    .and_then(|r| r.sky_dome_fire.as_ref())
+                    .filter(|_| self.weather_override == WeatherOverride::Live)
+                    .map(|sdf| {
+                        let use_alp = sun_el < 1.5;
+                        let best_sec = sdf.sectors.iter().max_by(|a, b| {
+                            let sa = if use_alp {
+                                a.alpenglow_fire_score
+                            } else {
+                                a.primary_fire_score
+                            };
+                            let sb = if use_alp {
+                                b.alpenglow_fire_score
+                            } else {
+                                b.primary_fire_score
+                            };
+                            sa.total_cmp(&sb)
+                        });
+                        let rgb = best_sec
+                            .map(|s| {
+                                if use_alp {
+                                    s.alpenglow_rgb
+                                } else {
+                                    s.primary_rgb
+                                }
+                            })
+                            .unwrap_or([1.0, 0.44, 0.20]);
+                        let sc = if use_alp {
+                            sdf.alpenglow_best_score
+                        } else {
+                            sdf.best_fire_score
+                        };
+                        let boost = ((sc as f32 - 35.0) / 55.0).clamp(0.0, 1.0);
+                        (
+                            [
+                                (0.65 + rgb[0] * 0.45).clamp(0.3, 1.2),
+                                (0.18 + rgb[1] * 0.55).clamp(0.15, 0.95),
+                                (0.12 + rgb[2] * 0.45).clamp(0.10, 0.75),
+                            ],
+                            boost.max(active_visual.sky_fire_intensity * 0.65),
+                        )
+                    })
+                    .unwrap_or(([1.0, 0.44, 0.20], active_visual.sky_fire_intensity * 0.72));
                 let params = FrameParams {
                     sun_azimuth_deg: sun_az,
                     sun_elevation_deg: sun_el,
@@ -3001,6 +3146,8 @@ impl eframe::App for PhotoPlannerApp {
                     light_ray_opacity: self.light_ray_opacity,
                     show_volumetric_clouds: self.show_volumetric_clouds,
                     composition_cone: visible_comp_cone,
+                    sky_fire_rgb,
+                    alpenglow_fire_boost,
                     weather: active_visual,
                 };
                 // Skip full 3D wgpu pass (terrain + 31k trees + 50k trail verts + volumetric cloud raymarch)
@@ -3435,6 +3582,14 @@ impl eframe::App for PhotoPlannerApp {
             trails_loading: self.trails_loading,
             hiking_pace: self.hiking_pace,
             hike_distance_range: self.hike_distance_range,
+            selected_trail_profile: self.selected_trail_profile.as_ref(),
+            gpx_export_status: self.gpx_export_status.as_deref(),
+            timelapse_playing: self.timelapse_playing,
+            timelapse_speed_label: match self.timelapse_speed_idx {
+                1 => "2×",
+                2 => "4×",
+                _ => "1×",
+            },
             target_light_cutoff: self.target_light_cutoff.as_ref(),
             saved_shots: &self.saved_shots,
             loaded_offline_pack_note: self.loaded_offline_pack_note.as_deref(),
@@ -3871,6 +4026,90 @@ impl eframe::App for PhotoPlannerApp {
                 ));
             }
         }
+        if actions.set_hiking_pace.is_some() && self.selected_trail_name.is_some() {
+            self.refresh_selected_trail_profile();
+        }
+        if let Some(tr_name) = actions.select_trail {
+            self.selected_trail_name = Some(tr_name);
+            self.gpx_export_status = None;
+            self.refresh_selected_trail_profile();
+            self.rebuild_shaded_trails(false);
+        }
+        if actions.clear_selected_trail {
+            self.selected_trail_name = None;
+            self.selected_trail_profile = None;
+            self.gpx_export_status = None;
+            self.rebuild_shaded_trails(false);
+        }
+        if let Some(tr_name) = actions.export_trail_gpx {
+            if let (Some(tr), Some(prof)) = (
+                self.trails.iter().find(|t| t.name == tr_name),
+                self.selected_trail_profile.as_ref(),
+            ) {
+                let (t_lat, t_lon, t_name) = self.active_target_coords();
+                match export_trail_gpx(tr, prof, t_lat, t_lon, &t_name, &self.date_str) {
+                    Ok(path) => {
+                        self.gpx_export_status = Some(format!(
+                            "Exported {}",
+                            path.file_name()
+                                .and_then(|n| n.to_str())
+                                .unwrap_or("route.gpx")
+                        ));
+                    }
+                    Err(e) => {
+                        self.gpx_export_status = Some(format!("GPX err: {}", e));
+                    }
+                }
+            }
+        }
+        if actions.jump_hour.is_some() {
+            self.timelapse_playing = false;
+        }
+        if actions.toggle_timelapse {
+            if self.timelapse_playing {
+                self.timelapse_playing = false;
+            } else {
+                // Pick Morning or Evening Golden Window based on current local hour!
+                let is_morning = self.local_hour < 12.0;
+                let (lo, hi) = if is_morning {
+                    let sr = self
+                        .target_light_cutoff
+                        .as_ref()
+                        .and_then(|c| c.official_sunrise_h)
+                        .unwrap_or((sunrise_golden_h - 0.35).max(4.5));
+                    let fl = self
+                        .target_light_cutoff
+                        .as_ref()
+                        .and_then(|c| c.true_first_light_h)
+                        .unwrap_or(sunrise_golden_h);
+                    ((sr - 0.45).max(0.0), (fl + 0.90).min(12.0))
+                } else {
+                    let co = self
+                        .target_light_cutoff
+                        .as_ref()
+                        .and_then(|c| c.true_cutoff_h)
+                        .unwrap_or(sunset_golden_h);
+                    let ss = self
+                        .target_light_cutoff
+                        .as_ref()
+                        .and_then(|c| c.official_sunset_h)
+                        .unwrap_or((sunset_golden_h + 0.35).min(22.0));
+                    ((co - 0.95).max(12.0), (ss + 0.55).min(23.9))
+                };
+                self.timelapse_range = (lo, hi.max(lo + 0.5));
+                if self.local_hour < self.timelapse_range.0
+                    || self.local_hour > self.timelapse_range.1
+                {
+                    self.local_hour = self.timelapse_range.0;
+                }
+                self.last_timelapse_tick = Instant::now();
+                self.timelapse_playing = true;
+                ctx.request_repaint();
+            }
+        }
+        if actions.cycle_timelapse_speed {
+            self.timelapse_speed_idx = (self.timelapse_speed_idx + 1) % 3;
+        }
 
         // Check if input or HUD controls mutated 3D scene state AFTER render_frame ran on this frame.
         let post_utc_off = self.weather_report.as_ref().map(|r| r.utc_offset_seconds);
@@ -3915,6 +4154,8 @@ impl eframe::App for PhotoPlannerApp {
             light_ray_opacity: self.light_ray_opacity,
             show_volumetric_clouds: self.show_volumetric_clouds,
             composition_cone: post_comp_cone,
+            sky_fire_rgb: [1.0, 0.44, 0.20],
+            alpenglow_fire_boost: post_active_vis.sky_fire_intensity * 0.72,
             weather: post_active_vis,
         };
         let post_fp = self.compute_frame_fingerprint(

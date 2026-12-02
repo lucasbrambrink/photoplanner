@@ -75,38 +75,41 @@ struct CatalogSpot {
     lon: f64,
     elev_m: f64,
     archetype: &'static str, // "coastal_ridge", "coastal_headland", "alpine_peak", "desert_canyon"
+    signature_hike_name: &'static str,
+    signature_hike_rt_mi: f32,
+    signature_gain_ft: u32,
 }
 
 const REGIONAL_CATALOG: &[CatalogSpot] = &[
     // Bay Area & Central Coast
-    CatalogSpot { id: "mt_tam", name: "Mt. Tamalpais East Peak", region: HuntRegion::BayArea, state: "CA", lat: 37.9235, lon: -122.5965, elev_m: 784.0, archetype: "coastal_ridge" },
-    CatalogSpot { id: "montara", name: "Montara Mountain North Peak", region: HuntRegion::BayArea, state: "CA", lat: 37.5619, lon: -122.4764, elev_m: 578.0, archetype: "coastal_ridge" },
-    CatalogSpot { id: "hawk_hill", name: "Marin Headlands · Hawk Hill", region: HuntRegion::BayArea, state: "CA", lat: 37.8270, lon: -122.4995, elev_m: 281.0, archetype: "coastal_headland" },
-    CatalogSpot { id: "point_reyes", name: "Point Reyes · Chimney Rock", region: HuntRegion::BayArea, state: "CA", lat: 37.9942, lon: -122.9718, elev_m: 120.0, archetype: "coastal_headland" },
-    CatalogSpot { id: "purisima", name: "Purisima Creek · Skyline Ridge", region: HuntRegion::BayArea, state: "CA", lat: 37.4365, lon: -122.3450, elev_m: 620.0, archetype: "coastal_ridge" },
-    CatalogSpot { id: "big_sur", name: "Big Sur · Garrapata Bluffs", region: HuntRegion::BayArea, state: "CA", lat: 36.4220, lon: -121.9255, elev_m: 140.0, archetype: "coastal_headland" },
+    CatalogSpot { id: "mt_tam", name: "Mt. Tamalpais East Peak", region: HuntRegion::BayArea, state: "CA", lat: 37.9235, lon: -122.5965, elev_m: 784.0, archetype: "coastal_ridge", signature_hike_name: "Plankwalk & Verna Dunshee Loop", signature_hike_rt_mi: 3.4, signature_gain_ft: 720 },
+    CatalogSpot { id: "montara", name: "Montara Mountain North Peak", region: HuntRegion::BayArea, state: "CA", lat: 37.5619, lon: -122.4764, elev_m: 578.0, archetype: "coastal_ridge", signature_hike_name: "North Peak Access Trail", signature_hike_rt_mi: 6.2, signature_gain_ft: 1850 },
+    CatalogSpot { id: "hawk_hill", name: "Marin Headlands · Hawk Hill", region: HuntRegion::BayArea, state: "CA", lat: 37.8270, lon: -122.4995, elev_m: 281.0, archetype: "coastal_headland", signature_hike_name: "Hawk Hill Summit Loop", signature_hike_rt_mi: 0.6, signature_gain_ft: 110 },
+    CatalogSpot { id: "point_reyes", name: "Point Reyes · Chimney Rock", region: HuntRegion::BayArea, state: "CA", lat: 37.9942, lon: -122.9718, elev_m: 120.0, archetype: "coastal_headland", signature_hike_name: "Chimney Rock Headlands", signature_hike_rt_mi: 1.8, signature_gain_ft: 220 },
+    CatalogSpot { id: "purisima", name: "Purisima Creek · Skyline Ridge", region: HuntRegion::BayArea, state: "CA", lat: 37.4365, lon: -122.3450, elev_m: 620.0, archetype: "coastal_ridge", signature_hike_name: "Grabtown Gulch Ridge", signature_hike_rt_mi: 4.2, signature_gain_ft: 890 },
+    CatalogSpot { id: "big_sur", name: "Big Sur · Garrapata Bluffs", region: HuntRegion::BayArea, state: "CA", lat: 36.4220, lon: -121.9255, elev_m: 140.0, archetype: "coastal_headland", signature_hike_name: "Soberanes Point & Whale Peak", signature_hike_rt_mi: 3.6, signature_gain_ft: 640 },
     // Sierra Nevada & Yosemite
-    CatalogSpot { id: "half_dome", name: "Yosemite · Half Dome / Glacier Pt", region: HuntRegion::Sierra, state: "CA", lat: 37.7459, lon: -119.5332, elev_m: 2694.0, archetype: "alpine_peak" },
-    CatalogSpot { id: "el_capitan", name: "Yosemite · El Capitan / Tunnel View", region: HuntRegion::Sierra, state: "CA", lat: 37.7341, lon: -119.6377, elev_m: 2307.0, archetype: "alpine_peak" },
-    CatalogSpot { id: "clouds_rest", name: "Yosemite · Clouds Rest Knife-Edge", region: HuntRegion::Sierra, state: "CA", lat: 37.7678, lon: -119.4894, elev_m: 3026.0, archetype: "alpine_peak" },
-    CatalogSpot { id: "alabama_hills", name: "Eastern Sierra · Mt. Whitney / Alabama Hills", region: HuntRegion::Sierra, state: "CA", lat: 36.6050, lon: -118.1200, elev_m: 1380.0, archetype: "alpine_peak" },
-    CatalogSpot { id: "tahoe_emerald", name: "Lake Tahoe · Emerald Bay / Maggie's Peak", region: HuntRegion::Sierra, state: "CA", lat: 38.9542, lon: -120.1102, elev_m: 2050.0, archetype: "alpine_peak" },
+    CatalogSpot { id: "half_dome", name: "Yosemite · Half Dome / Glacier Pt", region: HuntRegion::Sierra, state: "CA", lat: 37.7459, lon: -119.5332, elev_m: 2694.0, archetype: "alpine_peak", signature_hike_name: "Sentinel Dome & Taft Point", signature_hike_rt_mi: 4.8, signature_gain_ft: 1100 },
+    CatalogSpot { id: "el_capitan", name: "Yosemite · El Capitan / Tunnel View", region: HuntRegion::Sierra, state: "CA", lat: 37.7341, lon: -119.6377, elev_m: 2307.0, archetype: "alpine_peak", signature_hike_name: "Stanford Point via Pohono", signature_hike_rt_mi: 4.4, signature_gain_ft: 1350 },
+    CatalogSpot { id: "clouds_rest", name: "Yosemite · Clouds Rest Knife-Edge", region: HuntRegion::Sierra, state: "CA", lat: 37.7678, lon: -119.4894, elev_m: 3026.0, archetype: "alpine_peak", signature_hike_name: "Clouds Rest Trail", signature_hike_rt_mi: 13.5, signature_gain_ft: 2300 },
+    CatalogSpot { id: "alabama_hills", name: "Eastern Sierra · Mt. Whitney / Alabama Hills", region: HuntRegion::Sierra, state: "CA", lat: 36.6050, lon: -118.1200, elev_m: 1380.0, archetype: "alpine_peak", signature_hike_name: "Mobius Arch & Lone Pine Ridge", signature_hike_rt_mi: 1.2, signature_gain_ft: 150 },
+    CatalogSpot { id: "tahoe_emerald", name: "Lake Tahoe · Emerald Bay / Maggie's Peak", region: HuntRegion::Sierra, state: "CA", lat: 38.9542, lon: -120.1102, elev_m: 2050.0, archetype: "alpine_peak", signature_hike_name: "Maggie's Peak South", signature_hike_rt_mi: 3.8, signature_gain_ft: 1680 },
     // Tetons & Northern Rockies
-    CatalogSpot { id: "grand_teton", name: "Grand Teton · Schwabacher / Delta Lake", region: HuntRegion::Tetons, state: "WY", lat: 43.7412, lon: -110.8024, elev_m: 3150.0, archetype: "alpine_peak" },
-    CatalogSpot { id: "oxbow_bend", name: "Grand Teton · Mt. Moran / Oxbow Bend", region: HuntRegion::Tetons, state: "WY", lat: 43.8655, lon: -110.5476, elev_m: 2070.0, archetype: "alpine_peak" },
-    CatalogSpot { id: "wind_river", name: "Wind River Range · Cirque of the Towers", region: HuntRegion::Tetons, state: "WY", lat: 42.7755, lon: -109.2368, elev_m: 3320.0, archetype: "alpine_peak" },
-    CatalogSpot { id: "glacier_st_mary", name: "Glacier NP · Wild Goose Island", region: HuntRegion::Tetons, state: "MT", lat: 48.6860, lon: -113.5390, elev_m: 1410.0, archetype: "alpine_peak" },
+    CatalogSpot { id: "grand_teton", name: "Grand Teton · Schwabacher / Delta Lake", region: HuntRegion::Tetons, state: "WY", lat: 43.7412, lon: -110.8024, elev_m: 3150.0, archetype: "alpine_peak", signature_hike_name: "Delta Lake via Lupine Meadows", signature_hike_rt_mi: 7.4, signature_gain_ft: 2300 },
+    CatalogSpot { id: "oxbow_bend", name: "Grand Teton · Mt. Moran / Oxbow Bend", region: HuntRegion::Tetons, state: "WY", lat: 43.8655, lon: -110.5476, elev_m: 2070.0, archetype: "alpine_peak", signature_hike_name: "Hermitage Point Loop", signature_hike_rt_mi: 4.6, signature_gain_ft: 280 },
+    CatalogSpot { id: "wind_river", name: "Wind River Range · Cirque of the Towers", region: HuntRegion::Tetons, state: "WY", lat: 42.7755, lon: -109.2368, elev_m: 3320.0, archetype: "alpine_peak", signature_hike_name: "Big Sandy to Jackass Pass", signature_hike_rt_mi: 18.0, signature_gain_ft: 2400 },
+    CatalogSpot { id: "glacier_st_mary", name: "Glacier NP · Wild Goose Island", region: HuntRegion::Tetons, state: "MT", lat: 48.6860, lon: -113.5390, elev_m: 1410.0, archetype: "alpine_peak", signature_hike_name: "St. Mary Falls & Sun Point", signature_hike_rt_mi: 3.6, signature_gain_ft: 450 },
     // PNW Cascades & Coast
-    CatalogSpot { id: "mt_rainier", name: "Mt. Rainier · Paradise / Skyline", region: HuntRegion::Cascades, state: "WA", lat: 46.8523, lon: -121.7603, elev_m: 2250.0, archetype: "alpine_peak" },
-    CatalogSpot { id: "mt_hood", name: "Mt. Hood · Trillium Lake", region: HuntRegion::Cascades, state: "OR", lat: 45.2712, lon: -121.7388, elev_m: 1100.0, archetype: "alpine_peak" },
-    CatalogSpot { id: "hurricane_ridge", name: "Olympic NP · Hurricane Ridge", region: HuntRegion::Cascades, state: "WA", lat: 47.9692, lon: -123.4986, elev_m: 1597.0, archetype: "coastal_ridge" },
-    CatalogSpot { id: "cannon_beach", name: "Oregon Coast · Ecola / Haystack Rock", region: HuntRegion::Cascades, state: "OR", lat: 45.9186, lon: -123.9722, elev_m: 145.0, archetype: "coastal_headland" },
+    CatalogSpot { id: "mt_rainier", name: "Mt. Rainier · Paradise / Skyline", region: HuntRegion::Cascades, state: "WA", lat: 46.8523, lon: -121.7603, elev_m: 2250.0, archetype: "alpine_peak", signature_hike_name: "Skyline Loop to Panorama Pt", signature_hike_rt_mi: 4.5, signature_gain_ft: 1450 },
+    CatalogSpot { id: "mt_hood", name: "Mt. Hood · Trillium Lake", region: HuntRegion::Cascades, state: "OR", lat: 45.2712, lon: -121.7388, elev_m: 1100.0, archetype: "alpine_peak", signature_hike_name: "Trillium Lake Rim Loop", signature_hike_rt_mi: 2.0, signature_gain_ft: 80 },
+    CatalogSpot { id: "hurricane_ridge", name: "Olympic NP · Hurricane Ridge", region: HuntRegion::Cascades, state: "WA", lat: 47.9692, lon: -123.4986, elev_m: 1597.0, archetype: "coastal_ridge", signature_hike_name: "Hurricane Hill Trail", signature_hike_rt_mi: 3.4, signature_gain_ft: 820 },
+    CatalogSpot { id: "cannon_beach", name: "Oregon Coast · Ecola / Haystack Rock", region: HuntRegion::Cascades, state: "OR", lat: 45.9186, lon: -123.9722, elev_m: 145.0, archetype: "coastal_headland", signature_hike_name: "Ecola Point to Indian Beach", signature_hike_rt_mi: 3.8, signature_gain_ft: 560 },
     // Desert Southwest
-    CatalogSpot { id: "moab_arch", name: "Arches NP · Delicate Arch", region: HuntRegion::Southwest, state: "UT", lat: 38.7436, lon: -109.4993, elev_m: 1470.0, archetype: "desert_canyon" },
-    CatalogSpot { id: "zion_watchman", name: "Zion NP · Canyon Overlook & Watchman", region: HuntRegion::Southwest, state: "UT", lat: 37.2134, lon: -112.9404, elev_m: 1620.0, archetype: "desert_canyon" },
-    CatalogSpot { id: "bryce_rim", name: "Bryce Canyon · Inspiration Point", region: HuntRegion::Southwest, state: "UT", lat: 37.6140, lon: -112.1704, elev_m: 2470.0, archetype: "desert_canyon" },
-    CatalogSpot { id: "mesa_arch", name: "Canyonlands · Mesa Arch", region: HuntRegion::Southwest, state: "UT", lat: 38.3880, lon: -109.8635, elev_m: 1850.0, archetype: "desert_canyon" },
-    CatalogSpot { id: "grand_canyon", name: "Grand Canyon · Desert View / Hopi Pt", region: HuntRegion::Southwest, state: "AZ", lat: 36.0736, lon: -112.1549, elev_m: 2155.0, archetype: "desert_canyon" },
+    CatalogSpot { id: "moab_arch", name: "Arches NP · Delicate Arch", region: HuntRegion::Southwest, state: "UT", lat: 38.7436, lon: -109.4993, elev_m: 1470.0, archetype: "desert_canyon", signature_hike_name: "Delicate Arch Trail", signature_hike_rt_mi: 3.2, signature_gain_ft: 610 },
+    CatalogSpot { id: "zion_watchman", name: "Zion NP · Canyon Overlook & Watchman", region: HuntRegion::Southwest, state: "UT", lat: 37.2134, lon: -112.9404, elev_m: 1620.0, archetype: "desert_canyon", signature_hike_name: "Watchman Trail Overlook", signature_hike_rt_mi: 3.3, signature_gain_ft: 420 },
+    CatalogSpot { id: "bryce_rim", name: "Bryce Canyon · Inspiration Point", region: HuntRegion::Southwest, state: "UT", lat: 37.6140, lon: -112.1704, elev_m: 2470.0, archetype: "desert_canyon", signature_hike_name: "Navajo Loop & Queen's Garden", signature_hike_rt_mi: 3.1, signature_gain_ft: 650 },
+    CatalogSpot { id: "mesa_arch", name: "Canyonlands · Mesa Arch", region: HuntRegion::Southwest, state: "UT", lat: 38.3880, lon: -109.8635, elev_m: 1850.0, archetype: "desert_canyon", signature_hike_name: "Mesa Arch Rim Loop", signature_hike_rt_mi: 0.7, signature_gain_ft: 85 },
+    CatalogSpot { id: "grand_canyon", name: "Grand Canyon · Desert View / Hopi Pt", region: HuntRegion::Southwest, state: "AZ", lat: 36.0736, lon: -112.1549, elev_m: 2155.0, archetype: "desert_canyon", signature_hike_name: "Rim Trail to Shoshone Point", signature_hike_rt_mi: 2.2, signature_gain_ft: 180 },
 ];
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -127,6 +130,12 @@ pub struct RegionalHuntSpot {
     pub wind_mph: f64,
     pub causal_note: String,
     pub target_hour_local: usize,
+    #[serde(default)]
+    pub signature_hike_name: String,
+    #[serde(default)]
+    pub signature_hike_rt_mi: f32,
+    #[serde(default)]
+    pub signature_gain_ft: u32,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -297,7 +306,7 @@ pub fn run_regional_light_hunt(
         HuntScope::Region(r) => format!("reg_{}", r.code()),
         HuntScope::RadiusMiles(m) => format!("rad_{}_{:.1}_{:.1}", m, origin_lat, origin_lon),
     };
-    let cache_key = format!("hunt_v1_{}_{}_{}", scope_key, date_str, phase.label());
+    let cache_key = format!("hunt_v2_{}_{}_{}", scope_key, date_str, phase.label());
     if let Some(cached) = cache::get_json::<RegionalHuntReport>(cache_dir, &cache_key, 1200) {
         return Ok(cached);
     }
@@ -439,6 +448,9 @@ pub fn run_regional_light_hunt(
             wind_mph: (wind_kmh * 0.621371).round(),
             causal_note,
             target_hour_local: best_hr,
+            signature_hike_name: spec.signature_hike_name.to_string(),
+            signature_hike_rt_mi: spec.signature_hike_rt_mi,
+            signature_gain_ft: spec.signature_gain_ft,
         });
     }
 

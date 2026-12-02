@@ -33,6 +33,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 use tower_http::{compression::CompressionLayer, cors::CorsLayer};
@@ -51,23 +52,124 @@ struct Cli {
     prewarm: bool,
 }
 
+/// Bounded-capacity TTL response cache with atomic hit/miss telemetry for controlling upstream API costs.
+struct TtlCache<V: Clone> {
+    max_entries: usize,
+    ttl_secs: u64,
+    entries: RwLock<HashMap<String, (Instant, V)>>,
+    hits: AtomicU64,
+    misses: AtomicU64,
+}
+
+impl<V: Clone> TtlCache<V> {
+    fn new(max_entries: usize, ttl_secs: u64) -> Self {
+        Self {
+            max_entries: max_entries.max(8),
+            ttl_secs,
+            entries: RwLock::new(HashMap::new()),
+            hits: AtomicU64::new(0),
+            misses: AtomicU64::new(0),
+        }
+    }
+
+    fn get(&self, key: &str) -> Option<V> {
+        if let Ok(guard) = self.entries.read() {
+            if let Some((ts, val)) = guard.get(key) {
+                if ts.elapsed().as_secs() < self.ttl_secs {
+                    self.hits.fetch_add(1, Ordering::Relaxed);
+                    return Some(val.clone());
+                }
+            }
+        }
+        self.misses.fetch_add(1, Ordering::Relaxed);
+        None
+    }
+
+    fn put(&self, key: String, val: V) {
+        if let Ok(mut guard) = self.entries.write() {
+            if guard.len() >= self.max_entries && !guard.contains_key(&key) {
+                // Evict expired entries first; if still full, evict oldest entry
+                guard.retain(|_, (ts, _)| ts.elapsed().as_secs() < self.ttl_secs);
+                if guard.len() >= self.max_entries {
+                    if let Some(oldest_k) = guard
+                        .iter()
+                        .min_by_key(|(_, (ts, _))| *ts)
+                        .map(|(k, _)| k.clone())
+                    {
+                        guard.remove(&oldest_k);
+                    }
+                }
+            }
+            guard.insert(key, (Instant::now(), val));
+        }
+    }
+
+    fn stats(&self) -> CacheBucketStats {
+        let hits = self.hits.load(Ordering::Relaxed);
+        let misses = self.misses.load(Ordering::Relaxed);
+        let total = hits + misses;
+        CacheBucketStats {
+            entries: self.entries.read().map(|g| g.len()).unwrap_or(0),
+            max_entries: self.max_entries,
+            ttl_secs: self.ttl_secs,
+            hits,
+            misses,
+            hit_rate_pct: if total > 0 {
+                ((hits as f64 / total as f64) * 1000.0).round() / 10.0
+            } else {
+                0.0
+            },
+        }
+    }
+}
+
+#[derive(Serialize)]
+struct CacheBucketStats {
+    entries: usize,
+    max_entries: usize,
+    ttl_secs: u64,
+    hits: u64,
+    misses: u64,
+    hit_rate_pct: f64,
+}
+
 struct AppState {
     started_at: Instant,
     cache_dir: PathBuf,
     trails_cache_dir: PathBuf,
     tile_cache: Arc<TilePyramidCache>,
-    forecast_cache: RwLock<HashMap<String, (Instant, WeatherReport)>>,
-    hunt_cache: RwLock<HashMap<String, (Instant, RegionalHuntReport)>>,
+    forecast_cache: TtlCache<WeatherReport>,
+    hunt_cache: TtlCache<RegionalHuntReport>,
+    geocode_cache: TtlCache<Vec<pp_weather::geocode::PlaceSearchResult>>,
+    trails_cache: TtlCache<Vec<pp_trails::TrailRouteRecord>>,
+    webcams_cache: TtlCache<Vec<pp_weather::webcams::WebcamCandidate>>,
+    astro_cache: TtlCache<pp_weather::calendar::AstroCalendarReport>,
     prewarm_done: RwLock<usize>,
 }
 
 const FORECAST_TTL_SECS: u64 = 1200; // 20 minutes
 const HUNT_TTL_SECS: u64 = 900; // 15 minutes
+const GEOCODE_TTL_SECS: u64 = 604_800; // 7 days
+const TRAILS_TTL_SECS: u64 = 86_400; // 24 hours (protects OSM Overpass / USGS quotas)
+const WEBCAMS_TTL_SECS: u64 = 900; // 15 minutes
+const ASTRO_TTL_SECS: u64 = 21_600; // 6 hours
 
 fn quantize_forecast_key(lat: f64, lon: f64, date: &str, hour: usize) -> String {
     let qlat = (lat * 50.0).round() / 50.0; // ~2.2 km grid cell
     let qlon = (lon * 50.0).round() / 50.0;
     format!("{:.2}_{:.2}_{}_{:02}", qlat, qlon, date, hour.min(23))
+}
+
+fn json_with_cache_header<T: Serialize>(val: T, hit: bool) -> axum::response::Response {
+    (
+        StatusCode::OK,
+        [(
+            header::HeaderName::from_static("x-cache"),
+            if hit { "HIT" } else { "MISS" },
+        )],
+        Json(val),
+    )
+        .into_response()
 }
 
 #[derive(Serialize)]
@@ -78,26 +180,85 @@ struct HealthResponse {
     tile_source: String,
     cached_forecasts: usize,
     cached_hunts: usize,
+    cached_trails: usize,
+    upstream_calls_saved: u64,
     ram_tiles_elev: usize,
     ram_tiles_img: usize,
     prewarmed_corridors: usize,
 }
 
+#[derive(Serialize)]
+struct CacheStatsResponse {
+    uptime_secs: u64,
+    total_hits: u64,
+    total_misses: u64,
+    overall_hit_rate_pct: f64,
+    forecasts: CacheBucketStats,
+    hunts: CacheBucketStats,
+    trails: CacheBucketStats,
+    geocode: CacheBucketStats,
+    webcams: CacheBucketStats,
+    astro: CacheBucketStats,
+}
+
 async fn handle_health(State(st): State<Arc<AppState>>) -> Json<HealthResponse> {
     let (re, ri) = st.tile_cache.ram_tile_counts();
-    let fc = st.forecast_cache.read().map(|g| g.len()).unwrap_or(0);
-    let hc = st.hunt_cache.read().map(|g| g.len()).unwrap_or(0);
+    let fs = st.forecast_cache.stats();
+    let hs = st.hunt_cache.stats();
+    let ts = st.trails_cache.stats();
+    let saved = fs.hits
+        + hs.hits
+        + ts.hits
+        + st.geocode_cache.stats().hits
+        + st.webcams_cache.stats().hits
+        + st.astro_cache.stats().hits;
     let pw = st.prewarm_done.read().map(|g| *g).unwrap_or(0);
     Json(HealthResponse {
         status: "ok",
         version: env!("CARGO_PKG_VERSION"),
         uptime_secs: st.started_at.elapsed().as_secs(),
         tile_source: st.tile_cache.config.source_label.clone(),
-        cached_forecasts: fc,
-        cached_hunts: hc,
+        cached_forecasts: fs.entries,
+        cached_hunts: hs.entries,
+        cached_trails: ts.entries,
+        upstream_calls_saved: saved,
         ram_tiles_elev: re,
         ram_tiles_img: ri,
         prewarmed_corridors: pw,
+    })
+}
+
+async fn handle_stats(State(st): State<Arc<AppState>>) -> Json<CacheStatsResponse> {
+    let forecasts = st.forecast_cache.stats();
+    let hunts = st.hunt_cache.stats();
+    let trails = st.trails_cache.stats();
+    let geocode = st.geocode_cache.stats();
+    let webcams = st.webcams_cache.stats();
+    let astro = st.astro_cache.stats();
+    let total_hits =
+        forecasts.hits + hunts.hits + trails.hits + geocode.hits + webcams.hits + astro.hits;
+    let total_misses = forecasts.misses
+        + hunts.misses
+        + trails.misses
+        + geocode.misses
+        + webcams.misses
+        + astro.misses;
+    let total = total_hits + total_misses;
+    Json(CacheStatsResponse {
+        uptime_secs: st.started_at.elapsed().as_secs(),
+        total_hits,
+        total_misses,
+        overall_hit_rate_pct: if total > 0 {
+            ((total_hits as f64 / total as f64) * 1000.0).round() / 10.0
+        } else {
+            0.0
+        },
+        forecasts,
+        hunts,
+        trails,
+        geocode,
+        webcams,
+        astro,
     })
 }
 
@@ -122,12 +283,8 @@ async fn handle_forecast(
     let key = quantize_forecast_key(q.lat, q.lon, &date_str, hour);
 
     // 1. Instant RAM cache hit (<2 ms!)
-    if let Ok(guard) = st.forecast_cache.read() {
-        if let Some((ts, rep)) = guard.get(&key) {
-            if ts.elapsed().as_secs() < FORECAST_TTL_SECS {
-                return (StatusCode::OK, Json(rep.clone())).into_response();
-            }
-        }
+    if let Some(rep) = st.forecast_cache.get(&key) {
+        return json_with_cache_header(rep, true);
     }
 
     // 2. Cold miss: compute Tier-1 fast (~250ms), cache & return immediately, then upgrade to Tier-2 HRRR async!
@@ -143,9 +300,7 @@ async fn handle_forecast(
 
     match res {
         Ok(Ok(rep1)) => {
-            if let Ok(mut guard) = st.forecast_cache.write() {
-                guard.insert(key.clone(), (Instant::now(), rep1.clone()));
-            }
+            st.forecast_cache.put(key.clone(), rep1.clone());
             // Background Tier-2 HRRR 3 km + Corridor LUT upgrade so subsequent calls hit Tier-2 in <2 ms!
             let st_bg = Arc::clone(&st);
             let rep_bg = rep1.clone();
@@ -154,11 +309,9 @@ async fn handle_forecast(
                 let terrain = open_terrain_for_location(lat, lon, 28_000.0, &srtm_dir);
                 let engine = WeatherEngine::new(st_bg.cache_dir.clone());
                 let rep2 = engine.upgrade_to_tier2_hrrr(rep_bg, &terrain);
-                if let Ok(mut guard) = st_bg.forecast_cache.write() {
-                    guard.insert(key, (Instant::now(), rep2));
-                }
+                st_bg.forecast_cache.put(key, rep2);
             });
-            (StatusCode::OK, Json(rep1)).into_response()
+            json_with_cache_header(rep1, false)
         }
         Ok(Err(e)) => (StatusCode::BAD_GATEWAY, format!("Forecast error: {}", e)).into_response(),
         Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, format!("Task error: {}", e)).into_response(),
@@ -192,12 +345,8 @@ async fn handle_hunt(
         q.lat, q.lon, scope_str, date_str, phase
     );
 
-    if let Ok(guard) = st.hunt_cache.read() {
-        if let Some((ts, rep)) = guard.get(&key) {
-            if ts.elapsed().as_secs() < HUNT_TTL_SECS {
-                return (StatusCode::OK, Json(rep.clone())).into_response();
-            }
-        }
+    if let Some(rep) = st.hunt_cache.get(&key) {
+        return json_with_cache_header(rep, true);
     }
 
     let cache_dir = st.cache_dir.clone();
@@ -210,10 +359,8 @@ async fn handle_hunt(
 
     match res {
         Ok(Ok(rep)) => {
-            if let Ok(mut guard) = st.hunt_cache.write() {
-                guard.insert(key, (Instant::now(), rep.clone()));
-            }
-            (StatusCode::OK, Json(rep)).into_response()
+            st.hunt_cache.put(key, rep.clone());
+            json_with_cache_header(rep, false)
         }
         Ok(Err(e)) => (StatusCode::BAD_GATEWAY, format!("Hunt error: {}", e)).into_response(),
         Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, format!("Task error: {}", e)).into_response(),
@@ -229,11 +376,18 @@ async fn handle_geocode(
     State(st): State<Arc<AppState>>,
     Query(q): Query<GeocodeQuery>,
 ) -> impl IntoResponse {
+    let key = q.q.trim().to_lowercase();
+    if let Some(list) = st.geocode_cache.get(&key) {
+        return json_with_cache_header(list, true);
+    }
     let cache_dir = st.cache_dir.clone();
     let query = q.q;
     let res = tokio::task::spawn_blocking(move || search_places(&query, &cache_dir)).await;
     match res {
-        Ok(Ok(list)) => (StatusCode::OK, Json(list)).into_response(),
+        Ok(Ok(list)) => {
+            st.geocode_cache.put(key, list.clone());
+            json_with_cache_header(list, false)
+        }
         Ok(Err(e)) => (StatusCode::BAD_GATEWAY, format!("Geocode error: {}", e)).into_response(),
         Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, format!("Task error: {}", e)).into_response(),
     }
@@ -251,6 +405,10 @@ async fn handle_trails(
     Query(q): Query<TrailsQuery>,
 ) -> impl IntoResponse {
     let radius_km = q.radius_km.unwrap_or(10.5).clamp(1.0, 30.0);
+    let key = format!("{:.2}_{:.2}_{:.1}", q.lat, q.lon, radius_km);
+    if let Some(routes) = st.trails_cache.get(&key) {
+        return json_with_cache_header(routes, true);
+    }
     let tcache = st.trails_cache_dir.clone();
     let tile_cache = Arc::clone(&st.tile_cache);
     let lat = q.lat;
@@ -269,7 +427,10 @@ async fn handle_trails(
     })
     .await;
     match res {
-        Ok(Ok(routes)) => (StatusCode::OK, Json(routes)).into_response(),
+        Ok(Ok(routes)) => {
+            st.trails_cache.put(key, routes.clone());
+            json_with_cache_header(routes, false)
+        }
         Ok(Err(e)) => (StatusCode::INTERNAL_SERVER_ERROR, format!("Trails error: {}", e)).into_response(),
         Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, format!("Task error: {}", e)).into_response(),
     }
@@ -285,6 +446,10 @@ async fn handle_webcams(
     State(st): State<Arc<AppState>>,
     Query(q): Query<WebcamsQuery>,
 ) -> impl IntoResponse {
+    let key = format!("{:.2}_{:.2}", q.lat, q.lon);
+    if let Some(list) = st.webcams_cache.get(&key) {
+        return json_with_cache_header(list, true);
+    }
     let cache_dir = st.cache_dir.clone();
     let lat = q.lat;
     let lon = q.lon;
@@ -292,7 +457,10 @@ async fn handle_webcams(
         tokio::task::spawn_blocking(move || find_nearest_webcams(lat, lon, 90.0, 6, &cache_dir))
             .await;
     match res {
-        Ok(list) => (StatusCode::OK, Json(list)).into_response(),
+        Ok(list) => {
+            st.webcams_cache.put(key, list.clone());
+            json_with_cache_header(list, false)
+        }
         Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, format!("Task error: {}", e)).into_response(),
     }
 }
@@ -305,11 +473,18 @@ struct AstroQuery {
     name: Option<String>,
 }
 
-async fn handle_astro(Query(q): Query<AstroQuery>) -> impl IntoResponse {
+async fn handle_astro(
+    State(st): State<Arc<AppState>>,
+    Query(q): Query<AstroQuery>,
+) -> impl IntoResponse {
     let date_str = q
         .date
         .unwrap_or_else(|| Utc::now().format("%Y-%m-%d").to_string());
     let name = q.name.unwrap_or_else(|| "Custom Peak".to_string());
+    let key = format!("{:.2}_{:.2}_{}", q.lat, q.lon, date_str);
+    if let Some(rep) = st.astro_cache.get(&key) {
+        return json_with_cache_header(rep, true);
+    }
     let lat = q.lat;
     let lon = q.lon;
     let res = tokio::task::spawn_blocking(move || {
@@ -319,7 +494,10 @@ async fn handle_astro(Query(q): Query<AstroQuery>) -> impl IntoResponse {
     })
     .await;
     match res {
-        Ok(rep) => (StatusCode::OK, Json(rep)).into_response(),
+        Ok(rep) => {
+            st.astro_cache.put(key, rep.clone());
+            json_with_cache_header(rep, false)
+        }
         Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, format!("Task error: {}", e)).into_response(),
     }
 }
@@ -406,6 +584,7 @@ async fn handle_post_field_report(
 fn build_router(state: Arc<AppState>) -> Router {
     Router::new()
         .route("/v1/health", get(handle_health))
+        .route("/v1/stats", get(handle_stats))
         .route("/v1/forecast", get(handle_forecast))
         .route("/v1/hunt", get(handle_hunt))
         .route("/v1/geocode", get(handle_geocode))
@@ -444,9 +623,7 @@ async fn run_hourly_hrrr_prewarmer(state: Arc<AppState>) {
                 if let Ok(rep1) = engine.fetch_tier1_fast(lat, lon, elev, &d, hr, Some(&terrain)) {
                     let rep2 = engine.upgrade_to_tier2_hrrr(rep1, &terrain);
                     let key = quantize_forecast_key(lat, lon, &d, hr);
-                    if let Ok(mut g) = st_c.forecast_cache.write() {
-                        g.insert(key, (Instant::now(), rep2));
-                    }
+                    st_c.forecast_cache.put(key, rep2);
                     if let Ok(mut p) = st_c.prewarm_done.write() {
                         *p += 1;
                     }
@@ -470,8 +647,12 @@ async fn main() -> anyhow::Result<()> {
         cache_dir,
         trails_cache_dir,
         tile_cache: Arc::new(TilePyramidCache::default()),
-        forecast_cache: RwLock::new(HashMap::new()),
-        hunt_cache: RwLock::new(HashMap::new()),
+        forecast_cache: TtlCache::new(1024, FORECAST_TTL_SECS),
+        hunt_cache: TtlCache::new(512, HUNT_TTL_SECS),
+        geocode_cache: TtlCache::new(2048, GEOCODE_TTL_SECS),
+        trails_cache: TtlCache::new(512, TRAILS_TTL_SECS),
+        webcams_cache: TtlCache::new(512, WEBCAMS_TTL_SECS),
+        astro_cache: TtlCache::new(512, ASTRO_TTL_SECS),
         prewarm_done: RwLock::new(0),
     });
 
@@ -500,5 +681,22 @@ mod tests {
         assert_eq!(k1, k2);
         let k3 = quantize_forecast_key(37.9235, -122.5965, "2026-11-30", 17);
         assert_ne!(k1, k3);
+    }
+
+    #[test]
+    fn test_ttl_cache_bounds_capacity_and_tracks_hit_rate() {
+        let c: TtlCache<u32> = TtlCache::new(8, 300);
+        assert!(c.get("missing").is_none());
+        for i in 0..12u32 {
+            c.put(format!("k{}", i), i);
+        }
+        let st = c.stats();
+        assert!(st.entries <= 8, "Cache must remain bounded at max_entries=8, got {}", st.entries);
+        assert_eq!(c.get("k11"), Some(11));
+        assert_eq!(c.get("k11"), Some(11));
+        let st2 = c.stats();
+        assert_eq!(st2.hits, 2);
+        assert_eq!(st2.misses, 1);
+        assert!(st2.hit_rate_pct > 65.0);
     }
 }

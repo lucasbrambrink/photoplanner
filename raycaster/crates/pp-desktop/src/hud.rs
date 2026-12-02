@@ -16,6 +16,7 @@ use crate::icons::{
 use crate::landmarks::{LandmarkPreset, PRESET_LANDMARKS};
 use crate::trails::{
     HiddenGemRecommendation, HikeDistanceRange, HikingPace, PhotoTrail, SpotInspectionReport,
+    TrailHikeProfile,
 };
 use crate::trip_packs::SavedShot;
 use egui::{Align2, Color32, CornerRadius, Frame, Margin, Pos2, Rect, Stroke, Vec2};
@@ -300,6 +301,11 @@ pub struct HudActions {
     pub save_current_shot: Option<String>,
     pub load_saved_shot: Option<SavedShot>,
     pub delete_saved_shot: Option<String>,
+    pub select_trail: Option<String>,
+    pub clear_selected_trail: bool,
+    pub export_trail_gpx: Option<String>,
+    pub toggle_timelapse: bool,
+    pub cycle_timelapse_speed: bool,
 }
 
 pub struct HudContext<'a> {
@@ -341,6 +347,10 @@ pub struct HudContext<'a> {
     pub trails_loading: bool,
     pub hiking_pace: HikingPace,
     pub hike_distance_range: HikeDistanceRange,
+    pub selected_trail_profile: Option<&'a TrailHikeProfile>,
+    pub gpx_export_status: Option<&'a str>,
+    pub timelapse_playing: bool,
+    pub timelapse_speed_label: &'a str,
     pub target_light_cutoff: Option<&'a TerrainLightCutoff>,
     pub saved_shots: &'a [SavedShot],
     pub loaded_offline_pack_note: Option<&'a str>,
@@ -1044,7 +1054,153 @@ pub fn draw_hud(ctx: &egui::Context, hud: &mut HudState, hc: &mut HudContext<'_>
                     {
                         actions.jump_hour = Some(hc.sunset_golden_hour);
                     }
+                    let play_lbl = if hc.timelapse_playing {
+                        "⏸"
+                    } else {
+                        "▶ Golden"
+                    };
+                    if pill_button(ui, play_lbl, hc.timelapse_playing)
+                        .on_hover_text(
+                            "Animate 3D terrain shadows, clouds & Camera POV smoothly across the golden window",
+                        )
+                        .clicked()
+                    {
+                        actions.toggle_timelapse = true;
+                    }
+                    if hc.timelapse_playing
+                        && pill_button(ui, hc.timelapse_speed_label, true)
+                            .on_hover_text("Cycle shadow-sweep time-lapse speed (1× / 2× / 4×)")
+                            .clicked()
+                    {
+                        actions.cycle_timelapse_speed = true;
+                    }
                 });
+
+                // ROW 2b: Interactive 24h Burn-Index & True Light Cutoff Timeline Ribbon
+                {
+                    let bar_w = ui.available_width().clamp(240.0, 465.0);
+                    let (rect, resp) = ui.allocate_exact_size(
+                        Vec2::new(bar_w, 12.0),
+                        egui::Sense::click_and_drag(),
+                    );
+                    let p = ui.painter_at(rect);
+                    p.rect_filled(
+                        rect,
+                        CornerRadius::same(4),
+                        Color32::from_rgba_unmultiplied(15, 23, 42, 225),
+                    );
+                    let x_of = |hr: f32| -> f32 {
+                        rect.left() + (hr.clamp(0.0, 24.0) / 24.0) * rect.width()
+                    };
+                    let sr_off = hc
+                        .target_light_cutoff
+                        .and_then(|c| c.official_sunrise_h)
+                        .unwrap_or((hc.sunrise_golden_hour - 0.35).max(4.5));
+                    let ss_off = hc
+                        .target_light_cutoff
+                        .and_then(|c| c.official_sunset_h)
+                        .unwrap_or((hc.sunset_golden_hour + 0.35).min(21.5));
+                    let seg_w = rect.width() / 48.0;
+                    for slot in 0..48 {
+                        let hr = (slot as f32 + 0.5) * 0.5;
+                        let col = if hr < sr_off - 0.55 || hr > ss_off + 0.55 {
+                            Color32::from_rgba_unmultiplied(15, 23, 52, 215)
+                        } else if hr < sr_off || hr > ss_off {
+                            Color32::from_rgba_unmultiplied(45, 76, 148, 200)
+                        } else {
+                            let near_gold =
+                                ((hr - sr_off).abs() < 1.1) || ((hr - ss_off).abs() < 1.1);
+                            if near_gold {
+                                let sc = hc
+                                    .weather
+                                    .map(|r| {
+                                        r.verdict_for_hour(hr.round().clamp(0.0, 23.0) as usize)
+                                            .1
+                                            .light_quality_score
+                                    })
+                                    .unwrap_or(65);
+                                if sc >= 75 {
+                                    Color32::from_rgba_unmultiplied(245, 158, 11, 225)
+                                } else if sc >= 55 {
+                                    Color32::from_rgba_unmultiplied(251, 191, 36, 195)
+                                } else {
+                                    Color32::from_rgba_unmultiplied(148, 163, 184, 155)
+                                }
+                            } else {
+                                Color32::from_rgba_unmultiplied(56, 116, 178, 140)
+                            }
+                        };
+                        let r = Rect::from_min_size(
+                            Pos2::new(rect.left() + slot as f32 * seg_w, rect.top() + 1.0),
+                            Vec2::new(seg_w + 0.5, rect.height() - 2.0),
+                        );
+                        p.rect_filled(r, CornerRadius::ZERO, col);
+                    }
+                    // Highlight ridge-lost sunlight minutes & True First Light / True Cutoff markers
+                    if let Some(c) = hc.target_light_cutoff {
+                        if let (Some(o_sr), Some(t_sr)) =
+                            (c.official_sunrise_h, c.true_first_light_h)
+                        {
+                            if t_sr > o_sr + 0.03 {
+                                let lost = Rect::from_min_max(
+                                    Pos2::new(x_of(o_sr), rect.top() + 1.0),
+                                    Pos2::new(x_of(t_sr), rect.bottom() - 1.0),
+                                );
+                                p.rect_filled(
+                                    lost,
+                                    CornerRadius::ZERO,
+                                    Color32::from_rgba_unmultiplied(15, 23, 42, 165),
+                                );
+                            }
+                            let x = x_of(t_sr);
+                            p.line_segment(
+                                [Pos2::new(x, rect.top()), Pos2::new(x, rect.bottom())],
+                                Stroke::new(1.8, Color32::from_rgb(253, 224, 71)),
+                            );
+                        }
+                        if let (Some(o_ss), Some(t_ss)) = (c.official_sunset_h, c.true_cutoff_h) {
+                            if o_ss > t_ss + 0.03 {
+                                let lost = Rect::from_min_max(
+                                    Pos2::new(x_of(t_ss), rect.top() + 1.0),
+                                    Pos2::new(x_of(o_ss), rect.bottom() - 1.0),
+                                );
+                                p.rect_filled(
+                                    lost,
+                                    CornerRadius::ZERO,
+                                    Color32::from_rgba_unmultiplied(15, 23, 42, 165),
+                                );
+                            }
+                            let x = x_of(t_ss);
+                            p.line_segment(
+                                [Pos2::new(x, rect.top()), Pos2::new(x, rect.bottom())],
+                                Stroke::new(1.8, Color32::from_rgb(251, 146, 60)),
+                            );
+                        }
+                    }
+                    // Current-hour glowing playhead needle
+                    let px = x_of(*hc.local_hour);
+                    p.line_segment(
+                        [Pos2::new(px, rect.top()), Pos2::new(px, rect.bottom())],
+                        Stroke::new(2.0, Color32::WHITE),
+                    );
+                    p.rect_stroke(
+                        rect,
+                        CornerRadius::same(4),
+                        Stroke::new(0.7, Color32::from_rgba_unmultiplied(148, 163, 184, 75)),
+                        egui::StrokeKind::Inside,
+                    );
+                    if resp.clicked() || resp.dragged() {
+                        if let Some(pos) = resp.interact_pointer_pos() {
+                            let frac =
+                                ((pos.x - rect.left()) / rect.width().max(1.0)).clamp(0.0, 1.0);
+                            let new_h = (frac * 23.5 * 20.0).round() / 20.0;
+                            actions.jump_hour = Some(new_h);
+                        }
+                    }
+                    resp.on_hover_text(
+                        "24h Burn-Index & 3D Terrain Light Cutoff timeline (Gold = First Light · Orange = True Cutoff · Dark shade = ridge-lost sun)\nClick or drag to scrub time!",
+                    );
+                }
 
                 // ROW 3: Camera Mode + Layer Toggles + Surface Style
                 ui.horizontal(|ui| {
@@ -4340,6 +4496,229 @@ fn draw_trail_spectrum_legend(ui: &mut egui::Ui) {
         });
 }
 
+fn draw_trail_hike_profile_card(
+    ui: &mut egui::Ui,
+    prof: &TrailHikeProfile,
+    gpx_status: Option<&str>,
+    actions: &mut HudActions,
+) {
+    Frame::NONE
+        .fill(Color32::from_rgba_unmultiplied(15, 23, 42, 225))
+        .stroke(Stroke::new(
+            1.0,
+            Color32::from_rgba_unmultiplied(253, 224, 71, 155),
+        ))
+        .corner_radius(CornerRadius::same(8))
+        .inner_margin(Margin::symmetric(8, 6))
+        .show(ui, |ui| {
+            ui.spacing_mut().item_spacing.y = 3.0;
+            ui.horizontal(|ui| {
+                ui.label(
+                    egui::RichText::new(&prof.trail_name)
+                        .strong()
+                        .size(11.2)
+                        .color(Color32::from_rgb(254, 240, 138)),
+                );
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if pill_button(ui, "×", false)
+                        .on_hover_text("Close trail profile")
+                        .clicked()
+                    {
+                        actions.clear_selected_trail = true;
+                    }
+                    if icon_pill_button(ui, UiIcon::Document, ".gpx", true)
+                        .on_hover_text(
+                            "Export GPX 1.1 route + Trailhead, Fog Breakout & Tripod waypoints to ~/Downloads (Apple Watch / Garmin / Gaia)",
+                        )
+                        .clicked()
+                    {
+                        actions.export_trail_gpx = Some(prof.trail_name.clone());
+                    }
+                    if icon_pill_button(ui, UiIcon::Camera, "Stand", false)
+                        .on_hover_text("Jump 3D Viewfinder to this trail's best vantage")
+                        .clicked()
+                    {
+                        actions.jump_to_trail_vantage = Some((prof.vantage_lat, prof.vantage_lon));
+                    }
+                });
+            });
+
+            ui.label(
+                egui::RichText::new(format!(
+                    "{:.1} mi · +{} ft · ~{}m · {:.0}–{:.0} ft",
+                    prof.distance_mi,
+                    prof.gain_ft,
+                    prof.paced_minutes,
+                    prof.min_elev_ft,
+                    prof.max_elev_ft
+                ))
+                .size(9.6)
+                .color(Color32::from_rgb(186, 204, 224)),
+            );
+
+            // Mile-by-mile elevation chart with live Fog/Cloud-Base (LCL) & Freezing/Snow lines
+            if prof.samples.len() >= 2 {
+                let w = ui.available_width().clamp(240.0, 344.0);
+                let (rect, _) = ui.allocate_exact_size(Vec2::new(w, 86.0), egui::Sense::hover());
+                let p = ui.painter_at(rect);
+                p.rect_filled(rect, 6.0, Color32::from_rgba_unmultiplied(9, 15, 29, 235));
+
+                let max_d = prof
+                    .samples
+                    .last()
+                    .map(|s| s.dist_mi)
+                    .unwrap_or(1.0)
+                    .max(0.1);
+                let mut z_lo = prof.min_elev_ft;
+                let mut z_hi = prof.max_elev_ft;
+                if let Some(cb) = prof.cloud_base_ft {
+                    if cb > z_lo - 1200.0 && cb < z_hi + 1200.0 {
+                        z_lo = z_lo.min(cb - 120.0);
+                        z_hi = z_hi.max(cb + 120.0);
+                    }
+                }
+                if let Some(fz) = prof.freezing_level_ft {
+                    if fz > z_lo - 1200.0 && fz < z_hi + 1200.0 {
+                        z_lo = z_lo.min(fz - 120.0);
+                        z_hi = z_hi.max(fz + 120.0);
+                    }
+                }
+                let z_span = (z_hi - z_lo).max(180.0);
+                let pad = 6.0;
+                let x_of = |mi: f32| {
+                    rect.left() + pad + (mi / max_d).clamp(0.0, 1.0) * (rect.width() - pad * 2.0)
+                };
+                let y_of = |ft: f32| {
+                    rect.bottom()
+                        - pad
+                        - ((ft - z_lo) / z_span).clamp(0.0, 1.0) * (rect.height() - pad * 2.0)
+                };
+
+                // Shaded fog band below LCL cloud base
+                if let Some(cb) = prof.cloud_base_ft {
+                    if cb > z_lo && cb < z_hi + 600.0 {
+                        let y_cb = y_of(cb);
+                        let fog_r = Rect::from_min_max(
+                            Pos2::new(rect.left() + 1.0, y_cb),
+                            Pos2::new(rect.right() - 1.0, rect.bottom() - 1.0),
+                        );
+                        p.rect_filled(
+                            fog_r,
+                            CornerRadius::ZERO,
+                            Color32::from_rgba_unmultiplied(45, 212, 191, 28),
+                        );
+                        p.line_segment(
+                            [
+                                Pos2::new(rect.left() + pad, y_cb),
+                                Pos2::new(rect.right() - pad, y_cb),
+                            ],
+                            Stroke::new(1.1, Color32::from_rgb(45, 212, 191)),
+                        );
+                        p.text(
+                            Pos2::new(rect.left() + pad + 2.0, (y_cb - 6.0).max(rect.top() + 7.0)),
+                            Align2::LEFT_CENTER,
+                            format!("Fog/LCL {:.0}ft", cb),
+                            egui::FontId::proportional(8.4),
+                            Color32::from_rgb(94, 234, 212),
+                        );
+                    }
+                }
+
+                // Freezing / Snow line band above freezing_level_ft
+                if let Some(fz) = prof.freezing_level_ft {
+                    if fz > z_lo - 400.0 && fz < z_hi + 400.0 {
+                        let y_fz = y_of(fz);
+                        p.line_segment(
+                            [
+                                Pos2::new(rect.left() + pad, y_fz),
+                                Pos2::new(rect.right() - pad, y_fz),
+                            ],
+                            Stroke::new(1.1, Color32::from_rgb(125, 211, 252)),
+                        );
+                        p.text(
+                            Pos2::new(rect.right() - pad - 2.0, (y_fz - 6.0).max(rect.top() + 7.0)),
+                            Align2::RIGHT_CENTER,
+                            format!("Snow {:.0}ft", fz),
+                            egui::FontId::proportional(8.4),
+                            Color32::from_rgb(186, 230, 253),
+                        );
+                    }
+                }
+
+                // Vertical visibility-colored fill bars + crisp ridge profile polyline
+                let mut pts = Vec::with_capacity(prof.samples.len());
+                for s in &prof.samples {
+                    let pt = Pos2::new(x_of(s.dist_mi), y_of(s.elev_ft));
+                    pts.push(pt);
+                    let bar_col = if s.visibility >= 0.45 {
+                        Color32::from_rgba_unmultiplied(52, 211, 153, 85)
+                    } else {
+                        Color32::from_rgba_unmultiplied(100, 116, 139, 75)
+                    };
+                    p.line_segment(
+                        [pt, Pos2::new(pt.x, rect.bottom() - pad)],
+                        Stroke::new(2.8, bar_col),
+                    );
+                }
+                p.add(egui::Shape::line(
+                    pts,
+                    Stroke::new(1.8, Color32::from_rgb(254, 240, 138)),
+                ));
+
+                // Vantage diamond marker
+                if let Some(vs) = prof.samples.iter().min_by(|a, b| {
+                    (a.dist_mi - prof.vantage_dist_mi)
+                        .abs()
+                        .total_cmp(&(b.dist_mi - prof.vantage_dist_mi).abs())
+                }) {
+                    let vp = Pos2::new(x_of(vs.dist_mi), y_of(vs.elev_ft));
+                    p.circle_filled(vp, 4.0, Color32::from_rgb(251, 191, 36));
+                    p.circle_stroke(vp, 4.0, Stroke::new(1.0, Color32::from_rgb(15, 23, 42)));
+                }
+            }
+
+            // Plain-English Fog Breakout, Snow-Line & Visibility Callouts
+            if let Some((mi, ft)) = prof.fog_breakout_mi {
+                ui.label(
+                    egui::RichText::new(format!(
+                        "Break out above fog/LCL at Mi {:.1} ({:.0} ft) — cloud-sea view!",
+                        mi, ft
+                    ))
+                    .strong()
+                    .size(9.5)
+                    .color(Color32::from_rgb(52, 211, 153)),
+                );
+            }
+            if let Some((mi, ft)) = prof.snow_entry_mi {
+                ui.label(
+                    egui::RichText::new(format!(
+                        "Snow / freezing line at Mi {:.1} ({:.0} ft) — pack traction/layers",
+                        mi, ft
+                    ))
+                    .size(9.4)
+                    .color(Color32::from_rgb(125, 211, 252)),
+                );
+            }
+            if let Some(mi) = prof.first_clear_view_mi {
+                ui.label(
+                    egui::RichText::new(format!(
+                        "Subject opens into 3D view at Mi {:.1} · Best tripod at Mi {:.1}",
+                        mi, prof.vantage_dist_mi
+                    ))
+                    .size(9.3)
+                    .color(Color32::from_rgb(203, 213, 225)),
+                );
+            }
+            if let Some(st) = gpx_status {
+                ui.label(
+                    egui::RichText::new(st)
+                        .size(9.4)
+                        .color(Color32::from_rgb(52, 211, 153)),
+                );
+            }
+        });
+}
+
 fn draw_trails_tab(
     ui: &mut egui::Ui,
     hud: &mut HudState,
@@ -4352,6 +4731,11 @@ fn draw_trails_tab(
             ui.spinner();
         }
     });
+
+    if let Some(prof) = hc.selected_trail_profile {
+        draw_trail_hike_profile_card(ui, prof, hc.gpx_export_status, actions);
+        ui.add_space(3.0);
+    }
 
     // HIKE EFFORT & CONDITIONS FINDER (Distance Range + Personal Pace)
     Frame::NONE
@@ -4602,11 +4986,18 @@ fn draw_trails_tab(
                     );
                     let vis_pct = (tr.max_visibility * 100.0).round() as u32;
                     let paced_min = tr.paced_hike_minutes(hc.hiking_pace);
+                    let is_sel = hc
+                        .selected_trail_profile
+                        .is_some_and(|p| p.trail_name == tr.name);
                     Frame::NONE
                         .fill(Color32::from_rgba_unmultiplied(30, 41, 59, 150))
                         .stroke(Stroke::new(
-                            0.8,
-                            Color32::from_rgba_unmultiplied(148, 163, 184, 42),
+                            if is_sel { 1.2 } else { 0.8 },
+                            if is_sel {
+                                Color32::from_rgb(253, 224, 71)
+                            } else {
+                                Color32::from_rgba_unmultiplied(148, 163, 184, 42)
+                            },
                         ))
                         .corner_radius(CornerRadius::same(7))
                         .inner_margin(Margin::symmetric(8, 6))
@@ -4670,6 +5061,14 @@ fn draw_trails_tab(
                                         {
                                             actions.jump_to_trail_vantage =
                                                 Some((tr.vantage_lat, tr.vantage_lon));
+                                        }
+                                        if pill_button(ui, "Profile", is_sel)
+                                            .on_hover_text(
+                                                "Show mile-by-mile elevation, Fog/Snow line, 3D highlight & .gpx export",
+                                            )
+                                            .clicked()
+                                        {
+                                            actions.select_trail = Some(tr.name.clone());
                                         }
                                     },
                                 );
@@ -4986,7 +5385,34 @@ fn draw_hunt_tab(
         }
     });
 
-    ui.add_space(5.0);
+    ui.add_space(3.0);
+    // Hike Effort Filter synced with Trails tab (`Any | 0–2 | 3–5 | 5–10 | 10+ mi`)
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = Vec2::new(3.5, 2.5);
+        ui.label(
+            egui::RichText::new("Hike:")
+                .size(9.4)
+                .color(Color32::from_rgb(148, 163, 184)),
+        );
+        for (preset, lbl) in [
+            (HikeDistanceRange::ANY, "Any"),
+            (HikeDistanceRange::SHORT_0_2, "0–2 mi"),
+            (HikeDistanceRange::MID_3_5, "3–5 mi"),
+            (HikeDistanceRange::LONG_5_10, "5–10 mi"),
+            (HikeDistanceRange::EPIC_10_PLUS, "10+ mi"),
+        ] {
+            let active = (hc.hike_distance_range.min_mi - preset.min_mi).abs() < 0.05
+                && (hc.hike_distance_range.max_mi - preset.max_mi).abs() < 0.05;
+            if pill_button(ui, lbl, active)
+                .on_hover_text("Filter regional hunt destinations by signature photo hike length")
+                .clicked()
+            {
+                actions.set_hike_distance_range = Some(preset);
+            }
+        }
+    });
+
+    ui.add_space(4.0);
     if let Some(err) = hc.hunt_error {
         ui.horizontal(|ui| {
             draw_icon(ui, UiIcon::Warning, 13.0);
@@ -4999,80 +5425,125 @@ fn draw_hunt_tab(
     }
 
     if let Some(rep) = hc.hunt_report {
+        let matched: Vec<_> = rep
+            .spots
+            .iter()
+            .filter(|s| {
+                hc.hike_distance_range.is_any()
+                    || s.signature_hike_rt_mi <= 0.05
+                    || hc
+                        .hike_distance_range
+                        .contains_round_trip(s.signature_hike_rt_mi)
+            })
+            .collect();
         ui.label(
             egui::RichText::new(format!(
-                "{} · {} ({} · {} ms)",
+                "{} · {} ({} · {} matches · {} ms)",
                 rep.scope_label,
                 rep.phase.label(),
                 rep.date_str,
+                matched.len(),
                 rep.fetch_ms
             ))
             .size(10.5)
             .color(Color32::from_rgb(148, 163, 184)),
         );
         ui.add_space(4.0);
-        egui::ScrollArea::vertical().max_height(395.0).show(ui, |ui| {
-            for (idx, spot) in rep.spots.iter().enumerate() {
-                let score_col = if spot.score >= 74.0 {
-                    Color32::from_rgb(52, 211, 153)
-                } else if spot.score >= 52.0 {
-                    Color32::from_rgb(251, 191, 36)
-                } else {
-                    Color32::from_rgb(248, 113, 113)
-                };
-                Frame::NONE
-                    .fill(Color32::from_rgba_unmultiplied(30, 41, 59, 150))
-                    .stroke(Stroke::new(0.8, score_col.gamma_multiply(0.55)))
-                    .corner_radius(CornerRadius::same(8))
-                    .inner_margin(Margin::symmetric(8, 6))
-                    .show(ui, |ui| {
-                        ui.horizontal(|ui| {
-                            ui.label(
-                                egui::RichText::new(format!("#{} {}", idx + 1, spot.name))
-                                    .strong()
-                                    .size(11.8)
-                                    .color(Color32::from_rgb(248, 250, 252)),
-                            );
-                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                if pill_button(ui, "Jump", false).clicked() {
-                                    actions.jump_to_hunt_spot = Some((
-                                        spot.name.clone(),
-                                        spot.state.clone(),
-                                        spot.lat,
-                                        spot.lon,
-                                        spot.target_hour_local,
-                                    ));
-                                }
+        if matched.is_empty() {
+            ui.horizontal_wrapped(|ui| {
+                ui.label(
+                    egui::RichText::new(format!(
+                        "No hunt spots match {} in this region.",
+                        hc.hike_distance_range.label()
+                    ))
+                    .size(10.5)
+                    .color(Color32::from_rgb(148, 163, 184)),
+                );
+                if pill_button(ui, "Show Any Hike", false).clicked() {
+                    actions.set_hike_distance_range = Some(HikeDistanceRange::ANY);
+                }
+            });
+        } else {
+            egui::ScrollArea::vertical().max_height(370.0).show(ui, |ui| {
+                for (idx, spot) in matched.iter().enumerate() {
+                    let score_col = if spot.score >= 74.0 {
+                        Color32::from_rgb(52, 211, 153)
+                    } else if spot.score >= 52.0 {
+                        Color32::from_rgb(251, 191, 36)
+                    } else {
+                        Color32::from_rgb(248, 113, 113)
+                    };
+                    Frame::NONE
+                        .fill(Color32::from_rgba_unmultiplied(30, 41, 59, 150))
+                        .stroke(Stroke::new(0.8, score_col.gamma_multiply(0.55)))
+                        .corner_radius(CornerRadius::same(8))
+                        .inner_margin(Margin::symmetric(8, 6))
+                        .show(ui, |ui| {
+                            ui.horizontal(|ui| {
                                 ui.label(
-                                    egui::RichText::new(format!("{:.0}", spot.score))
+                                    egui::RichText::new(format!("#{} {}", idx + 1, spot.name))
                                         .strong()
-                                        .size(13.5)
-                                        .color(score_col),
+                                        .size(11.8)
+                                        .color(Color32::from_rgb(248, 250, 252)),
+                                );
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        if pill_button(ui, "Jump", false).clicked() {
+                                            actions.jump_to_hunt_spot = Some((
+                                                spot.name.clone(),
+                                                spot.state.clone(),
+                                                spot.lat,
+                                                spot.lon,
+                                                spot.target_hour_local,
+                                            ));
+                                        }
+                                        ui.label(
+                                            egui::RichText::new(format!("{:.0}", spot.score))
+                                                .strong()
+                                                .size(13.5)
+                                                .color(score_col),
+                                        );
+                                    },
                                 );
                             });
+                            ui.label(
+                                egui::RichText::new(format!(
+                                    "{} · {:.0}°F · {:.0}% cld · {:.0}% precip · {:.0} mph · {:.0} mi away",
+                                    spot.phenomenon,
+                                    spot.temp_f,
+                                    spot.cloud_pct,
+                                    spot.precip_prob_pct,
+                                    spot.wind_mph,
+                                    spot.distance_miles
+                                ))
+                                .size(10.3)
+                                .color(score_col),
+                            );
+                            if !spot.signature_hike_name.is_empty()
+                                && spot.signature_hike_rt_mi > 0.05
+                            {
+                                ui.label(
+                                    egui::RichText::new(format!(
+                                        "Hike: {} · {:.1} mi RT · +{} ft",
+                                        spot.signature_hike_name,
+                                        spot.signature_hike_rt_mi,
+                                        spot.signature_gain_ft
+                                    ))
+                                    .size(9.8)
+                                    .color(Color32::from_rgb(125, 211, 252)),
+                                );
+                            }
+                            ui.label(
+                                egui::RichText::new(&spot.causal_note)
+                                    .size(10.2)
+                                    .color(Color32::from_rgb(203, 213, 225)),
+                            );
                         });
-                        ui.label(
-                            egui::RichText::new(format!(
-                                "{} · {:.0}°F · {:.0}% cld · {:.0}% precip · {:.0} mph · {:.0} mi",
-                                spot.phenomenon,
-                                spot.temp_f,
-                                spot.cloud_pct,
-                                spot.precip_prob_pct,
-                                spot.wind_mph,
-                                spot.distance_miles
-                            ))
-                            .size(10.5)
-                            .color(score_col),
-                        );
-                        ui.label(
-                            egui::RichText::new(&spot.causal_note)
-                                .size(10.5)
-                                .color(Color32::from_rgb(203, 213, 225)),
-                        );
-                    });
-                ui.add_space(4.0);
-            }
-        });
+                    ui.add_space(4.0);
+                }
+            });
+        }
     } else if !hc.hunt_loading {
         ui.label(
             egui::RichText::new("Click 'Hunt Now' to rank the best sunrise/sunset spots nearby in one batched forecast pass.")

@@ -22,6 +22,12 @@ struct SceneUniforms {
     render_flags: vec4<f32>,    // x = style, y = shadow_depth, z = has_imagery, w = has_corridor_lut
     ray_params: vec4<f32>,      // x = ray_opacity, y = cloud_domain_m, z = cloud_z_base_m, w = cloud_z_top_m
     cloud_params: vec4<f32>,    // x = cloud_base_m, y = cloud_top_m, z = has_corridor_slab, w = slab_max_dist_km
+    comp_origin: vec4<f32>,
+    comp_forward: vec4<f32>,
+    comp_right: vec4<f32>,
+    comp_up: vec4<f32>,
+    comp_focals: vec4<f32>,
+    sky_fire_color: vec4<f32>,  // rgb = SkyDomeFireReport peak fire RGB, w = fire_boost [0..1]
 };
 
 // Group 0 for half-res raymarch pass
@@ -417,15 +423,18 @@ fn fs_raymarch(in: VsOut) -> @location(0) vec4<f32> {
                 fire_tint *= mix(vec3<f32>(1.0), clamp(ls.rgb * 1.55, vec3<f32>(0.45), vec3<f32>(1.55)), 0.45 * (1.0 - overcast));
             }
 
-            // Fiery sunset/alpenglow underlighting ONLY when the 100 km horizon gate is open!
+            // Fiery sunset/alpenglow underlighting synced to SkyDomeFireReport ONLY when 100 km gate is open!
             let cirrus_fire_boost = smoothstep(6200.0, 9500.0, z_asl) * 0.58;
+            let fire_boost = clamp(max(u.wind_storm.w, u.sky_fire_color.w), 0.0, 1.0);
+            let fire_rgb = clamp(u.sky_fire_color.rgb, vec3<f32>(0.25), vec3<f32>(1.45));
             let under_fire = ((1.0 - deck_h * 0.82) + cirrus_fire_boost)
                 * smoothstep(0.22, 0.90, sample.z)
-                * (golden * 0.82 + twilight * 0.98)
+                * (golden * 0.85 + twilight * 1.05)
                 * (1.0 - overcast * 0.95);
-            let under_col = mix(vec3<f32>(1.36, 0.48, 0.18), vec3<f32>(1.42, 0.34, 0.24), cirrus_fire_boost)
+            let under_base = mix(vec3<f32>(1.36, 0.48, 0.18), vec3<f32>(1.42, 0.34, 0.24), cirrus_fire_boost);
+            let under_col = mix(under_base, fire_rgb * 1.48, clamp(u.sky_fire_color.w * 0.65, 0.0, 0.65))
                 * under_fire
-                * (0.45 + 0.55 * u.wind_storm.w);
+                * (0.45 + 0.72 * fire_boost);
 
             let lit = base_sun_col * fire_tint * direct_scatter
                 + amb * (0.76 + 0.24 * ice)

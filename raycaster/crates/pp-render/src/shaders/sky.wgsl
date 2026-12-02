@@ -17,6 +17,12 @@ struct SceneUniforms {
     render_flags: vec4<f32>,
     ray_params: vec4<f32>,
     cloud_params: vec4<f32>,    // x = cloud_base_m, y = cloud_top_m, z = has_corridor_slab, w = slab_max_dist_km
+    comp_origin: vec4<f32>,
+    comp_forward: vec4<f32>,
+    comp_right: vec4<f32>,
+    comp_up: vec4<f32>,
+    comp_focals: vec4<f32>,
+    sky_fire_color: vec4<f32>,  // rgb = SkyDomeFireReport fire/alpenglow RGB, w = fire_boost [0..1]
 };
 
 @group(0) @binding(0) var<uniform> u: SceneUniforms;
@@ -56,7 +62,8 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let day_fac = smoothstep(-4.5, 6.5, sun_el);
     let low_sun_dim = smoothstep(-2.0, 14.0, sun_el);
     let storm = u.wind_storm.z;
-    let fire = u.wind_storm.w;
+    let fire = max(u.wind_storm.w, u.sky_fire_color.w);
+    let fire_rgb = clamp(u.sky_fire_color.rgb, vec3<f32>(0.25), vec3<f32>(1.35));
     let beam_trans = u.sun_beam_rgb.w;
     let precip_amt = max(u.weather_a.x, u.weather_a.y);
     let low_mid_cld = clamp(u.weather_b.x * 0.88 + u.weather_b.y * 0.72, 0.0, 1.0);
@@ -83,15 +90,16 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let zenith_night = vec3<f32>(0.008, 0.015, 0.042);
     var zenith = mix(zenith_night, mix(zenith_day, zenith_gold, warm_beam_fac * 0.65 + twilight * 0.8), day_fac);
 
-    // Horizon transitions smoothly from cool misty blue away from sun -> luminous peach-gold ONLY when gate is open!
+    // Horizon transitions smoothly from cool misty blue away from sun -> luminous peach/crimson fire when gate is open!
     let horiz_cool = vec3<f32>(0.34, 0.48, 0.72);
-    let horiz_warm = mix(vec3<f32>(0.96, 0.52, 0.22), vec3<f32>(1.00, 0.36, 0.18), fire * 0.7);
+    let horiz_warm_base = mix(vec3<f32>(0.96, 0.52, 0.22), vec3<f32>(1.00, 0.36, 0.18), fire * 0.7);
+    let horiz_warm = mix(horiz_warm_base, fire_rgb * 1.05, clamp(u.sky_fire_color.w * 0.52, 0.0, 0.52));
     let horiz_day_gold = mix(
         horiz_cool,
         horiz_warm,
         warm_beam_fac * (0.28 + 0.72 * pow(sun_az_align, 1.6)),
     );
-    let horiz_twi = mix(vec3<f32>(0.18, 0.16, 0.34), vec3<f32>(0.62, 0.22, 0.28), sun_az_align * clamp(beam_trans * 1.3, 0.0, 1.0));
+    let horiz_twi = mix(vec3<f32>(0.18, 0.16, 0.34), mix(vec3<f32>(0.62, 0.22, 0.28), fire_rgb * 0.82, u.sky_fire_color.w * 0.48), sun_az_align * clamp(beam_trans * 1.3, 0.0, 1.0));
     var horizon = mix(vec3<f32>(0.02, 0.03, 0.06), horiz_day_gold, day_fac);
     horizon = mix(horizon, horiz_twi, twilight * 0.65 * (1.0 - overcast * 0.85));
 
@@ -111,7 +119,8 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let earth_shadow = (1.0 - smoothstep(0.015, 0.095, up)) * pow(anti_sun, 1.8) * (golden * 0.45 + twilight * 0.95) * (1.0 - overcast * 0.95);
     sky = mix(sky, vec3<f32>(0.028, 0.044, 0.105) * (0.25 + 0.75 * day_fac), clamp(earth_shadow * 0.75, 0.0, 0.75));
     let venus_band = smoothstep(0.03, 0.11, up) * (1.0 - smoothstep(0.11, 0.30, up)) * pow(anti_sun, 1.5);
-    sky += vec3<f32>(0.38, 0.15, 0.26) * venus_band * (warm_beam_fac * 0.42 + twilight * 0.55 * (1.0 - overcast)) * (1.0 - overcast * 0.95);
+    let venus_col = mix(vec3<f32>(0.38, 0.15, 0.26), fire_rgb * vec3<f32>(0.62, 0.34, 0.56), u.sky_fire_color.w * 0.55);
+    sky += venus_col * venus_band * (warm_beam_fac * 0.42 + twilight * 0.55 * (1.0 - overcast)) * (1.0 - overcast * 0.95);
 
     // Mie forward-scattering solar aureole & crisp sun disc (vanishes cleanly when overcast/snow blocks beam!)
     let collimated = clamp(beam_trans * (1.0 - overcast * 0.90), 0.0, 1.0);

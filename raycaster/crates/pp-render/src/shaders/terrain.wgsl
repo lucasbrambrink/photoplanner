@@ -25,6 +25,7 @@ struct SceneUniforms {
     comp_right: vec4<f32>,      // xyz=camera right, w=target_dist_m
     comp_up: vec4<f32>,         // xyz=camera up, w=num_cones (1 or 3)
     comp_focals: vec4<f32>,     // x=wide_mm, y=mid_mm, z=tight_mm, w=primary_idx
+    sky_fire_color: vec4<f32>,  // rgb=SkyDomeFireReport alpenglow RGB, w=fire_boost [0..1]
 };
 
 @group(0) @binding(0) var<uniform> u: SceneUniforms;
@@ -340,11 +341,18 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     // - Clear golden hour: deep sculptural cool-indigo umbra + subtle open-gate alpenglow bounce.
     // - Overcast / Snow / Rain: dim, cool steel-slate wrap-around light with soft cavity AO & NO sharp shadows!
     let shadow_depth = clamp(u.render_flags.y, 0.6, 1.6);
-    let alpenglow_bounce = smoothstep(0.35, 0.88, gate_survival) * warm_beam_fac * (0.35 + 0.65 * u.wind_storm.w);
+    let peak_fire = clamp(max(u.wind_storm.w, u.sky_fire_color.w), 0.0, 1.0);
+    let peak_fire_rgb = clamp(u.sky_fire_color.rgb, vec3<f32>(0.25), vec3<f32>(1.35));
+    let alpenglow_bounce = smoothstep(0.35, 0.88, gate_survival) * warm_beam_fac * (0.35 + 0.72 * peak_fire);
+    let alpenglow_umbra_col = mix(
+        vec3<f32>(0.34, 0.22, 0.26),
+        peak_fire_rgb * vec3<f32>(0.42, 0.28, 0.32),
+        clamp(u.sky_fire_color.w * 0.62, 0.0, 0.62),
+    );
     let clear_umbra = mix(
         vec3<f32>(0.11, 0.18, 0.36),
-        vec3<f32>(0.34, 0.22, 0.26),
-        alpenglow_bounce * (0.45 + 0.35 * snow_mask + 0.20 * rel_z),
+        alpenglow_umbra_col,
+        alpenglow_bounce * (0.45 + 0.38 * snow_mask + 0.24 * rel_z),
     );
     // Cool dim winter-storm cloud-dome color (darker when snowing/raining at low sun elevation!)
     let storm_dome_col = mix(
@@ -364,6 +372,14 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let ambient_light = umbra_tint * sky_hemi * diffuse_relief * mix(clear_amb_lvl, overcast_amb_lvl, overcast_scatter);
 
     var color = albedo * (ambient_light + direct_light) + specular;
+
+    // Subtle high-altitude granite/snow alpenglow rim during fiery sunset/twilight when horizon gate is open!
+    let summit_alpenglow = smoothstep(0.45, 0.92, rel_z + snow_mask * 0.25)
+        * alpenglow_bounce
+        * clamp(u.sky_fire_color.w, 0.0, 1.0)
+        * (0.35 + 0.65 * direct_vis)
+        * (1.0 - overcast_scatter * 0.92);
+    color += albedo * peak_fire_rgb * summit_alpenglow * 0.24;
 
     // Deep sculptural umbra contrast ONLY when collimated sunlight is actually casting sharp shadows!
     let in_shadow = 1.0 - direct_vis;
@@ -434,19 +450,37 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         color = mix(color, vec3<f32>(0.92, 0.84, 0.64), c40 * 0.22 + c200 * 0.48);
     }
 
-    // 8. Valley / Marine Fog Sea Layer
+    // 8. Valley-Hugging Marine Fog / Inversion Sea (billowing LCL wave-tops + golden ridge-breakout rim!)
     let fog_dens = u.fog_params.z;
     if (fog_dens > 0.02) {
         let fog_base = u.fog_params.x;
         let fog_top = u.fog_params.y;
-        let in_fog = smoothstep(fog_top + 95.0, fog_top - 85.0, z) * smoothstep(fog_base - 180.0, fog_base + 40.0, z);
-        let fog_wisp = 0.72 + 0.28 * fbm3(in.world_pos.xz * 0.00055 + vec2<f32>(u.camera_pos.w * 0.02));
-        let fog_amt = clamp(in_fog * fog_dens * fog_wisp * 0.88, 0.0, 0.90);
-        let fog_col = mix(
-            vec3<f32>(0.14, 0.18, 0.24) * (0.22 + 0.78 * day_fac),
-            vec3<f32>(0.88, 0.54, 0.30),
-            warm_beam_fac * 0.65 * terrain_shadow,
+        let fog_drift = vec2<f32>(u.wind_storm.x, -u.wind_storm.y) * (u.camera_pos.w * 0.015);
+        let billow_macro = fbm3(in.world_pos.xz * 0.00028 + fog_drift);
+        let billow_fine = fbm3(in.world_pos.xz * 0.00088 - fog_drift * 1.4);
+        let fog_top_wavy = fog_top + (billow_macro - 0.5) * 140.0 + (billow_fine - 0.5) * 48.0;
+        let in_fog = smoothstep(fog_top_wavy + 65.0, fog_top_wavy - 75.0, z)
+            * smoothstep(fog_base - 180.0, fog_base + 35.0, z);
+        // Slant optical depth thickens across broad valleys while keeping emergent ridges crisp
+        let depth_below_top = max(fog_top_wavy - z, 0.0);
+        let slant_od = 1.0 - exp(-depth_below_top * (0.0042 + fog_dens * 0.0068) * (0.65 + 0.35 * cam_dist / 6000.0));
+        let fog_wisp = 0.70 + 0.30 * billow_fine;
+        let fog_amt = clamp(in_fog * max(fog_dens * fog_wisp * 0.86, slant_od * fog_dens * 0.94), 0.0, 0.94);
+
+        // Sun-lit golden/crimson cloud-top crest right near the LCL inversion ceiling vs cool misty valley core!
+        let top_crest = smoothstep(fog_top_wavy - 140.0, fog_top_wavy + 10.0, z);
+        let valley_cool = vec3<f32>(0.15, 0.20, 0.28) * (0.22 + 0.78 * day_fac);
+        let crest_warm = mix(
+            vec3<f32>(0.90, 0.56, 0.32),
+            peak_fire_rgb * 0.95,
+            clamp(u.sky_fire_color.w * 0.55, 0.0, 0.55),
         );
+        let lit_top = mix(
+            vec3<f32>(0.42, 0.48, 0.56) * (0.25 + 0.75 * day_fac),
+            crest_warm,
+            warm_beam_fac * (0.55 + 0.45 * top_crest) * (0.35 + 0.65 * terrain_shadow),
+        );
+        let fog_col = mix(valley_cool, lit_top, clamp(top_crest * 0.75 + billow_macro * 0.25, 0.0, 1.0));
         color = mix(color, fog_col, fog_amt);
     }
 

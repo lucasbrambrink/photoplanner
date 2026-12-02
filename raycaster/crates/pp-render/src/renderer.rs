@@ -57,6 +57,10 @@ pub struct FrameParams {
     pub show_volumetric_clouds: bool,
     /// Optional open-ended 2-point Composition Frustum (nested 20–400mm light cones + GPU ground footprint!)
     pub composition_cone: Option<CompositionCone>,
+    /// Physical peak sunset/alpenglow RGB from `SkyDomeFireReport` (drives cloud undersides & peak glow)
+    pub sky_fire_rgb: [f32; 3],
+    /// Normalized directional sky-fire boost `[0.0 ..= 1.0]` from `SkyDomeFireReport` / Burn Index
+    pub alpenglow_fire_boost: f32,
     pub weather: WeatherVisualState,
 }
 
@@ -76,6 +80,8 @@ impl Default for FrameParams {
             light_ray_opacity: 1.0,
             show_volumetric_clouds: true,
             composition_cone: None,
+            sky_fire_rgb: [1.0, 0.44, 0.20],
+            alpenglow_fire_boost: 0.0,
             weather: WeatherVisualState::default(),
         }
     }
@@ -102,6 +108,7 @@ struct SceneUniforms {
     comp_right: [f32; 4],
     comp_up: [f32; 4],
     comp_focals: [f32; 4],
+    sky_fire_color: [f32; 4],
 }
 
 #[repr(C)]
@@ -395,6 +402,7 @@ impl PhotoRenderer {
             comp_right: [1.0, 0.0, 0.0, 0.0],
             comp_up: [0.0, 1.0, 0.0, 0.0],
             comp_focals: [20.0, 35.0, 70.0, 1.0],
+            sky_fire_color: [1.0, 0.44, 0.20, 0.0],
         };
         let uniform_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("pp_scene_uniforms"),
@@ -1834,6 +1842,12 @@ impl PhotoRenderer {
                 .composition_cone
                 .map(|c| c.gpu_uniform_pack().4)
                 .unwrap_or([20.0, 35.0, 70.0, 1.0]),
+            sky_fire_color: [
+                params.sky_fire_rgb[0],
+                params.sky_fire_rgb[1],
+                params.sky_fire_rgb[2],
+                params.alpenglow_fire_boost.clamp(0.0, 1.0),
+            ],
         };
         queue.write_buffer(&self.uniform_buf, 0, bytemuck::bytes_of(&uniforms));
 

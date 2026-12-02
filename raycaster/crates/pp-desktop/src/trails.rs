@@ -555,17 +555,19 @@ pub fn build_shaded_trail_inputs(
     sun_az_deg: f32,
     sun_el_deg: f32,
     sky_transmittance: f32,
+    selected_trail_name: Option<&str>,
 ) -> Vec<ColoredTrailInput> {
     trails
         .iter()
         .map(|tr| {
+            let is_selected = selected_trail_name.is_some_and(|sel| sel == tr.name);
             let points = tr
                 .coords
                 .iter()
                 .enumerate()
                 .map(|(i, p)| {
                     let vis = tr.vertex_visibility.get(i).copied().unwrap_or(0.65);
-                    let (col, w) = trail_vertex_color_and_width(
+                    let (mut col, mut w) = trail_vertex_color_and_width(
                         p[1],
                         p[0],
                         target_lat,
@@ -575,6 +577,16 @@ pub fn build_shaded_trail_inputs(
                         vis,
                         sky_transmittance,
                     );
+                    if is_selected {
+                        // Luminous beacon highlight for the selected hike profile
+                        col = [
+                            (col[0] * 0.45 + 0.55).min(1.0),
+                            (col[1] * 0.45 + 0.52).min(1.0),
+                            (col[2] * 0.35 + 0.28).min(1.0),
+                            0.99,
+                        ];
+                        w = (w * 1.75).max(16.0);
+                    }
                     (*p, col, w)
                 })
                 .collect();
@@ -1723,6 +1735,309 @@ pub fn recommend_hidden_gem_spots(
         .collect()
 }
 
+/// One elevation + 3D visibility sample along a trail's mile-by-mile hike profile.
+#[derive(Debug, Clone, Copy)]
+pub struct TrailProfileSample {
+    pub dist_mi: f32,
+    pub elev_ft: f32,
+    pub visibility: f32,
+    pub lat: f64,
+    pub lon: f64,
+}
+
+/// Complete mile-by-mile hike intelligence profile for a selected trail, overlaying live
+/// Cloud Base (`LCL` / marine fog ceiling) and Freezing/Snow Line onto the elevation climb.
+#[derive(Debug, Clone)]
+#[allow(dead_code)]
+pub struct TrailHikeProfile {
+    pub trail_name: String,
+    pub distance_mi: f32,
+    pub gain_ft: u32,
+    pub paced_minutes: u32,
+    pub min_elev_ft: f32,
+    pub max_elev_ft: f32,
+    pub trailhead_lat: f64,
+    pub trailhead_lon: f64,
+    pub vantage_lat: f64,
+    pub vantage_lon: f64,
+    pub vantage_dist_mi: f32,
+    pub cloud_base_ft: Option<f32>,
+    pub freezing_level_ft: Option<f32>,
+    /// `(milepost, elev_ft)` where the climb breaks out above the fog / LCL cloud ceiling.
+    pub fog_breakout_mi: Option<(f32, f32)>,
+    /// `(milepost, elev_ft)` where the climb rises above the forecast freezing / snow line.
+    pub snow_entry_mi: Option<(f32, f32)>,
+    /// First milepost along the hike where 3D line-of-sight to the subject reaches `>= 45%`.
+    pub first_clear_view_mi: Option<f32>,
+    pub samples: Vec<TrailProfileSample>,
+}
+
+/// Builds a mile-by-mile elevation, visibility, fog-breakout, and snow-line profile for `trail`.
+pub fn build_trail_hike_profile(
+    trail: &PhotoTrail,
+    scene: &TerrainSceneData,
+    cloud_base_m: Option<f32>,
+    freezing_level_m: Option<f32>,
+    pace: HikingPace,
+) -> TrailHikeProfile {
+    let m_per_lon = meters_per_deg_lon(scene.origin_lat).max(100.0);
+    let mut raw: Vec<TrailProfileSample> = Vec::with_capacity(trail.coords.len().max(2));
+    let mut cum_m = 0.0_f64;
+
+    if trail.coords.is_empty() {
+        let east = (trail.vantage_lon - scene.origin_lon) * m_per_lon;
+        let north = (trail.vantage_lat - scene.origin_lat) * METERS_PER_DEG_LAT;
+        let elev_ft = scene.sample_elev_m(east, north) * 3.28084;
+        raw.push(TrailProfileSample {
+            dist_mi: 0.0,
+            elev_ft,
+            visibility: trail.max_visibility,
+            lat: trail.vantage_lat,
+            lon: trail.vantage_lon,
+        });
+    } else {
+        for (i, pt) in trail.coords.iter().enumerate() {
+            if i > 0 {
+                let prev = trail.coords[i - 1];
+                let dx = (pt[0] - prev[0]) * m_per_lon;
+                let dy = (pt[1] - prev[1]) * METERS_PER_DEG_LAT;
+                cum_m += (dx * dx + dy * dy).sqrt();
+            }
+            let east = (pt[0] - scene.origin_lon) * m_per_lon;
+            let north = (pt[1] - scene.origin_lat) * METERS_PER_DEG_LAT;
+            let elev_ft = scene.sample_elev_m(east, north) * 3.28084;
+            let vis = trail
+                .vertex_visibility
+                .get(i)
+                .copied()
+                .unwrap_or(trail.max_visibility);
+            raw.push(TrailProfileSample {
+                dist_mi: (cum_m / 1609.344) as f32,
+                elev_ft,
+                visibility: vis,
+                lat: pt[1],
+                lon: pt[0],
+            });
+        }
+    }
+
+    // Downsample cleanly to <= 96 vertices for crisp HUD plotting while keeping endpoints & peak visibility
+    let samples = if raw.len() > 96 {
+        let step = (raw.len() - 1) as f32 / 95.0;
+        (0..96)
+            .map(|k| raw[((k as f32 * step).round() as usize).min(raw.len() - 1)])
+            .collect()
+    } else {
+        raw
+    };
+
+    let mut min_elev_ft = f32::INFINITY;
+    let mut max_elev_ft = f32::NEG_INFINITY;
+    let mut vantage_dist_mi = 0.0_f32;
+    let mut best_vantage_d2 = f64::INFINITY;
+    let mut first_clear_view_mi = None;
+
+    for s in &samples {
+        min_elev_ft = min_elev_ft.min(s.elev_ft);
+        max_elev_ft = max_elev_ft.max(s.elev_ft);
+        if first_clear_view_mi.is_none() && s.visibility >= 0.45 {
+            first_clear_view_mi = Some(s.dist_mi);
+        }
+        let dlat = s.lat - trail.vantage_lat;
+        let dlon = s.lon - trail.vantage_lon;
+        let d2 = dlat * dlat + dlon * dlon;
+        if d2 < best_vantage_d2 {
+            best_vantage_d2 = d2;
+            vantage_dist_mi = s.dist_mi;
+        }
+    }
+    if !min_elev_ft.is_finite() {
+        min_elev_ft = 0.0;
+        max_elev_ft = 100.0;
+    }
+
+    let cloud_base_ft = cloud_base_m.map(|m| m * 3.28084);
+    let freezing_level_ft = freezing_level_m.map(|m| m * 3.28084);
+
+    // Detect Fog / Marine-Layer Breakout: trail starts below cloud_base_ft and climbs cleanly above it!
+    let fog_breakout_mi = cloud_base_ft.and_then(|cb_ft| {
+        let mut saw_below = false;
+        for w in samples.windows(2) {
+            if w[0].elev_ft < cb_ft {
+                saw_below = true;
+            }
+            if saw_below && w[0].elev_ft < cb_ft && w[1].elev_ft >= cb_ft {
+                let frac = ((cb_ft - w[0].elev_ft) / (w[1].elev_ft - w[0].elev_ft).max(1.0))
+                    .clamp(0.0, 1.0);
+                let mi = w[0].dist_mi + (w[1].dist_mi - w[0].dist_mi) * frac;
+                return Some((mi, cb_ft));
+            }
+        }
+        None
+    });
+
+    // Detect Freezing / Snow Line crossing: trail climbs into sub-freezing elevation!
+    let snow_entry_mi = freezing_level_ft.and_then(|fz_ft| {
+        if let Some(first) = samples.first() {
+            if first.elev_ft >= fz_ft {
+                return Some((0.0, first.elev_ft));
+            }
+        }
+        for w in samples.windows(2) {
+            if w[0].elev_ft < fz_ft && w[1].elev_ft >= fz_ft {
+                let frac = ((fz_ft - w[0].elev_ft) / (w[1].elev_ft - w[0].elev_ft).max(1.0))
+                    .clamp(0.0, 1.0);
+                let mi = w[0].dist_mi + (w[1].dist_mi - w[0].dist_mi) * frac;
+                return Some((mi, fz_ft));
+            }
+        }
+        None
+    });
+
+    let (th_lat, th_lon) = samples
+        .first()
+        .map(|s| (s.lat, s.lon))
+        .unwrap_or((trail.vantage_lat, trail.vantage_lon));
+
+    TrailHikeProfile {
+        trail_name: trail.name.clone(),
+        distance_mi: trail.distance_mi,
+        gain_ft: trail.gain_ft,
+        paced_minutes: trail.paced_hike_minutes(pace),
+        min_elev_ft,
+        max_elev_ft,
+        trailhead_lat: th_lat,
+        trailhead_lon: th_lon,
+        vantage_lat: trail.vantage_lat,
+        vantage_lon: trail.vantage_lon,
+        vantage_dist_mi,
+        cloud_base_ft,
+        freezing_level_ft,
+        fog_breakout_mi,
+        snow_entry_mi,
+        first_clear_view_mi,
+        samples,
+    }
+}
+
+fn xml_escape(s: &str) -> String {
+    s.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+        .replace('\'', "&apos;")
+}
+
+/// Generates a standard GPX 1.1 document for Apple Watch, Garmin, Gaia GPS, and AllTrails,
+/// bundling the full trail track + named waypoints (`Trailhead`, `Cloud Breakout`, `Tripod Vantage`, `Target`).
+pub fn build_trail_gpx_xml(
+    trail: &PhotoTrail,
+    profile: &TrailHikeProfile,
+    target_lat: f64,
+    target_lon: f64,
+    target_name: &str,
+    date_str: &str,
+) -> String {
+    let mut out = String::with_capacity(4096);
+    let esc_name = xml_escape(&trail.name);
+    let esc_tgt = xml_escape(target_name);
+    out.push_str("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n");
+    out.push_str("<gpx version=\"1.1\" creator=\"PhotoPlanner Desktop\" xmlns=\"http://www.topografix.com/GPX/1/1\">\n");
+    out.push_str("  <metadata>\n");
+    out.push_str(&format!("    <name>{} — {}</name>\n", esc_name, esc_tgt));
+    out.push_str(&format!(
+        "    <desc>{:.1} mi · +{} ft · ~{} min · {} · Planned {}</desc>\n",
+        trail.distance_mi,
+        trail.gain_ft,
+        profile.paced_minutes,
+        xml_escape(&trail.best_light),
+        xml_escape(date_str)
+    ));
+    out.push_str("  </metadata>\n");
+
+    // Waypoint 1: Trailhead
+    out.push_str(&format!(
+        "  <wpt lat=\"{:.6}\" lon=\"{:.6}\">\n    <name>Trailhead: {}</name>\n    <sym>Trail Head</sym>\n  </wpt>\n",
+        profile.trailhead_lat, profile.trailhead_lon, esc_name
+    ));
+    // Waypoint 2: Optional Fog / Cloud-Base Breakout
+    if let Some((brk_mi, brk_ft)) = profile.fog_breakout_mi {
+        if let Some(s) = profile
+            .samples
+            .iter()
+            .min_by(|a, b| (a.dist_mi - brk_mi).abs().total_cmp(&(b.dist_mi - brk_mi).abs()))
+        {
+            out.push_str(&format!(
+                "  <wpt lat=\"{:.6}\" lon=\"{:.6}\">\n    <ele>{:.1}</ele>\n    <name>Fog Breakout (Mi {:.1} · {:.0} ft)</name>\n    <sym>Scenic Area</sym>\n  </wpt>\n",
+                s.lat,
+                s.lon,
+                brk_ft / 3.28084,
+                brk_mi,
+                brk_ft
+            ));
+        }
+    }
+    // Waypoint 3: Best Tripod Vantage
+    out.push_str(&format!(
+        "  <wpt lat=\"{:.6}\" lon=\"{:.6}\">\n    <name>Tripod Spot: {} (Mi {:.1})</name>\n    <sym>Scenic Area</sym>\n  </wpt>\n",
+        profile.vantage_lat, profile.vantage_lon, esc_name, profile.vantage_dist_mi
+    ));
+    // Waypoint 4: Subject Target
+    out.push_str(&format!(
+        "  <wpt lat=\"{:.6}\" lon=\"{:.6}\">\n    <name>Subject: {}</name>\n    <sym>Summit</sym>\n  </wpt>\n",
+        target_lat, target_lon, esc_tgt
+    ));
+
+    // Full elevation-tagged GPS track
+    out.push_str("  <trk>\n");
+    out.push_str(&format!("    <name>{}</name>\n", esc_name));
+    out.push_str("    <trkseg>\n");
+    for s in &profile.samples {
+        out.push_str(&format!(
+            "      <trkpt lat=\"{:.6}\" lon=\"{:.6}\"><ele>{:.1}</ele></trkpt>\n",
+            s.lat,
+            s.lon,
+            s.elev_ft / 3.28084
+        ));
+    }
+    out.push_str("    </trkseg>\n");
+    out.push_str("  </trk>\n");
+    out.push_str("</gpx>\n");
+    out
+}
+
+/// Writes `<trail_slug>_<date>.gpx` to `~/Downloads` (or `/tmp` fallback) for instant AirDrop / Garmin import.
+pub fn export_trail_gpx(
+    trail: &PhotoTrail,
+    profile: &TrailHikeProfile,
+    target_lat: f64,
+    target_lon: f64,
+    target_name: &str,
+    date_str: &str,
+) -> std::io::Result<PathBuf> {
+    let dir = std::env::var("HOME")
+        .map(|h| PathBuf::from(h).join("Downloads"))
+        .ok()
+        .filter(|p| p.exists())
+        .unwrap_or_else(|| PathBuf::from("/tmp"));
+    let slug: String = trail
+        .name
+        .to_lowercase()
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
+        .take(40)
+        .collect();
+    let filename = format!(
+        "photoplanner_{}_{}.gpx",
+        slug.trim_matches('_'),
+        date_str.replace('-', "")
+    );
+    let path = dir.join(filename);
+    let xml = build_trail_gpx_xml(trail, profile, target_lat, target_lon, target_name, date_str);
+    std::fs::write(&path, xml)?;
+    Ok(path)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2030,5 +2345,66 @@ mod tests {
             "Expected dark return headlamp warning: {:?}",
             std
         );
+    }
+
+    #[test]
+    fn test_trail_hike_profile_detects_fog_breakout_snow_line_and_gpx_xml() {
+        let mut scene = make_flat_test_scene(37.90, -122.60);
+        // Build a climbing ramp from west (150m) to east (2750m)
+        let res = scene.height_res as usize;
+        for row in 0..res {
+            for col in 0..res {
+                let frac = col as f32 / (res - 1) as f32;
+                scene.heights_m[row * res + col] = 150.0 + frac * 2600.0;
+            }
+        }
+        let coords: Vec<[f64; 2]> = (0..12)
+            .map(|i| {
+                let f = i as f64 / 11.0;
+                [-122.65 + f * 0.10, 37.90]
+            })
+            .collect();
+        let trail = PhotoTrail {
+            name: "Mt. Tam & Fog Ridge".to_string(),
+            distance_mi: 4.2,
+            gain_ft: 2400,
+            best_light: "Sunset".to_string(),
+            vantage_lat: 37.90,
+            vantage_lon: -122.56,
+            light_category: LightCategory::Alpenglow,
+            crowd_tier: CrowdTier::QuietGem,
+            hike_minutes: 95,
+            headlamp_needed: true,
+            source_tag: "TEST".to_string(),
+            nudges: vec![],
+            coords,
+            vertex_visibility: vec![0.1, 0.2, 0.3, 0.6, 0.8, 0.9, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0],
+            max_visibility: 1.0,
+        };
+        let prof = build_trail_hike_profile(
+            &trail,
+            &scene,
+            Some(950.0),  // Fog/LCL ceiling at ~3,117 ft
+            Some(1950.0), // Freezing/Snow line at ~6,398 ft
+            HikingPace::Standard,
+        );
+        assert!(
+            prof.fog_breakout_mi.is_some(),
+            "Expected fog breakout mile above 950m LCL: {:?}",
+            prof.fog_breakout_mi
+        );
+        assert!(
+            prof.snow_entry_mi.is_some(),
+            "Expected snow entry mile above 1950m freezing line: {:?}",
+            prof.snow_entry_mi
+        );
+        assert!(prof.first_clear_view_mi.is_some());
+
+        let xml = build_trail_gpx_xml(&trail, &prof, 37.92, -122.55, "East Peak", "2026-12-02");
+        assert!(xml.contains("<gpx version=\"1.1\""));
+        assert!(xml.contains("Mt. Tam &amp; Fog Ridge"));
+        assert!(xml.contains("Fog Breakout"));
+        assert!(xml.contains("Tripod Spot"));
+        assert!(xml.contains("<trkpt "));
     }
 }
