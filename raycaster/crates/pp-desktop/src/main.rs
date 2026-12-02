@@ -9,6 +9,7 @@ mod hud;
 mod icons;
 mod landmarks;
 mod trails;
+mod trip_packs;
 
 use anyhow::Result;
 use chrono::{Duration as ChronoDuration, Local, NaiveDate, TimeZone, Utc};
@@ -22,10 +23,11 @@ use pp_render::{
     build_fluid_cloud_volume, build_fluid_cloud_volume_with_sounding,
     build_streamed_terrain_scene_data, default_srtm_cache_dir, download_offline_region_pack,
     fetch_osm_buildings_cached, list_offline_region_packs, open_terrain_for_location,
-    render_headless_scene_and_pip, CameraMode, CompositionCone, CompositionMini3D,
-    CompositionTelemetry, FrameParams, OfflineRegionPackManifest, OsmBuildingFootprint,
-    PhotoRenderer, SceneCamera, SurfaceStyle, TerrainHit, TerrainSceneData,
-    TerrariumElevationSurface, TilePyramidCache, DEFAULT_TERRAIN_SPAN_M, PIP_HEIGHT, PIP_WIDTH,
+    render_headless_scene_and_pip, update_offline_pack_manifest, CameraMode, CompositionCone,
+    CompositionMini3D, CompositionTelemetry, FrameParams, OfflineRegionPackManifest,
+    OsmBuildingFootprint, PhotoRenderer, SceneCamera, SurfaceStyle, TerrainHit,
+    TerrainLightCutoff, TerrainSceneData, TerrariumElevationSurface, TilePyramidCache,
+    DEFAULT_TERRAIN_SPAN_M, PIP_HEIGHT, PIP_WIDTH,
 };
 use pp_solar::{
     compute_day_sky_arcs, find_composition_alignments, lunar_position, solar_position,
@@ -61,7 +63,12 @@ use std::time::Instant;
 use trails::{
     build_shaded_trail_inputs, compute_trail_visibilities, discover_and_enrich_trails,
     inspect_clicked_spot, recommend_hidden_gem_spots, refresh_trail_light_categories,
-    snap_click_to_nearest_trail, HiddenGemRecommendation, PhotoTrail, SpotInspectionReport,
+    snap_click_to_nearest_trail, HiddenGemRecommendation, HikeDistanceRange, HikingPace,
+    PhotoTrail, SpotInspectionReport,
+};
+use trip_packs::{
+    load_saved_shots, load_trip_bundle, save_saved_shots, write_trip_bundle, OfflineTripBundle,
+    SavedShot,
 };
 
 #[derive(Parser, Debug)]
@@ -529,6 +536,28 @@ fn run_live_benchmark(cli: &Cli) -> Result<()> {
         println!("[BENCH] GOES Satellite Nowcast: unavailable (offline, outside CONUS, or >18h lead)");
     }
 
+    let t_cut = Instant::now();
+    let cutoff = scene.compute_light_cutoff(
+        lat,
+        lon,
+        &date_str,
+        Some(rep2.utc_offset_seconds),
+        17.0,
+    );
+    let cut_ms = t_cut.elapsed().as_secs_f64() * 1000.0;
+    println!(
+        "[BENCH] 3D Terrain Light Cutoff ({:.2} ms): FirstLight={:?} (official={:?}, +{}m) | TrueCutoff={:?} (official={:?}, -{}m, ridge_az={:?}, ridge_mi={:?})",
+        cut_ms,
+        cutoff.true_first_light_h,
+        cutoff.official_sunrise_h,
+        cutoff.sunrise_delay_min,
+        cutoff.true_cutoff_h,
+        cutoff.official_sunset_h,
+        cutoff.sunset_early_min,
+        cutoff.sunset_ridge_az_deg,
+        cutoff.sunset_ridge_dist_mi,
+    );
+
     let surf = TerrariumElevationSurface::new(Arc::new(TilePyramidCache::default()), 12);
     let mut bench_trails = discover_and_enrich_trails(
         lat,
@@ -547,12 +576,26 @@ fn run_live_benchmark(cli: &Cli) -> Result<()> {
         lon,
         preset.name,
         &date_str,
+        HikingPace::Standard,
+        HikeDistanceRange::ANY,
+        Some(&rep2),
+    );
+    let gems_3_5 = recommend_hidden_gem_spots(
+        &bench_trails,
+        &scene,
+        lat,
+        lon,
+        preset.name,
+        &date_str,
+        HikingPace::Standard,
+        HikeDistanceRange::MID_3_5,
         Some(&rep2),
     );
     println!(
-        "[BENCH] Top {} Hidden Gem Photo Spots (from {} discovered trails):",
+        "[BENCH] Top {} Hidden Gem Photo Spots (from {} discovered trails; {} matches in 3–5 mi range):",
         gems.len(),
-        bench_trails.len()
+        bench_trails.len(),
+        gems_3_5.len()
     );
     for g in &gems {
         println!(
@@ -565,7 +608,7 @@ fn run_live_benchmark(cli: &Cli) -> Result<()> {
             g.best_phase.label(),
             g.best_window_str,
             g.recommended_focal_mm,
-            g.leave_trailhead_str,
+            g.transit_plan.summary_line,
             g.phenomenon
         );
         println!("     Why: {}", g.why_hidden_gem);
@@ -740,6 +783,8 @@ fn run_headless_screenshot(cli: &Cli, out_path: &std::path::Path) -> Result<()> 
             lon,
             preset.name,
             &date_str,
+            HikingPace::Standard,
+            HikeDistanceRange::ANY,
             None,
         );
         let idx = gem_rank.saturating_sub(1);
@@ -1140,6 +1185,13 @@ struct PhotoPlannerApp {
 
     trails: Vec<PhotoTrail>,
     hidden_gems: Vec<HiddenGemRecommendation>,
+    hiking_pace: HikingPace,
+    hike_distance_range: HikeDistanceRange,
+    target_light_cutoff: Option<TerrainLightCutoff>,
+    cached_cutoff_sig: Option<(u64, i64, i64, String)>,
+    saved_shots: Vec<SavedShot>,
+    loaded_offline_pack_note: Option<String>,
+    pending_shot_to_apply: Option<SavedShot>,
     clicked_hit: Option<TerrainHit>,
     custom_target: Option<(f64, f64, String)>,
     composition_cone: Option<CompositionCone>,
@@ -1299,6 +1351,13 @@ impl PhotoPlannerApp {
             active_corridor_slab: None,
             trails: Vec::new(),
             hidden_gems: Vec::new(),
+            hiking_pace: HikingPace::Standard,
+            hike_distance_range: HikeDistanceRange::ANY,
+            target_light_cutoff: None,
+            cached_cutoff_sig: None,
+            saved_shots: load_saved_shots(),
+            loaded_offline_pack_note: None,
+            pending_shot_to_apply: None,
             clicked_hit: None,
             custom_target: None,
             composition_cone: None,
@@ -1404,8 +1463,8 @@ impl PhotoPlannerApp {
             .direct_transmittance
     }
 
-    /// Recomputes the Top 3 Hidden Gem Photo Spots from real discovered trails, 3D terrain LOS,
-    /// and the 7-day tropospheric horizon-gate light forecast (<1.5 ms, called only when data changes).
+    /// Recomputes the Top Hidden Gem / Conditions-Ranked Photo Hikes from real discovered trails,
+    /// 3D terrain LOS, personal hiking pace, distance range filter, and 7-day light forecast (<1.5 ms).
     fn refresh_hidden_gems(&mut self) {
         let Some(ref scene) = self.scene_arc else {
             self.hidden_gems.clear();
@@ -1423,6 +1482,8 @@ impl PhotoPlannerApp {
             t_lon,
             &t_name,
             &self.date_str,
+            self.hiking_pace,
+            self.hike_distance_range,
             self.weather_report.as_ref(),
         );
     }
@@ -1470,9 +1531,81 @@ impl PhotoPlannerApp {
             t_lon,
             &t_name,
             &self.date_str,
+            self.local_hour,
+            self.hiking_pace,
             self.weather_report.as_ref(),
         );
         self.spot_inspection = Some(rep);
+    }
+
+    /// Computes & caches 3D terrain True First Light & True Light Cutoff for the active subject
+    /// target ONLY when `(req_seq, target_lat, target_lon, date_str)` changes (0% idle overhead).
+    fn ensure_target_light_cutoff_cached(&mut self, utc_off: Option<i32>) {
+        let Some(ref sc) = self.scene_arc else {
+            self.target_light_cutoff = None;
+            self.cached_cutoff_sig = None;
+            return;
+        };
+        let (t_lat, t_lon, _) = self.active_target_coords();
+        let sig = (
+            self.req_seq,
+            (t_lat * 10000.0).round() as i64,
+            (t_lon * 10000.0).round() as i64,
+            self.date_str.clone(),
+        );
+        if self.cached_cutoff_sig.as_ref() == Some(&sig) {
+            return;
+        }
+        let cutoff = sc.compute_light_cutoff(t_lat, t_lon, &self.date_str, utc_off, self.local_hour);
+        self.target_light_cutoff = Some(cutoff);
+        self.cached_cutoff_sig = Some(sig);
+    }
+
+    /// Restores a saved `O -> T` shot onto the currently loaded 3D terrain scene.
+    fn apply_saved_shot_on_current_scene(&mut self, shot: &SavedShot) {
+        let Some(sc) = self.scene_arc.clone() else {
+            return;
+        };
+        let m_per_lon = meters_per_deg_lon(sc.origin_lat).max(100.0);
+        let o_east = ((shot.origin_lon - sc.origin_lon) * m_per_lon) as f32;
+        let o_north = ((shot.origin_lat - sc.origin_lat) * METERS_PER_DEG_LAT) as f32;
+        let t_east = ((shot.target_lon - sc.origin_lon) * m_per_lon) as f32;
+        let t_north = ((shot.target_lat - sc.origin_lat) * METERS_PER_DEG_LAT) as f32;
+        let o_elev = sc.sample_elev_m(o_east as f64, o_north as f64);
+        let t_elev = sc.sample_elev_m(t_east as f64, t_north as f64);
+        let origin = TerrainHit {
+            east_m: o_east,
+            north_m: o_north,
+            elev_m: o_elev,
+            lat: shot.origin_lat,
+            lon: shot.origin_lon,
+            slope_deg: 8.0,
+        };
+        let target = TerrainHit {
+            east_m: t_east,
+            north_m: t_north,
+            elev_m: t_elev,
+            lat: shot.target_lat,
+            lon: shot.target_lon,
+            slope_deg: 8.0,
+        };
+        self.comp_focal_mm = shot.focal_mm;
+        self.comp_show_nested = shot.show_nested;
+        self.comp_nested_focals = shot.nested_focals_mm;
+        self.comp_primary_idx = shot.primary_idx;
+        self.clicked_hit = Some(origin);
+        self.set_composition_from_hits(origin, target);
+        let snap = snap_click_to_nearest_trail(&self.trails, origin.lat, origin.lon, 150.0, &sc);
+        self.refresh_spot_inspection(snap);
+        stand_camera_at_latlon(
+            &mut self.camera,
+            &sc,
+            origin.lat,
+            origin.lon,
+            target.lat,
+            target.lon,
+            shot.focal_mm,
+        );
     }
 
     /// Rebuilds & uploads 3D architectural landmarks (Golden Gate Bridge, SF skyline icons,
@@ -1629,6 +1762,9 @@ impl PhotoPlannerApp {
         self.last_slab_sig = None;
         self.cached_golden_hours = None;
         self.cached_sky_arcs = None;
+        self.target_light_cutoff = None;
+        self.cached_cutoff_sig = None;
+        self.loaded_offline_pack_note = None;
         self.hud.field_card_status = None;
         self.last_interaction = Instant::now();
 
@@ -2259,15 +2395,48 @@ impl PhotoPlannerApp {
 
     fn start_offline_pack_download(&mut self) {
         self.offline_pack_saving = true;
-        self.offline_pack_status = Some("Downloading 25 km pyramid…".to_string());
+        self.offline_pack_status = Some("Packaging 25 km DEM + trails + forecast…".to_string());
         let tile_cache = Arc::clone(&self.tile_cache);
         let name = self.active_name.clone();
+        let region = self.active_region.clone();
         let lat = self.lat;
         let lon = self.lon;
+        let trails_snap = self.trails.clone();
+        let weather_snap = self.weather_report.clone();
+        let nearby_shots: Vec<SavedShot> = self
+            .saved_shots
+            .iter()
+            .filter(|s| approx_distance_km(lat, lon, s.target_lat, s.target_lon) <= 35.0)
+            .cloned()
+            .collect();
         let tx = self.bg_tx.clone();
         let ctx_bg = self.egui_ctx.clone();
         std::thread::spawn(move || {
             let res = download_offline_region_pack(&tile_cache, &name, lat, lon, 25.0)
+                .map(|mut manifest| {
+                    let forecast_utc = weather_snap.as_ref().map(|_| Utc::now().to_rfc3339());
+                    manifest.trail_count = trails_snap.len();
+                    manifest.saved_shot_count = nearby_shots.len();
+                    manifest.forecast_cached_utc = forecast_utc;
+                    let bundle = OfflineTripBundle {
+                        pack_id: manifest.id.clone(),
+                        location_name: name.clone(),
+                        region: region.clone(),
+                        lat,
+                        lon,
+                        created_utc: Utc::now().to_rfc3339(),
+                        trails: trails_snap,
+                        weather_snapshot: weather_snap,
+                        saved_shots: nearby_shots,
+                    };
+                    if let Ok(bundle_bytes) =
+                        write_trip_bundle(&tile_cache.config.cache_dir, &bundle)
+                    {
+                        manifest.bytes_on_disk = manifest.bytes_on_disk.saturating_add(bundle_bytes);
+                    }
+                    let _ = update_offline_pack_manifest(&tile_cache.config.cache_dir, &manifest);
+                    manifest
+                })
                 .map_err(|e| e.to_string());
             let _ = tx.send(BgMessage::OfflinePackSaved { result: res });
             ctx_bg.request_repaint();
@@ -2296,8 +2465,12 @@ impl PhotoPlannerApp {
                         .upload_terrain_scene(&self.device, &self.queue, &scene);
                     self.render_gen = self.render_gen.wrapping_add(1);
                     self.scene_arc = Some(scene);
+                    self.cached_cutoff_sig = None;
                     self.rebuild_city_landmarks();
                     self.rebuild_shaded_trails(true);
+                    if let Some(shot) = self.pending_shot_to_apply.take() {
+                        self.apply_saved_shot_on_current_scene(&shot);
+                    }
                     self.terrain_loading = false;
                     need_cloud_build = true;
                 }
@@ -2320,9 +2493,12 @@ impl PhotoPlannerApp {
                             .upload_terrain_scene(&self.device, &self.queue, &scene);
                         self.render_gen = self.render_gen.wrapping_add(1);
                         self.scene_arc = Some(scene);
+                        self.cached_cutoff_sig = None;
                         self.rebuild_city_landmarks();
                         self.rebuild_shaded_trails(true);
-                        if self.composition_cone.is_some() {
+                        if let Some(shot) = self.pending_shot_to_apply.take() {
+                            self.apply_saved_shot_on_current_scene(&shot);
+                        } else if self.composition_cone.is_some() {
                             self.refresh_composition_cone_mesh();
                         }
                     }
@@ -2567,8 +2743,10 @@ impl PhotoPlannerApp {
                     match result {
                         Ok(m) => {
                             let mb = m.bytes_on_disk as f64 / (1024.0 * 1024.0);
-                            self.offline_pack_status =
-                                Some(format!("Saved {} tiles ({:.1} MB)", m.tile_count, mb));
+                            self.offline_pack_status = Some(format!(
+                                "Saved {} tiles · {} trails · {} shots ({:.1} MB)",
+                                m.tile_count, m.trail_count, m.saved_shot_count, mb
+                            ));
                             self.offline_packs =
                                 list_offline_region_packs(&self.tile_cache.config.cache_dir);
                         }
@@ -3196,6 +3374,7 @@ impl eframe::App for PhotoPlannerApp {
         // Unified Single-Panel Translucent Glass HUD
         let (sunrise_golden_h, sunset_golden_h) = self.golden_hours_cached(utc_off);
         self.ensure_day_sky_arcs_cached(utc_off);
+        self.ensure_target_light_cutoff_cached(utc_off);
         let (sun_arc_slice, moon_arc_slice): (&[SkyArcPoint], &[SkyArcPoint]) = self
             .cached_sky_arcs
             .as_ref()
@@ -3254,6 +3433,11 @@ impl eframe::App for PhotoPlannerApp {
             trails: &self.trails,
             hidden_gems: &self.hidden_gems,
             trails_loading: self.trails_loading,
+            hiking_pace: self.hiking_pace,
+            hike_distance_range: self.hike_distance_range,
+            target_light_cutoff: self.target_light_cutoff.as_ref(),
+            saved_shots: &self.saved_shots,
+            loaded_offline_pack_note: self.loaded_offline_pack_note.as_deref(),
             clicked_hit: self.clicked_hit,
             composition_cone: self.composition_cone.as_ref(),
             composition_telemetry: self.composition_telemetry.as_ref(),
@@ -3592,6 +3776,99 @@ impl eframe::App for PhotoPlannerApp {
             self.render_gen = self.render_gen.wrapping_add(1);
             if !self.trails.is_empty() {
                 self.rebuild_shaded_trails(false);
+            }
+        }
+        if let Some(pace) = actions.set_hiking_pace {
+            self.hiking_pace = pace;
+            self.refresh_hidden_gems();
+            if self.clicked_hit.is_some() {
+                self.refresh_spot_inspection(None);
+            }
+        }
+        if let Some(range) = actions.set_hike_distance_range {
+            self.hike_distance_range = range;
+            self.refresh_hidden_gems();
+        }
+        if let Some(shot_name) = actions.save_current_shot {
+            if let Some(cone) = self.composition_cone {
+                let shot = SavedShot::from_cone(
+                    shot_name,
+                    self.active_name.clone(),
+                    self.date_str.clone(),
+                    self.local_hour,
+                    &cone,
+                );
+                self.saved_shots.insert(0, shot);
+                let _ = save_saved_shots(&self.saved_shots);
+            }
+        }
+        if let Some(del_id) = actions.delete_saved_shot {
+            self.saved_shots.retain(|s| s.id != del_id);
+            let _ = save_saved_shots(&self.saved_shots);
+        }
+        if let Some(shot) = actions.load_saved_shot {
+            self.local_hour = shot.local_hour;
+            self.user_scrubbed_time = true;
+            let date_changed = shot.date_str != self.date_str;
+            if date_changed {
+                self.date_str = shot.date_str.clone();
+                self.astro_report = None;
+            }
+            let dist_km = approx_distance_km(self.lat, self.lon, shot.target_lat, shot.target_lon);
+            if dist_km <= 8.0 && self.scene_arc.is_some() {
+                self.apply_saved_shot_on_current_scene(&shot);
+                if date_changed {
+                    self.start_weather_only_load();
+                }
+            } else {
+                let loc_name = shot.location_name.clone();
+                let t_lat = shot.target_lat;
+                let t_lon = shot.target_lon;
+                self.pending_shot_to_apply = Some(shot);
+                self.start_location_load(t_lat, t_lon, None, Some(loc_name), None);
+            }
+        }
+        if let Some(pk) = actions.load_offline_pack {
+            self.user_scrubbed_time = false;
+            self.start_location_load(
+                pk.center_lat,
+                pk.center_lon,
+                None,
+                Some(pk.name.clone()),
+                Some("Offline Pack".to_string()),
+            );
+            if let Some(bundle) = load_trip_bundle(&self.tile_cache.config.cache_dir, &pk.id) {
+                let n_trails = bundle.trails.len();
+                let has_fc = bundle.weather_snapshot.is_some();
+                if !bundle.trails.is_empty() {
+                    self.trails = bundle.trails;
+                    self.trails_loading = false;
+                }
+                if let Some(rep) = bundle.weather_snapshot {
+                    if let Some(ref lut) = rep.corridor_lut {
+                        self.renderer.upload_corridor_lut(&self.device, &self.queue, lut);
+                    }
+                    self.weather_report = Some(rep);
+                    self.weather_error = None;
+                    self.last_slab_sig = None;
+                }
+                for shot in bundle.saved_shots {
+                    if !self.saved_shots.iter().any(|s| s.id == shot.id) {
+                        self.saved_shots.push(shot);
+                    }
+                }
+                self.loaded_offline_pack_note = Some(format!(
+                    "OFFLINE PACK · {} ({} trails{})",
+                    pk.name,
+                    n_trails,
+                    if has_fc { " · 3d forecast cached" } else { "" }
+                ));
+                self.render_gen = self.render_gen.wrapping_add(1);
+            } else {
+                self.loaded_offline_pack_note = Some(format!(
+                    "OFFLINE PACK · {} ({} DEM tiles cached)",
+                    pk.name, pk.tile_count
+                ));
             }
         }
 

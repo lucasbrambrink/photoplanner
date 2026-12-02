@@ -4,12 +4,15 @@
 use crate::imagery::{fetch_nested_imagery, NestedImageryAtlases, ATLAS_RES, NEAR_IMAGERY_SPAN_M};
 use crate::mesh::{TrailVertex, TreeInstance};
 use crate::tiles::{choose_elevation_zoom, choose_imagery_zooms, TilePyramidCache};
+use chrono::{NaiveDate, TimeZone, Utc};
 use glam::Vec3;
+use pp_solar::solar_position;
 use pp_terrain::{
     meters_per_deg_lon, ElevationSurface, HybridTerrain, MaxMipmapGrid1m, SrtmCache,
     METERS_PER_DEG_LAT,
 };
 use rayon::prelude::*;
+use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
 pub const HEIGHTMAP_RES: u32 = 1024;
@@ -372,11 +375,17 @@ impl TerrainSceneData {
         }
     }
 
-    /// Casts a fast 3D terrain shadow ray from `(lat, lon)` toward the sun `(sun_az_deg, sun_el_deg)`
-    /// to test whether surrounding peaks/ridges shadow that point at that time of day.
-    pub fn is_point_sunlit(&self, lat: f64, lon: f64, sun_az_deg: f32, sun_el_deg: f32) -> bool {
+    /// Casts a fast 3D terrain shadow ray from `(lat, lon)` toward `(sun_az_deg, sun_el_deg)`.
+    /// Returns `Some(dist_m)` of the first ridge blocking the solar beam, or `None` if sunlit.
+    pub fn shadow_ridge_hit_m(
+        &self,
+        lat: f64,
+        lon: f64,
+        sun_az_deg: f32,
+        sun_el_deg: f32,
+    ) -> Option<f32> {
         if sun_el_deg <= 0.1 {
-            return false;
+            return Some(0.0);
         }
         let m_per_lon = meters_per_deg_lon(self.origin_lat).max(100.0);
         let e0 = (lon - self.origin_lon) * m_per_lon;
@@ -399,12 +408,181 @@ impl TerrainSceneData {
             let ray_z = z0 + (dist as f32) * tan_el;
             let terr_z = self.sample_elev_m(e, n);
             if terr_z > ray_z + 4.0 {
-                return false;
+                return Some(dist as f32);
             }
             dist += (dist * 0.12).clamp(90.0, 420.0);
         }
-        true
+        None
     }
+
+    /// Casts a fast 3D terrain shadow ray from `(lat, lon)` toward the sun `(sun_az_deg, sun_el_deg)`
+    /// to test whether surrounding peaks/ridges shadow that point at that time of day.
+    pub fn is_point_sunlit(&self, lat: f64, lon: f64, sun_az_deg: f32, sun_el_deg: f32) -> bool {
+        sun_el_deg > 0.1 && self.shadow_ridge_hit_m(lat, lon, sun_az_deg, sun_el_deg).is_none()
+    }
+
+    /// Computes hyper-local **True First Light** & **True Light Cutoff** for `(lat, lon)` on `date_str`
+    /// by raycasting the 3D terrain DEM against the exact solar path (6-min coarse + 1-min fine, `< 0.8 ms`).
+    pub fn compute_light_cutoff(
+        &self,
+        lat: f64,
+        lon: f64,
+        date_str: &str,
+        utc_offset_secs: Option<i32>,
+        current_local_hour: f32,
+    ) -> TerrainLightCutoff {
+        let naive = NaiveDate::parse_from_str(date_str, "%Y-%m-%d")
+            .unwrap_or_else(|_| Utc::now().date_naive());
+        let offset_s = utc_offset_secs.unwrap_or_else(|| ((lon / 15.0).round() as i32) * 3600);
+        let base_utc = Utc.from_utc_datetime(&naive.and_hms_opt(0, 0, 0).unwrap());
+
+        let sun_at_min = |mins: i32| -> (f32, f32) {
+            let dt = base_utc + chrono::Duration::seconds(mins as i64 * 60 - offset_s as i64);
+            let sp = solar_position(lat, lon, dt);
+            (sp.azimuth_deg as f32, sp.apparent_elevation_deg as f32)
+        };
+
+        // 1. Morning scan (03:30 .. 12:30): Official flat-horizon sunrise + True terrain first light
+        let mut official_sr_min: Option<i32> = None;
+        let mut true_sr_min: Option<i32> = None;
+        let mut sr_ridge_az: Option<f32> = None;
+        let mut sr_ridge_dist_mi: Option<f32> = None;
+
+        let mut prev_el = sun_at_min(210).1;
+        let mut prev_lit = false;
+        let mut m = 216;
+        while m <= 750 {
+            let (az, el) = sun_at_min(m);
+            if official_sr_min.is_none() && prev_el <= 0.0 && el > 0.0 {
+                // Fine 1-minute scan in [m-6 .. m]
+                for fm in (m - 6)..=m {
+                    if sun_at_min(fm).1 > 0.0 {
+                        official_sr_min = Some(fm);
+                        break;
+                    }
+                }
+            }
+            let lit = self.is_point_sunlit(lat, lon, az, el);
+            if true_sr_min.is_none() && !prev_lit && lit {
+                for fm in (m - 6)..=m {
+                    let (faz, fel) = sun_at_min(fm);
+                    if self.is_point_sunlit(lat, lon, faz, fel) {
+                        true_sr_min = Some(fm);
+                        let (blk_az, blk_el) = sun_at_min((fm - 2).max(210));
+                        if blk_el > 0.15 {
+                            if let Some(dm) = self.shadow_ridge_hit_m(lat, lon, blk_az, blk_el) {
+                                if dm > 10.0 {
+                                    sr_ridge_az = Some(blk_az);
+                                    sr_ridge_dist_mi = Some(dm / 1609.344);
+                                }
+                            }
+                        }
+                        break;
+                    }
+                }
+            }
+            prev_el = el;
+            prev_lit = lit;
+            m += 6;
+        }
+
+        // 2. Afternoon/evening scan (12:30 .. 22:30): True terrain cutoff + Official flat-horizon sunset
+        let mut official_ss_min: Option<i32> = None;
+        let mut true_ss_min: Option<i32> = None;
+        let mut ss_ridge_az: Option<f32> = None;
+        let mut ss_ridge_dist_mi: Option<f32> = None;
+
+        let (az0, el0) = sun_at_min(750);
+        let mut prev_el_pm = el0;
+        let mut prev_lit_pm = self.is_point_sunlit(lat, lon, az0, el0);
+        let mut pm = 756;
+        while pm <= 1350 {
+            let (az, el) = sun_at_min(pm);
+            let lit = self.is_point_sunlit(lat, lon, az, el);
+            if prev_lit_pm && !lit {
+                // Keep the *last* true->false transition before sunset (handles brief narrow rock spires)
+                for fm in (pm - 6)..=pm {
+                    let (faz, fel) = sun_at_min(fm);
+                    if !self.is_point_sunlit(lat, lon, faz, fel) {
+                        true_ss_min = Some(fm);
+                        let (blk_az, blk_el) = sun_at_min(fm + 2);
+                        if blk_el > 0.15 {
+                            if let Some(dm) = self.shadow_ridge_hit_m(lat, lon, blk_az, blk_el) {
+                                if dm > 10.0 {
+                                    ss_ridge_az = Some(blk_az);
+                                    ss_ridge_dist_mi = Some(dm / 1609.344);
+                                }
+                            }
+                        } else {
+                            ss_ridge_az = None;
+                            ss_ridge_dist_mi = None;
+                        }
+                        break;
+                    }
+                }
+            }
+            if official_ss_min.is_none() && prev_el_pm >= 0.0 && el < 0.0 {
+                for fm in (pm - 6)..=pm {
+                    if sun_at_min(fm).1 < 0.0 {
+                        official_ss_min = Some(fm);
+                        break;
+                    }
+                }
+            }
+            prev_el_pm = el;
+            prev_lit_pm = lit;
+            pm += 6;
+        }
+
+        let sunrise_delay_min = match (official_sr_min, true_sr_min) {
+            (Some(off), Some(tr)) => (tr - off).max(0),
+            _ => 0,
+        };
+        let sunset_early_min = match (official_ss_min, true_ss_min) {
+            (Some(off), Some(tr)) => (off - tr).max(0),
+            _ => 0,
+        };
+
+        let cur_min = (current_local_hour.rem_euclid(24.0) * 60.0).round() as i32;
+        let (c_az, c_el) = sun_at_min(cur_min);
+        let sunlit_now = self.is_point_sunlit(lat, lon, c_az, c_el);
+
+        TerrainLightCutoff {
+            official_sunrise_h: official_sr_min.map(|v| v as f32 / 60.0),
+            official_sunset_h: official_ss_min.map(|v| v as f32 / 60.0),
+            true_first_light_h: true_sr_min.map(|v| v as f32 / 60.0),
+            true_cutoff_h: true_ss_min.map(|v| v as f32 / 60.0),
+            sunrise_delay_min,
+            sunset_early_min,
+            sunrise_ridge_az_deg: sr_ridge_az,
+            sunrise_ridge_dist_mi: sr_ridge_dist_mi,
+            sunset_ridge_az_deg: ss_ridge_az,
+            sunset_ridge_dist_mi: ss_ridge_dist_mi,
+            sunlit_now,
+        }
+    }
+}
+
+/// Hyper-local 3D terrain obstruction sunrise/sunset timing for any point on the loaded DEM.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TerrainLightCutoff {
+    /// Flat-horizon official sunrise in local clock hours `[0..24)`
+    pub official_sunrise_h: Option<f32>,
+    /// Flat-horizon official sunset in local clock hours `[0..24)`
+    pub official_sunset_h: Option<f32>,
+    /// True 3D terrain first direct sunlight in local clock hours `[0..24)`
+    pub true_first_light_h: Option<f32>,
+    /// True 3D terrain last direct sunlight cutoff in local clock hours `[0..24)`
+    pub true_cutoff_h: Option<f32>,
+    /// Minutes after official sunrise until direct sun clears the eastern terrain
+    pub sunrise_delay_min: i32,
+    /// Minutes before official sunset when direct sun dips behind the western terrain
+    pub sunset_early_min: i32,
+    pub sunrise_ridge_az_deg: Option<f32>,
+    pub sunrise_ridge_dist_mi: Option<f32>,
+    pub sunset_ridge_az_deg: Option<f32>,
+    pub sunset_ridge_dist_mi: Option<f32>,
+    pub sunlit_now: bool,
 }
 
 /// Per-vertex colored & variable-width trail polyline input for `build_colored_trail_ribbons`.
@@ -857,5 +1035,75 @@ fn finalize_terrain_scene_data(
         center_elev_m,
         imagery,
         trees,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_terrain_light_cutoff_detects_west_ridge_early_sunset() {
+        let res = 128u32;
+        let span_m = 20_000.0_f64;
+        let mut heights = vec![1200.0_f32; (res * res) as usize];
+        // Build a steep 2,400 m western ridge wall ~2.5 km west of the valley floor center!
+        for r in 0..res as usize {
+            for c in 0..res as usize {
+                let east_m = ((c as f64 / (res - 1) as f64) - 0.5) * span_m;
+                if east_m < -1_800.0 && east_m > -4_200.0 {
+                    heights[r * res as usize + c] = 2_450.0;
+                }
+            }
+        }
+        let scene = TerrainSceneData {
+            origin_lat: 37.7456,
+            origin_lon: -119.5383,
+            span_m,
+            height_res: res,
+            heights_m: heights,
+            detail_rgba: vec![0u8; (res * res * 4) as usize],
+            min_elev_m: 1200.0,
+            max_elev_m: 2450.0,
+            center_elev_m: 1200.0,
+            imagery: NestedImageryAtlases {
+                near_rgba: vec![0u8; 4],
+                wide_rgba: vec![0u8; 4],
+                near_res: 1,
+                wide_res: 1,
+                near_span_m: 4000.0,
+                wide_span_m: 20_000.0,
+                has_live_imagery: false,
+            },
+            trees: Vec::new(),
+        };
+
+        let cutoff = scene.compute_light_cutoff(
+            37.7456,
+            -119.5383,
+            "2026-06-21",
+            Some(-7 * 3600),
+            12.0,
+        );
+        assert!(cutoff.sunlit_now, "Valley center should be sunlit at noon");
+        let off_ss = cutoff.official_sunset_h.expect("official sunset");
+        let true_ss = cutoff.true_cutoff_h.expect("true terrain cutoff");
+        assert!(
+            true_ss < off_ss && cutoff.sunset_early_min >= 45,
+            "Expected steep 1250m western ridge 2km away to cut off sunlight >=45 min early; got off={:.2}h, true={:.2}h, early={}m",
+            off_ss,
+            true_ss,
+            cutoff.sunset_early_min
+        );
+        let r_az = cutoff.sunset_ridge_az_deg.expect("western ridge azimuth");
+        assert!(
+            (240.0..=320.0).contains(&r_az),
+            "Expected blocking ridge in western sky, got az={:.1}°",
+            r_az
+        );
+        assert!(
+            cutoff.sunset_ridge_dist_mi.unwrap_or(0.0) > 0.5,
+            "Expected realistic ridge distance in miles"
+        );
     }
 }

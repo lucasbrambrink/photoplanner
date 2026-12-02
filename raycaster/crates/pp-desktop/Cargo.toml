@@ -16,6 +16,8 @@ egui.workspace = true
 egui-wgpu.workspace = true
 glam.workspace = true
 pollster.workspace = true
+serde.workspace = true
+serde_json.workspace = true
 wgpu.workspace = true
 image.workspace = true
 pp-solar = { path = "../pp-solar" }

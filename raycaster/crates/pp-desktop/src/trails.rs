@@ -2,7 +2,7 @@
 //! Smart Trail-Snapping, and Conditions-Aware Best-Time-of-Day Spot Inspector (`pp-desktop/src/trails.rs`).
 
 use chrono::{NaiveDate, TimeZone, Utc};
-use pp_render::{ColoredTrailInput, TerrainSceneData};
+use pp_render::{ColoredTrailInput, TerrainLightCutoff, TerrainSceneData};
 use pp_solar::solar_position;
 use pp_terrain::{meters_per_deg_lon, ElevationSurface, METERS_PER_DEG_LAT};
 use pp_trails::{
@@ -13,9 +13,182 @@ use pp_trails::{
     CrowdTier, LightCategory, TrailRouteRecord,
 };
 use pp_weather::{DayLightWindow, LightPhase, WeatherReport};
+use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum HikingPace {
+    /// ~1.5 mph mountain pace (0.78× Tobler — heavy tripod/telephoto pack or unhurried pace)
+    Slow,
+    /// ~2.0 mph mountain pace (1.00× Tobler)
+    Standard,
+    /// ~2.6 mph mountain pace (1.28× Tobler — light fastpack)
+    Fast,
+}
+
+impl HikingPace {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Slow => "Slow",
+            Self::Standard => "Std",
+            Self::Fast => "Fast",
+        }
+    }
+
+    pub fn mph_hint(self) -> &'static str {
+        match self {
+            Self::Slow => "~1.5 mph",
+            Self::Standard => "~2.0 mph",
+            Self::Fast => "~2.6 mph",
+        }
+    }
+
+    pub fn speed_multiplier(self) -> f64 {
+        match self {
+            Self::Slow => 0.78,
+            Self::Standard => 1.0,
+            Self::Fast => 1.28,
+        }
+    }
+}
+
+/// User-selected round-trip hike distance filter (e.g., `3–5 mi`) for conditions-ranked trail discovery.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct HikeDistanceRange {
+    pub min_mi: f32,
+    pub max_mi: f32,
+}
+
+impl HikeDistanceRange {
+    pub const ANY: Self = Self { min_mi: 0.0, max_mi: 50.0 };
+    pub const SHORT_0_2: Self = Self { min_mi: 0.0, max_mi: 2.0 };
+    pub const MID_3_5: Self = Self { min_mi: 3.0, max_mi: 5.0 };
+    pub const LONG_5_10: Self = Self { min_mi: 5.0, max_mi: 10.0 };
+    pub const EPIC_10_PLUS: Self = Self { min_mi: 10.0, max_mi: 50.0 };
+
+    pub fn is_any(self) -> bool {
+        self.min_mi <= 0.05 && self.max_mi >= 49.0
+    }
+
+    pub fn contains_round_trip(self, round_trip_mi: f32) -> bool {
+        if self.is_any() {
+            return true;
+        }
+        round_trip_mi >= (self.min_mi - 0.15).max(0.0) && round_trip_mi <= self.max_mi + 0.15
+    }
+
+    pub fn label(self) -> String {
+        if self.is_any() {
+            "Any Distance".to_string()
+        } else if self.max_mi >= 49.0 {
+            format!("{:.0}+ mi", self.min_mi)
+        } else {
+            format!("{:.0}–{:.0} mi", self.min_mi, self.max_mi)
+        }
+    }
+}
+
+/// Complete trailhead departure, return-to-car, and civil-twilight darkness headlamp logistics.
 #[derive(Debug, Clone)]
+#[allow(dead_code)]
+pub struct HikeTransitPlan {
+    pub outbound_min: u32,
+    pub return_min: u32,
+    pub depart_trailhead_h: f32,
+    pub arrive_spot_h: f32,
+    pub leave_spot_h: f32,
+    pub back_at_trailhead_h: f32,
+    pub outbound_in_dark: bool,
+    pub return_in_dark: bool,
+    pub dark_return_min: u32,
+    pub headlamp_needed: bool,
+    pub summary_line: String,
+}
+
+/// Computes pace-adjusted trailhead departure, return-to-trailhead clock time, and dark-return
+/// headlamp warning relative to official sunrise/sunset civil twilight (`±27 min`).
+pub fn compute_hike_transit_plan(
+    distance_one_way_mi: f32,
+    gain_ft: u32,
+    window_start_h: f32,
+    window_end_h: f32,
+    official_sunrise_h: f32,
+    official_sunset_h: f32,
+    pace: HikingPace,
+) -> HikeTransitPlan {
+    let base_up_min = estimate_one_way_tobler_minutes(distance_one_way_mi, gain_ft) as f64;
+    let mult = pace.speed_multiplier();
+    let outbound_min = (base_up_min / mult).round().max(5.0) as u32;
+    // Downhill return is typically ~24% faster than uphill with camera pack
+    let return_min = ((base_up_min * 0.76) / mult).round().max(4.0) as u32;
+
+    let setup_buf_h = 0.25_f32; // 15 min tripod setup before window
+    let pack_buf_h = 0.17_f32; // 10 min pack-up after window
+    let arrive_spot_h = (window_start_h - setup_buf_h).rem_euclid(24.0);
+    let depart_trailhead_h = (arrive_spot_h - outbound_min as f32 / 60.0).rem_euclid(24.0);
+    let leave_spot_h = (window_end_h + pack_buf_h).rem_euclid(24.0);
+    let back_at_trailhead_h = (leave_spot_h + return_min as f32 / 60.0).rem_euclid(24.0);
+
+    let civil_dawn_h = official_sunrise_h - 0.45;
+    let civil_dusk_h = official_sunset_h + 0.45;
+
+    let outbound_in_dark =
+        depart_trailhead_h < civil_dawn_h || (window_start_h < 10.0 && depart_trailhead_h > 20.0);
+    let return_wrapped_past_midnight = leave_spot_h > 16.0 && back_at_trailhead_h < 6.0;
+    let return_unwrapped_h = if return_wrapped_past_midnight {
+        back_at_trailhead_h + 24.0
+    } else {
+        back_at_trailhead_h
+    };
+    let return_in_dark = return_unwrapped_h > civil_dusk_h;
+    let dark_return_min = if return_in_dark {
+        let dark_start = leave_spot_h.max(civil_dusk_h);
+        ((return_unwrapped_h - dark_start).max(0.0) * 60.0).round() as u32
+    } else {
+        0
+    };
+    let headlamp_needed = outbound_in_dark || return_in_dark;
+
+    let summary_line = if return_in_dark && dark_return_min >= 5 {
+        format!(
+            "Leave TH {} ({}m up) · Back {} (+{}m dark · Headlamp!)",
+            fmt_hhmm_short(depart_trailhead_h),
+            outbound_min,
+            fmt_hhmm_short(back_at_trailhead_h),
+            dark_return_min
+        )
+    } else if outbound_in_dark {
+        format!(
+            "Leave TH {} in dark ({}m up · Headlamp!) · Back {}",
+            fmt_hhmm_short(depart_trailhead_h),
+            outbound_min,
+            fmt_hhmm_short(back_at_trailhead_h)
+        )
+    } else {
+        format!(
+            "Leave TH {} ({}m up) · Back {} (daylight)",
+            fmt_hhmm_short(depart_trailhead_h),
+            outbound_min,
+            fmt_hhmm_short(back_at_trailhead_h)
+        )
+    };
+
+    HikeTransitPlan {
+        outbound_min,
+        return_min,
+        depart_trailhead_h,
+        arrive_spot_h,
+        leave_spot_h,
+        back_at_trailhead_h,
+        outbound_in_dark,
+        return_in_dark,
+        dark_return_min,
+        headlamp_needed,
+        summary_line,
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PhotoTrail {
     pub name: String,
     pub distance_mi: f32,
@@ -76,6 +249,12 @@ impl PhotoTrail {
             CrowdTier::Popular => "Popular",
         }
     }
+
+    pub fn paced_hike_minutes(&self, pace: HikingPace) -> u32 {
+        ((self.hike_minutes as f64) / pace.speed_multiplier())
+            .round()
+            .max(8.0) as u32
+    }
 }
 
 /// Snapped trail context when a user clicks on or near a trail polyline in 3D/2D.
@@ -103,6 +282,7 @@ pub struct SpotBestTimeWindow {
     pub subject_sunlit: bool,
     pub departure_hint: Option<String>,
     pub headlamp_needed: bool,
+    pub transit_plan: Option<HikeTransitPlan>,
 }
 
 /// Instant 3D Line-of-Sight + Conditions-Aware Best-Time-of-Day inspection for any clicked point.
@@ -128,6 +308,11 @@ pub struct SpotInspectionReport {
     /// Top 1–3 conditions-aware best photography time windows for THIS exact spot
     pub best_windows: Vec<SpotBestTimeWindow>,
     pub overall_note: String,
+    /// Hyper-local 3D terrain first-light / light-cutoff timer for the aimed target
+    pub target_cutoff: Option<TerrainLightCutoff>,
+    /// Hyper-local 3D terrain first-light / light-cutoff timer for the tripod vantage
+    #[allow(dead_code)]
+    pub tripod_cutoff: Option<TerrainLightCutoff>,
 }
 
 pub fn default_trails_cache_dir() -> PathBuf {
@@ -510,6 +695,8 @@ pub fn inspect_clicked_spot(
     target_lon: f64,
     target_name: &str,
     date_str: &str,
+    current_local_hour: f32,
+    pace: HikingPace,
     weather: Option<&WeatherReport>,
 ) -> SpotInspectionReport {
     let los = scene.raycast_point_to_point_los(spot_lat, spot_lon, target_lat, target_lon, 64);
@@ -522,6 +709,21 @@ pub fn inspect_clicked_spot(
     let utc_off_s = weather
         .map(|w| w.utc_offset_seconds)
         .unwrap_or_else(|| ((spot_lon / 15.0).round() as i32) * 3600);
+
+    let target_cutoff = scene.compute_light_cutoff(
+        target_lat,
+        target_lon,
+        date_str,
+        Some(utc_off_s),
+        current_local_hour,
+    );
+    let tripod_cutoff = scene.compute_light_cutoff(
+        spot_lat,
+        spot_lon,
+        date_str,
+        Some(utc_off_s),
+        current_local_hour,
+    );
 
     // Evaluate every 15-minute daylight + twilight slot across the date (04:30 .. 22:00)
     struct SlotEval {
@@ -708,21 +910,21 @@ pub fn inspect_clicked_spot(
             e_h = (peak.hour + 0.25).min(22.0);
         }
 
-        let (dep_hint, headlamp) = if let Some(ref snap) = trail_snap {
-            let hike_h = snap.hike_minutes_to_spot as f32 / 60.0;
-            let depart_h = (s_h - hike_h - 0.15).rem_euclid(24.0);
-            let return_h = e_h + hike_h * 0.85;
-            let need_lamp = depart_h < sr_ref - 0.25 || return_h > ss_ref + 0.35;
-            (
-                Some(format!(
-                    "Leave TH {} ({}m hike)",
-                    fmt_hhmm_short(depart_h),
-                    snap.hike_minutes_to_spot
-                )),
-                need_lamp,
-            )
+        let (dep_hint, headlamp, transit_plan) = if let Some(ref snap) = trail_snap {
+            let plan = compute_hike_transit_plan(
+                snap.distance_from_trailhead_mi,
+                snap.gain_to_spot_ft,
+                s_h,
+                e_h,
+                target_cutoff.official_sunrise_h.unwrap_or(sr_ref),
+                target_cutoff.official_sunset_h.unwrap_or(ss_ref),
+                pace,
+            );
+            let hint = plan.summary_line.clone();
+            let lamp = plan.headlamp_needed;
+            (Some(hint), lamp, Some(plan))
         } else {
-            (None, peak.sun_el < 1.5)
+            (None, peak.sun_el < 1.5, None)
         };
 
         windows.push(SpotBestTimeWindow {
@@ -736,6 +938,7 @@ pub fn inspect_clicked_spot(
             subject_sunlit: peak.subject_sunlit,
             departure_hint: dep_hint,
             headlamp_needed: headlamp,
+            transit_plan,
         });
     }
 
@@ -774,6 +977,8 @@ pub fn inspect_clicked_spot(
         profile_64: los.profile_64,
         best_windows: windows,
         overall_note,
+        target_cutoff: Some(target_cutoff),
+        tripod_cutoff: Some(tripod_cutoff),
     }
 }
 
@@ -950,9 +1155,11 @@ pub struct HiddenGemRecommendation {
     pub target_name: String,
     pub crowd_tier: CrowdTier,
     pub distance_from_trailhead_mi: f32,
+    pub round_trip_mi: f32,
     pub gain_to_spot_ft: u32,
     pub hike_minutes_one_way: u32,
     pub headlamp_needed: bool,
+    pub transit_plan: HikeTransitPlan,
     pub visibility_fraction: f32,
     pub distance_to_subject_mi: f64,
     pub recommended_focal_mm: String,
@@ -1073,6 +1280,8 @@ pub fn recommend_hidden_gem_spots(
     target_lon: f64,
     target_name: &str,
     date_str: &str,
+    pace: HikingPace,
+    dist_range: HikeDistanceRange,
     weather: Option<&WeatherReport>,
 ) -> Vec<HiddenGemRecommendation> {
     if trails.is_empty() {
@@ -1145,6 +1354,8 @@ pub fn recommend_hidden_gem_spots(
 
     let sr_sunlit = scene.is_point_sunlit(target_lat, target_lon, sr_az, sr_el);
     let ss_sunlit = scene.is_point_sunlit(target_lat, target_lon, ss_az, ss_el);
+    let official_sr_ref = sr_peak.clamp(4.5, 9.5);
+    let official_ss_ref = (ss_peak + 0.35).clamp(15.5, 21.5);
 
     struct Candidate {
         rec: HiddenGemRecommendation,
@@ -1198,6 +1409,22 @@ pub fn recommend_hidden_gem_spots(
                 continue;
             }
 
+            let mi_from_th = (cum_m / 1609.344).max(0.1) as f32;
+            let rt_mi = (mi_from_th * 2.0).max(0.2);
+            // When user specifies a target hike range (e.g. 3–5 mi), match either out-and-back RT
+            // distance to this exact vantage OR the full trail length when the vantage is the destination!
+            let effective_rt_mi = if !dist_range.is_any() {
+                if dist_range.contains_round_trip(rt_mi) {
+                    rt_mi
+                } else if dist_range.contains_round_trip(tr.distance_mi) && mi_from_th >= 0.35 {
+                    tr.distance_mi
+                } else {
+                    continue;
+                }
+            } else {
+                rt_mi
+            };
+
             // Distance composition score: peaks at 0.8..4.8 mi dramatic mountain framing
             let dist_score = if (0.75..=4.8).contains(&dist_to_subj_mi) {
                 16.0
@@ -1227,9 +1454,7 @@ pub fn recommend_hidden_gem_spots(
             let de = (target_lon - lon) * meters_per_deg_lon(0.5 * (lat + target_lat)).max(100.0);
             let view_az = (de.atan2(dn).to_degrees() as f32).rem_euclid(360.0);
 
-            let mi_from_th = (cum_m / 1609.344).max(0.1) as f32;
             let gain_ft = (cum_gain_m * 3.28084).round().max(0.0) as u32;
-            let hike_min = estimate_tobler_minutes(mi_from_th, gain_ft).max(8);
 
             // Evaluate BOTH Sunrise & Sunset for this trail vertex and keep the strongest phase!
             for (phase, d_str, d_lbl, peak_h, w_s, w_e, s_az, s_el, sunlit, fc_opt, phase_list) in [
@@ -1294,17 +1519,18 @@ pub fn recommend_hidden_gem_spots(
                     .unwrap_or(true)
                 {
                     let (focal_str, focal_num) = recommend_focal_for_distance(dist_to_subj_mi);
-                    let depart_h = (w_s - (hike_min as f32 / 60.0) - 0.25).rem_euclid(24.0);
-                    let headlamp = match phase {
-                        LightPhase::Sunrise => true,
-                        LightPhase::Sunset => hike_min >= 20,
-                    };
-                    let leave_str = format!(
-                        "Leave TH {} ({}m hike{})",
-                        fmt_hhmm_short(depart_h),
-                        hike_min,
-                        if headlamp { " · Headlamp" } else { "" }
+                    let transit_plan = compute_hike_transit_plan(
+                        mi_from_th,
+                        gain_ft,
+                        w_s,
+                        w_e,
+                        official_sr_ref,
+                        official_ss_ref,
+                        pace,
                     );
+                    let hike_min = transit_plan.outbound_min;
+                    let headlamp = transit_plan.headlamp_needed;
+                    let leave_str = transit_plan.summary_line.clone();
                     let alt_days: Vec<(String, String, String, u8)> = phase_list
                         .iter()
                         .skip(1)
@@ -1326,9 +1552,9 @@ pub fn recommend_hidden_gem_spots(
                         CrowdTier::Popular => "Scenic trail vantage",
                     };
                     let why_hidden_gem = format!(
-                        "{} (mi {:.1}, +{} ft) · {:.0}% clear 3D sightline · {} across {:.1} mi",
+                        "{} ({:.1} mi RT, +{} ft) · {:.0}% clear 3D sightline · {} across {:.1} mi",
                         crowd_desc,
-                        mi_from_th,
+                        effective_rt_mi,
                         gain_ft,
                         vis * 100.0,
                         geom_lbl,
@@ -1375,8 +1601,8 @@ pub fn recommend_hidden_gem_spots(
                     let display_score = display_raw.clamp(15.0, 98.0).round() as u8;
 
                     let spot_label = format!(
-                        "Mi {:.1} · {:.0} ft",
-                        mi_from_th,
+                        "{:.1} mi RT · {:.0} ft",
+                        effective_rt_mi,
                         z * 3.28084
                     );
 
@@ -1391,9 +1617,11 @@ pub fn recommend_hidden_gem_spots(
                             target_name: target_name.to_string(),
                             crowd_tier: tr.crowd_tier,
                             distance_from_trailhead_mi: (mi_from_th * 10.0).round() / 10.0,
+                            round_trip_mi: (effective_rt_mi * 10.0).round() / 10.0,
                             gain_to_spot_ft: gain_ft,
                             hike_minutes_one_way: hike_min,
                             headlamp_needed: headlamp,
+                            transit_plan,
                             visibility_fraction: vis,
                             distance_to_subject_mi: dist_to_subj_mi,
                             recommended_focal_mm: focal_str.to_string(),
@@ -1440,14 +1668,15 @@ pub fn recommend_hidden_gem_spots(
             .unwrap_or(std::cmp::Ordering::Equal)
     });
 
-    // Greedily pick Top 3 spatially distinct, non-duplicate trails with diverse framing angles!
+    // Greedily pick Top 3 (or Top 5 when a distance range like 3-5 mi is active) spatially distinct trails!
+    let target_count = if dist_range.is_any() { 3 } else { 5 };
     fn base_trail_name(s: &str) -> &str {
         s.split(" (").next().unwrap_or(s).trim()
     }
-    let mut picked: Vec<Candidate> = Vec::with_capacity(3);
+    let mut picked: Vec<Candidate> = Vec::with_capacity(target_count);
     for strict_diversity in [true, false] {
         for cand in &candidates {
-            if picked.len() >= 3 {
+            if picked.len() >= target_count {
                 break;
             }
             let cand_base = base_trail_name(&cand.rec.trail_name);
@@ -1730,6 +1959,8 @@ mod tests {
             target_lon,
             "Half Dome",
             "2026-11-30",
+            HikingPace::Standard,
+            HikeDistanceRange::ANY,
             Some(&rep),
         );
         assert_eq!(gems.len(), 3, "Should recommend 3 distinct hidden gems");
@@ -1748,5 +1979,56 @@ mod tests {
             gems.iter().map(|g| &g.best_date_str).collect::<Vec<_>>()
         );
         assert!(gems[0].overall_score >= 75);
+
+        // Now verify 3-5 mile distance-range filter returns ONLY 3-5 mi matching trails!
+        let mid_gems = recommend_hidden_gem_spots(
+            &trails,
+            &scene,
+            target_lat,
+            target_lon,
+            "Half Dome",
+            "2026-11-30",
+            HikingPace::Standard,
+            HikeDistanceRange::MID_3_5,
+            Some(&rep),
+        );
+        assert!(
+            !mid_gems.is_empty(),
+            "Expected at least one 3-5 mi trail match"
+        );
+        assert!(
+            mid_gems
+                .iter()
+                .all(|g| HikeDistanceRange::MID_3_5.contains_round_trip(g.round_trip_mi)),
+            "All 3-5 mi recommendations must satisfy distance range: {:?}",
+            mid_gems.iter().map(|g| (&g.trail_name, g.round_trip_mi)).collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn test_hike_transit_plan_scales_with_pace_and_flags_dark_return() {
+        // 2.0 mi one-way (4.0 mi RT) + 1,100 ft gain for sunset window 17:15-17:50 (official sunset 18:00)
+        let slow = compute_hike_transit_plan(2.0, 1100, 17.25, 17.83, 6.5, 18.0, HikingPace::Slow);
+        let std = compute_hike_transit_plan(2.0, 1100, 17.25, 17.83, 6.5, 18.0, HikingPace::Standard);
+        let fast = compute_hike_transit_plan(2.0, 1100, 17.25, 17.83, 6.5, 18.0, HikingPace::Fast);
+
+        assert!(
+            slow.outbound_min > std.outbound_min && std.outbound_min > fast.outbound_min,
+            "Expected Slow ({}) > Std ({}) > Fast ({}) outbound minutes",
+            slow.outbound_min,
+            std.outbound_min,
+            fast.outbound_min
+        );
+        assert!(
+            std.depart_trailhead_h < 17.0,
+            "Departure should be well before 17:15 window, got {:.2}h",
+            std.depart_trailhead_h
+        );
+        // Back at trailhead after 18:27 civil dusk => dark return + headlamp required!
+        assert!(
+            std.return_in_dark && std.headlamp_needed && std.dark_return_min >= 10,
+            "Expected dark return headlamp warning: {:?}",
+            std
+        );
     }
 }

@@ -583,10 +583,32 @@ pub struct OfflineRegionPackManifest {
     pub tile_count: usize,
     pub bytes_on_disk: u64,
     pub created_utc: String,
+    #[serde(default)]
+    pub trail_count: usize,
+    #[serde(default)]
+    pub saved_shot_count: usize,
+    #[serde(default)]
+    pub forecast_cached_utc: Option<String>,
+}
+
+pub fn offline_packs_dir(cache_dir: &Path) -> PathBuf {
+    cache_dir.join("packs")
 }
 
 fn packs_dir(cache_dir: &Path) -> PathBuf {
-    cache_dir.join("packs")
+    offline_packs_dir(cache_dir)
+}
+
+/// Writes or updates an existing `OfflineRegionPackManifest` JSON on disk.
+pub fn update_offline_pack_manifest(
+    cache_dir: &Path,
+    manifest: &OfflineRegionPackManifest,
+) -> Result<()> {
+    let pdir = packs_dir(cache_dir);
+    fs::create_dir_all(&pdir)?;
+    let mpath = pdir.join(format!("{}.json", manifest.id));
+    fs::write(&mpath, serde_json::to_string_pretty(manifest)?)?;
+    Ok(())
 }
 
 /// Downloads a self-contained offline backcountry tile pyramid (elevation z10–z12 + imagery z11–z13)
@@ -668,12 +690,12 @@ pub fn download_offline_region_pack(
         tile_count: elev_cnt + img_cnt,
         bytes_on_disk: elev_bytes + img_bytes,
         created_utc: Utc::now().to_rfc3339(),
+        trail_count: 0,
+        saved_shot_count: 0,
+        forecast_cached_utc: None,
     };
 
-    let pdir = packs_dir(&cache.config.cache_dir);
-    fs::create_dir_all(&pdir)?;
-    let mpath = pdir.join(format!("{}.json", manifest.id));
-    fs::write(&mpath, serde_json::to_string_pretty(&manifest)?)?;
+    update_offline_pack_manifest(&cache.config.cache_dir, &manifest)?;
     Ok(manifest)
 }
 
