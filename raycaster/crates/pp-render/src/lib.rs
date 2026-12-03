@@ -2,6 +2,7 @@
 //! GPU Compute Shadows, Sky, and Rain/Snow Precipitation Engine (`pp-render`).
 
 pub mod camera;
+pub mod canopy;
 pub mod city;
 pub mod composition;
 pub mod imagery;
@@ -11,6 +12,9 @@ pub mod terrain_data;
 pub mod tiles;
 
 pub use camera::{CameraMode, SceneCamera};
+pub use canopy::{
+    evaluate_canopy_horizon_for_scene, CanopyHorizonReport, CanopyStatus, ParkCanopyPack,
+};
 pub use city::{
     build_city_landmarks_mesh, fetch_osm_buildings_cached, LandmarkVertex, OsmBuildingFootprint,
 };

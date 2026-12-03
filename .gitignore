@@ -5,6 +5,7 @@
 /data/3dep_cache/
 /data/srtm_cache/
 /data/weather_cache/
+/data/canopy_cache/
 /data/cache/
 *.tif
 *.tiff

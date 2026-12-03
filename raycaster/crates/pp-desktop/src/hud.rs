@@ -23,9 +23,9 @@ use egui::{Align2, Color32, CornerRadius, Frame, Margin, Pos2, Rect, Stroke, Vec
 use pp_atmosphere::AtmosphereTelemetry;
 use pp_raycast::{CorridorCrossSectionSample, SkyDomeFireReport};
 use pp_render::{
-    CameraMode, CompositionCone, CompositionMini3D, CompositionTelemetry, LensTrioPreset,
-    OfflineRegionPackManifest, SceneCamera, SurfaceStyle, TerrainHit, TerrainLightCutoff,
-    NESTED_CONE_COLORS_RGB,
+    canopy::interp_ring_deg, CameraMode, CanopyHorizonReport, CanopyStatus, CompositionCone,
+    CompositionMini3D, CompositionTelemetry, LensTrioPreset, OfflineRegionPackManifest,
+    SceneCamera, SurfaceStyle, TerrainHit, TerrainLightCutoff, NESTED_CONE_COLORS_RGB,
 };
 use pp_solar::{CelestialAlignmentMatch, CelestialBody, SkyArcPoint};
 use pp_trails::{CrowdTier, CustomTripodAnalysisReport, LightCategory};
@@ -215,6 +215,8 @@ pub struct HudState {
     pub pov_sky_tilt_deg: f32,
     /// Horizontal azimuth pan offset (`-180°..=+180°`) applied to the Camera POV PiP for full 360° ball-head panning.
     pub pov_yaw_offset_deg: f32,
+    /// Show translucent CHM foreground canopy horizon band in Camera Viewfinder & PiP (1-click toggle)
+    pub show_canopy_band: bool,
     pub shot_name_draft: String,
     pub show_custom_coords: bool,
     pub custom_lat_str: String,
@@ -246,6 +248,7 @@ impl Default for HudState {
             nd_filter_stops: 0,
             pov_sky_tilt_deg: 0.0,
             pov_yaw_offset_deg: 0.0,
+            show_canopy_band: true,
             shot_name_draft: String::new(),
             show_custom_coords: false,
             custom_lat_str: String::new(),
@@ -327,6 +330,8 @@ pub struct HudContext<'a> {
     pub sun_az_deg: f32,
     pub sun_el_deg: f32,
     pub surface_style: &'a mut SurfaceStyle,
+    pub viewfinder_surface_style: &'a mut SurfaceStyle,
+    pub viewfinder_show_trees: &'a mut bool,
     pub weather_override: &'a mut WeatherOverride,
     pub forecast_quantile: ForecastQuantile,
     pub use_satellite_nowcast: bool,
@@ -376,6 +381,8 @@ pub struct HudContext<'a> {
     pub spot_inspection: Option<&'a SpotInspectionReport>,
     pub sightline_report: Option<&'a CustomTripodAnalysisReport>,
     pub sightline_loading: bool,
+    pub canopy_horizon: Option<&'a CanopyHorizonReport>,
+    pub canopy_loading: bool,
     pub custom_target_name: Option<&'a str>,
     pub weather_loading: bool,
     pub terrain_loading: bool,
@@ -736,14 +743,203 @@ fn draw_sky_arc_overlay(
     }
 }
 
-/// Draws photographer framing guides (Rule of Thirds + Lens Focal Length + Compass Azimuth)
-/// directly over the 3D scene when Ground Viewfinder mode is active.
+fn canopy_status_colors(status: CanopyStatus) -> (Color32, Color32, Color32) {
+    // Returns (fg_text, badge_bg, band_border)
+    match status {
+        CanopyStatus::Open => (
+            Color32::from_rgb(110, 231, 183),
+            Color32::from_rgba_unmultiplied(6, 78, 59, 210),
+            Color32::from_rgba_unmultiplied(52, 211, 153, 185),
+        ),
+        CanopyStatus::Partial => (
+            Color32::from_rgb(253, 224, 71),
+            Color32::from_rgba_unmultiplied(113, 63, 18, 215),
+            Color32::from_rgba_unmultiplied(251, 191, 36, 195),
+        ),
+        CanopyStatus::Occluded => (
+            Color32::from_rgb(134, 239, 172),
+            Color32::from_rgba_unmultiplied(20, 83, 45, 225),
+            Color32::from_rgba_unmultiplied(74, 222, 128, 200),
+        ),
+        CanopyStatus::Unknown => (
+            Color32::from_rgb(148, 163, 184),
+            Color32::from_rgba_unmultiplied(30, 41, 59, 195),
+            Color32::from_rgba_unmultiplied(148, 163, 184, 140),
+        ),
+    }
+}
+
+/// Projects an `(azimuth_deg, elevation_deg)` ray onto `rect` for horizon-band strips,
+/// clamping vertical projection inside `[rect.top(), rect.bottom()]` so towering nearby
+/// trees fill upward to the top frame edge instead of disappearing when above the FOV.
+fn project_horizon_point(
+    camera: &SceneCamera,
+    rect: Rect,
+    az_deg: f64,
+    el_deg: f64,
+) -> Option<(f32, f32, bool)> {
+    let aspect = rect.width() / rect.height().max(1.0);
+    let el_clamped = el_deg.clamp(
+        camera.look_pitch_deg as f64 - 72.0,
+        camera.look_pitch_deg as f64 + 72.0,
+    );
+    let world_pt = camera.eye_position() + celestial_unit_dir(az_deg, el_clamped) * 65_000.0;
+    let (u, v, _) = camera.project_world_to_uv(world_pt, aspect)?;
+    if !(-0.35..=1.35).contains(&u) {
+        return None;
+    }
+    let x = rect.left() + u * rect.width();
+    let raw_y = rect.top() + v * rect.height();
+    let in_y = raw_y >= rect.top() - 2.0 && raw_y <= rect.bottom() + 2.0;
+    let y = raw_y.clamp(rect.top(), rect.bottom());
+    Some((x, y, in_y))
+}
+
+/// Draws a subtle, translucent CHM/LiDAR **Canopy Horizon Band** across a camera viewfinder `rect`
+/// using an indexed `egui::Mesh` triangle strip (zero concave-polygon artifacts), plus:
+///   - upper treeline contour stroke
+///   - dashed warm-amber "±40 ft trailside gap" contour wherever the 12 m buffer clears by >= 3°.
+fn draw_canopy_horizon_band(
+    painter: &egui::Painter,
+    rect: Rect,
+    cam: &SceneCamera,
+    report: &CanopyHorizonReport,
+) {
+    if report.ring_center_deg.is_empty() {
+        return;
+    }
+    let clipped = painter.with_clip_rect(rect);
+    let f_mm = cam.focal_length_mm.clamp(14.0, 400.0);
+    let aspect = (rect.width() / rect.height().max(1.0)).clamp(0.4, 3.5);
+    // Vertical sensor height is 24mm on full-frame; derive matching half-HFOV with small margin
+    let half_vfov_rad = (12.0_f32 / f_mm).atan();
+    let half_hfov_deg = ((half_vfov_rad.tan() * aspect).atan().to_degrees() + 6.0).clamp(10.0, 80.0);
+
+    let steps: usize = 56;
+    let mut center_pts: Vec<(f32, f32, bool, f32)> = Vec::with_capacity(steps + 1);
+    let mut gap_pts: Vec<Option<(Pos2, bool)>> = Vec::with_capacity(steps + 1);
+
+    for i in 0..=steps {
+        let t = i as f32 / steps as f32;
+        let az = (cam.look_az_deg - half_hfov_deg + t * (2.0 * half_hfov_deg)).rem_euclid(360.0);
+        let el_c = interp_ring_deg(&report.ring_center_deg, az);
+        if let Some((x, y, in_y)) = project_horizon_point(cam, rect, az as f64, el_c as f64) {
+            center_pts.push((x, y, in_y, el_c));
+            if !report.ring_best_12m_deg.is_empty() {
+                let el_b = interp_ring_deg(&report.ring_best_12m_deg, az);
+                if el_b <= el_c - 3.0 {
+                    if let Some((bx, by, bin_y)) =
+                        project_horizon_point(cam, rect, az as f64, el_b as f64)
+                    {
+                        gap_pts.push(Some((Pos2::new(bx, by), bin_y)));
+                    } else {
+                        gap_pts.push(None);
+                    }
+                } else {
+                    gap_pts.push(None);
+                }
+            } else {
+                gap_pts.push(None);
+            }
+        }
+    }
+
+    if center_pts.len() < 2 {
+        return;
+    }
+
+    // Translucent forest-green canopy band fill using indexed Mesh triangles
+    let (top_col, bot_col, edge_col) = match report.status {
+        CanopyStatus::Occluded => (
+            Color32::from_rgba_unmultiplied(22, 101, 52, 92),
+            Color32::from_rgba_unmultiplied(15, 58, 34, 138),
+            Color32::from_rgba_unmultiplied(110, 231, 183, 185),
+        ),
+        CanopyStatus::Partial => (
+            Color32::from_rgba_unmultiplied(22, 101, 52, 74),
+            Color32::from_rgba_unmultiplied(15, 58, 34, 118),
+            Color32::from_rgba_unmultiplied(134, 239, 172, 175),
+        ),
+        _ => (
+            Color32::from_rgba_unmultiplied(22, 101, 52, 56),
+            Color32::from_rgba_unmultiplied(15, 58, 34, 96),
+            Color32::from_rgba_unmultiplied(110, 231, 183, 145),
+        ),
+    };
+
+    let mut mesh = egui::Mesh::default();
+    let uv = egui::epaint::WHITE_UV;
+    let bot_y = rect.bottom();
+    for pair in center_pts.windows(2) {
+        let (x0, y0, _, _) = pair[0];
+        let (x1, y1, _, _) = pair[1];
+        if (x1 - x0).abs() > rect.width() * 0.45 {
+            continue;
+        }
+        if (bot_y - y0) < 0.5 && (bot_y - y1) < 0.5 {
+            continue;
+        }
+        let base = mesh.vertices.len() as u32;
+        mesh.vertices.push(egui::epaint::Vertex {
+            pos: Pos2::new(x0, y0),
+            uv,
+            color: top_col,
+        });
+        mesh.vertices.push(egui::epaint::Vertex {
+            pos: Pos2::new(x1, y1),
+            uv,
+            color: top_col,
+        });
+        mesh.vertices.push(egui::epaint::Vertex {
+            pos: Pos2::new(x1, bot_y),
+            uv,
+            color: bot_col,
+        });
+        mesh.vertices.push(egui::epaint::Vertex {
+            pos: Pos2::new(x0, bot_y),
+            uv,
+            color: bot_col,
+        });
+        mesh.add_triangle(base, base + 1, base + 2);
+        mesh.add_triangle(base, base + 2, base + 3);
+    }
+    if !mesh.indices.is_empty() {
+        clipped.add(egui::Shape::mesh(mesh));
+    }
+
+    // Crisp upper canopy treeline contour line
+    let edge_stroke = Stroke::new(1.35, edge_col);
+    for pair in center_pts.windows(2) {
+        let (x0, y0, in0, _) = pair[0];
+        let (x1, y1, in1, _) = pair[1];
+        if (in0 || in1) && (x1 - x0).abs() <= rect.width() * 0.45 {
+            clipped.line_segment([Pos2::new(x0, y0), Pos2::new(x1, y1)], edge_stroke);
+        }
+    }
+
+    // Dashed warm-amber contour wherever a 12 m (±40 ft) trailside gap opens lower than centerline
+    let gap_stroke = Stroke::new(1.35, Color32::from_rgba_unmultiplied(253, 224, 71, 210));
+    for (idx, pair) in gap_pts.windows(2).enumerate() {
+        if idx % 2 == 1 {
+            continue; // clean dashed rhythm
+        }
+        if let (Some((p0, in0)), Some((p1, in1))) = (pair[0], pair[1]) {
+            if (in0 || in1) && (p1.x - p0.x).abs() <= rect.width() * 0.45 {
+                clipped.line_segment([p0, p1], gap_stroke);
+            }
+        }
+    }
+}
+
+/// Draws photographer framing guides (Rule of Thirds + Lens Focal Length + Compass Azimuth +
+/// translucent CHM Canopy Horizon Band + quick Viewfinder controls) directly over the 3D scene
+/// when Ground Viewfinder mode is active.
 pub fn draw_viewfinder_overlay(
     ctx: &egui::Context,
-    camera: &SceneCamera,
-    sun_az_deg: f32,
-    sun_el_deg: f32,
+    hud: &mut HudState,
+    hc: &mut HudContext<'_>,
 ) {
+    let camera = &*hc.camera;
     if camera.mode != CameraMode::Viewfinder {
         return;
     }
@@ -752,6 +948,13 @@ pub fn draw_viewfinder_overlay(
         egui::Order::Foreground,
         egui::Id::unique("pp_viewfinder_overlay"),
     ));
+
+    // 1. Subtle CHM/LiDAR Canopy Horizon Band (behind framing grid so thirds & reticle stay crisp)
+    if hud.show_canopy_band {
+        if let Some(rep) = hc.canopy_horizon {
+            draw_canopy_horizon_band(&painter, screen, camera, rep);
+        }
+    }
 
     let stroke = Stroke::new(0.75, Color32::from_rgba_unmultiplied(248, 250, 252, 55));
     let w = screen.width();
@@ -787,12 +990,100 @@ pub fn draw_viewfinder_overlay(
             fov_h,
             camera.look_az_deg,
             camera.look_pitch_deg,
-            sun_az_deg,
-            sun_el_deg
+            hc.sun_az_deg,
+            hc.sun_el_deg
         ),
         egui::FontId::monospace(11.5),
         Color32::from_rgba_unmultiplied(254, 240, 138, 220),
     );
+
+    // 2. Floating Bottom-Center Canopy Status & Quick Viewfinder Controls Pill
+    egui::Area::new(egui::Id::unique("pp_vf_canopy_pill"))
+        .anchor(Align2::CENTER_BOTTOM, Vec2::new(0.0, -76.0))
+        .order(egui::Order::Foreground)
+        .show(ctx, |ui| {
+            Frame::NONE
+                .fill(Color32::from_rgba_unmultiplied(9, 15, 29, 218))
+                .stroke(Stroke::new(
+                    0.9,
+                    Color32::from_rgba_unmultiplied(148, 163, 184, 72),
+                ))
+                .corner_radius(CornerRadius::same(9))
+                .inner_margin(Margin::symmetric(10, 5))
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 7.0;
+                        if let Some(rep) = hc.canopy_horizon {
+                            let (fg, bg, border) = canopy_status_colors(rep.status);
+                            Frame::NONE
+                                .fill(bg)
+                                .stroke(Stroke::new(0.8, border))
+                                .corner_radius(CornerRadius::same(5))
+                                .inner_margin(Margin::symmetric(6, 2))
+                                .show(ui, |ui| {
+                                    ui.label(
+                                        egui::RichText::new(&rep.label)
+                                            .strong()
+                                            .size(10.5)
+                                            .color(fg),
+                                    );
+                                });
+                            ui.label(
+                                egui::RichText::new(&rep.detail)
+                                    .size(10.0)
+                                    .color(Color32::from_rgb(203, 213, 225)),
+                            )
+                            .on_hover_text(format!(
+                                "Source: {} · Overhead canopy {:.0} m · Foreground max {:.0} m",
+                                rep.source, rep.overhead_canopy_m, rep.foreground_max_canopy_m
+                            ));
+                        } else if hc.canopy_loading {
+                            ui.spinner();
+                            ui.label(
+                                egui::RichText::new("Checking 1 m canopy sightline...")
+                                    .size(10.0)
+                                    .color(Color32::from_rgb(148, 163, 184)),
+                            );
+                        } else {
+                            ui.label(
+                                egui::RichText::new("Viewfinder (clean terrain · eye-level)")
+                                    .size(10.0)
+                                    .color(Color32::from_rgb(148, 163, 184)),
+                            );
+                        }
+
+                        ui.separator();
+                        let band_lbl = if hud.show_canopy_band {
+                            "Canopy: Band"
+                        } else {
+                            "Canopy: Off"
+                        };
+                        if pill_button(ui, band_lbl, hud.show_canopy_band)
+                            .on_hover_text(
+                                "Toggle translucent 1 m CHM/LiDAR canopy horizon band (dashed gold = ±40 ft gap)",
+                            )
+                            .clicked()
+                        {
+                            hud.show_canopy_band = !hud.show_canopy_band;
+                        }
+
+                        let is_relief = *hc.viewfinder_surface_style == SurfaceStyle::Relief;
+                        let surf_lbl = if is_relief { "Relief" } else { "Satellite" };
+                        if pill_button(ui, surf_lbl, !is_relief)
+                            .on_hover_text(
+                                "Switch Viewfinder surface between clean Relief (default) and Satellite imagery",
+                            )
+                            .clicked()
+                        {
+                            *hc.viewfinder_surface_style = if is_relief {
+                                SurfaceStyle::Photoreal
+                            } else {
+                                SurfaceStyle::Relief
+                            };
+                        }
+                    });
+                });
+        });
 }
 
 fn strip_non_ascii_prefix(s: &str) -> &str {
@@ -814,7 +1105,7 @@ fn fmt_hour_hhmm(h: f32) -> String {
 pub fn draw_hud(ctx: &egui::Context, hud: &mut HudState, hc: &mut HudContext<'_>) -> HudActions {
     let mut actions = HudActions::default();
 
-    draw_viewfinder_overlay(ctx, hc.camera, hc.sun_az_deg, hc.sun_el_deg);
+    draw_viewfinder_overlay(ctx, hud, hc);
     draw_sky_arc_overlay(ctx, hc, &mut actions);
 
     let active_v = hc.scrubbed_verdict.or_else(|| hc.weather.map(|r| &r.verdict));
@@ -1853,7 +2144,7 @@ fn draw_composition_card(
 fn draw_clicked_spot_card(
     ui: &mut egui::Ui,
     hud: &mut HudState,
-    hc: &HudContext<'_>,
+    hc: &mut HudContext<'_>,
     hit: TerrainHit,
     actions: &mut HudActions,
 ) {
@@ -2488,7 +2779,7 @@ fn estimate_exposure_readout(
 fn draw_camera_pov_pip(
     ui: &mut egui::Ui,
     hud: &mut HudState,
-    hc: &HudContext<'_>,
+    hc: &mut HudContext<'_>,
     cone: &CompositionCone,
     actions: &mut HudActions,
 ) {
@@ -2539,6 +2830,19 @@ fn draw_camera_pov_pip(
             egui::FontId::proportional(11.0),
             Color32::from_rgb(148, 163, 184),
         );
+    }
+
+    // Build matching PiP camera (with active 360° Pan & Sky Tilt) for both canopy horizon band & sky arcs
+    let mut pov_cam =
+        SceneCamera::viewfinder_from_points(cone.origin_world, cone.target_world, cone.focal_mm);
+    pov_cam.look_az_deg = (pov_cam.look_az_deg + hud.pov_yaw_offset_deg).rem_euclid(360.0);
+    pov_cam.look_pitch_deg = (pov_cam.look_pitch_deg + hud.pov_sky_tilt_deg).clamp(-75.0, 85.0);
+
+    // 0. Translucent 1 m CHM/LiDAR Canopy Horizon Band (behind framing guides & sky arcs!)
+    if hud.show_canopy_band {
+        if let Some(rep) = hc.canopy_horizon {
+            draw_canopy_horizon_band(&p, rect, &pov_cam, rep);
+        }
     }
 
     // 1. Subtle Rule-of-Thirds & center gold focus bracket
@@ -2597,10 +2901,6 @@ fn draw_camera_pov_pip(
     }
 
     // 3. Projected Sun & Moon Sky Arc inside the PiP Camera Viewfinder (matching active Pan & Tilt)!
-    let mut pov_cam =
-        SceneCamera::viewfinder_from_points(cone.origin_world, cone.target_world, cone.focal_mm);
-    pov_cam.look_az_deg = (pov_cam.look_az_deg + hud.pov_yaw_offset_deg).rem_euclid(360.0);
-    pov_cam.look_pitch_deg = (pov_cam.look_pitch_deg + hud.pov_sky_tilt_deg).clamp(-75.0, 85.0);
     let max_pip_seg = rect.width() * 0.6;
     if hc.moon_arc.len() >= 2 {
         let m_stroke = Stroke::new(1.2, Color32::from_rgba_unmultiplied(216, 180, 254, 155));
@@ -2661,7 +2961,7 @@ fn draw_camera_pov_pip(
         }
     }
 
-    // 4. Crisp top-left lens badge + outer glass stroke
+    // 4. Crisp top-left lens badge + bottom-left Canopy Status badge + outer glass stroke
     let offset_tag = if hud.pov_yaw_offset_deg.abs() >= 0.5 || hud.pov_sky_tilt_deg.abs() >= 0.5 {
         format!(
             " · Δ{:+.0}°/{:+.0}°",
@@ -2697,6 +2997,50 @@ fn draw_camera_pov_pip(
         galley,
         Color32::WHITE,
     );
+
+    // Bottom-left honest Canopy Sightline status badge inside the 3:2 PiP
+    let canopy_badge_opt: Option<(String, Color32, Color32, Color32)> =
+        if let Some(rep) = hc.canopy_horizon {
+            let (fg, bg, border) = canopy_status_colors(rep.status);
+            let txt = match rep.status {
+                CanopyStatus::Open => format!("Open View ({:.0}m canopy)", rep.overhead_canopy_m),
+                CanopyStatus::Partial => "Tree Window (±40 ft)".to_string(),
+                CanopyStatus::Occluded => {
+                    format!("Tree-Blocked (~{:.0}m)", rep.foreground_max_canopy_m)
+                }
+                CanopyStatus::Unknown => "Canopy Unchecked".to_string(),
+            };
+            Some((txt, fg, bg, border))
+        } else if hc.canopy_loading {
+            Some((
+                "Checking canopy...".to_string(),
+                Color32::from_rgb(186, 230, 253),
+                Color32::from_rgba_unmultiplied(15, 23, 42, 195),
+                Color32::from_rgba_unmultiplied(125, 211, 252, 120),
+            ))
+        } else {
+            None
+        };
+    if let Some((b_txt, b_fg, b_bg, b_border)) = canopy_badge_opt {
+        let c_galley = p.layout_no_wrap(b_txt, egui::FontId::proportional(9.2), b_fg);
+        let c_h = c_galley.size().y + 3.5;
+        let c_rect = Rect::from_min_size(
+            Pos2::new(rect.left() + 6.0, rect.bottom() - c_h - 5.0),
+            Vec2::new(c_galley.size().x + 9.0, c_h),
+        );
+        p.rect_filled(c_rect, CornerRadius::same(4), b_bg);
+        p.rect_stroke(
+            c_rect,
+            CornerRadius::same(4),
+            Stroke::new(0.75, b_border),
+            egui::StrokeKind::Inside,
+        );
+        p.galley(
+            Pos2::new(c_rect.left() + 4.5, c_rect.top() + 1.7),
+            c_galley,
+            Color32::WHITE,
+        );
+    }
 
     p.rect_stroke(
         rect,
@@ -2804,6 +3148,46 @@ fn draw_camera_pov_pip(
             {
                 hud.nd_filter_stops = stops;
             }
+        }
+    });
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 4.0;
+        let band_lbl = if hud.show_canopy_band {
+            "Canopy: Band"
+        } else {
+            "Canopy: Off"
+        };
+        if pill_button(ui, band_lbl, hud.show_canopy_band)
+            .on_hover_text(
+                "Toggle translucent 1 m CHM/LiDAR canopy horizon band (dashed gold = ±40 ft gap)",
+            )
+            .clicked()
+        {
+            hud.show_canopy_band = !hud.show_canopy_band;
+        }
+        let is_relief = *hc.viewfinder_surface_style == SurfaceStyle::Relief;
+        let surf_lbl = if is_relief {
+            "Lens: Relief"
+        } else {
+            "Lens: Sat"
+        };
+        if pill_button(ui, surf_lbl, !is_relief)
+            .on_hover_text("Toggle Camera Viewfinder terrain surface (clean Relief vs Satellite)")
+            .clicked()
+        {
+            *hc.viewfinder_surface_style = if is_relief {
+                SurfaceStyle::Photoreal
+            } else {
+                SurfaceStyle::Relief
+            };
+        }
+        if let Some(rep) = hc.canopy_horizon {
+            ui.label(
+                egui::RichText::new(&rep.source)
+                    .size(8.8)
+                    .color(Color32::from_rgb(148, 163, 184)),
+            )
+            .on_hover_text(&rep.detail);
         }
     });
 }
@@ -4451,7 +4835,7 @@ fn draw_hidden_gems_section(
                     );
                 });
 
-                // Row 3: Spot specs (Solitude + Round-Trip Distance + Milepost + Lens)
+                // Row 3: Spot specs (Solitude + Canopy Sightline + Round-Trip Distance + Milepost + Lens)
                 ui.horizontal_wrapped(|ui| {
                     ui.spacing_mut().item_spacing = Vec2::new(5.0, 2.0);
                     ui.label(
@@ -4460,6 +4844,18 @@ fn draw_hidden_gems_section(
                             .size(9.8)
                             .color(crowd_badge.1),
                     );
+                    if gem.canopy_status.is_known() {
+                        let (c_fg, _, _) = canopy_status_colors(gem.canopy_status);
+                        ui.label(
+                            egui::RichText::new(format!("· {}", gem.canopy_status.short_badge()))
+                                .strong()
+                                .size(9.6)
+                                .color(c_fg),
+                        )
+                        .on_hover_text(
+                            "Estimated 1 m CHM/LiDAR foliage sightline toward subject (±40 ft trailside window)",
+                        );
+                    }
                     ui.label(
                         egui::RichText::new(format!(
                             "· {} · {}",
@@ -4610,14 +5006,19 @@ fn draw_trail_spectrum_legend(ui: &mut egui::Ui) {
             }
             ui.horizontal(|ui| {
                 ui.label(
-                    egui::RichText::new("Dull Grey = Subject Blocked")
-                        .size(9.3)
+                    egui::RichText::new("Grey = Terrain Blocked")
+                        .size(9.1)
                         .color(Color32::from_rgb(148, 163, 184)),
+                );
+                ui.label(
+                    egui::RichText::new("· Green = Trees")
+                        .size(9.1)
+                        .color(Color32::from_rgb(74, 222, 128)),
                 );
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     ui.label(
-                        egui::RichText::new("Vivid = Clear Full View")
-                            .size(9.3)
+                        egui::RichText::new("Vivid = Open (Dashed = ±40ft Window)")
+                            .size(9.1)
                             .color(Color32::from_rgb(254, 240, 138)),
                     );
                 });
@@ -6233,7 +6634,11 @@ fn draw_scene_tab(ui: &mut egui::Ui, hc: &mut HudContext<'_>, actions: &mut HudA
         "3D City Landmarks & Bridges (Golden Gate / Skyline)".to_string()
     };
     ui.checkbox(hc.show_landmarks, landmark_lbl);
-    ui.checkbox(hc.show_trees, "3D Instanced Conifer Forests");
+    ui.checkbox(hc.show_trees, "3D Instanced Conifer Forests (3D Map)");
+    ui.checkbox(
+        hc.viewfinder_show_trees,
+        "Procedural 3D Conifers in Viewfinder (off by default)",
+    );
     ui.checkbox(hc.show_trails, "3D Viewpoint & Light-Shaded Trails");
     ui.checkbox(hc.show_precip, "3D Rain & Snow Precipitation");
 

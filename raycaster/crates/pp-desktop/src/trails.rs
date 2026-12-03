@@ -2,7 +2,9 @@
 //! Smart Trail-Snapping, and Conditions-Aware Best-Time-of-Day Spot Inspector (`pp-desktop/src/trails.rs`).
 
 use chrono::{NaiveDate, TimeZone, Utc};
-use pp_render::{ColoredTrailInput, TerrainLightCutoff, TerrainSceneData};
+use pp_render::{
+    CanopyStatus, ColoredTrailInput, ParkCanopyPack, TerrainLightCutoff, TerrainSceneData,
+};
 use pp_solar::solar_position;
 use pp_terrain::{meters_per_deg_lon, ElevationSurface, METERS_PER_DEG_LAT};
 use pp_trails::{
@@ -208,6 +210,12 @@ pub struct PhotoTrail {
     pub vertex_visibility: Vec<f32>,
     /// Peak subject visibility anywhere along this trail `[0.0 ..= 1.0]`
     pub max_visibility: f32,
+    /// Per-vertex 3-state canopy openness (Open / Partial Tree Window / Foliage-Occluded)
+    #[serde(skip)]
+    pub vertex_canopy: Vec<CanopyStatus>,
+    /// Best canopy openness found along visible sections of this trail
+    #[serde(skip)]
+    pub best_canopy_status: CanopyStatus,
 }
 
 impl PhotoTrail {
@@ -433,7 +441,7 @@ pub fn trail_lighting_spectrum_rgb(diff_deg: f32, sun_el_deg: f32) -> ([f32; 3],
 /// Computes per-vertex RGBA color & ribbon half-width encoding:
 /// - **Hue** = lighting geometry at this exact spot & time of day (Gold = Front-Lit, Cyan = Side-Lit, Magenta = Backlit)
 /// - **Saturation, Alpha & Width** = 3D subject visibility `[0.0 ..= 1.0]` (fades smoothly into dull grey when blocked!)
-#[allow(clippy::too_many_arguments)]
+#[allow(dead_code, clippy::too_many_arguments)]
 pub fn trail_vertex_color_and_width(
     vantage_lat: f64,
     vantage_lon: f64,
@@ -443,6 +451,38 @@ pub fn trail_vertex_color_and_width(
     sun_el_deg: f32,
     visibility: f32,
     sky_transmittance: f32,
+) -> ([f32; 4], f32) {
+    trail_vertex_color_and_width_with_canopy(
+        vantage_lat,
+        vantage_lon,
+        target_lat,
+        target_lon,
+        sun_az_deg,
+        sun_el_deg,
+        visibility,
+        sky_transmittance,
+        CanopyStatus::Open,
+        0,
+    )
+}
+
+/// 3-state canopy-aware trail ribbon shading:
+/// - Terrain-blocked (`visibility < 0.15`): dull matte grey
+/// - `CanopyStatus::Open` / `Unknown`: full vibrant lighting spectrum
+/// - `CanopyStatus::Partial`: slightly muted lighting color with subtle dashed modulation ("scout ±40 ft")
+/// - `CanopyStatus::Occluded`: distinct muted forest-green (separate from dull-grey terrain blocks)
+#[allow(clippy::too_many_arguments)]
+pub fn trail_vertex_color_and_width_with_canopy(
+    vantage_lat: f64,
+    vantage_lon: f64,
+    target_lat: f64,
+    target_lon: f64,
+    sun_az_deg: f32,
+    sun_el_deg: f32,
+    visibility: f32,
+    sky_transmittance: f32,
+    canopy: CanopyStatus,
+    vertex_idx: usize,
 ) -> ([f32; 4], f32) {
     let d_north = (target_lat - vantage_lat) * METERS_PER_DEG_LAT;
     let d_east = (target_lon - vantage_lon) * meters_per_deg_lon(vantage_lat).max(100.0);
@@ -454,47 +494,102 @@ pub fn trail_vertex_color_and_width(
 
     let (hue_rgb, _) = trail_lighting_spectrum_rgb(diff, sun_el_deg);
 
-    // Saturation & brightness driven by real 3D subject visibility:
-    // visibility == 0.0 (blocked ridge) -> dull neutral grey (low alpha, narrow line)
-    // visibility == 1.0 (full clear face) -> vivid saturated spectrum hue (bold ribbon)
     let vis = visibility.clamp(0.0, 1.0);
     let dull_grey = [0.46_f32, 0.49, 0.54];
+    let forest_green = [0.18_f32, 0.42, 0.27];
     let weather_boost = 0.78 + 0.22 * sky_transmittance.clamp(0.15, 1.0);
     let sat = (vis.powf(0.72) * weather_boost).clamp(0.0, 1.0);
 
-    let rgb = lerp3(dull_grey, hue_rgb, sat);
-    let alpha = 0.44 + 0.52 * vis.powf(0.65);
-    let half_width_m = 5.4 + 6.0 * vis;
+    // Terrain-blocked segments stay dull matte grey regardless of foliage
+    if vis < 0.16 {
+        let rgb = lerp3(dull_grey, hue_rgb, sat);
+        let alpha = 0.44 + 0.52 * vis.powf(0.65);
+        let half_width_m = 5.4 + 6.0 * vis;
+        return ([rgb[0], rgb[1], rgb[2], alpha], half_width_m);
+    }
 
-    ([rgb[0], rgb[1], rgb[2], alpha], half_width_m)
+    match canopy {
+        CanopyStatus::Occluded => {
+            // Distinct muted forest-green (clearly separate from dull-grey No-LOS terrain blocks)
+            let rgb = lerp3(dull_grey, forest_green, (vis * 1.15).clamp(0.35, 1.0));
+            let alpha = 0.62 + 0.14 * vis;
+            let half_width_m = 6.2 + 1.8 * vis;
+            ([rgb[0], rgb[1], rgb[2], alpha], half_width_m)
+        }
+        CanopyStatus::Partial => {
+            // Slightly muted lighting spectrum + subtle dash modulation ("Tree Window — scout ±40 ft")
+            let muted_hue = lerp3(hue_rgb, [0.74, 0.78, 0.72], 0.24);
+            let rgb = lerp3(dull_grey, muted_hue, sat * 0.90);
+            let dash_on = (vertex_idx / 2) % 2 == 0;
+            let base_alpha = 0.44 + 0.48 * vis.powf(0.65);
+            let alpha = if dash_on { base_alpha } else { base_alpha * 0.48 };
+            let half_width_m = if dash_on {
+                5.4 + 5.2 * vis
+            } else {
+                4.8 + 3.4 * vis
+            };
+            ([rgb[0], rgb[1], rgb[2], alpha], half_width_m)
+        }
+        CanopyStatus::Open | CanopyStatus::Unknown => {
+            let rgb = lerp3(dull_grey, hue_rgb, sat);
+            let alpha = 0.44 + 0.52 * vis.powf(0.65);
+            let half_width_m = 5.4 + 6.0 * vis;
+            ([rgb[0], rgb[1], rgb[2], alpha], half_width_m)
+        }
+    }
 }
 
-/// Evaluates real 3D subject visibility along every vertex of every loaded trail against `scene`,
-/// updating `vertex_visibility`, `max_visibility`, and each trail's best open scenic vantage point.
+/// Evaluates real 3D subject visibility + pre-baked Tier 1 canopy openness along every vertex of
+/// every loaded trail against `scene`, updating `vertex_visibility`, `vertex_canopy`, and best vantage.
 pub fn compute_trail_visibilities(
     trails: &mut [PhotoTrail],
     scene: &TerrainSceneData,
     target_lat: f64,
     target_lon: f64,
 ) {
+    let m_lon_origin = meters_per_deg_lon(scene.origin_lat).max(100.0);
+    let target_elev_m = scene.sample_elev_m(
+        (target_lon - scene.origin_lon) * m_lon_origin,
+        (target_lat - scene.origin_lat) * METERS_PER_DEG_LAT,
+    );
+    let canopy_pack = ParkCanopyPack::load_for_coord(target_lat, target_lon);
+
     for tr in trails.iter_mut() {
         let n = tr.coords.len();
         if n == 0 {
             tr.vertex_visibility.clear();
+            tr.vertex_canopy.clear();
             tr.max_visibility = 0.0;
+            tr.best_canopy_status = CanopyStatus::Unknown;
             continue;
         }
         let mut vis = vec![0.0_f32; n];
+        let mut can = vec![CanopyStatus::Unknown; n];
         let stride = if n > 140 { 3 } else if n > 60 { 2 } else { 1 };
         let mut i = 0;
         while i < n {
             let p = tr.coords[i];
             vis[i] = scene.subject_visibility_score(p[1], p[0], target_lat, target_lon);
+            if let Some(ref pack) = canopy_pack {
+                let z = scene.sample_elev_m(
+                    (p[0] - scene.origin_lon) * m_lon_origin,
+                    (p[1] - scene.origin_lat) * METERS_PER_DEG_LAT,
+                );
+                can[i] = pack.classify_vertex(p[1], p[0], z, target_lat, target_lon, target_elev_m);
+            }
             i += stride;
         }
         if (n - 1) % stride != 0 {
             let p = tr.coords[n - 1];
             vis[n - 1] = scene.subject_visibility_score(p[1], p[0], target_lat, target_lon);
+            if let Some(ref pack) = canopy_pack {
+                let z = scene.sample_elev_m(
+                    (p[0] - scene.origin_lon) * m_lon_origin,
+                    (p[1] - scene.origin_lat) * METERS_PER_DEG_LAT,
+                );
+                can[n - 1] =
+                    pack.classify_vertex(p[1], p[0], z, target_lat, target_lon, target_elev_m);
+            }
         }
         // Smooth linear interpolation between strided sample points
         if stride > 1 {
@@ -503,22 +598,39 @@ pub fn compute_trail_visibilities(
                 let next = (anchor + stride).min(n - 1);
                 let v0 = vis[anchor];
                 let v1 = vis[next];
+                let c0 = can[anchor];
+                let c1 = can[next];
                 let span = (next - anchor) as f32;
-                for (offset, slot) in vis[(anchor + 1)..next].iter_mut().enumerate() {
+                for offset in 0..(next - anchor - 1) {
                     let t = (offset + 1) as f32 / span;
-                    *slot = v0 + (v1 - v0) * t;
+                    vis[anchor + 1 + offset] = v0 + (v1 - v0) * t;
+                    can[anchor + 1 + offset] = if t < 0.5 { c0 } else { c1 };
                 }
                 anchor = next;
             }
         }
 
-        // Track highest-visibility scenic vantage point along the trail
+        // Track highest-visibility + best-canopy scenic vantage point along the trail
         let mut max_v = 0.0_f32;
+        let mut best_score = -1.0_f32;
         let mut best_idx: Option<usize> = None;
+        let mut best_can = CanopyStatus::Unknown;
         for (idx, &v) in vis.iter().enumerate() {
             if v > max_v {
                 max_v = v;
+            }
+            let c_st = can[idx];
+            let c_mult = match c_st {
+                CanopyStatus::Open => 1.08,
+                CanopyStatus::Unknown => 1.0,
+                CanopyStatus::Partial => 0.92,
+                CanopyStatus::Occluded => 0.62,
+            };
+            let sc = v * c_mult;
+            if sc > best_score {
+                best_score = sc;
                 best_idx = Some(idx);
+                best_can = c_st;
             }
         }
         if let Some(bi) = best_idx {
@@ -529,12 +641,19 @@ pub fn compute_trail_visibilities(
         }
         tr.max_visibility = max_v;
         tr.vertex_visibility = vis;
+        tr.vertex_canopy = can;
+        tr.best_canopy_status = best_can;
     }
 
-    // Prioritize trails that actually have clear views of the subject near the top of the list!
+    // Prioritize trails that actually have clear + canopy-open views of the subject near the top!
     trails.sort_by(|a, b| {
-        let vis_a = (a.max_visibility * 10.0).round() as i32;
-        let vis_b = (b.max_visibility * 10.0).round() as i32;
+        let c_adj = |c: CanopyStatus| match c {
+            CanopyStatus::Open => 1,
+            CanopyStatus::Unknown | CanopyStatus::Partial => 0,
+            CanopyStatus::Occluded => -2,
+        };
+        let vis_a = (a.max_visibility * 10.0).round() as i32 + c_adj(a.best_canopy_status);
+        let vis_b = (b.max_visibility * 10.0).round() as i32 + c_adj(b.best_canopy_status);
         vis_b.cmp(&vis_a).then_with(|| {
             let lr = |c: LightCategory| match c {
                 LightCategory::Alpenglow => 0,
@@ -547,7 +666,7 @@ pub fn compute_trail_visibilities(
     });
 }
 
-/// Builds per-vertex colored + visibility-saturated ribbon inputs for `TerrainSceneData::build_colored_trail_ribbons`.
+/// Builds per-vertex colored + visibility-saturated + canopy-aware ribbon inputs.
 pub fn build_shaded_trail_inputs(
     trails: &[PhotoTrail],
     target_lat: f64,
@@ -567,7 +686,12 @@ pub fn build_shaded_trail_inputs(
                 .enumerate()
                 .map(|(i, p)| {
                     let vis = tr.vertex_visibility.get(i).copied().unwrap_or(0.65);
-                    let (mut col, mut w) = trail_vertex_color_and_width(
+                    let canopy = tr
+                        .vertex_canopy
+                        .get(i)
+                        .copied()
+                        .unwrap_or(CanopyStatus::Unknown);
+                    let (mut col, mut w) = trail_vertex_color_and_width_with_canopy(
                         p[1],
                         p[0],
                         target_lat,
@@ -576,6 +700,8 @@ pub fn build_shaded_trail_inputs(
                         sun_el_deg,
                         vis,
                         sky_transmittance,
+                        canopy,
+                        i,
                     );
                     if is_selected {
                         // Luminous beacon highlight for the selected hike profile
@@ -1109,6 +1235,8 @@ pub fn discover_and_enrich_trails(
             coords: rec.geometry,
             vertex_visibility: Vec::new(),
             max_visibility: 0.0,
+            vertex_canopy: Vec::new(),
+            best_canopy_status: CanopyStatus::Unknown,
         });
         if trails.len() >= 120 {
             break;
@@ -1166,6 +1294,7 @@ pub struct HiddenGemRecommendation {
     pub elev_m: f32,
     pub target_name: String,
     pub crowd_tier: CrowdTier,
+    pub canopy_status: CanopyStatus,
     pub distance_from_trailhead_mi: f32,
     pub round_trip_mi: f32,
     pub gain_to_spot_ft: u32,
@@ -1516,8 +1645,21 @@ pub fn recommend_hidden_gem_spots(
                     .or_else(|| weather.map(|w| w.verdict.light_quality_score as f32))
                     .unwrap_or(55.0);
 
-                // Composite ranking: 3D LOS visibility + Hidden-Gem solitude + Solar geometry + 7-Day light forecast!
+                let canopy_st = tr
+                    .vertex_canopy
+                    .get(i)
+                    .copied()
+                    .unwrap_or(CanopyStatus::Unknown);
+                let canopy_rank_adj = match canopy_st {
+                    CanopyStatus::Open => 6.0_f32,
+                    CanopyStatus::Partial => -4.0_f32,
+                    CanopyStatus::Occluded => -18.0_f32,
+                    CanopyStatus::Unknown => 0.0_f32,
+                };
+
+                // Composite ranking: 3D LOS visibility + Canopy openness + Hidden-Gem solitude + Solar geometry + 7-Day forecast!
                 let raw = vis * 26.0
+                    + canopy_rank_adj
                     + gem_bonus
                     + dist_score
                     + relief_bonus
@@ -1563,12 +1705,19 @@ pub fn recommend_hidden_gem_spots(
                         CrowdTier::LowCrowd => "Low-crowd vantage",
                         CrowdTier::Popular => "Scenic trail vantage",
                     };
+                    let canopy_note = match canopy_st {
+                        CanopyStatus::Open => " · Open canopy",
+                        CanopyStatus::Partial => " · Tree window (±40 ft)",
+                        CanopyStatus::Occluded => " · Tree-screened",
+                        CanopyStatus::Unknown => "",
+                    };
                     let why_hidden_gem = format!(
-                        "{} ({:.1} mi RT, +{} ft) · {:.0}% clear 3D sightline · {} across {:.1} mi",
+                        "{} ({:.1} mi RT, +{} ft) · {:.0}% clear 3D sightline{} · {} across {:.1} mi",
                         crowd_desc,
                         effective_rt_mi,
                         gain_ft,
                         vis * 100.0,
+                        canopy_note,
                         geom_lbl,
                         dist_to_subj_mi
                     );
@@ -1600,6 +1749,7 @@ pub fn recommend_hidden_gem_spots(
                     let mut display_raw = vis * 24.0
                         + (geom_score / 24.0) * 24.0
                         + (fc_score / 100.0) * 42.0
+                        + canopy_rank_adj * 0.65
                         + if tr.crowd_tier == CrowdTier::QuietGem {
                             8.0
                         } else if tr.crowd_tier == CrowdTier::LowCrowd {
@@ -1628,6 +1778,7 @@ pub fn recommend_hidden_gem_spots(
                             elev_m: z,
                             target_name: target_name.to_string(),
                             crowd_tier: tr.crowd_tier,
+                            canopy_status: canopy_st,
                             distance_from_trailhead_mi: (mi_from_th * 10.0).round() / 10.0,
                             round_trip_mi: (effective_rt_mi * 10.0).round() / 10.0,
                             gain_to_spot_ft: gain_ft,
@@ -2117,6 +2268,8 @@ mod tests {
             coords: vec![[lon - 0.005, lat - 0.005], [lon, lat]],
             vertex_visibility: vec![vis, vis],
             max_visibility: vis,
+            vertex_canopy: vec![CanopyStatus::Open, CanopyStatus::Open],
+            best_canopy_status: CanopyStatus::Open,
         };
 
         let trails = vec![
@@ -2380,6 +2533,8 @@ mod tests {
             coords,
             vertex_visibility: vec![0.1, 0.2, 0.3, 0.6, 0.8, 0.9, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0],
             max_visibility: 1.0,
+            vertex_canopy: vec![CanopyStatus::Open; 12],
+            best_canopy_status: CanopyStatus::Open,
         };
         let prof = build_trail_hike_profile(
             &trail,
@@ -2406,5 +2561,32 @@ mod tests {
         assert!(xml.contains("Fog Breakout"));
         assert!(xml.contains("Tripod Spot"));
         assert!(xml.contains("<trkpt "));
+    }
+
+    #[test]
+    fn test_three_state_canopy_trail_coloring() {
+        let (open_rgba, open_w) = trail_vertex_color_and_width_with_canopy(
+            37.73, -119.60, 37.745, -119.533, 250.0, 12.0, 1.0, 0.9, CanopyStatus::Open, 0,
+        );
+        let (part_hi, _) = trail_vertex_color_and_width_with_canopy(
+            37.73, -119.60, 37.745, -119.533, 250.0, 12.0, 1.0, 0.9, CanopyStatus::Partial, 0,
+        );
+        let (part_lo, _) = trail_vertex_color_and_width_with_canopy(
+            37.73, -119.60, 37.745, -119.533, 250.0, 12.0, 1.0, 0.9, CanopyStatus::Partial, 2,
+        );
+        let (occ_rgba, occ_w) = trail_vertex_color_and_width_with_canopy(
+            37.73, -119.60, 37.745, -119.533, 250.0, 12.0, 1.0, 0.9, CanopyStatus::Occluded, 0,
+        );
+        let (blk_rgba, _) = trail_vertex_color_and_width_with_canopy(
+            37.73, -119.60, 37.745, -119.533, 250.0, 12.0, 0.0, 0.9, CanopyStatus::Open, 0,
+        );
+        // Open should be brighter/wider than tree-occluded
+        assert!(open_w > occ_w);
+        // Partial alternates alpha between even/odd vertices for dashed look
+        assert!(part_hi[3] > part_lo[3] + 0.15);
+        // Foliage-occluded should be distinctly green-dominant (separate from neutral grey terrain block)
+        assert!(occ_rgba[1] > occ_rgba[0] + 0.15 && occ_rgba[1] > occ_rgba[2] + 0.08);
+        assert!((blk_rgba[1] - blk_rgba[0]).abs() < 0.08);
+        assert!(open_rgba[3] > 0.85);
     }
 }

@@ -3293,6 +3293,7 @@ dependencies = [
  "anyhow",
  "bytemuck",
  "chrono",
+ "flate2",
  "glam",
  "image",
  "pollster",

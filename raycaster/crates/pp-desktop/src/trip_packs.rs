@@ -189,6 +189,8 @@ mod tests {
             coords: vec![[-122.50, 37.83], [-122.495, 37.828]],
             vertex_visibility: vec![0.9, 0.95],
             max_visibility: 0.95,
+            vertex_canopy: vec![],
+            best_canopy_status: pp_render::CanopyStatus::Unknown,
         };
         let bundle = OfflineTripBundle {
             pack_id: "sf_pack_1".into(),

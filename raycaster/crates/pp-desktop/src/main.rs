@@ -25,12 +25,12 @@ use pp_render::{
     build_city_landmarks_mesh, build_composition_cone_mesh, build_composition_mini_3d,
     build_fluid_cloud_volume, build_fluid_cloud_volume_with_sounding,
     build_streamed_terrain_scene_data, default_srtm_cache_dir, download_offline_region_pack,
-    fetch_osm_buildings_cached, list_offline_region_packs, open_terrain_for_location,
-    render_headless_scene_and_pip, update_offline_pack_manifest, CameraMode, CompositionCone,
-    CompositionMini3D, CompositionTelemetry, FrameParams, OfflineRegionPackManifest,
-    OsmBuildingFootprint, PhotoRenderer, SceneCamera, SurfaceStyle, TerrainHit,
-    TerrainLightCutoff, TerrainSceneData, TerrariumElevationSurface, TilePyramidCache,
-    DEFAULT_TERRAIN_SPAN_M, PIP_HEIGHT, PIP_WIDTH,
+    evaluate_canopy_horizon_for_scene, fetch_osm_buildings_cached, list_offline_region_packs,
+    open_terrain_for_location, render_headless_scene_and_pip, update_offline_pack_manifest,
+    CameraMode, CanopyHorizonReport, CompositionCone, CompositionMini3D, CompositionTelemetry,
+    FrameParams, OfflineRegionPackManifest, OsmBuildingFootprint, PhotoRenderer, SceneCamera,
+    SurfaceStyle, TerrainHit, TerrainLightCutoff, TerrainSceneData, TerrariumElevationSurface,
+    TilePyramidCache, DEFAULT_TERRAIN_SPAN_M, PIP_HEIGHT, PIP_WIDTH,
 };
 use pp_solar::{
     best_milky_way_hour_for_date, compute_day_sky_arcs, find_composition_alignments,
@@ -362,16 +362,16 @@ fn stand_camera_at_latlon(
     let un = dn / dist_h;
     let z_side_l = scene.sample_elev_m(east - un * 18.0, north + ux * 18.0);
     let z_side_r = scene.sample_elev_m(east + un * 18.0, north - ux * 18.0);
-    let z_ahead = scene.sample_elev_m(east + ux * 28.0, north + un * 28.0);
+    let z_ahead = scene.sample_elev_m(east + ux * 22.0, north + un * 22.0);
     let steep_cliff = (z_side_l - ground_z).abs().max((z_side_r - ground_z).abs()) > 8.0;
-    let step_fwd = if steep_cliff { 24.0 } else { 0.0 };
+    let step_fwd = if steep_cliff { 10.0 } else { 0.0 };
     let eye_e = east + ux * step_fwd;
     let eye_n = north + un * step_fwd;
     let eye_ground = scene.sample_elev_m(eye_e, eye_n);
     let eye_y = eye_ground
         .max(ground_z)
-        .max(z_ahead - 4.0)
-        + if steep_cliff { 26.0 } else { 18.0 };
+        .max(z_ahead - 2.0)
+        + if steep_cliff { 4.5 } else { 2.4 };
 
     let eye = Vec3::new(eye_e as f32, eye_y, -eye_n as f32);
     let target = Vec3::new(t_east as f32, t_z - 35.0, -t_north as f32);
@@ -387,8 +387,8 @@ fn stand_camera_at_latlon(
     camera.focal_length_mm = focal_mm;
 }
 
-/// Builds a clean cliff- & tree-canopy-cleared ground `Viewfinder` camera for a `CompositionCone`,
-/// preventing immediate foreground conifer branches or sheer cliff lips from clipping the near plane.
+/// Builds a true-eye-level ground `Viewfinder` camera for a `CompositionCone` (`+2.4 m` tripod height;
+/// `+4.5 m` with a modest forward step on sheer cliff lips so near-plane rock never clips).
 fn pov_camera_for_composition_cone(cone: &CompositionCone, scene: &TerrainSceneData) -> SceneCamera {
     let east = cone.origin_world.x as f64;
     let north = (-cone.origin_world.z) as f64;
@@ -402,17 +402,17 @@ fn pov_camera_for_composition_cone(cone: &CompositionCone, scene: &TerrainSceneD
 
     let z_side_l = scene.sample_elev_m(east - un * 18.0, north + ux * 18.0);
     let z_side_r = scene.sample_elev_m(east + un * 18.0, north - ux * 18.0);
-    let z_ahead = scene.sample_elev_m(east + ux * 28.0, north + un * 28.0);
+    let z_ahead = scene.sample_elev_m(east + ux * 22.0, north + un * 22.0);
     let steep_cliff = (z_side_l - ground_z).abs().max((z_side_r - ground_z).abs()) > 8.0;
-    let step_fwd = if steep_cliff { 22.0 } else { 0.0 };
+    let step_fwd = if steep_cliff { 10.0 } else { 0.0 };
     let eye_e = east + ux * step_fwd;
     let eye_n = north + un * step_fwd;
     let eye_ground = scene.sample_elev_m(eye_e, eye_n);
-    // Lift cleanly above immediate 3D conifer crowns (14-20m) & steep rock lips while preserving framing
+    // True tripod eye level (no longer hoisting +16–24 m to dodge fake procedural conifer crowns!)
     let eye_y = eye_ground
         .max(ground_z)
-        .max(z_ahead - 4.0)
-        + if steep_cliff { 24.0 } else { 16.0 };
+        .max(z_ahead - 2.0)
+        + if steep_cliff { 4.5 } else { 2.4 };
 
     let eye = Vec3::new(eye_e as f32, eye_y, -eye_n as f32);
     SceneCamera::viewfinder_from_points(eye, cone.target_world, cone.focal_mm)
@@ -1163,6 +1163,10 @@ enum BgMessage {
         req_id: u64,
         report: Option<Box<CustomTripodAnalysisReport>>,
     },
+    CanopyHorizonReady {
+        req_id: u64,
+        report: Box<CanopyHorizonReport>,
+    },
     PlaceSearchReady {
         req_id: u64,
         results: Result<Vec<PlaceSearchResult>, String>,
@@ -1356,6 +1360,10 @@ struct PhotoPlannerApp {
     camera: SceneCamera,
     grab_anchor: Option<Vec3>,
     surface_style: SurfaceStyle,
+    /// Separate Camera Viewfinder (Fullscreen & Live PiP) ground surface — defaults to clean Relief
+    viewfinder_surface_style: SurfaceStyle,
+    /// Whether to render procedural 3D instanced conifers inside Camera Viewfinder — OFF by default
+    viewfinder_show_trees: bool,
     weather_override: WeatherOverride,
     forecast_quantile: ForecastQuantile,
     shadow_depth: f32,
@@ -1383,6 +1391,7 @@ struct PhotoPlannerApp {
     weather_req_seq: u64,
     cloud_req_seq: u64,
     sightline_req_seq: u64,
+    canopy_req_seq: u64,
     place_req_seq: u64,
     hunt_req_seq: u64,
     astro_req_seq: u64,
@@ -1397,6 +1406,7 @@ struct PhotoPlannerApp {
     cloud_step_in_flight: bool,
     last_cloud_step: Instant,
     sightline_loading: bool,
+    canopy_loading: bool,
     place_loading: bool,
     hunt_loading: bool,
     astro_loading: bool,
@@ -1441,6 +1451,7 @@ struct PhotoPlannerApp {
     comp_nested_focals: [f32; 3],
     comp_primary_idx: u8,
     sightline_report: Option<CustomTripodAnalysisReport>,
+    canopy_horizon: Option<CanopyHorizonReport>,
     spot_inspection: Option<SpotInspectionReport>,
 
     weather_report: Option<WeatherReport>,
@@ -1534,6 +1545,8 @@ impl PhotoPlannerApp {
             camera: start_preset.default_camera(start_preset.elev_m as f32),
             grab_anchor: None,
             surface_style: SurfaceStyle::Photoreal,
+            viewfinder_surface_style: SurfaceStyle::Relief,
+            viewfinder_show_trees: false,
             weather_override: WeatherOverride::Live,
             forecast_quantile: ForecastQuantile::P50,
             shadow_depth: 1.24,
@@ -1560,6 +1573,7 @@ impl PhotoPlannerApp {
             weather_req_seq: 0,
             cloud_req_seq: 0,
             sightline_req_seq: 0,
+            canopy_req_seq: 0,
             place_req_seq: 0,
             hunt_req_seq: 0,
             astro_req_seq: 0,
@@ -1573,6 +1587,7 @@ impl PhotoPlannerApp {
             cloud_step_in_flight: false,
             last_cloud_step: now,
             sightline_loading: false,
+            canopy_loading: false,
             place_loading: false,
             hunt_loading: false,
             astro_loading: false,
@@ -1615,6 +1630,7 @@ impl PhotoPlannerApp {
             comp_nested_focals: [20.0, 35.0, 70.0],
             comp_primary_idx: 1,
             sightline_report: None,
+            canopy_horizon: None,
             spot_inspection: None,
             weather_report: None,
             use_satellite_nowcast: true,
@@ -2276,6 +2292,8 @@ impl PhotoPlannerApp {
         self.renderer.upload_composition_cone(&self.device, &[]);
         self.start_buildings_fetch(req_id, lat, lon);
         self.sightline_report = None;
+        self.canopy_horizon = None;
+        self.canopy_loading = false;
         self.spot_inspection = None;
         self.grab_anchor = None;
         self.astro_report = None;
@@ -2749,7 +2767,45 @@ impl PhotoPlannerApp {
         });
     }
 
+    fn start_canopy_horizon_analysis(&mut self, tripod_lat: f64, tripod_lon: f64) {
+        let Some(scene) = self.scene_arc.clone() else {
+            return;
+        };
+        self.canopy_req_seq += 1;
+        let cid = self.canopy_req_seq;
+        self.canopy_loading = true;
+        self.canopy_horizon = None;
+        let (tgt_lat, tgt_lon, tgt_name) = self
+            .custom_target
+            .clone()
+            .unwrap_or_else(|| (self.lat, self.lon, self.active_name.clone()));
+        let m_lon = meters_per_deg_lon(scene.origin_lat).max(100.0);
+        let tgt_elev_m = scene.sample_elev_m(
+            (tgt_lon - scene.origin_lon) * m_lon,
+            (tgt_lat - scene.origin_lat) * METERS_PER_DEG_LAT,
+        );
+        let tx = self.bg_tx.clone();
+        let ctx_c = self.egui_ctx.clone();
+        std::thread::spawn(move || {
+            let report = evaluate_canopy_horizon_for_scene(
+                tripod_lat,
+                tripod_lon,
+                &scene,
+                tgt_lat,
+                tgt_lon,
+                tgt_elev_m,
+                Some(&tgt_name),
+            );
+            let _ = tx.send(BgMessage::CanopyHorizonReady {
+                req_id: cid,
+                report: Box::new(report),
+            });
+            ctx_c.request_repaint();
+        });
+    }
+
     fn start_sightline_analysis(&mut self, tripod_lat: f64, tripod_lon: f64) {
+        self.start_canopy_horizon_analysis(tripod_lat, tripod_lon);
         let Some(terrain) = self.terrain_arc.clone() else {
             return;
         };
@@ -3212,6 +3268,12 @@ impl PhotoPlannerApp {
                         self.sightline_report = Some(*r);
                     }
                 }
+                BgMessage::CanopyHorizonReady { req_id, report }
+                    if req_id == self.canopy_req_seq =>
+                {
+                    self.canopy_loading = false;
+                    self.canopy_horizon = Some(*report);
+                }
                 BgMessage::PlaceSearchReady { req_id, results } if req_id == self.place_req_seq => {
                     self.place_loading = false;
                     match results {
@@ -3617,13 +3679,22 @@ impl eframe::App for PhotoPlannerApp {
                     self.local_hour,
                     utc_off,
                 );
+                let in_vf = self.camera.mode == CameraMode::Viewfinder;
                 let params = FrameParams {
                     sun_azimuth_deg: sun_az,
                     sun_elevation_deg: sun_el,
                     time_sec: self.frozen_anim_time_sec,
-                    surface_style: self.surface_style,
+                    surface_style: if in_vf {
+                        self.viewfinder_surface_style
+                    } else {
+                        self.surface_style
+                    },
                     shadow_depth: self.shadow_depth,
-                    show_trees: self.show_trees,
+                    show_trees: if in_vf {
+                        self.viewfinder_show_trees
+                    } else {
+                        self.show_trees
+                    },
                     show_landmarks: self.show_landmarks,
                     show_precip: self.show_precip,
                     show_trails: self.show_trails,
@@ -3657,7 +3728,7 @@ impl eframe::App for PhotoPlannerApp {
                 }
 
                 // Zero-copy 420x280 (3:2 DSLR) Live Camera POV Picture-in-Picture pass:
-                // reuses the cached 96-step compute shadow map and skips completely when idle!
+                // uses clean viewfinder surface & hides fake procedural 3D trees by default!
                 if let Some(cone) = self.composition_cone {
                     if self.hud.spot_viz_mode == SpotVizMode::CameraPov {
                         let mut pov_cam = if let Some(ref sc) = self.scene_arc {
@@ -3674,6 +3745,8 @@ impl eframe::App for PhotoPlannerApp {
                         pov_cam.look_pitch_deg =
                             (pov_cam.look_pitch_deg + self.hud.pov_sky_tilt_deg).clamp(-75.0, 85.0);
                         let mut pip_params = params.clone();
+                        pip_params.surface_style = self.viewfinder_surface_style;
+                        pip_params.show_trees = self.viewfinder_show_trees;
                         pip_params.composition_cone = None;
                         pip_params.show_trails = false;
                         pip_params.show_light_rays = false;
@@ -4056,6 +4129,8 @@ impl eframe::App for PhotoPlannerApp {
             sun_az_deg: sun_az,
             sun_el_deg: sun_el,
             surface_style: &mut self.surface_style,
+            viewfinder_surface_style: &mut self.viewfinder_surface_style,
+            viewfinder_show_trees: &mut self.viewfinder_show_trees,
             weather_override: &mut self.weather_override,
             forecast_quantile: self.forecast_quantile,
             use_satellite_nowcast: self.use_satellite_nowcast,
@@ -4109,6 +4184,8 @@ impl eframe::App for PhotoPlannerApp {
             spot_inspection: self.spot_inspection.as_ref(),
             sightline_report: self.sightline_report.as_ref(),
             sightline_loading: self.sightline_loading,
+            canopy_horizon: self.canopy_horizon.as_ref(),
+            canopy_loading: self.canopy_loading,
             custom_target_name: custom_tgt_name,
             weather_loading: self.weather_loading,
             terrain_loading: self.terrain_loading,
@@ -4299,10 +4376,13 @@ impl eframe::App for PhotoPlannerApp {
                 let (t_lat, t_lon, _) = self.active_target_coords();
                 stand_camera_at_latlon(&mut self.camera, sc, vlat, vlon, t_lat, t_lon, 50.0);
             }
+            self.start_canopy_horizon_analysis(vlat, vlon);
         }
         if actions.clear_clicked_hit {
             self.clicked_hit = None;
             self.sightline_report = None;
+            self.canopy_horizon = None;
+            self.canopy_loading = false;
             self.spot_inspection = None;
         }
         if let Some(q) = actions.run_place_search {
@@ -4449,6 +4529,16 @@ impl eframe::App for PhotoPlannerApp {
                     (self.camera.look_az_deg + self.hud.pov_yaw_offset_deg).rem_euclid(360.0);
                 self.camera.look_pitch_deg =
                     (self.camera.look_pitch_deg + self.hud.pov_sky_tilt_deg).clamp(-75.0, 85.0);
+                let needs_canopy = match &self.canopy_horizon {
+                    None => !self.canopy_loading,
+                    Some(rep) => {
+                        (rep.lat - cone.origin_lat).abs() > 0.00018
+                            || (rep.lon - cone.origin_lon).abs() > 0.00018
+                    }
+                };
+                if needs_canopy {
+                    self.start_canopy_horizon_analysis(cone.origin_lat, cone.origin_lon);
+                }
             }
         }
         if actions.clear_composition_cone {
@@ -4696,13 +4786,22 @@ impl eframe::App for PhotoPlannerApp {
             self.local_hour,
             post_utc_off,
         );
+        let post_in_vf = self.camera.mode == CameraMode::Viewfinder;
         let post_params = FrameParams {
             sun_azimuth_deg: post_sun_az,
             sun_elevation_deg: post_sun_el,
             time_sec: self.frozen_anim_time_sec,
-            surface_style: self.surface_style,
+            surface_style: if post_in_vf {
+                self.viewfinder_surface_style
+            } else {
+                self.surface_style
+            },
             shadow_depth: self.shadow_depth,
-            show_trees: self.show_trees,
+            show_trees: if post_in_vf {
+                self.viewfinder_show_trees
+            } else {
+                self.show_trees
+            },
             show_landmarks: self.show_landmarks,
             show_precip: self.show_precip,
             show_trails: self.show_trails,
@@ -4731,6 +4830,7 @@ impl eframe::App for PhotoPlannerApp {
             || self.trails_loading
             || self.clouds_loading
             || self.sightline_loading
+            || self.canopy_loading
             || self.place_loading
             || self.hunt_loading
             || self.astro_loading
