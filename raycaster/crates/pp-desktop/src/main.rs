@@ -2192,6 +2192,8 @@ impl PhotoPlannerApp {
             self.comp_primary_idx,
         );
         self.composition_cone = Some(cone);
+        self.hud.pov_yaw_offset_deg = 0.0;
+        self.hud.pov_sky_tilt_deg = 0.0;
         self.hud.mini3d_user_orbited = false;
         self.hud.spot_viz_mode = SpotVizMode::CameraPov;
         self.last_pip_fingerprint = None;
@@ -4082,11 +4084,40 @@ impl eframe::App for PhotoPlannerApp {
                     if resp.hovered() {
                         let (scroll, pinch) =
                             ctx.input(|i| (i.smooth_scroll_delta.y, i.zoom_delta()));
-                        if scroll.abs() > 0.1 {
-                            self.camera.zoom(scroll);
-                        }
-                        if (pinch - 1.0).abs() > 0.002 {
-                            self.camera.zoom((pinch - 1.0) * 520.0);
+                        let zoom_delta = if (pinch - 1.0).abs() > 0.002 {
+                            (pinch - 1.0) * 520.0
+                        } else if scroll.abs() > 0.1 {
+                            scroll
+                        } else {
+                            0.0
+                        };
+                        if zoom_delta.abs() > 0.05 {
+                            if let Some(pos) = resp.hover_pos() {
+                                let uv_x = ((pos.x - rect.left()) / rect.width().max(1.0))
+                                    .clamp(0.0, 1.0);
+                                let uv_y = ((pos.y - rect.top()) / rect.height().max(1.0))
+                                    .clamp(0.0, 1.0);
+                                let ground_anchor =
+                                    if matches!(self.camera.mode, CameraMode::Orbit | CameraMode::Map2D)
+                                    {
+                                        let (orig, dir) = self.camera.screen_ray(uv_x, uv_y, aspect);
+                                        self.scene_arc
+                                            .as_ref()
+                                            .and_then(|sc| sc.raycast_world(orig, dir))
+                                            .map(|h| Vec3::new(h.east_m, h.elev_m, -h.north_m))
+                                    } else {
+                                        None
+                                    };
+                                self.camera.zoom_at_cursor(
+                                    zoom_delta,
+                                    uv_x,
+                                    uv_y,
+                                    aspect,
+                                    ground_anchor,
+                                );
+                            } else {
+                                self.camera.zoom(zoom_delta);
+                            }
                         }
                     }
                 }
@@ -4222,6 +4253,11 @@ impl eframe::App for PhotoPlannerApp {
         if (self.hud.pov_yaw_offset_deg - prev_pov_pan_tilt.0).abs() > 1e-3
             || (self.hud.pov_sky_tilt_deg - prev_pov_pan_tilt.1).abs() > 1e-3
         {
+            if let Some(ref mut cone) = self.composition_cone {
+                cone.yaw_offset_deg = self.hud.pov_yaw_offset_deg;
+                cone.pitch_offset_deg = self.hud.pov_sky_tilt_deg;
+                self.refresh_composition_cone_mesh();
+            }
             ctx.request_repaint();
         }
         if (self.local_hour - prev_local_hour).abs() > 1e-3 {
@@ -4351,9 +4387,11 @@ impl eframe::App for PhotoPlannerApp {
                 self.camera.set_mode(CameraMode::Orbit);
                 self.camera.yaw_deg = (-mw_az).rem_euclid(360.0);
                 self.camera.pitch_deg = -14.0;
-                if self.composition_cone.is_some() {
+                if let Some(ref mut cone) = self.composition_cone {
                     self.hud.pov_sky_tilt_deg = 22.0;
                     self.hud.spot_viz_mode = SpotVizMode::CameraPov;
+                    cone.pitch_offset_deg = 22.0;
+                    self.refresh_composition_cone_mesh();
                 }
             }
             if !self.trails.is_empty() {
@@ -4940,6 +4978,8 @@ fn compute_scene_fingerprint(
         c.focal_mm.to_bits().hash(&mut h);
         c.show_nested.hash(&mut h);
         c.primary_idx.hash(&mut h);
+        c.yaw_offset_deg.to_bits().hash(&mut h);
+        c.pitch_offset_deg.to_bits().hash(&mut h);
         for f in c.nested_focals_mm {
             f.to_bits().hash(&mut h);
         }

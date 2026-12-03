@@ -262,6 +262,55 @@ impl SceneCamera {
         }
     }
 
+    /// Cursor-anchored zoom: zooms toward/away from the exact point under mouse `(uv_x, uv_y)`
+    /// (`uv in [0, 1]^2`), keeping that 3D terrain point (Orbit / Map2D) or sky/terrain sightline
+    /// direction (Viewfinder) pinned beneath the user's cursor!
+    pub fn zoom_at_cursor(
+        &mut self,
+        delta: f32,
+        uv_x: f32,
+        uv_y: f32,
+        aspect: f32,
+        ground_anchor: Option<Vec3>,
+    ) {
+        match self.mode {
+            CameraMode::Orbit | CameraMode::Map2D => {
+                let anchor = ground_anchor.or_else(|| {
+                    let (orig, dir) = self.screen_ray(uv_x, uv_y, aspect);
+                    Self::intersect_horizontal_plane(orig, dir, self.target.y)
+                });
+                self.zoom(delta);
+                if let Some(a) = anchor {
+                    let _ = self.grab_pan_to_ray(a, uv_x, uv_y, aspect);
+                }
+            }
+            CameraMode::Viewfinder => {
+                let (_, dir_before) = self.screen_ray(uv_x, uv_y, aspect);
+                let az_before = dir_before.x.atan2(-dir_before.z).to_degrees();
+                let pitch_before = dir_before
+                    .y
+                    .atan2(dir_before.x.hypot(dir_before.z).max(1e-5))
+                    .to_degrees();
+                self.zoom(delta);
+                let (_, dir_after) = self.screen_ray(uv_x, uv_y, aspect);
+                let az_after = dir_after.x.atan2(-dir_after.z).to_degrees();
+                let pitch_after = dir_after
+                    .y
+                    .atan2(dir_after.x.hypot(dir_after.z).max(1e-5))
+                    .to_degrees();
+                let mut d_az = az_before - az_after;
+                if d_az > 180.0 {
+                    d_az -= 360.0;
+                } else if d_az < -180.0 {
+                    d_az += 360.0;
+                }
+                let d_pitch = pitch_before - pitch_after;
+                self.look_az_deg = (self.look_az_deg + d_az).rem_euclid(360.0);
+                self.look_pitch_deg = (self.look_pitch_deg + d_pitch).clamp(-75.0, 85.0);
+            }
+        }
+    }
+
     /// Computes world-space `(origin, unit_dir)` ray from normalized viewport coordinates `uv in [0, 1]^2`
     /// (`uv.x = 0` left, `uv.y = 0` top).
     pub fn screen_ray(&self, uv_x: f32, uv_y: f32, aspect: f32) -> (Vec3, Vec3) {
@@ -393,6 +442,48 @@ mod tests {
         assert!(
             cam.project_world_to_uv(behind, 1.5).is_none(),
             "Point behind camera must not project"
+        );
+    }
+
+    #[test]
+    fn test_zoom_at_cursor_keeps_world_point_pinned_under_mouse() {
+        // 1. Orbit mode: pick an off-center point on y = target.y, zoom in, verify it stays pinned under cursor!
+        let mut cam = SceneCamera::default();
+        cam.target = Vec3::new(0.0, 1200.0, 0.0);
+        cam.distance_m = 9000.0;
+        let uv_x = 0.72_f32;
+        let uv_y = 0.34_f32;
+        let aspect = 16.0 / 9.0;
+        let (orig, dir) = cam.screen_ray(uv_x, uv_y, aspect);
+        let anchor = SceneCamera::intersect_horizontal_plane(orig, dir, cam.target.y)
+            .expect("off-center orbit ray hits horizontal plane");
+
+        cam.zoom_at_cursor(180.0, uv_x, uv_y, aspect, Some(anchor));
+        assert!(cam.distance_m < 9000.0, "Zooming in should decrease orbit distance");
+        let (u_after, v_after, _) = cam
+            .project_world_to_uv(anchor, aspect)
+            .expect("anchor still projects in front");
+        assert!(
+            (u_after - uv_x).abs() < 1e-3 && (v_after - uv_y).abs() < 1e-3,
+            "Anchor must stay pinned at ({uv_x}, {uv_y}), got ({u_after:.4}, {v_after:.4})"
+        );
+
+        // 2. Viewfinder mode: off-center sky/peak direction stays pinned when focal length zooms!
+        let mut vf = SceneCamera::viewfinder_from_points(
+            Vec3::new(0.0, 1500.0, 1000.0),
+            Vec3::new(0.0, 2000.0, -2000.0),
+            24.0,
+        );
+        let (_, dir_before) = vf.screen_ray(uv_x, uv_y, aspect);
+        let far_pt = vf.eye_pos + dir_before * 5000.0;
+        vf.zoom_at_cursor(200.0, uv_x, uv_y, aspect, None);
+        assert!(vf.focal_length_mm > 24.0);
+        let (vu, vv, _) = vf
+            .project_world_to_uv(far_pt, aspect)
+            .expect("far point stays in frame");
+        assert!(
+            (vu - uv_x).abs() < 2e-2 && (vv - uv_y).abs() < 2e-2,
+            "Viewfinder cursor point should remain near ({uv_x}, {uv_y}), got ({vu:.4}, {vv:.4})"
         );
     }
 }

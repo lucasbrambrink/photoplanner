@@ -73,6 +73,10 @@ pub struct CompositionCone {
     pub primary_idx: u8,
     /// Maximum cone projection reach in meters (automatically covers terrain through & past target)
     pub max_range_m: f32,
+    /// Interactive horizontal azimuth offset in degrees (`-180..=180`) from dragging the 2D Camera POV preview
+    pub yaw_offset_deg: f32,
+    /// Interactive vertical pitch offset in degrees (`-65..=85`) from dragging the 2D Camera POV preview or Sky Tilt presets
+    pub pitch_offset_deg: f32,
 }
 
 #[derive(Debug, Clone)]
@@ -125,12 +129,14 @@ impl CompositionCone {
             nested_focals_mm,
             primary_idx: primary_idx.min(2),
             max_range_m,
+            yaw_offset_deg: 0.0,
+            pitch_offset_deg: 0.0,
         };
         cone.normalize_focals();
         cone
     }
 
-    /// Updates primary focal length (`20..=400 mm`) while keeping `nested_focals_mm` cleanly sorted.
+    /// Updates primary focal length (`14..=400 mm`) while keeping `nested_focals_mm` cleanly sorted.
     pub fn set_focal_mm(&mut self, mm: f32) {
         let f = mm.clamp(14.0, 400.0);
         self.focal_mm = f;
@@ -179,15 +185,31 @@ impl CompositionCone {
         }
     }
 
-    /// Returns `(forward, right, up)` right-handed orthonormal camera basis aiming `origin -> target`.
-    pub fn camera_basis(&self) -> (Vec3, Vec3, Vec3) {
+    /// Effective `(azimuth_deg, pitch_deg)` including any interactive ball-head pan/tilt offsets.
+    pub fn aim_az_pitch_deg(&self) -> (f32, f32) {
         let delta = self.target_world - self.origin_world;
-        let forward = if delta.length_squared() > 1e-4 {
-            delta.normalize()
+        let (base_az, base_pitch) = if delta.length_squared() > 1e-4 {
+            let horiz = (delta.x * delta.x + delta.z * delta.z).sqrt().max(1e-4);
+            let az = delta.x.atan2(-delta.z).to_degrees().rem_euclid(360.0);
+            let pitch = delta.y.atan2(horiz).to_degrees();
+            (az, pitch)
         } else {
-            Vec3::new(0.0, 0.0, -1.0)
+            (0.0, 0.0)
         };
-        let world_up = if forward.y.abs() > 0.96 { Vec3::Z } else { Vec3::Y };
+        let az = (base_az + self.yaw_offset_deg).rem_euclid(360.0);
+        let pitch = (base_pitch + self.pitch_offset_deg).clamp(-75.0, 85.0);
+        (az, pitch)
+    }
+
+    /// Returns `(forward, right, up)` right-handed orthonormal camera basis aiming `origin -> target`
+    /// rotated by `(yaw_offset_deg, pitch_offset_deg)`.
+    pub fn camera_basis(&self) -> (Vec3, Vec3, Vec3) {
+        let (az_deg, pitch_deg) = self.aim_az_pitch_deg();
+        let az = az_deg.to_radians();
+        let pitch = pitch_deg.to_radians();
+        let cp = pitch.cos();
+        let forward = Vec3::new(cp * az.sin(), pitch.sin(), -cp * az.cos()).normalize();
+        let world_up = if forward.y.abs() > 0.985 { Vec3::NEG_Z } else { Vec3::Y };
         let right = forward.cross(world_up).normalize();
         let up = right.cross(forward).normalize();
         (forward, right, up)
@@ -226,10 +248,7 @@ impl CompositionCone {
     ) -> CompositionTelemetry {
         let delta = self.target_world - self.origin_world;
         let distance_m = delta.length().max(1.0);
-        let horiz = (delta.x * delta.x + delta.z * delta.z).sqrt().max(1.0);
-        let pitch_deg = (delta.y / horiz).atan().to_degrees();
-        // World coords: +X East, -Z North -> azimuth clockwise from North = atan2(East, North)
-        let bearing_deg = delta.x.atan2(-delta.z).to_degrees().rem_euclid(360.0);
+        let (bearing_deg, pitch_deg) = self.aim_az_pitch_deg();
 
         let f = self.focal_mm.clamp(14.0, 400.0);
         let hx = SENSOR_HALF_W_MM / f;
@@ -473,12 +492,12 @@ pub fn build_composition_cone_mesh(
         }
     }
 
-    // 4. Center Aim Line (`O -> T`) + Tripod Beacon Pin (`O`) + Aim Target Ring (`T`)
+    // 4. Center Aim Line (follows live ball-head pan/tilt!) + Tripod Beacon Pin (`O`) + Aim Target Ring (`T`)
     let (t_hit, did_hit) = raycast_terrain_clipped(scene, origin, fwd, target_dist);
     let aim_end = if did_hit {
         origin + fwd * t_hit + Vec3::Y * 2.5
     } else {
-        cone.target_world + Vec3::Y * 2.5
+        origin + fwd * target_dist + Vec3::Y * 2.5
     };
     let axis_w = (target_dist * 0.0018).clamp(2.5, 11.0);
     push_3d_beam_ribbon(
