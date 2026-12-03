@@ -855,7 +855,6 @@ pub fn draw_hud(ctx: &egui::Context, hud: &mut HudState, hc: &mut HudContext<'_>
                 }
 
                 ui.set_width(382.0);
-                ui.set_max_height((screen_h - 36.0).max(460.0));
                 ui.spacing_mut().item_spacing.y = 5.0;
 
                 // ROW 1: Brand + Location Selector + Search + Coords + Collapse
@@ -1362,6 +1361,12 @@ pub fn draw_hud(ctx: &egui::Context, hud: &mut HudState, hc: &mut HudContext<'_>
                     });
                 });
 
+                let body_max_h = (screen_h - (ui.cursor().top() - 12.0) - 28.0).max(220.0);
+                egui::ScrollArea::vertical()
+                    .id_salt("pp_left_panel_scroll")
+                    .max_height(body_max_h)
+                    .auto_shrink([false, true])
+                    .show(ui, |ui| {
                 if let Some(v) = active_v {
                     ui.horizontal(|ui| {
                         let cond_clean = strip_non_ascii_prefix(&v.conditions_pill);
@@ -1593,6 +1598,7 @@ pub fn draw_hud(ctx: &egui::Context, hud: &mut HudState, hc: &mut HudContext<'_>
                     HudDrawer::RayLab => draw_raylab_tab(ui, hc),
                     HudDrawer::CameraScene => draw_scene_tab(ui, hc, &mut actions),
                 }
+                });
             });
         });
 
@@ -2918,8 +2924,16 @@ fn draw_interactive_mini_3d_cone(
         hud.mini3d_user_orbited = true;
     }
     if resp.hovered() {
-        let scroll_y = ui.input(|i| i.smooth_scroll_delta.y);
-        if scroll_y.abs() > 0.5 {
+        let (scroll_y, pinch, mod_zoom) = ui.input(|i| {
+            (
+                i.smooth_scroll_delta.y,
+                i.zoom_delta(),
+                i.modifiers.command || i.modifiers.ctrl || i.modifiers.alt,
+            )
+        });
+        if (pinch - 1.0).abs() > 0.002 {
+            hud.mini3d_zoom = (hud.mini3d_zoom * pinch).clamp(0.62, 2.25);
+        } else if mod_zoom && scroll_y.abs() > 0.5 {
             hud.mini3d_zoom = (hud.mini3d_zoom * (1.0 + scroll_y * 0.0022)).clamp(0.62, 2.25);
         }
     }
@@ -3282,7 +3296,7 @@ fn draw_interactive_mini_3d_cone(
         Pos2::new(rect.left() + 7.0, rect.bottom() - 5.0),
         Align2::LEFT_BOTTOM,
         format!(
-            "Drag to rotate 3D · Scroll zoom · {:.0}% cone visible",
+            "Drag to rotate 3D · Pinch/⌘-scroll zoom · {:.0}% cone visible",
             mini.visible_cone_cells_pct
         ),
         egui::FontId::proportional(8.8),
@@ -3458,7 +3472,7 @@ fn draw_brief_tab(
     actions: &mut HudActions,
 ) {
     if let (Some(rep), Some(v)) = (hc.weather, active_v) {
-        egui::ScrollArea::vertical().max_height(440.0).show(ui, |ui| {
+        ui.vertical(|ui| {
             // Explicit Sunset/Sunrise Quality Verdict + Direct vs Cloud-Scattered Diffuse Ratio!
             let (grade_bg, grade_fg) = match v.light_quality_grade {
                 SunsetQualityGrade::Spectacular => (
@@ -4971,12 +4985,9 @@ fn draw_trails_tab(
                 }
             });
         } else {
-            egui::ScrollArea::vertical()
-                .id_salt("filtered_gems_scroll")
-                .max_height(215.0)
-                .show(ui, |ui| {
-                    draw_hidden_gems_section(ui, hc.hidden_gems, actions);
-                });
+            ui.vertical(|ui| {
+                draw_hidden_gems_section(ui, hc.hidden_gems, actions);
+            });
         }
         ui.add_space(3.0);
     } else if !hc.hidden_gems.is_empty() {
@@ -5062,14 +5073,7 @@ fn draw_trails_tab(
             .color(Color32::LIGHT_GRAY),
         );
     } else {
-        egui::ScrollArea::vertical()
-            .id_salt("trail_list_scroll")
-            .max_height(if hc.hike_distance_range.is_any() {
-                305.0
-            } else {
-                200.0
-            })
-            .show(ui, |ui| {
+        ui.vertical(|ui| {
                 for tr in filtered {
                     let rc = tr.ribbon_color();
                     let dot_col = Color32::from_rgb(
@@ -5179,10 +5183,7 @@ fn draw_shots_and_packs_tab(
     hc: &HudContext<'_>,
     actions: &mut HudActions,
 ) {
-    egui::ScrollArea::vertical()
-        .id_salt("shots_packs_scroll")
-        .max_height(450.0)
-        .show(ui, |ui| {
+    ui.vertical(|ui| {
             // Section 1: Saved O -> T Photo Compositions
             ui.label(
                 egui::RichText::new("SAVED SHOTS (O → T COMPOSITIONS)")
@@ -5557,7 +5558,7 @@ fn draw_hunt_tab(
                 }
             });
         } else {
-            egui::ScrollArea::vertical().max_height(370.0).show(ui, |ui| {
+            ui.vertical(|ui| {
                 for (idx, spot) in matched.iter().enumerate() {
                     let score_col = if spot.score >= 74.0 {
                         Color32::from_rgb(52, 211, 153)
@@ -5674,7 +5675,7 @@ fn draw_astro_tab(ui: &mut egui::Ui, hc: &HudContext<'_>, actions: &mut HudActio
     ui.add_space(4.0);
     if let Some(rep) = hc.astro_report {
         let a = &rep.astro_night;
-        egui::ScrollArea::vertical().max_height(435.0).show(ui, |ui| {
+        ui.vertical(|ui| {
             Frame::NONE
                 .fill(Color32::from_rgba_unmultiplied(30, 41, 59, 155))
                 .corner_radius(CornerRadius::same(8))
@@ -6079,7 +6080,7 @@ fn draw_goes_corridor_radar(
 }
 
 fn draw_raylab_tab(ui: &mut egui::Ui, hc: &HudContext<'_>) {
-    egui::ScrollArea::vertical().max_height(460.0).show(ui, |ui| {
+    ui.vertical(|ui| {
         if let Some(goes) = hc.active_goes_nowcast {
             draw_goes_corridor_radar(ui, goes, hc.goes_radar_texture, hc.sun_az_deg, false);
             ui.add_space(8.0);
