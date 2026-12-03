@@ -446,6 +446,32 @@ def analyze_uploaded_trail(
         "verdict": weather_doc.get("verdict"),
     }
 
+    apex_canopy: dict[str, Any] | None = None
+    if include_weather:
+        try:
+            from .canopy import evaluate_canopy_horizon
+
+            ch = evaluate_canopy_horizon(
+                float(apex["lat"]),
+                float(apex["lon"]),
+                None,
+                target_az_deg=float(sun_az),
+                target_el_deg=max(0.0, float(sun_el)),
+                num_bins=36,
+                allow_remote=True,
+            )
+            apex_canopy = {
+                "status": ch["status"],
+                "label": ch["label"],
+                "detail": ch["detail"],
+                "overhead_canopy_m": ch["overhead_canopy_m"],
+                "foreground_max_canopy_m": ch["foreground_max_canopy_m"],
+                "canopy_clearance_deg": ch["canopy_clearance_deg"],
+                "source": ch["source"],
+            }
+        except Exception:
+            apex_canopy = None
+
     return {
         "schema_version": "trail_upload_v1",
         "trail_name": parsed["name"],
@@ -455,6 +481,7 @@ def analyze_uploaded_trail(
         "sun_azimuth_deg": round(sun_az, 1),
         "sun_elevation_deg": round(sun_el, 1),
         "profile": profile,
+        "apex_canopy": apex_canopy,
         "fog_breakout": breakout,
         "logistics": logistics,
         "nudges": nudges,

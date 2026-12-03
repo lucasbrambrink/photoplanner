@@ -67,9 +67,22 @@
         <button type="button" class="vf-lens-btn" data-focal-mm="70">70</button>
         <button type="button" class="vf-lens-btn" data-focal-mm="200">200<span class="vf-unit">mm</span></button>
         <span class="vf-fov-pill" id="vf-fov-readout">54° × 38°</span>
+        <span class="vf-divider" aria-hidden="true"></span>
+        <button type="button" class="vf-lens-btn is-active" id="btn-vf-canopy-band" title="Toggle translucent CHM foreground treeline envelope (peek behind estimated trees)">
+          Canopy: Band
+        </button>
+        <button type="button" class="vf-lens-btn" id="btn-vf-surface-toggle" title="Toggle viewfinder terrain surface between clean Relief and Satellite">
+          Relief
+        </button>
         <button type="button" class="vf-lens-btn vf-fieldcard-btn" id="btn-vf-export-field-card" title="Export Offline Backcountry Field Card">
           Field Card
         </button>
+      </div>
+
+      <div class="vf-canopy-badge" id="vf-canopy-badge" hidden>
+        <span class="vf-canopy-dot" aria-hidden="true"></span>
+        <span class="vf-canopy-title" id="vf-canopy-title">Checking foreground canopy…</span>
+        <span class="vf-canopy-detail" id="vf-canopy-detail"></span>
       </div>
 
       <div class="vf-bottom-hud" id="vf-hud-readout">
@@ -590,7 +603,9 @@
           <button type="button" class="tsl-filter-btn" data-light-filter="backlit" aria-pressed="false" title="Backlit rim &amp; sun setting behind rock"><i class="tsl-dot tsl-dot-backlit" aria-hidden="true"></i>Backlit</button>
         </div>
         <span class="tsl-sep" role="separator" aria-orientation="vertical"></span>
-        <span class="tsl-item tsl-item-muted" title="Trail sections with no line of sight to subject"><i class="tsl-dot tsl-dot-blocked" aria-hidden="true"></i>No LOS</span>
+        <span class="tsl-item tsl-item-muted" title="Patchy foreground foliage — likely gap within ±40 ft along trail"><i class="tsl-dot tsl-dot-partial" aria-hidden="true"></i>Windowed</span>
+        <span class="tsl-item tsl-item-muted" title="Trail sections likely occluded by foreground forest canopy"><i class="tsl-dot tsl-dot-canopy" aria-hidden="true"></i>Trees</span>
+        <span class="tsl-item tsl-item-muted" title="Trail sections with no terrain line of sight to subject"><i class="tsl-dot tsl-dot-blocked" aria-hidden="true"></i>No LOS</span>
       </div>
       <span class="tsl-hover" id="trail-hover-badge" hidden></span>
     </div>

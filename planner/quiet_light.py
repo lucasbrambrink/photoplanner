@@ -26,6 +26,12 @@ from zoneinfo import ZoneInfo
 
 import numpy as np
 
+from planner.canopy import (
+    classify_canopy_sightline,
+    evaluate_canopy_horizon,
+    load_park_canopy_pack,
+    lookup_trail_vertex_canopy_from_pack,
+)
 from planner.field_reports import get_crowd_feedback_near
 from planner.trail_packs import (
     CACHE_DIR,
@@ -676,6 +682,7 @@ def discover_quiet_viewpoints(
         framing_score = 52.0
         los_clear = True
         subj_dist_mi: float | None = None
+        best_subj_el_deg = 0.0
 
         sun_az_active = (
             solar["sunrise_azimuth_deg"] if phase == "sunrise" else solar["sunset_azimuth_deg"]
@@ -702,10 +709,50 @@ def discover_quiet_viewpoints(
                 best_view_az = round(bearing, 1)
                 los_clear = True
                 subj_dist_mi = round(dist_m / 1609.344, 2)
+                subj_z = float(subj.get("elev_m") or (float(subj.get("elev_ft") or 0.0) * 0.3048))
+                if subj_z <= 0.0:
+                    subj_dem = compute_dem_slope_and_cliff(raster, float(subj["lat"]), float(subj["lon"]))
+                    subj_z = float(subj_dem["elevation_m"])
+                curv_drop = (dist_m * dist_m) / (2.0 * R_EARTH_REFRACTED_M)
+                best_subj_el_deg = math.degrees(
+                    math.atan2((subj_z - curv_drop) - (float(dem["elevation_m"]) + 1.8), max(1.0, dist_m))
+                )
 
         # If a specific target subject was requested, require clear line-of-sight!
         if target_subject is not None and subj_dist_mi is None:
             continue
+
+        # 3-State Canopy Openness Lookup from pre-baked park pack (instant O(1))
+        canopy_pack = load_park_canopy_pack(park_id)
+        canopy_hit = lookup_trail_vertex_canopy_from_pack(canopy_pack, str(trail.get("id") or ""), la, lo)
+        canopy_status = "unknown"
+        canopy_label = "Canopy Unchecked"
+        canopy_detail = ""
+        canopy_height_m: float | None = None
+        canopy_clearance_deg: float | None = None
+        canopy_rank_adj = 0.0
+        if canopy_hit is not None:
+            c_cls = classify_canopy_sightline(
+                canopy_hit["ring_center_deg"],
+                canopy_hit["ring_best_12m_deg"],
+                canopy_hit["overhead_canopy_m"],
+                best_view_az,
+                best_subj_el_deg,
+                density_pct=canopy_hit["density_pct"],
+                subject_name=best_subj_name if best_subj_name != "Open Scenic Vista" else None,
+            )
+            canopy_status = c_cls["status"]
+            canopy_label = c_cls["label"]
+            canopy_detail = c_cls["detail"]
+            canopy_height_m = c_cls["overhead_canopy_m"]
+            canopy_clearance_deg = c_cls["canopy_clearance_deg"]
+            # Soft ranking penalty (demotes tree-blocked spots without completely hiding them)
+            if canopy_status == "open":
+                canopy_rank_adj = 5.0
+            elif canopy_status == "partial":
+                canopy_rank_adj = -4.0
+            elif canopy_status == "occluded":
+                canopy_rank_adj = -18.0
 
         solitude_score, crowd_tier, crowd_fb = _compute_solitude_score(
             la, lo, route_mi, gain_ft, park_id
@@ -718,9 +765,15 @@ def discover_quiet_viewpoints(
             wctx,
         )
 
-        # Combined Quiet Light Score (weather-intertwined!)
+        # Combined Quiet Light Score (weather-intertwined + soft canopy openness adjustment)
         quiet_light_score = round(
-            0.38 * weather_score + 0.34 * framing_score + 0.28 * solitude_score,
+            max(
+                10.0,
+                min(
+                    99.0,
+                    0.38 * weather_score + 0.34 * framing_score + 0.28 * solitude_score + canopy_rank_adj,
+                ),
+            ),
             1,
         )
         if fog_status == "in_fog":
@@ -765,6 +818,11 @@ def discover_quiet_viewpoints(
                 "why_tonight": why_tonight,
                 "view_azimuth_deg": best_view_az,
                 "los_clear": los_clear,
+                "canopy_status": canopy_status,
+                "canopy_label": canopy_label,
+                "canopy_detail": canopy_detail,
+                "canopy_height_m": canopy_height_m,
+                "canopy_clearance_deg": canopy_clearance_deg,
                 "true_sunrise_local": solar["true_sunrise_local"],
                 "true_sunset_local": solar["true_sunset_local"],
                 "sunrise_delay_min": solar["sunrise_delay_min"],
@@ -835,6 +893,36 @@ def inspect_spot_light(
     ideal_why = sr_why if ideal_phase == "sunrise" else ss_why
     fog_status = sr_fog if ideal_phase == "sunrise" else ss_fog
 
+    ideal_az = (
+        solar["sunrise_azimuth_deg"] if ideal_phase == "sunrise" else solar["sunset_azimuth_deg"]
+    ) or (95.0 if ideal_phase == "sunrise" else 265.0)
+    ideal_hor = (
+        solar["sunrise_horizon_deg"] if ideal_phase == "sunrise" else solar["sunset_horizon_deg"]
+    ) or 0.0
+    canopy_summary: dict[str, Any] | None = None
+    try:
+        ch = evaluate_canopy_horizon(
+            lat,
+            lon,
+            raster,
+            target_az_deg=float(ideal_az),
+            target_el_deg=float(ideal_hor),
+            park_id=park_id,
+            num_bins=36,
+            allow_remote=True,
+        )
+        canopy_summary = {
+            "status": ch["status"],
+            "label": ch["label"],
+            "detail": ch["detail"],
+            "overhead_canopy_m": ch["overhead_canopy_m"],
+            "foreground_max_canopy_m": ch["foreground_max_canopy_m"],
+            "canopy_clearance_deg": ch["canopy_clearance_deg"],
+            "source": ch["source"],
+        }
+    except Exception:
+        canopy_summary = None
+
     return {
         "lat": round(lat, 6),
         "lon": round(lon, 6),
@@ -843,6 +931,7 @@ def inspect_spot_light(
         "elevation_m": reach["elevation_m"],
         "elevation_ft": reach["elevation_ft"],
         "reachability": reach,
+        "canopy": canopy_summary,
         "solitude_score": solitude,
         "crowd_tier": crowd_tier,
         "crowd_checkins": crowd_fb,

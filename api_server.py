@@ -34,6 +34,7 @@ from fastapi.middleware.gzip import GZipMiddleware
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
 from pydantic import BaseModel, Field
 
+from planner.canopy import evaluate_canopy_horizon, load_park_canopy_pack
 from planner.field_reports import submit_field_report, summarize_field_reports
 from planner.gpx_trail_analyzer import analyze_uploaded_trail
 from planner.quiet_light import (
@@ -399,8 +400,11 @@ def api_park_explorer(
     )
 
     best_days = fetch_7day_best_days(c_lat, c_lon) if include_best_days else []
-    compact_trails = [
-        {
+    canopy_pack = load_park_canopy_pack(park_id)
+    canopy_by_id = canopy_pack.get("_by_id", {}) if canopy_pack else {}
+    compact_trails = []
+    for t in trails[:180]:
+        entry: dict[str, Any] = {
             "id": t["id"],
             "name": t["name"],
             "distance_miles": t["distance_miles"],
@@ -408,8 +412,19 @@ def api_park_explorer(
             "difficulty": t.get("difficulty", "Moderate"),
             "coords": t["coords"],
         }
-        for t in trails[:180]
-    ]
+        c_rec = canopy_by_id.get(str(t["id"]))
+        if c_rec and c_rec.get("samples"):
+            entry["canopy_samples"] = [
+                {
+                    "i": s["i"],
+                    "oh": s["oh"],
+                    "dn": s["dn"],
+                    "rc": s["rc"],
+                    "rb": s["rb"],
+                }
+                for s in c_rec["samples"]
+            ]
+        compact_trails.append(entry)
     return {
         "park_id": park_id,
         "park_name": FLAGSHIP_PARKS[park_id]["name"] if park_id in FLAGSHIP_PARKS else "Custom Exploration Area",
@@ -419,11 +434,62 @@ def api_park_explorer(
         "phase": phase,
         "crowd_filter": crowd,
         "trail_source": trail_source,
+        "canopy_source": canopy_pack.get("source") if canopy_pack else None,
+        "canopy_ring_meta": (
+            {
+                "num_bins": canopy_pack.get("num_bins", 36),
+                "min_deg": canopy_pack.get("ring_enc_min_deg", -25.0),
+                "step_deg": canopy_pack.get("ring_enc_step_deg", 0.5),
+            }
+            if canopy_pack
+            else None
+        ),
         "trail_count": len(trails),
         "trails": compact_trails,
         "viewpoints": viewpoints,
         "best_days": best_days,
     }
+
+
+@app.get("/api/canopy-horizon")
+def api_canopy_horizon(
+    lat: float,
+    lon: float,
+    target_lat: float | None = None,
+    target_lon: float | None = None,
+    target_elev_m: float | None = None,
+    target_name: str | None = None,
+    target_az_deg: float | None = None,
+    target_el_deg: float | None = None,
+    park: str | None = None,
+    span_m: float = Query(default=28000.0, ge=6000.0, le=64000.0),
+) -> dict[str, Any]:
+    """
+    3-Tier Canopy Height & Foliage-Occlusion Horizon Profile for the Camera Viewfinder,
+    custom tripod pins, and GPX waypoints.
+    Returns a 72-bin (5°) 360° canopy horizon ring (centerline + 12 m trailside scout buffer)
+    plus an honest 3-state sightline classification ('open' | 'partial' | 'occluded').
+    """
+    park_id = (park or "").strip().lower() or detect_park_for_coord(lat, lon)
+    try:
+        raster = legacy_server.fetch_or_load_full_3dep_raster(lat, lon, min(span_m, 28000.0))
+    except Exception:
+        raster = None
+    return evaluate_canopy_horizon(
+        lat,
+        lon,
+        raster,
+        target_lat=target_lat,
+        target_lon=target_lon,
+        target_elev_m=target_elev_m,
+        target_name=target_name,
+        target_az_deg=target_az_deg,
+        target_el_deg=target_el_deg,
+        park_id=park_id,
+        num_bins=72,
+        allow_remote=True,
+    )
+
 
 
 @app.get("/api/spot-light")

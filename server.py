@@ -1876,6 +1876,41 @@ class PhotoPlannerHandler(BaseHTTPRequestHandler):
                 self._send_json(data)
                 return
 
+            if path == "/api/canopy-horizon":
+                from planner.canopy import evaluate_canopy_horizon
+                from planner.trail_packs import detect_park_for_coord
+
+                lat = float(qs.get("lat", ["37.7305"])[0])
+                lon = float(qs.get("lon", ["-119.5736"])[0])
+                t_lat = float(qs["target_lat"][0]) if "target_lat" in qs else None
+                t_lon = float(qs["target_lon"][0]) if "target_lon" in qs else None
+                t_elev = float(qs["target_elev_m"][0]) if "target_elev_m" in qs else None
+                t_name = qs.get("target_name", [None])[0]
+                t_az = float(qs["target_az_deg"][0]) if "target_az_deg" in qs else None
+                t_el = float(qs["target_el_deg"][0]) if "target_el_deg" in qs else None
+                park_id = qs.get("park", [None])[0] or detect_park_for_coord(lat, lon)
+                span_m = float(qs.get("span_m", ["28000"])[0])
+                try:
+                    raster = fetch_or_load_full_3dep_raster(lat, lon, min(span_m, 28000.0))
+                except Exception:
+                    raster = None
+                payload = evaluate_canopy_horizon(
+                    lat,
+                    lon,
+                    raster,
+                    target_lat=t_lat,
+                    target_lon=t_lon,
+                    target_elev_m=t_elev,
+                    target_name=t_name,
+                    target_az_deg=t_az,
+                    target_el_deg=t_el,
+                    park_id=park_id,
+                    num_bins=72,
+                    allow_remote=True,
+                )
+                self._send_json(json.dumps(payload).encode("utf-8"), cache_control="public, max-age=1800")
+                return
+
             if path == "/api/terrain-patch.bin":
                 lat = float(qs.get("lat", ["37.74554"])[0])
                 lon = float(qs.get("lon", ["-119.53315"])[0])

@@ -40,12 +40,13 @@ COPY api_server.py server.py ./
 COPY planner ./planner
 COPY web ./web
 COPY scripts ./scripts
+COPY data/park_packs ./data/park_packs
 COPY data/weather_benchmarks/calibration_model_v1.json ./data/weather_benchmarks/calibration_model_v1.json
 COPY data/weather_benchmarks/verification_report.html ./data/weather_benchmarks/verification_report.html
 
 # Non-root user with writable persistent /app/data directory (SRTM tiles, caches, SQLite watchlists/reports)
 RUN useradd -m -u 10001 appuser \
-    && mkdir -p /app/data/srtm_cache /app/data/3dep_cache /app/data/weather_cache \
+    && mkdir -p /app/data/srtm_cache /app/data/3dep_cache /app/data/weather_cache /app/data/canopy_cache \
     && chown -R appuser:appuser /app
 
 USER appuser

@@ -1489,6 +1489,83 @@ button {
   margin-left: 4px;
 }
 
+.vf-canopy-badge {
+  position: absolute;
+  bottom: 40px;
+  left: 50%;
+  transform: translateX(-50%);
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  max-width: calc(100% - 28px);
+  padding: 5px 12px;
+  border-radius: var(--radius-pill);
+  background: rgba(9, 13, 20, 0.84);
+  backdrop-filter: blur(12px);
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  font-size: 11px;
+  color: #e2e8f0;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.vf-canopy-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: #94a3b8;
+  flex-shrink: 0;
+}
+
+.vf-canopy-title {
+  font-weight: 700;
+  letter-spacing: 0.01em;
+}
+
+.vf-canopy-detail {
+  color: #cbd5e1;
+  font-weight: 500;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.vf-canopy-badge.is-open {
+  border-color: rgba(52, 211, 153, 0.55);
+  background: rgba(6, 36, 28, 0.84);
+}
+.vf-canopy-badge.is-open .vf-canopy-dot {
+  background: #34d399;
+  box-shadow: 0 0 8px rgba(52, 211, 153, 0.85);
+}
+.vf-canopy-badge.is-open .vf-canopy-title {
+  color: #6ee7b7;
+}
+
+.vf-canopy-badge.is-partial {
+  border-color: rgba(251, 191, 36, 0.55);
+  background: rgba(38, 28, 8, 0.84);
+}
+.vf-canopy-badge.is-partial .vf-canopy-dot {
+  background: #fbbf24;
+  box-shadow: 0 0 8px rgba(251, 191, 36, 0.8);
+}
+.vf-canopy-badge.is-partial .vf-canopy-title {
+  color: #fde68a;
+}
+
+.vf-canopy-badge.is-occluded {
+  border-color: rgba(74, 150, 102, 0.62);
+  background: rgba(12, 31, 20, 0.88);
+}
+.vf-canopy-badge.is-occluded .vf-canopy-dot {
+  background: #4ade80;
+  opacity: 0.65;
+}
+.vf-canopy-badge.is-occluded .vf-canopy-title {
+  color: #86efac;
+}
+
 .vf-bottom-hud {
   position: absolute;
   bottom: 10px;
@@ -4043,6 +4120,24 @@ progress.loading-spinner:indeterminate {
   color: var(--badge-fog-in-text);
 }
 
+.ql-badge-canopy-open {
+  border-color: rgba(52, 211, 153, 0.45);
+  background: rgba(16, 185, 129, 0.14);
+  color: #6ee7b7;
+}
+
+.ql-badge-canopy-partial {
+  border-color: rgba(251, 191, 36, 0.45);
+  background: rgba(245, 158, 11, 0.14);
+  color: #fde68a;
+}
+
+.ql-badge-canopy-occluded {
+  border-color: rgba(74, 150, 102, 0.48);
+  background: rgba(34, 84, 52, 0.28);
+  color: #86efac;
+}
+
 .ql-why {
   margin: 0;
   font-size: 11px;
@@ -4409,6 +4504,16 @@ progress.loading-spinner:indeterminate {
 .tsl-dot-backlit {
   background: #e879f9;
   box-shadow: 0 0 8px rgba(232, 121, 249, 0.85);
+}
+
+.tsl-dot-partial {
+  background: repeating-linear-gradient(90deg, #fbbf24 0 3px, rgba(251, 191, 36, 0.2) 3px 6px);
+  border: 1px solid rgba(251, 191, 36, 0.7);
+}
+
+.tsl-dot-canopy {
+  background: #2f6b47;
+  border: 1px solid rgba(134, 239, 172, 0.4);
 }
 
 .tsl-dot-blocked {

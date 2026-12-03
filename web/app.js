@@ -78,7 +78,11 @@ const state = {
   selectedVpIndex: 0, // 0..2 when a VP is expanded, -1 when collapsed or inspecting custom pin
   cameraMode: "orbit", // "orbit" | "vp-0" | "vp-1" | "vp-2" | "custom-tripod" | "webcam-snap"
   clickMode: "tripod", // "tripod" | "target"
-  surfaceStyle: 1, // 0 = Granite Relief, 1 = USGS Satellite (photorealistic default), 2 = Topo Contours
+  orbitSurfaceStyle: 1, // 1 = USGS Satellite default in 3D Map/Orbit
+  viewfinderSurfaceStyle: 0, // 0 = Clean Relief default in first-person Camera Viewfinder (no blurry draped satellite trees)
+  surfaceStyle: 1, // Active shader surface style (0 = Relief, 1 = Satellite, 2 = Topo)
+  showViewfinderCanopyBand: true, // Translucent CHM treeline horizon band inside Viewfinder (1-click toggle)
+  activeCanopyHorizon: null, // Latest /api/canopy-horizon payload for active viewfinder tripod
   terrainSpanM: (() => {
     const saved = Number(localStorage.getItem("pp_terrain_span_m"));
     return [12000, 28000, 48000].includes(saved) ? saved : 28000;
@@ -816,10 +820,13 @@ const atmosphereGroup = new THREE.Group();
 const terrainGroup = new THREE.Group();
 const trailsGroup = new THREE.Group();
 const parkTrailsGroup = new THREE.Group();
+const viewfinderCanopyGroup = new THREE.Group();
+viewfinderCanopyGroup.visible = false;
 worldScene.add(atmosphereGroup);
 worldScene.add(terrainGroup);
 worldScene.add(trailsGroup);
 worldScene.add(parkTrailsGroup);
+worldScene.add(viewfinderCanopyGroup);
 
 // Crisp 3D HUD & analytical vector overlays (rendered AFTER depth-aware volumetric composite)
 const lightFieldGroup = new THREE.Group();
@@ -836,6 +843,222 @@ overlayScene.add(quietPinsGroup);
 let quietPinMeshes = [];
 let quietPinEntries = [];
 let renderedTrailIndex = [];
+let canopyHorizonReqSeq = 0;
+
+function isViewfinderCameraMode(mode = state.cameraMode) {
+  return mode !== "orbit" && mode !== "map2d";
+}
+
+function formatCanopySourceTag(source) {
+  if (!source) return "";
+  if (source.includes("3dep_lidar")) return "3DEP LiDAR 2m";
+  if (source.includes("meta_wri")) return "CHM 1m";
+  if (source.includes("nlcd")) return "NLCD 30m";
+  return "";
+}
+
+function updateViewfinderCanopyBadge(data) {
+  const badgeEl = document.getElementById("vf-canopy-badge");
+  const titleEl = document.getElementById("vf-canopy-title");
+  const detailEl = document.getElementById("vf-canopy-detail");
+  if (!badgeEl || !titleEl || !detailEl) return;
+
+  if (!isViewfinderCameraMode() || !data) {
+    badgeEl.hidden = true;
+    badgeEl.classList.remove("is-open", "is-partial", "is-occluded");
+    return;
+  }
+
+  badgeEl.hidden = false;
+  badgeEl.classList.remove("is-open", "is-partial", "is-occluded");
+  if (data.loading) {
+    titleEl.textContent = "Checking foreground canopy…";
+    detailEl.textContent = "";
+    return;
+  }
+  const st = data.status || "open";
+  if (st === "open") badgeEl.classList.add("is-open");
+  else if (st === "partial") badgeEl.classList.add("is-partial");
+  else if (st === "occluded") badgeEl.classList.add("is-occluded");
+
+  titleEl.textContent = data.label || "Canopy Checked";
+  const srcTag = formatCanopySourceTag(data.source);
+  detailEl.textContent = [data.detail, srcTag].filter(Boolean).join(" · ");
+}
+
+function buildViewfinderCanopyBand(eyeWorld, data) {
+  disposeObjectTree(viewfinderCanopyGroup);
+  if (!eyeWorld || !data || !Array.isArray(data.ring_center_deg) || data.ring_center_deg.length < 12) {
+    viewfinderCanopyGroup.visible = false;
+    return;
+  }
+
+  const ringC = data.ring_center_deg;
+  const ringB = Array.isArray(data.ring_best_12m_deg) ? data.ring_best_12m_deg : ringC;
+  const n = ringC.length;
+
+  // Check if any azimuth has meaningful foreground foliage rising above -12°
+  let maxEl = -90;
+  for (let i = 0; i < n; i++) {
+    if (ringC[i] > maxEl) maxEl = ringC[i];
+  }
+  if (maxEl < -12.0) {
+    viewfinderCanopyGroup.visible = false;
+    return;
+  }
+
+  const radius = 125.0; // Near-field horizon dome (closer rock <125m naturally depth-occludes it)
+  const positions = [];
+  const vFrac = []; // 0 = bottom of foliage skirt, 1 = upper treeline edge
+  const vCenterEl = [];
+  const vBestEl = [];
+  const vAzRad = [];
+
+  for (let i = 0; i < n; i++) {
+    const iNext = (i + 1) % n;
+    const az0 = (i / n) * Math.PI * 2;
+    const az1 = ((i + 1) / n) * Math.PI * 2;
+
+    const cEl0 = Math.max(-22, Math.min(74, Number(ringC[i] ?? -22)));
+    const cEl1 = Math.max(-22, Math.min(74, Number(ringC[iNext] ?? -22)));
+    const bEl0 = Math.max(-22, Math.min(74, Number(ringB[i] ?? cEl0)));
+    const bEl1 = Math.max(-22, Math.min(74, Number(ringB[iNext] ?? cEl1)));
+
+    // Keep bottom of skirt ~28° below eye level; upper rim tracks real CHM canopy horizon angle
+    const botEl = -28 * (Math.PI / 180);
+    const topEl0 = Math.max(botEl + 0.01, cEl0 * (Math.PI / 180));
+    const topEl1 = Math.max(botEl + 0.01, cEl1 * (Math.PI / 180));
+
+    const pt = (az, el) => {
+      const ce = Math.cos(el);
+      return [
+        eyeWorld.x + Math.sin(az) * ce * radius,
+        eyeWorld.y + Math.sin(el) * radius,
+        eyeWorld.z - Math.cos(az) * ce * radius,
+      ];
+    };
+
+    const p0b = pt(az0, botEl);
+    const p1b = pt(az1, botEl);
+    const p0t = pt(az0, topEl0);
+    const p1t = pt(az1, topEl1);
+
+    positions.push(...p0b, ...p1b, ...p1t, ...p0b, ...p1t, ...p0t);
+    vFrac.push(0, 0, 1, 0, 1, 1);
+    vCenterEl.push(cEl0, cEl1, cEl1, cEl0, cEl1, cEl0);
+    vBestEl.push(bEl0, bEl1, bEl1, bEl0, bEl1, bEl0);
+    vAzRad.push(az0, az1, az1, az0, az1, az0);
+  }
+
+  const geo = new THREE.BufferGeometry();
+  geo.setAttribute("position", new THREE.Float32BufferAttribute(positions, 3));
+  geo.setAttribute("aFrac", new THREE.Float32BufferAttribute(vFrac, 1));
+  geo.setAttribute("aCenterEl", new THREE.Float32BufferAttribute(vCenterEl, 1));
+  geo.setAttribute("aBestEl", new THREE.Float32BufferAttribute(vBestEl, 1));
+  geo.setAttribute("aAzRad", new THREE.Float32BufferAttribute(vAzRad, 1));
+
+  const mat = new THREE.ShaderMaterial({
+    transparent: true,
+    depthTest: true,
+    depthWrite: false,
+    side: THREE.DoubleSide,
+    vertexShader: /* glsl */ `
+      attribute float aFrac;
+      attribute float aCenterEl;
+      attribute float aBestEl;
+      attribute float aAzRad;
+      varying float vFrac;
+      varying float vCenterEl;
+      varying float vBestEl;
+      varying float vAzRad;
+      void main() {
+        vFrac = aFrac;
+        vCenterEl = aCenterEl;
+        vBestEl = aBestEl;
+        vAzRad = aAzRad;
+        gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+      }
+    `,
+    fragmentShader: /* glsl */ `
+      varying float vFrac;
+      varying float vCenterEl;
+      varying float vBestEl;
+      varying float vAzRad;
+      void main() {
+        // Hide bare sectors where no trees rise above -15 deg
+        float hasCanopy = smoothstep(-15.0, -7.0, vCenterEl);
+        if (hasCanopy < 0.02) discard;
+
+        float curEl = mix(-28.0, vCenterEl, vFrac);
+        // Subtle organic vertical gradient: denser dark-pine shadow near base, airy soft mist near crown rim
+        vec3 deepPine = vec3(0.06, 0.14, 0.09);
+        vec3 crownRim = vec3(0.24, 0.48, 0.32);
+        float rimGlow = smoothstep(0.90, 0.995, vFrac);
+        float dashHint = 0.5 + 0.5 * sin(vAzRad * 110.0);
+
+        // If the 12 m trailside scout buffer dips >= 3° below the centerline canopy, soften upper band
+        // and draw a subtle warm-sage dotted line showing the estimated nearby gap height!
+        float gapDrop = max(0.0, vCenterEl - vBestEl);
+        float hasNearbyGap = smoothstep(2.5, 6.0, gapDrop);
+        float inGapZone = smoothstep(vBestEl - 0.6, vBestEl + 1.2, curEl) * hasNearbyGap;
+        float gapLine = exp(-pow((curEl - vBestEl) / 0.55, 2.0)) * hasNearbyGap * step(0.35, dashHint);
+
+        vec3 col = mix(deepPine, crownRim, rimGlow * 0.72);
+        col = mix(col, vec3(0.88, 0.76, 0.36), gapLine * 0.85);
+
+        float baseAlpha = mix(0.46, 0.30, vFrac) * mix(1.0, 0.52, inGapZone);
+        float alpha = clamp(baseAlpha + rimGlow * 0.28 + gapLine * 0.36, 0.0, 0.68) * hasCanopy;
+        gl_FragColor = vec4(col, alpha);
+      }
+    `,
+  });
+
+  const mesh = new THREE.Mesh(geo, mat);
+  mesh.frustumCulled = false;
+  mesh.renderOrder = 8;
+  viewfinderCanopyGroup.add(mesh);
+  viewfinderCanopyGroup.visible = isViewfinderCameraMode() && state.showViewfinderCanopyBand;
+}
+
+async function loadViewfinderCanopyHorizon(lat, lon, eyeWorld, targetMeta = null) {
+  if (!Number.isFinite(lat) || !Number.isFinite(lon)) return;
+  const reqId = ++canopyHorizonReqSeq;
+  state.activeCanopyHorizon = null;
+  disposeObjectTree(viewfinderCanopyGroup);
+  updateViewfinderCanopyBadge({ loading: true });
+
+  const params = new URLSearchParams({
+    lat: lat.toFixed(6),
+    lon: lon.toFixed(6),
+    span_m: String(Math.round(state.terrainPatch?.span_m || 28000)),
+  });
+  if (state.parkId) params.set("park", state.parkId);
+  if (targetMeta?.lat != null && targetMeta?.lon != null) {
+    params.set("target_lat", Number(targetMeta.lat).toFixed(6));
+    params.set("target_lon", Number(targetMeta.lon).toFixed(6));
+    if (targetMeta.elevM != null && Number.isFinite(Number(targetMeta.elevM))) {
+      params.set("target_elev_m", Number(targetMeta.elevM).toFixed(1));
+    }
+    if (targetMeta.name) params.set("target_name", String(targetMeta.name));
+  } else if (targetMeta?.azDeg != null) {
+    params.set("target_az_deg", Number(targetMeta.azDeg).toFixed(1));
+  }
+
+  try {
+    const resp = await fetch(`/api/canopy-horizon?${params.toString()}`);
+    if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+    const data = await resp.json();
+    if (reqId !== canopyHorizonReqSeq || !isViewfinderCameraMode()) return;
+    state.activeCanopyHorizon = data;
+    updateViewfinderCanopyBadge(data);
+    buildViewfinderCanopyBand(eyeWorld, data);
+    wakeRenderLoop(true);
+  } catch (err) {
+    if (reqId !== canopyHorizonReqSeq) return;
+    console.warn("[Canopy] Horizon fetch failed:", err);
+    updateViewfinderCanopyBadge(null);
+  }
+}
 
 // Initialize GPU WebGL2 Volumetric Atmosphere (enabled & evolving by default)
 const volumetricEngine = new VolumetricAtmosphereEngine(renderer, camera);
@@ -2085,8 +2308,10 @@ function densifyPolylineOnTerrain(rawPts, maxStepM = 8.0, maxSubSteps = 48) {
   const dense = [];
   for (let i = 0; i < rawPts.length; i++) {
     const cur = rawPts[i];
+    const curIdx = cur.origIdx !== undefined ? cur.origIdx : i;
     if (i > 0) {
       const prev = rawPts[i - 1];
+      const prevIdx = prev.origIdx !== undefined ? prev.origIdx : i - 1;
       const segLen = Math.hypot(cur.x - prev.x, cur.z - prev.z);
       if (segLen < 0.4) continue;
       const steps = Math.min(maxSubSteps, Math.max(1, Math.ceil(segLen / maxStepM)));
@@ -2094,10 +2319,15 @@ function densifyPolylineOnTerrain(rawPts, maxStepM = 8.0, maxSubSteps = 48) {
         const t = s / steps;
         const ix = prev.x + (cur.x - prev.x) * t;
         const iz = prev.z + (cur.z - prev.z) * t;
-        dense.push({ x: ix, y: sampleRenderedTerrainMeshY(ix, iz), z: iz });
+        dense.push({
+          x: ix,
+          y: sampleRenderedTerrainMeshY(ix, iz),
+          z: iz,
+          origIdx: prevIdx + (curIdx - prevIdx) * t,
+        });
       }
     }
-    dense.push({ x: cur.x, y: sampleRenderedTerrainMeshY(cur.x, cur.z), z: cur.z });
+    dense.push({ x: cur.x, y: sampleRenderedTerrainMeshY(cur.x, cur.z), z: cur.z, origIdx: curIdx });
   }
   return dense;
 }
@@ -5610,6 +5840,32 @@ renderer.domElement.addEventListener(
   { passive: false }
 );
 
+function applyActiveCameraSurfaceStyle() {
+  const inVf = isViewfinderCameraMode(state.cameraMode);
+  state.surfaceStyle = inVf ? state.viewfinderSurfaceStyle : state.orbitSurfaceStyle;
+  const btns = [
+    document.getElementById("btn-surf-granite"),
+    document.getElementById("btn-surf-aerial"),
+    document.getElementById("btn-surf-topo"),
+  ];
+  btns.forEach((b, idx) => b?.classList.toggle("is-active", idx === state.surfaceStyle));
+
+  const vfSurfBtn = document.getElementById("btn-vf-surface-toggle");
+  if (vfSurfBtn) {
+    const label = state.viewfinderSurfaceStyle === 1 ? "Satellite" : state.viewfinderSurfaceStyle === 2 ? "Topo" : "Relief";
+    vfSurfBtn.textContent = label;
+    vfSurfBtn.classList.toggle("is-active", state.viewfinderSurfaceStyle === 0);
+  }
+  const vfCanopyBtn = document.getElementById("btn-vf-canopy-band");
+  if (vfCanopyBtn) {
+    vfCanopyBtn.textContent = state.showViewfinderCanopyBand ? "Canopy: Band" : "Canopy: Off";
+    vfCanopyBtn.classList.toggle("is-active", state.showViewfinderCanopyBand);
+  }
+  if (terrainShaderMaterial?.uniforms?.uSurfaceStyle) {
+    terrainShaderMaterial.uniforms.uSurfaceStyle.value = state.surfaceStyle;
+  }
+}
+
 function setCameraMode(mode) {
   state.cameraMode = mode;
   volumetricEngine.invalidateTemporalHistory();
@@ -5623,13 +5879,17 @@ function setCameraMode(mode) {
     if (hudClickModeGroup) hudClickModeGroup.hidden = false;
     viewportStageEl?.classList.remove("is-viewfinder", "is-webcam-snap");
     vfOverlay.hidden = true;
+    viewfinderCanopyGroup.visible = false;
+    updateViewfinderCanopyBadge(null);
     trailsGroup.visible = state.showSightlines;
     parkTrailsGroup.visible = state.showParkTrails;
     quietPinsGroup.visible = state.showQuietPins;
     customPinGroup.visible = true;
     recommendedTrailGroup.visible = true;
+    camera.near = 2.0;
     camera.fov = 40;
     camera.updateProjectionMatrix();
+    applyActiveCameraSurfaceStyle();
 
     if (state.shootReport && state.terrainPatch) {
       const lm = state.shootReport.target_landmark;
@@ -5652,13 +5912,17 @@ function setCameraMode(mode) {
     if (hudClickModeGroup) hudClickModeGroup.hidden = false;
     viewportStageEl?.classList.remove("is-viewfinder", "is-webcam-snap");
     vfOverlay.hidden = true;
+    viewfinderCanopyGroup.visible = false;
+    updateViewfinderCanopyBadge(null);
     trailsGroup.visible = state.showSightlines;
     parkTrailsGroup.visible = state.showParkTrails;
     quietPinsGroup.visible = state.showQuietPins;
     customPinGroup.visible = true;
     recommendedTrailGroup.visible = true;
+    camera.near = 2.0;
     camera.fov = 48;
     camera.updateProjectionMatrix();
+    applyActiveCameraSurfaceStyle();
 
     if (state.shootReport && state.terrainPatch) {
       const lm = state.shootReport.target_landmark;
@@ -5687,6 +5951,8 @@ function setCameraMode(mode) {
   recommendedTrailGroup.visible = false;
   lightFieldGroup.visible = false;
   sunBeamsGroup.visible = false;
+  camera.near = 0.8;
+  applyActiveCameraSurfaceStyle();
 
   const lm = state.shootReport?.target_landmark;
   if (!lm) {
@@ -5761,6 +6027,8 @@ function setCameraMode(mode) {
 
     const posTag = insidePatch ? "EXACT WEBCAM GPS" : "MATCHED AZIMUTH/FOV";
     vfOverlay.hidden = false;
+    viewfinderCanopyGroup.visible = false;
+    updateViewfinderCanopyBadge(null);
     vfHudReadout.textContent = `WEBCAM SNAP (${posTag}) · ${cam.short_name || cam.camera_id} · Az ${lookAzDeg.toFixed(1)}° (${compassLabel(lookAzDeg)}) · HFOV ${Math.round(hfovDeg)}°`;
     wakeRenderLoop(true);
     return;
@@ -5769,8 +6037,11 @@ function setCameraMode(mode) {
   if (mode === "custom-tripod" && state.customTripodReport) {
     const rep = state.customTripodReport;
     const vpWorld = latLonElevToWorld(rep.tripod_lat, rep.tripod_lon, rep.tripod_elevation_m);
-    const meshY = sampleLocalTerrainY(vpWorld.x, -vpWorld.z);
-    vpWorld.y = Math.max(vpWorld.y, meshY) + 14;
+    const meshY = Math.max(
+      sampleLocalTerrainY(vpWorld.x, -vpWorld.z),
+      sampleRenderedTerrainMeshY(vpWorld.x, vpWorld.z)
+    );
+    vpWorld.y = Math.max(vpWorld.y, meshY) + 2.4;
 
     const targetWorld = latLonElevToWorld(lm.upper_face_lat, lm.upper_face_lon, lm.upper_face_z_m);
     aimTripodCamera(vpWorld, targetWorld, false);
@@ -5778,6 +6049,13 @@ function setCameraMode(mode) {
     vfOverlay.hidden = false;
     syncCameraModeButtons();
     applyViewfinderFocalLength(pickRecommendedPrimeMm(rep.sightline.recommended_focal_length_mm), true);
+    updateSunRaysAndShader();
+    loadViewfinderCanopyHorizon(rep.tripod_lat, rep.tripod_lon, vpWorld, {
+      lat: lm.upper_face_lat ?? lm.summit_lat,
+      lon: lm.upper_face_lon ?? lm.summit_lon,
+      elevM: lm.upper_face_z_m ?? lm.summit_elevation_m,
+      name: lm.name,
+    });
     return;
   }
 
@@ -5797,8 +6075,11 @@ function setCameraMode(mode) {
     vp.viewpoint_lon,
     vp.viewpoint_elevation_m
   );
-  const meshY = sampleLocalTerrainY(vpWorld.x, -vpWorld.z);
-  vpWorld.y = Math.max(vpWorld.y, meshY) + 14;
+  const meshY = Math.max(
+    sampleLocalTerrainY(vpWorld.x, -vpWorld.z),
+    sampleRenderedTerrainMeshY(vpWorld.x, vpWorld.z)
+  );
+  vpWorld.y = Math.max(vpWorld.y, meshY) + 2.4;
 
   const targetWorld = latLonElevToWorld(
     lm.upper_face_lat,
@@ -5811,7 +6092,14 @@ function setCameraMode(mode) {
   vfOverlay.hidden = false;
   syncCameraModeButtons();
   applyViewfinderFocalLength(pickRecommendedPrimeMm(vp.sightline.recommended_focal_length_mm), true);
+  updateSunRaysAndShader();
   buildTrailsAndSightlines();
+  loadViewfinderCanopyHorizon(vp.viewpoint_lat, vp.viewpoint_lon, vpWorld, {
+    lat: lm.upper_face_lat ?? lm.summit_lat,
+    lon: lm.upper_face_lon ?? lm.summit_lon,
+    elevM: lm.upper_face_z_m ?? lm.summit_elevation_m,
+    name: lm.name,
+  });
 }
 
 function selectViewpoint(idx, focusOrbit = true) {
@@ -5830,10 +6118,14 @@ function selectViewpoint(idx, focusOrbit = true) {
     if (hudClickModeGroup) hudClickModeGroup.hidden = false;
     viewportStageEl?.classList.remove("is-viewfinder");
     vfOverlay.hidden = true;
+    viewfinderCanopyGroup.visible = false;
+    updateViewfinderCanopyBadge(null);
     trailsGroup.visible = state.showSightlines;
     customPinGroup.visible = true;
+    camera.near = 2.0;
     camera.fov = 48;
     camera.updateProjectionMatrix();
+    applyActiveCameraSurfaceStyle();
 
     const vpWorld = latLonElevToWorld(
       vp.viewpoint_lat,
@@ -8580,8 +8872,30 @@ renderer.domElement.addEventListener(
           const nearTrail = trailHit.trail;
           renderer.domElement.style.cursor = latestPointerButtons !== 0 ? "grabbing" : "pointer";
           const photoEval = evaluateTrailPointPhotoScore(trailHit.x, trailHit.y, trailHit.z);
+          let canopyTag = "";
+          const decodedCanopy = getDecodedTrailCanopySamples(
+            nearTrail,
+            state.parkExplorerData?.canopy_ring_meta || null
+          );
+          const activeTarget = getActiveTrailPhotoTargetWorld();
+          if (decodedCanopy && activeTarget) {
+            const cState = evaluateTrailVertexCanopyState(
+              decodedCanopy,
+              trailHit.origIdx ?? 0,
+              trailHit.x,
+              trailHit.y,
+              trailHit.z,
+              activeTarget.pos
+            );
+            canopyTag =
+              cState > 0.75
+                ? " · Open View"
+                : cState > 0.25
+                  ? " · Tree Window (±40 ft)"
+                  : " · Tree-Screened";
+          }
           if (photoEval) {
-            const msg = `${photoEval.badge} · ${nearTrail.name} (${nearTrail.distance_miles} mi) → ${photoEval.subjectName} (${photoEval.detail})`;
+            const msg = `${photoEval.badge}${canopyTag} · ${nearTrail.name} (${nearTrail.distance_miles} mi) → ${photoEval.subjectName} (${photoEval.detail})`;
             cursorCoordsBar.textContent = msg;
             if (hoverBadgeEl) {
               hoverBadgeEl.textContent = msg;
@@ -9180,7 +9494,7 @@ btnClickTarget.addEventListener("click", () => {
   btnClickTripod.classList.remove("is-active-emerald");
 });
 
-// Surface Style Switcher (Granite Relief, USGS Satellite, Topo Contours)
+// Surface Style Switcher (Granite Relief, USGS Satellite, Topo Contours) — remembers Orbit & Viewfinder separately
 const surfBtns = [
   document.getElementById("btn-surf-granite"),
   document.getElementById("btn-surf-aerial"),
@@ -9190,11 +9504,30 @@ const surfBtns = [
 surfBtns.forEach((btn, idx) => {
   btn?.classList.toggle("is-active", idx === state.surfaceStyle);
   btn?.addEventListener("click", () => {
-    state.surfaceStyle = idx;
-    surfBtns.forEach((b) => b?.classList.remove("is-active"));
-    btn.classList.add("is-active");
+    if (isViewfinderCameraMode()) {
+      state.viewfinderSurfaceStyle = idx;
+    } else {
+      state.orbitSurfaceStyle = idx;
+    }
+    applyActiveCameraSurfaceStyle();
     updateSunRaysAndShader();
+    wakeRenderLoop(true);
   });
+});
+
+document.getElementById("btn-vf-canopy-band")?.addEventListener("click", () => {
+  state.showViewfinderCanopyBand = !state.showViewfinderCanopyBand;
+  viewfinderCanopyGroup.visible =
+    isViewfinderCameraMode() && state.showViewfinderCanopyBand && viewfinderCanopyGroup.children.length > 0;
+  applyActiveCameraSurfaceStyle();
+  wakeRenderLoop(true);
+});
+
+document.getElementById("btn-vf-surface-toggle")?.addEventListener("click", () => {
+  state.viewfinderSurfaceStyle = state.viewfinderSurfaceStyle === 0 ? 1 : 0;
+  applyActiveCameraSurfaceStyle();
+  updateSunRaysAndShader();
+  wakeRenderLoop(true);
 });
 
 document.getElementById("toggle-viewshed").addEventListener("change", (e) => {
@@ -11033,11 +11366,14 @@ function findNearestRenderedTrailHit(wx, wz, maxDistM = 170) {
       const d2 = dx * dx + dz * dz;
       if (d2 < bestD2) {
         bestD2 = d2;
+        const idx0 = pts[i - 1].origIdx ?? i - 1;
+        const idx1 = pts[i].origIdx ?? i;
         best = {
           trail: item.trail,
           x: px,
           y: ay + t * by,
           z: pz,
+          origIdx: idx0 + (idx1 - idx0) * t,
           distM: Math.sqrt(d2),
         };
       }
@@ -11046,15 +11382,112 @@ function findNearestRenderedTrailHit(wx, wz, maxDistM = 170) {
   return best;
 }
 
-function appendTerrainRibbon(outPositions, outCenters, outDiffs, pts, halfWidth, yOffset, diffCode) {
+function decodeCanopyRingBase64(b64, minDeg = -25.0, stepDeg = 0.5) {
+  if (!b64) return null;
+  const bin = atob(b64);
+  const out = new Float32Array(bin.length);
+  for (let i = 0; i < bin.length; i++) {
+    out[i] = minDeg + bin.charCodeAt(i) * stepDeg;
+  }
+  return out;
+}
+
+function getDecodedTrailCanopySamples(trail, ringMeta) {
+  if (!trail || !Array.isArray(trail.canopy_samples) || trail.canopy_samples.length === 0) {
+    return null;
+  }
+  if (trail._decodedCanopy) return trail._decodedCanopy;
+  const minDeg = ringMeta?.min_deg ?? -25.0;
+  const stepDeg = ringMeta?.step_deg ?? 0.5;
+  const decoded = trail.canopy_samples.map((s) => ({
+    i: Number(s.i ?? 0),
+    oh: Number(s.oh ?? 0),
+    dn: Number(s.dn ?? 55),
+    rc: decodeCanopyRingBase64(s.rc, minDeg, stepDeg),
+    rb: decodeCanopyRingBase64(s.rb, minDeg, stepDeg),
+  }));
+  decoded.sort((a, b) => a.i - b.i);
+  trail._decodedCanopy = decoded;
+  return decoded;
+}
+
+function interpCanopyRingDeg(ring, azDeg) {
+  if (!ring || ring.length === 0) return -25.0;
+  const n = ring.length;
+  const pos = ((((azDeg % 360) + 360) % 360) / 360) * n;
+  const i0 = Math.floor(pos) % n;
+  const i1 = (i0 + 1) % n;
+  const f = pos - Math.floor(pos);
+  return ring[i0] * (1 - f) + ring[i1] * f;
+}
+
+function evaluateTrailVertexCanopyState(decodedSamples, origIdx, wx, wy, wz, targetPos) {
+  if (!decodedSamples || decodedSamples.length === 0 || !targetPos) return 1.0;
+  // Binary search nearest pre-baked trail canopy sample by original coordinate index
+  let lo = 0;
+  let hi = decodedSamples.length - 1;
+  while (lo < hi) {
+    const mid = (lo + hi) >> 1;
+    if (decodedSamples[mid].i < origIdx) lo = mid + 1;
+    else hi = mid;
+  }
+  let s = decodedSamples[lo];
+  if (lo > 0 && Math.abs(decodedSamples[lo - 1].i - origIdx) < Math.abs(s.i - origIdx)) {
+    s = decodedSamples[lo - 1];
+  }
+  if (!s.rc || !s.rb) return 1.0;
+
+  // Bearing & elevation angle from trail eye (wy + 1.8m) to target summit (with Earth curvature drop)
+  const de = targetPos.x - wx;
+  const dn = -(targetPos.z - wz); // Three.js -Z is North
+  const distM = Math.max(1.0, Math.hypot(de, dn));
+  const azDeg = ((Math.atan2(de, dn) * 180) / Math.PI + 360) % 360;
+  const curvDrop = (distM * distM) / 14698000.0;
+  const targetElDeg = (Math.atan2((targetPos.y - curvDrop) - (wy + 1.8), distM) * 180) / Math.PI;
+
+  const elC = interpCanopyRingDeg(s.rc, azDeg);
+  const elB = interpCanopyRingDeg(s.rb, azDeg);
+  const clrC = targetElDeg - elC;
+  const clrB = targetElDeg - elB;
+
+  // 3-state encoding matching planner/canopy.py:
+  // 1.0 = Open, 0.5 = Partial / Windowed (scout ±40 ft), 0.0 = Foliage-Occluded
+  if (elC <= -15.0 || (clrC >= 0.8 && (s.oh < 8.0 || clrC >= 4.0))) {
+    return 1.0;
+  }
+  if (clrB >= -2.5 || clrC >= -4.5 || (s.dn < 38.0 && clrC >= -12.0)) {
+    return 0.5;
+  }
+  return 0.0;
+}
+
+function appendTerrainRibbon(
+  outPositions,
+  outCenters,
+  outDiffs,
+  pts,
+  halfWidth,
+  yOffset,
+  diffCode,
+  outCanopy = null,
+  outTrailDist = null,
+  canopyStates = null
+) {
   if (pts.length < 2) return;
   let prevLx = 0, prevLy = 0, prevLz = 0;
   let prevRx = 0, prevRy = 0, prevRz = 0;
   let prevCx = 0, prevCy = 0, prevCz = 0;
+  let prevCanopy = 1.0;
+  let prevDist = 0.0;
+  let cumDist = 0.0;
   let hasPrev = false;
 
   for (let i = 0; i < pts.length; i++) {
     const p = pts[i];
+    if (i > 0) {
+      cumDist += Math.hypot(p.x - pts[i - 1].x, p.z - pts[i - 1].z);
+    }
+    const curCanopy = canopyStates ? canopyStates[i] : 1.0;
     let tx = 0;
     let tz = 0;
     if (i === 0) {
@@ -11102,6 +11535,12 @@ function appendTerrainRibbon(outPositions, outCenters, outDiffs, pts, halfWidth,
         p.x, p.y, p.z
       );
       outDiffs.push(diffCode, diffCode, diffCode, diffCode, diffCode, diffCode);
+      if (outCanopy) {
+        outCanopy.push(prevCanopy, prevCanopy, curCanopy, prevCanopy, curCanopy, curCanopy);
+      }
+      if (outTrailDist) {
+        outTrailDist.push(prevDist, prevDist, cumDist, prevDist, cumDist, cumDist);
+      }
     }
     prevLx = lx;
     prevLy = ly;
@@ -11112,6 +11551,8 @@ function appendTerrainRibbon(outPositions, outCenters, outDiffs, pts, halfWidth,
     prevCx = p.x;
     prevCy = p.y;
     prevCz = p.z;
+    prevCanopy = curCanopy;
+    prevDist = cumDist;
     hasPrev = true;
   }
 }
@@ -11119,6 +11560,8 @@ function appendTerrainRibbon(outPositions, outCenters, outDiffs, pts, halfWidth,
 const TRAIL_PHOTO_SCORE_VERTEX_SHADER = /* glsl */ `
   attribute vec3 aCenter;
   attribute float aDiffCode;
+  attribute float aCanopyState;   // 1.0 = Open, 0.5 = Partial/Windowed, 0.0 = Foliage-Occluded
+  attribute float aTrailDist;     // Cumulative meters along trail ribbon (drives crisp dash on Partial)
 
   uniform sampler2D uHeightTex;
   uniform float uGridSize;
@@ -11135,6 +11578,8 @@ const TRAIL_PHOTO_SCORE_VERTEX_SHADER = /* glsl */ `
   uniform float uIsCasing;        // 0.0 = colored core stripe, 1.0 = dark contrast casing
 
   varying vec4 vColor;
+  varying float vPartialMask;
+  varying float vTrailDist;
 
   float sampleTrailDemY(vec2 xz, out bool inside) {
     float halfSpan = uSpanM * 0.5;
@@ -11169,6 +11614,9 @@ const TRAIL_PHOTO_SCORE_VERTEX_SHADER = /* glsl */ `
   }
 
   void main() {
+    vTrailDist = aTrailDist;
+    vPartialMask = 0.0;
+
     if (uTrailColorMode > 0.5) {
       // Classic Difficulty Mode (Easy / Moderate / Hard)
       if (uIsCasing > 0.5) {
@@ -11264,6 +11712,11 @@ const TRAIL_PHOTO_SCORE_VERTEX_SHADER = /* glsl */ `
     // Strict LOS gate: no-LOS trail sections are ALWAYS rendered dull matte grey (never highlighted)
     float hasLos = smoothstep(0.18, 0.48, losClear) * (1.0 - inFog) * distFit;
 
+    // 3-State Canopy Openness weights (Open = 1.0, Partial/Windowed = 0.5, Foliage-Occluded = 0.0)
+    float isCanopyOpen     = smoothstep(0.68, 0.88, aCanopyState);
+    float isCanopyOccluded = 1.0 - smoothstep(0.12, 0.32, aCanopyState);
+    float isCanopyPartial  = clamp(1.0 - isCanopyOpen - isCanopyOccluded, 0.0, 1.0);
+
     // Optional lighting-style filter (0 = All, 1 = Alpenglow, 2 = Split, 3 = Backlit/Sunstar)
     float filterMatch = 1.0;
     if (uTrailLightFilter > 0.5 && uTrailLightFilter < 1.5) {
@@ -11289,22 +11742,34 @@ const TRAIL_PHOTO_SCORE_VERTEX_SHADER = /* glsl */ `
     vec3 neutralClearCol = mix(vec3(0.24, 0.78, 0.62), vec3(0.24, 0.74, 0.98), blueHourWindow);
     vec3 activeStyleCol = mix(neutralClearCol, styleCol, warmSunStrength);
 
-    // Highlight strength: 0 = dull unhighlighted grey (blocked / filtered out), 1 = highlighted visible trail
-    float highlight = hasLos * filterMatch;
+    // Highlight strength: 0 = blocked/filtered, 1 = open visible trail; muted forest-green for canopy-occluded
+    float visMatch = hasLos * filterMatch;
+    float openHighlight = visMatch * (isCanopyOpen + isCanopyPartial * 0.76);
+    float treeBlockedMask = hasLos * isCanopyOccluded;
+    vPartialMask = visMatch * isCanopyPartial * (1.0 - uIsCasing);
 
     if (uIsCasing > 0.5) {
-      // Blocked / filtered-out segments get almost no casing so they stay dull and quiet
-      float casingAlpha = mix(0.14, 0.88, highlight);
-      vec3 casingCol = mix(vec3(0.08, 0.09, 0.11), vec3(0.05, 0.04, 0.07), highlight);
+      float casingAlpha = mix(0.14, 0.88, openHighlight);
+      casingAlpha = max(casingAlpha, treeBlockedMask * 0.30);
+      vec3 casingCol = mix(vec3(0.08, 0.09, 0.11), vec3(0.05, 0.04, 0.07), openHighlight);
+      casingCol = mix(casingCol, vec3(0.04, 0.10, 0.06), treeBlockedMask * 0.8);
       vColor = vec4(casingCol, casingAlpha);
     } else {
-      vec3 dullGrey = vec3(0.42, 0.44, 0.48);
-      vec3 fogGrey  = vec3(0.46, 0.50, 0.56);
-      vec3 baseOff  = mix(dullGrey, fogGrey, inFog * losClear);
-      vec3 col      = mix(baseOff, activeStyleCol, highlight);
-      // Extra pop inside the exact Sun-Behind-Summit shadow cone during golden hour
-      col = mix(col, vec3(1.00, 0.72, 0.90), highlight * sunCone * goldenWindow * 0.35);
-      float alpha   = mix(0.32, 0.98, highlight);
+      vec3 dullGrey    = vec3(0.42, 0.44, 0.48); // Terrain-blocked (No LOS)
+      vec3 fogGrey     = vec3(0.46, 0.50, 0.56);
+      vec3 forestGreen = vec3(0.20, 0.42, 0.28); // Distinct muted forest-green for Foliage-Occluded
+      vec3 baseOff     = mix(dullGrey, fogGrey, inFog * losClear);
+      baseOff          = mix(baseOff, forestGreen, treeBlockedMask);
+
+      // Slightly mute partial/windowed segments so pure Open segments shine brightest
+      vec3 partialMuted = mix(activeStyleCol, vec3(0.76, 0.78, 0.72), 0.22);
+      vec3 litCol       = mix(activeStyleCol, partialMuted, isCanopyPartial);
+      vec3 col          = mix(baseOff, litCol, openHighlight);
+      // Extra pop inside the exact Sun-Behind-Summit shadow cone during golden hour (only when Open)
+      col = mix(col, vec3(1.00, 0.72, 0.90), visMatch * isCanopyOpen * sunCone * goldenWindow * 0.35);
+
+      float alpha = mix(0.32, 0.98, openHighlight);
+      alpha = max(alpha, treeBlockedMask * 0.66);
       vColor = vec4(col, alpha);
     }
 
@@ -11314,14 +11779,25 @@ const TRAIL_PHOTO_SCORE_VERTEX_SHADER = /* glsl */ `
 
 const TRAIL_PHOTO_SCORE_FRAGMENT_SHADER = /* glsl */ `
   varying vec4 vColor;
+  varying float vPartialMask;
+  varying float vTrailDist;
   void main() {
-    if (vColor.a < 0.05) discard;
-    gl_FragColor = vColor;
+    float alpha = vColor.a;
+    if (vPartialMask > 0.25) {
+      // Crisp periodic dash (~38 m on / ~22 m soft-dimmed) signaling "Partial Tree Window — scout ±40 ft"
+      float dashCycle = fract(vTrailDist / 60.0);
+      float dashOn = smoothstep(0.0, 0.06, dashCycle) * (1.0 - smoothstep(0.62, 0.68, dashCycle));
+      alpha *= mix(1.0, 0.34 + 0.66 * dashOn, vPartialMask);
+    }
+    if (alpha < 0.05) discard;
+    gl_FragColor = vec4(vColor.rgb, alpha);
   }
 `;
 
 let parkTrailCoreMat = null;
 let parkTrailCasingMat = null;
+let parkTrailCanopyBindings = [];
+let lastParkTrailCanopyTargetKey = "";
 
 function getActiveTrailPhotoTargetWorld() {
   if (state.trailPhotoTarget && state.terrainPatch) {
@@ -11409,6 +11885,56 @@ function ensureParkTrailMaterials() {
   });
 }
 
+function refreshParkTrailCanopyStates(targetInfo) {
+  if (!targetInfo || !parkTrailCanopyBindings.length) return;
+  const tKey = `${targetInfo.pos.x.toFixed(1)}:${targetInfo.pos.y.toFixed(1)}:${targetInfo.pos.z.toFixed(1)}`;
+  if (tKey === lastParkTrailCanopyTargetKey) return;
+  lastParkTrailCanopyTargetKey = tKey;
+
+  const ringMeta = state.parkExplorerData?.canopy_ring_meta || null;
+  for (const binding of parkTrailCanopyBindings) {
+    const attr = binding.geo.getAttribute("aCanopyState");
+    if (!attr) continue;
+    const arr = attr.array;
+    let cursor = 0;
+    for (const seg of binding.segments) {
+      const decoded = getDecodedTrailCanopySamples(seg.trail, ringMeta);
+      const pts = seg.pts;
+      let prevC = decoded
+        ? evaluateTrailVertexCanopyState(decoded, pts[0].origIdx ?? 0, pts[0].x, pts[0].y, pts[0].z, targetInfo.pos)
+        : 1.0;
+      let hasPrev = false;
+      for (let i = 0; i < pts.length; i++) {
+        const p = pts[i];
+        const curC = decoded
+          ? evaluateTrailVertexCanopyState(decoded, p.origIdx ?? i, p.x, p.y, p.z, targetInfo.pos)
+          : 1.0;
+        let tx = 0, tz = 0;
+        if (i === 0) {
+          tx = pts[1].x - p.x; tz = pts[1].z - p.z;
+        } else if (i === pts.length - 1) {
+          tx = p.x - pts[i - 1].x; tz = p.z - pts[i - 1].z;
+        } else {
+          tx = pts[i + 1].x - pts[i - 1].x; tz = pts[i + 1].z - pts[i - 1].z;
+          if (Math.hypot(tx, tz) < 0.25) { tx = pts[i + 1].x - p.x; tz = pts[i + 1].z - p.z; }
+        }
+        if (Math.hypot(tx, tz) < 1e-3) continue;
+        if (hasPrev && cursor + 6 <= arr.length) {
+          arr[cursor++] = prevC;
+          arr[cursor++] = prevC;
+          arr[cursor++] = curC;
+          arr[cursor++] = prevC;
+          arr[cursor++] = curC;
+          arr[cursor++] = curC;
+        }
+        prevC = curC;
+        hasPrev = true;
+      }
+    }
+    attr.needsUpdate = true;
+  }
+}
+
 function updateParkTrailShaderUniforms(sunDirWorld = null, elevationDeg = null) {
   const legendEl = document.getElementById("trail-score-legend");
   const subjEl = document.getElementById("tsl-subject-label");
@@ -11422,6 +11948,10 @@ function updateParkTrailShaderUniforms(sunDirWorld = null, elevationDeg = null) 
     subjEl.textContent = `Trails → ${targetInfo.name}`;
   }
   if (!parkTrailCoreMat || !parkTrailCasingMat || !state.terrainPatch) return;
+
+  if (targetInfo) {
+    refreshParkTrailCanopyStates(targetInfo);
+  }
 
   const tu = terrainShaderMaterial?.uniforms;
   const mats = [parkTrailCasingMat, parkTrailCoreMat];
@@ -11821,6 +12351,8 @@ function buildParkTrailsAndQuietPins() {
   quietPinMeshes = [];
   quietPinEntries = [];
   renderedTrailIndex = [];
+  parkTrailCanopyBindings = [];
+  lastParkTrailCanopyTargetKey = "";
 
   const data = state.parkExplorerData;
   const patch = state.terrainPatch;
@@ -11835,25 +12367,33 @@ function buildParkTrailsAndQuietPins() {
   const casingHalfW = Math.max(5.5, Math.min(11.0, spanM * 0.00030));
   const coreHalfW = Math.max(3.5, Math.min(7.2, spanM * 0.00019));
   const maxStepM = Math.max(8.0, Math.min(16.0, spanM / Math.max(1, (state.terrainMeshSegs || 767) * 2.5)));
+  const ringMeta = data.canopy_ring_meta || null;
+  const activeTarget = getActiveTrailPhotoTargetWorld();
 
   const casingPos = [];
   const casingCtr = [];
   const casingDiff = [];
+  const casingCanopy = [];
+  const casingDist = [];
   const corePos = [];
   const coreCtr = [];
   const coreDiff = [];
+  const coreCanopy = [];
+  const coreDist = [];
+  const ribbonSegments = [];
   const labelCandidates = [];
 
   for (const trail of trails) {
     const coords = trail.coords || [];
     if (coords.length < 2) continue;
 
-    // Convert to world XZ & subdivide densely along exact rendered terrain triangles
+    // Convert to world XZ & preserve original coordinate index for pre-baked canopy horizon lookup
     const rawPts = [];
-    for (const c of coords) {
+    for (let ci = 0; ci < coords.length; ci++) {
+      const c = coords[ci];
       const wPos = latLonElevToWorld(c[0], c[1], 0);
       if (Math.abs(wPos.x) > halfSpan || Math.abs(wPos.z) > halfSpan) continue;
-      rawPts.push(wPos);
+      rawPts.push({ x: wPos.x, y: wPos.y, z: wPos.z, origIdx: ci });
     }
     if (rawPts.length < 2) continue;
 
@@ -11869,12 +12409,21 @@ function buildParkTrailsAndQuietPins() {
     }
 
     renderedTrailIndex.push({ trail, pts: densePts, minX, maxX, minZ, maxZ });
+    ribbonSegments.push({ trail, pts: densePts });
+
+    const decodedCanopy = getDecodedTrailCanopySamples(trail, ringMeta);
+    const canopyStates =
+      decodedCanopy && activeTarget
+        ? densePts.map((dp, idx) =>
+            evaluateTrailVertexCanopyState(decodedCanopy, dp.origIdx ?? idx, dp.x, dp.y, dp.z, activeTarget.pos)
+          )
+        : null;
 
     const diff = String(trail.difficulty || "Moderate").toLowerCase();
     const diffCode = diff.includes("easy") ? 0.0 : diff.includes("hard") ? 2.0 : 1.0;
     // Sub-meter lift (0.45 m casing / 0.75 m core) paired with polygonOffset guarantees zero floating & zero z-fighting
-    appendTerrainRibbon(casingPos, casingCtr, casingDiff, densePts, casingHalfW, 0.45, diffCode);
-    appendTerrainRibbon(corePos, coreCtr, coreDiff, densePts, coreHalfW, 0.75, diffCode);
+    appendTerrainRibbon(casingPos, casingCtr, casingDiff, densePts, casingHalfW, 0.45, diffCode, casingCanopy, casingDist, canopyStates);
+    appendTerrainRibbon(corePos, coreCtr, coreDiff, densePts, coreHalfW, 0.75, diffCode, coreCanopy, coreDist, canopyStates);
 
     const nm = String(trail.name || "").trim();
     if (
@@ -11895,20 +12444,26 @@ function buildParkTrailsAndQuietPins() {
     }
   }
 
-  const addScoredRibbon = (posArr, ctrArr, diffArr, mat, renderOrder) => {
+  const addScoredRibbon = (posArr, ctrArr, diffArr, canopyArr, distArr, mat, renderOrder) => {
     if (posArr.length < 9) return;
     const geo = new THREE.BufferGeometry();
     geo.setAttribute("position", new THREE.Float32BufferAttribute(posArr, 3));
     geo.setAttribute("aCenter", new THREE.Float32BufferAttribute(ctrArr, 3));
     geo.setAttribute("aDiffCode", new THREE.Float32BufferAttribute(diffArr, 1));
+    geo.setAttribute("aCanopyState", new THREE.Float32BufferAttribute(canopyArr, 1));
+    geo.setAttribute("aTrailDist", new THREE.Float32BufferAttribute(distArr, 1));
     const mesh = new THREE.Mesh(geo, mat);
     mesh.frustumCulled = false;
     mesh.renderOrder = renderOrder;
     parkTrailsGroup.add(mesh);
+    parkTrailCanopyBindings.push({ geo, segments: ribbonSegments });
   };
 
-  addScoredRibbon(casingPos, casingCtr, casingDiff, parkTrailCasingMat, 1);
-  addScoredRibbon(corePos, coreCtr, coreDiff, parkTrailCoreMat, 2);
+  addScoredRibbon(casingPos, casingCtr, casingDiff, casingCanopy, casingDist, parkTrailCasingMat, 1);
+  addScoredRibbon(corePos, coreCtr, coreDiff, coreCanopy, coreDist, parkTrailCoreMat, 2);
+  if (activeTarget) {
+    lastParkTrailCanopyTargetKey = `${activeTarget.pos.x.toFixed(1)}:${activeTarget.pos.y.toFixed(1)}:${activeTarget.pos.z.toFixed(1)}`;
+  }
 
   // Place clean, non-overlapping trail name badges for the most prominent named trails in view
   labelCandidates.sort((a, b) => (a.distFromCenter * 0.0004 - a.miles) - (b.distFromCenter * 0.0004 - b.miles));
@@ -12722,7 +13277,11 @@ function previewQuietViewpointInTripod(vp) {
   if (!vp || !state.terrainPatch) return;
   const lm = state.shootReport?.target_landmark;
   const eye = latLonElevToWorld(vp.lat, vp.lon, vp.elev_m || 0);
-  eye.y = sampleLocalTerrainY(eye.x, -eye.z) + 2.2;
+  eye.y =
+    Math.max(
+      sampleLocalTerrainY(eye.x, -eye.z),
+      sampleRenderedTerrainMeshY(eye.x, eye.z)
+    ) + 2.4;
   state.cameraMode = "custom-tripod";
   configureControlsForMode(true);
   viewportStageEl?.classList.add("is-viewfinder");
@@ -12733,6 +13292,9 @@ function previewQuietViewpointInTripod(vp) {
   recommendedTrailGroup.visible = false;
   lightFieldGroup.visible = false;
   sunBeamsGroup.visible = false;
+  camera.near = 0.8;
+  camera.updateProjectionMatrix();
+  applyActiveCameraSurfaceStyle();
   vfOverlay.hidden = false;
 
   if (lm) {
@@ -12744,6 +13306,19 @@ function previewQuietViewpointInTripod(vp) {
   }
   syncCameraModeButtons();
   updateSunRaysAndShader();
+  loadViewfinderCanopyHorizon(
+    vp.lat,
+    vp.lon,
+    eye,
+    lm
+      ? {
+          lat: lm.upper_face_lat ?? lm.summit_lat,
+          lon: lm.upper_face_lon ?? lm.summit_lon,
+          elevM: lm.upper_face_z_m ?? lm.summit_elevation_m,
+          name: lm.name,
+        }
+      : { azDeg: vp.view_azimuth_deg || 265 }
+  );
   wakeRenderLoop(true);
 }
 
@@ -12786,6 +13361,14 @@ function renderQuietViewpointsList(data) {
         : vp.fog_status === "in_fog"
           ? `<span class="ql-badge ql-badge-fog-in">In Fog Lid</span>`
           : "";
+    const canopyBadge =
+      vp.canopy_status === "open"
+        ? `<span class="ql-badge ql-badge-canopy-open" title="${vp.canopy_detail || "Clear of foreground canopy"}">Open View</span>`
+        : vp.canopy_status === "partial"
+          ? `<span class="ql-badge ql-badge-canopy-partial" title="${vp.canopy_detail || "Likely tree window within ±40 ft"}">Tree Window</span>`
+          : vp.canopy_status === "occluded"
+            ? `<span class="ql-badge ql-badge-canopy-occluded" title="${vp.canopy_detail || "Likely tree-blocked sightline"}">Tree-Screened</span>`
+            : "";
     const winTxt = isSunrise ? `AM ${vp.sunrise_window_local}` : `PM ${vp.sunset_window_local}`;
 
     card.innerHTML = `
@@ -12795,6 +13378,7 @@ function renderQuietViewpointsList(data) {
       </header>
       <div class="ql-badges">
         <span class="ql-badge ${tierCls}">${tierLabel}</span>
+        ${canopyBadge}
         <span class="ql-badge">${vp.access_badge}</span>
         <span class="ql-badge">${Math.round(vp.elev_ft).toLocaleString()} ft · ${vp.slope_deg}°</span>
         ${fogBadge}
