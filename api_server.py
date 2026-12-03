@@ -693,17 +693,24 @@ def api_weather_forecast(
     replay_mode: str = "auto",
     include_lut: bool = True,
 ) -> Response:
-    resolved_date = (date or _today_pacific()).strip()
-    today_str = _today_pacific()
-    sim_dt = dt.datetime.fromisoformat(sim_now_utc.replace("Z", "+00:00")) if sim_now_utc else None
+    from planner.weather.nwp_corridor import local_tz_for_lon
 
-    # 0.05° (~5 km) spatial grid-cell cache quantization with 25 m vertical elevation bucket
-    cell_lat, cell_lon = GridTTLCache.quantize_cell(lat, lon, step_deg=0.05)
-    elev_bucket = int(round(elev_m / 25.0) * 25)
+    tz_local, _ = local_tz_for_lon(lon)
+    today_local_str = dt.datetime.now(tz_local).date().isoformat()
+    resolved_date = (date or today_local_str).strip()
+    try:
+        dt.date.fromisoformat(resolved_date)
+        sim_dt = dt.datetime.fromisoformat(sim_now_utc.replace("Z", "+00:00")) if sim_now_utc else None
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=f"Invalid date or sim_now_utc format: {exc}") from exc
+
+    # 0.005° (~550 m) spatial cache bucket so distinct mountain/coastal viewpoints never share 3D terrain horizons
+    cell_lat, cell_lon = GridTTLCache.quantize_cell(lat, lon, step_deg=0.005)
+    elev_bucket = int(round(elev_m / 20.0) * 20)
     az_bucket = round(sun_az * 2.0) / 2.0
     el_bucket = round(sun_el * 2.0) / 2.0
     cache_key = (
-        f"wx_g05:{cell_lat:.3f}:{cell_lon:.3f}:{elev_bucket}:{resolved_date}:"
+        f"wx_g005:{cell_lat:.4f}:{cell_lon:.4f}:{elev_bucket}:{resolved_date}:"
         f"{phase.lower()}:{az_bucket:.1f}:{el_bucket:.1f}:{engine.lower()}:"
         f"{replay_mode.lower()}:{sim_now_utc or 'live'}:lut={int(include_lut)}"
     )
@@ -715,20 +722,25 @@ def api_weather_forecast(
             headers={"X-PhotoPlanner-Cache": "HIT", "Cache-Control": "public, max-age=180"},
         )
 
-    payload = solve_weather_and_corridor(
-        lat=lat,
-        lon=lon,
-        date_str=resolved_date,
-        phase=phase,
-        sun_az_deg=sun_az,
-        sun_el_deg=sun_el,
-        target_elev_m=elev_m,
-        model_engine=engine,
-        simulated_now_utc=sim_dt,
-        replay_mode=replay_mode,
-        include_lut=include_lut,
-    )
-    ttl_sec = 300.0 if (sim_dt is None and resolved_date >= today_str) else 3600.0
+    try:
+        payload = solve_weather_and_corridor(
+            lat=lat,
+            lon=lon,
+            date_str=resolved_date,
+            phase=phase,
+            sun_az_deg=sun_az,
+            sun_el_deg=sun_el,
+            target_elev_m=elev_m,
+            model_engine=engine,
+            simulated_now_utc=sim_dt,
+            replay_mode=replay_mode,
+            include_lut=include_lut,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except RuntimeError as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
+    ttl_sec = 300.0 if (sim_dt is None and resolved_date >= today_local_str) else 3600.0
     FORECAST_CACHE.set(cache_key, payload, ttl_sec=ttl_sec)
     return Response(
         content=payload,
@@ -785,6 +797,8 @@ async def api_trail_upload(
     replay_mode: str = "auto",
     include_weather: bool = True,
 ) -> dict[str, Any]:
+    import asyncio
+
     raw = await request.body()
     if not raw or len(raw) > 10 * 1024 * 1024:
         raise HTTPException(status_code=400, detail="Body must be non-empty and <= 10 MB.")
@@ -792,7 +806,8 @@ async def api_trail_upload(
     ctype = (request.headers.get("content-type") or "").lower()
     try:
         if "xml" in ctype or raw_text.lstrip().startswith("<"):
-            return analyze_uploaded_trail(
+            return await asyncio.to_thread(
+                analyze_uploaded_trail,
                 gpx_xml=raw_text,
                 date_str=date,
                 phase=phase,
@@ -804,7 +819,8 @@ async def api_trail_upload(
         if not isinstance(body_json, dict):
             raise ValueError("JSON request body must be an object.")
         if "gpx_xml" in body_json or "geojson" in body_json:
-            return analyze_uploaded_trail(
+            return await asyncio.to_thread(
+                analyze_uploaded_trail,
                 gpx_xml=body_json.get("gpx_xml"),
                 geojson=body_json.get("geojson"),
                 date_str=body_json.get("date", date),
@@ -813,7 +829,8 @@ async def api_trail_upload(
                 replay_mode=str(body_json.get("replay_mode", replay_mode)),
                 include_weather=bool(body_json.get("include_weather", include_weather)),
             )
-        return analyze_uploaded_trail(
+        return await asyncio.to_thread(
+            analyze_uploaded_trail,
             geojson=body_json,
             date_str=date,
             phase=phase,
@@ -823,6 +840,8 @@ async def api_trail_upload(
         )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except RuntimeError as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
 
 
 @app.get("/api/watchlists")
@@ -909,7 +928,13 @@ def api_field_reports_summary(spot_name: str | None = None) -> dict[str, Any]:
 
 
 @app.get("/api/weather-backtest")
-def api_weather_backtest(refresh: bool = False) -> Response:
+def api_weather_backtest(request: Request, refresh: bool = False) -> Response:
+    if refresh:
+        admin_token = os.environ.get("PHOTOPLANNER_ADMIN_TOKEN", "").strip()
+        if admin_token:
+            provided = (request.headers.get("x-admin-token") or "").strip()
+            if provided != admin_token:
+                raise HTTPException(status_code=401, detail="Admin token required for refresh=true.")
     if (not refresh) and SUMMARY_JSON_PATH.exists():
         data = SUMMARY_JSON_PATH.read_bytes()
     elif (not refresh) and BENCHMARK_REPORT_JSON_PATH.exists():

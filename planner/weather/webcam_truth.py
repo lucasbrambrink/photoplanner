@@ -147,9 +147,9 @@ def _ang_diff_deg(a: float, b: float) -> float:
     return 360.0 - d if d > 180.0 else d
 
 
-def _orientation_to_azimuth_deg(orient: str | None, fallback_az: float = 270.0) -> tuple[float, bool]:
+def _orientation_to_azimuth_deg(orient: str | None) -> tuple[float | None, bool]:
     if not orient:
-        return fallback_az, False
+        return None, False
     tok = str(orient).strip().upper()
     if tok in _ORIENT_TO_DEG:
         return _ORIENT_TO_DEG[tok], True
@@ -159,7 +159,7 @@ def _orientation_to_azimuth_deg(orient: str | None, fallback_az: float = 270.0) 
             return val % 360.0, True
     except ValueError:
         pass
-    return fallback_az, False
+    return None, False
 
 
 # ==============================================================================
@@ -574,9 +574,13 @@ def _match_phenocam_archive_camera(
         celev_m = float(cam.get("Elev") or 0.0)
         elev_diff_m = abs(celev_m - elev_m)
         orient_raw = smeta.get("camera_orientation")
-        az_deg, has_orient = _orientation_to_azimuth_deg(orient_raw, fallback_az=sun_az_deg)
-        az_pen_km = (_ang_diff_deg(az_deg, sun_az_deg) / 180.0) * 34.0 if has_orient else 12.0
-        if has_orient and (az_deg <= 35.0 or az_deg >= 325.0):
+        az_deg, has_orient = _orientation_to_azimuth_deg(orient_raw)
+        az_pen_km = (
+            (_ang_diff_deg(az_deg, sun_az_deg) / 180.0) * 34.0
+            if (has_orient and az_deg is not None)
+            else 12.0
+        )
+        if has_orient and az_deg is not None and (az_deg <= 35.0 or az_deg >= 325.0):
             # Due-North phenology cameras miss East/West sunrise/sunset horizons
             az_pen_km += 18.0
         tower_bonus_km = -18.0 if "DP1.00033" in site else 0.0
@@ -689,22 +693,17 @@ def _match_phenocam_archive_camera(
             with ThreadPoolExecutor(max_workers=min(4, max(1, len(timeline)))) as f_pool:
                 ch_list = list(f_pool.map(_eval_cand_frame, timeline))
 
-            best_peak_val = -1e9
+            # Select the time-closest valid non-IR frame to the target golden-hour anchor
+            # (never cherry-picking max(empirical_alpenglow_score) across the window).
+            best_time_dist_s = float("inf")
             for cand_f, ch in zip(timeline, ch_list):
                 if ch is None:
                     continue
                 cand_f["sky_chromaticity"] = ch
                 if ch.get("available") and not ch.get("is_ir_night_mode"):
-                    d_min_f = (cand_f["epoch_s"] - target_epoch) / 60.0
-                    in_peak_win = peak_lo_min <= d_min_f <= peak_hi_min
-                    emp_sc = float(ch.get("empirical_alpenglow_score") or 0.0)
-                    rank_val = (
-                        emp_sc - 0.14 * abs(d_min_f - peak_center_min)
-                        if in_peak_win
-                        else (emp_sc - 18.0 - 0.30 * abs(d_min_f - peak_center_min))
-                    )
-                    if rank_val > best_peak_val:
-                        best_peak_val = rank_val
+                    time_dist_s = abs(cand_f["epoch_s"] - ideal_epoch)
+                    if time_dist_s < best_time_dist_s:
+                        best_time_dist_s = time_dist_s
                         primary_frame = cand_f
                         primary_chroma = ch
                 elif not primary_chroma.get("available"):
@@ -716,9 +715,9 @@ def _match_phenocam_archive_camera(
             f["offset_vs_event_min"] = delta_min
             f["is_primary"] = f["archive_path"] == primary_frame["archive_path"]
             f["chip_label"] = (
-                f"Peak ({delta_min:+d}m)"
+                f"Golden Hr ({delta_min:+d}m)"
                 if (f["is_primary"] and abs(delta_min) > 4)
-                else ("Peak" if abs(delta_min) <= 4 else f"{delta_min:+d}m")
+                else ("Golden Hr" if abs(delta_min) <= 4 else f"{delta_min:+d}m")
             )
 
         clat_f = float(cam["Lat"])
@@ -726,7 +725,7 @@ def _match_phenocam_archive_camera(
         celev_m = float(cam.get("Elev") or 0.0)
         smeta = cam.get("sitemetadata") or {}
         orient_raw = smeta.get("camera_orientation")
-        az_deg, has_orient = _orientation_to_azimuth_deg(orient_raw, fallback_az=sun_az_deg)
+        az_deg, has_orient = _orientation_to_azimuth_deg(orient_raw)
         desc_title = str(smeta.get("site_acknowledgements") or smeta.get("camera_description") or site).split(".")[0].strip()
         if len(desc_title) > 54 or not desc_title:
             desc_title = site
@@ -734,6 +733,12 @@ def _match_phenocam_archive_camera(
         d_east_m = (clon_f - lon) * 111412.84 * math.cos(math.radians(lat))
         d_north_m = (clat_f - lat) * 111132.92
         in_patch = abs(d_east_m) <= 5600.0 and abs(d_north_m) <= 5600.0
+        is_colocated = bool(dist_km <= 30.0)
+        proxy_warning = (
+            None
+            if is_colocated
+            else f"Regional proxy camera ({dist_km:.1f} km away, > 30 km threshold); not co-located ground truth."
+        )
 
         return {
             "source": "phenocam",
@@ -749,14 +754,18 @@ def _match_phenocam_archive_camera(
             "elev_ft": int(round(celev_m * 3.28084)),
             "distance_km": round(dist_km, 1),
             "distance_miles": round(dist_km * 0.621371, 1),
+            "is_colocated": is_colocated,
+            "proxy_warning": proxy_warning,
             "bearing_from_target_deg": round(_bearing_deg(lat, lon, clat_f, clon_f), 1),
-            "azimuth_deg": round(az_deg, 1),
-            "azimuth_cardinal": _compass_label(az_deg),
+            "azimuth_deg": round(az_deg, 1) if (has_orient and az_deg is not None) else None,
+            "azimuth_cardinal": _compass_label(az_deg) if (has_orient and az_deg is not None) else None,
             "has_calibrated_azimuth": has_orient,
+            "orientation_known": has_orient,
             "tilt_deg": -1.2,
             "hfov_deg": 62.0,
             "is_inside_terrain_patch": in_patch,
             "snap_mode": "exact_webcam_gps" if in_patch else "regional_azimuth_fov",
+            "frame_selection_method": "time_closest_non_ir",
             "primary_frame": primary_frame,
             "timeline_frames": timeline,
             "sky_chromaticity": primary_chroma,
@@ -804,7 +813,7 @@ def _match_alertca_live_cameras(
         fov_center = props.get("fov_center")
         brg_to_target = _bearing_deg(clat_f, clon_f, lat, lon)
         has_az = False
-        az_deg = brg_to_target
+        az_deg: float | None = None
         if isinstance(az_raw, (int, float, str)):
             try:
                 az_deg = float(az_raw) % 360.0
@@ -824,10 +833,14 @@ def _match_alertca_live_cameras(
         fov_val = float(fov_raw) if isinstance(fov_raw, (int, float)) and float(fov_raw) > 5.0 else 62.0
 
         # Reward cameras either inside the 3D terrain patch, looking toward the landmark, or looking along sunset azimuth
-        align_target = _ang_diff_deg(az_deg, brg_to_target)
-        align_sun = _ang_diff_deg(az_deg, sun_az_deg)
-        best_align = min(align_target, align_sun)
-        cost = dist_km * 1.15 + (best_align / 180.0) * 10.0 + abs(celev_m - elev_m) * 0.004
+        if has_az and az_deg is not None:
+            align_target = _ang_diff_deg(az_deg, brg_to_target)
+            align_sun = _ang_diff_deg(az_deg, sun_az_deg)
+            best_align = min(align_target, align_sun)
+            align_pen = (best_align / 180.0) * 10.0
+        else:
+            align_pen = 6.0
+        cost = dist_km * 1.15 + align_pen + abs(celev_m - elev_m) * 0.004
         scored.append((cost, {
             "cam_id": cam_id,
             "name": str(props.get("name") or cam_id),
@@ -870,6 +883,12 @@ def _match_alertca_live_cameras(
         d_east_m = (c["lon"] - lon) * 111412.84 * math.cos(math.radians(lat))
         d_north_m = (c["lat"] - lat) * 111132.92
         in_patch = abs(d_east_m) <= 5600.0 and abs(d_north_m) <= 5600.0
+        is_colocated = bool(c["dist_km"] <= 30.0)
+        proxy_warning = (
+            None
+            if is_colocated
+            else f"Regional proxy camera ({c['dist_km']:.1f} km away, > 30 km threshold); not co-located ground truth."
+        )
 
         frame_obj = {
             "archive_path": c["cam_id"],
@@ -899,10 +918,13 @@ def _match_alertca_live_cameras(
                 "elev_ft": int(round(c["elev_m"] * 3.28084)),
                 "distance_km": round(c["dist_km"], 1),
                 "distance_miles": round(c["dist_km"] * 0.621371, 1),
+                "is_colocated": is_colocated,
+                "proxy_warning": proxy_warning,
                 "bearing_from_target_deg": round(_bearing_deg(lat, lon, c["lat"], c["lon"]), 1),
-                "azimuth_deg": round(c["az_deg"], 1),
-                "azimuth_cardinal": _compass_label(c["az_deg"]),
+                "azimuth_deg": round(c["az_deg"], 1) if (c["has_az"] and c["az_deg"] is not None) else None,
+                "azimuth_cardinal": _compass_label(c["az_deg"]) if (c["has_az"] and c["az_deg"] is not None) else None,
                 "has_calibrated_azimuth": c["has_az"],
+                "orientation_known": c["has_az"],
                 "tilt_deg": round(max(-14.0, min(8.0, c["tilt_deg"])), 1),
                 "hfov_deg": round(max(24.0, min(92.0, c["hfov_deg"])), 1),
                 "is_inside_terrain_patch": in_patch,

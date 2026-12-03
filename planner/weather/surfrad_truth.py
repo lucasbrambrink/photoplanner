@@ -12,8 +12,8 @@ Why SURFRAD is the gold standard for PhotoPlanner backtesting:
 - Captures BOTH **sunrise** and **sunset** golden-hour windows (`el in [1.5°, 12.0°]`), including:
   1. Mean relative direct transmittance (`direct_n / clear_sky_dni`, `0..100%`) weighted toward
      low golden-hour angles (`1.5°..8°`).
-  2. Binary WMO direct-sunshine breakout (`golden_hour_sun_hit`: whether sustained golden-hour
-     direct beam exceeded `>= 120 W/m²` or `>= 35%` of clear-sky DNI) for calibrating hit/bust odds.
+  2. Binary golden-hour sunshine hit (`golden_hour_sun_hit`: `golden_hour_rel_transmittance_pct >= 35.0`,
+     aligned apples-to-apples with Tier 1B NSRDB; plus `golden_hour_peak_hit` WMO diagnostic).
   3. Exact diffuse-to-direct ratio (`diffuse / (direct_n * sin(el) + diffuse)`) and co-located
      1-minute surface temperature, RH, wind speed, and station pressure.
 """
@@ -266,6 +266,22 @@ def _download_surfrad_utc_day(station_code: str, utc_date: dt.date) -> list[dict
     return parse_surfrad_dat_lines(text.splitlines())
 
 
+def estimate_linke_turbidity(lat: float, elev_m: float, day_of_year: int) -> float:
+    """
+    Smooth seasonal + latitude + elevation Linke turbidity (`TL`) parameterization for CONUS
+    clear-sky DNI (replaces a coarse 2-bucket altitude step):
+      - `base_elev`: exponential barometric decay of boundary-layer water vapor & aerosols with altitude
+      - `lat_adj`: smooth meridional humidity gradient (lower latitudes slightly more turbid)
+      - `seasonal_summer_bump`: smooth cosine summer humidity/aerosol peak centered near DOY 200
+    """
+    elev = max(0.0, float(elev_m))
+    base_elev = 1.90 + 1.15 * math.exp(-elev / 1400.0)
+    lat_adj = 0.025 * max(-10.0, min(10.0, 40.0 - float(lat)))
+    seasonal_amp = 0.45 * (0.55 + 0.45 * math.exp(-elev / 1500.0))
+    seasonal_summer_bump = seasonal_amp * math.cos(2.0 * math.pi * (int(day_of_year) - 200) / 365.0)
+    return max(1.8, min(5.5, base_elev + lat_adj + seasonal_summer_bump))
+
+
 def summarize_surfrad_golden_hour(
     rows: list[dict[str, Any]],
     station_meta: dict[str, Any],
@@ -284,8 +300,9 @@ def summarize_surfrad_golden_hour(
     is_sunrise = phase.lower() == "sunrise"
     tz_obj, _ = local_tz_for_lon(float(station_meta["lon"]))
     elev_m = float(station_meta["elev_m"])
-    # Slightly cleaner Linke turbidity at high western desert/mountain sites
-    tl = 2.3 if elev_m >= 950.0 else 3.0
+    lat = float(station_meta.get("lat", 40.0))
+    doy = req_date.timetuple().tm_yday
+    tl = estimate_linke_turbidity(lat, elev_m, doy)
 
     selected: list[tuple[float, float, float, float, dict[str, Any]]] = []
     for r in rows:
@@ -326,17 +343,20 @@ def summarize_surfrad_golden_hour(
         float(np.mean(rels[low_mask])) if np.any(low_mask) else float(np.average(rels, weights=weights))
     )
 
-    # WMO sunshine duration threshold: direct_n >= 120 W/m² (or >= 35% of clear-sky DNI)
+    golden_pct = round(max(0.0, min(99.0, float(np.average(rels, weights=weights)))), 1)
+
+    # Align binary `golden_hour_sun_hit` apples-to-apples with Tier 1B NSRDB (`>= 35.0%`
+    # weighted golden-hour relative transmittance), keeping WMO peak breakout as a diagnostic.
     wmo_hits = (dnis >= 120.0) | (rels >= 35.0)
     sunshine_frac = float(np.mean(wmo_hits))
-    golden_hour_sun_hit = bool(sunshine_frac >= 0.35 or float(np.percentile(rels, 80)) >= 45.0)
+    golden_hour_sun_hit = bool(golden_pct >= 35.0)
+    golden_hour_peak_hit = bool(sunshine_frac >= 0.35 or float(np.percentile(rels, 80)) >= 45.0)
 
     # Surface conditions from valid 1-min rows
     temps = [x[4]["row"]["temp_c"] for x in selected if x[4]["row"]["temp_c"] is not None]
     rhs = [x[4]["row"]["rh_pct"] for x in selected if x[4]["row"]["rh_pct"] is not None]
     winds = [x[4]["row"]["wind_ms"] for x in selected if x[4]["row"]["wind_ms"] is not None]
 
-    golden_pct = float(np.average(rels, weights=weights))
     return {
         "available": True,
         "source": f"NOAA SURFRAD 1-min NIP Pyrheliometer ({station_meta['code'].upper()})",
@@ -345,7 +365,8 @@ def summarize_surfrad_golden_hour(
         "date": req_date.isoformat(),
         "phase": "sunrise" if is_sunrise else "sunset",
         "n_valid_minutes": len(selected),
-        "golden_hour_rel_transmittance_pct": round(max(0.0, min(99.0, golden_pct)), 1),
+        "linke_turbidity_used": round(tl, 2),
+        "golden_hour_rel_transmittance_pct": golden_pct,
         "low_angle_rel_transmittance_pct": round(max(0.0, min(99.0, low_rel_pct)), 1),
         "p90_rel_transmittance_pct": round(float(np.percentile(rels, 90)), 1),
         "mean_dni_wm2": round(float(np.mean(dnis)), 1),
@@ -353,6 +374,7 @@ def summarize_surfrad_golden_hour(
         "mean_clearsky_dni_wm2": round(float(np.mean(clears)), 1),
         "wmo_sunshine_fraction": round(sunshine_frac, 3),
         "golden_hour_sun_hit": golden_hour_sun_hit,
+        "golden_hour_peak_hit": golden_hour_peak_hit,
         "mean_temp_c": round(float(np.mean(temps)), 1) if temps else None,
         "mean_rh_pct": round(float(np.mean(rhs)), 1) if rhs else None,
         "mean_wind_ms": round(float(np.mean(winds)), 1) if winds else None,

@@ -995,7 +995,9 @@ def fetch_7day_best_days(
             pass
 
     tz_name = _timezone_for_lon(lon)
-    url = (
+    from .weather.nwp_corridor import _get_json, _open_meteo_url
+
+    base_url = (
         "https://api.open-meteo.com/v1/forecast"
         f"?latitude={lat:.4f}&longitude={lon:.4f}"
         "&hourly=cloud_cover_low,cloud_cover_mid,cloud_cover_high,precipitation_probability"
@@ -1003,9 +1005,9 @@ def fetch_7day_best_days(
         f"&timezone={tz_name}&forecast_days=7"
     )
     try:
-        req = urllib.request.Request(url, headers={"User-Agent": "LightFinder/1.0"})
-        with urllib.request.urlopen(req, timeout=timeout_s) as resp:
-            doc = json.loads(resp.read().decode("utf-8"))
+        doc = _get_json(_open_meteo_url(base_url), timeout=timeout_s, retries=1)
+        if not isinstance(doc, dict):
+            return []
     except Exception:
         return []
 

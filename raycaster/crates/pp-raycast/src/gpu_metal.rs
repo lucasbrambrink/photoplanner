@@ -740,10 +740,11 @@ kernel void kernel_corridor_radiative_lut(
     // 2. Spectral Rayleigh + Chappuis Ozone + CAMS Aerosol + 3D Stochastic Cloud corridor integration
     float tan_alpha0 = tan(params.lut_el_rad);
     float abs_tan0 = max(0.01f, abs(tan_alpha0));
-    float atmo_limit_m = max(params.max_corridor_m, 820000.0f);
+    float atmo_limit_m = max(params.max_corridor_m, 1250000.0f);
     float tau_mol_aer[6] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
     float sum_cloud_hazard = 0.0f;
     float sum_uncond_cloudy_tau = 0.0f;
+    float sum_hazard_weighted_single_tau = 0.0f;
 
     uint n_st = min(params.num_stations, 32u);
     float weights[32];
@@ -751,8 +752,9 @@ kernel void kernel_corridor_radiative_lut(
     float s_m = max(0.0f, params.start_dist_m);
     float z_cur_m = z_asl + s_m * tan_alpha0 + (s_m * s_m) / (2.0f * r_eff);
     float slope_cur = tan_alpha0 + s_m / r_eff;
+    bool hit_earth = (z_cur_m < -150.0f);
 
-    while (s_m < atmo_limit_m) {
+    while (!hit_earth && s_m < atmo_limit_m) {
         bool in_weather = (s_m < params.max_corridor_m);
         float base_ds_m = (!in_weather) ? 8000.0f : ((s_m < 10000.0f) ? 250.0f : ((s_m < 40000.0f) ? 600.0f : ((s_m < 120000.0f) ? 1250.0f : 2500.0f)));
         float max_dz_m = in_weather ? 250.0f : 900.0f;
@@ -775,14 +777,20 @@ kernel void kernel_corridor_radiative_lut(
         z_cur_m += step_horiz_m * slope_cur + 0.5f * step_horiz_m * step_horiz_m * inv_r_eff;
         slope_cur += step_horiz_m * inv_r_eff;
 
-        if (z_ray_m > 45000.0f || z_ray_m < -150.0f) break;
+        if (z_ray_m > 45000.0f) break;
+        if (z_ray_m < -150.0f) {
+            hit_earth = true;
+            break;
+        }
 
         float dz_step_m = abs(step_horiz_m * dz_ds);
         float ds_path_m = sqrt(step_horiz_m * step_horiz_m + dz_step_m * dz_step_m);
         float s_km = min(s_mid_m, params.max_corridor_m) * 0.001f;
 
         float dist_sector_blend = clamp(s_km / 25.0f, 0.0f, 1.0f);
-        float sigma_km = max(8.0f, 10.0f + 0.28f * s_km);
+        float sigma_km = (n_st >= 12u)
+            ? max(5.5f, 6.0f + 0.14f * s_km)
+            : max(8.0f, 10.0f + 0.28f * s_km);
         float inv_2sig2 = 1.0f / (2.0f * sigma_km * sigma_km);
         float sum_w = 0.0f;
 
@@ -822,19 +830,37 @@ kernel void kernel_corridor_radiative_lut(
             }
             temp_k = max(210.0f, temp_k);
             press  = clamp(press, 250.0f, 1060.0f);
+            lapse  = clamp(lapse, 0.0f, 9.8f);
             h_aer  = clamp(h_aer, 400.0f, 4500.0f);
             aod    = clamp(aod, 0.005f, 4.0f);
             ang    = clamp(ang, 0.1f, 2.4f);
-            oz     = clamp(oz, 180.0f, 480.0f);
+            oz     = clamp(oz, 0.0f, 600.0f);
         }
 
-        float h_ray = 8434.0f;
+        float h_ray0 = 8434.666f;
         float agl_signed = z_ray_m - surf_z;
         float agl_m = max(0.0f, agl_signed);
-        float t_local = max(212.0f, temp_k - lapse * 0.001f * agl_m);
-        float p_local_rel = clamp((press / 1013.25f) * exp(-agl_signed / h_ray), 0.0f, 1.06f);
-        float rho_rel = p_local_rel * (288.15f / t_local);
-        float d_ray_base = (ds_path_m / h_ray) * max(0.0f, rho_rel);
+        float agl_hydro = max(-2500.0f, agl_signed);
+        float lapse_m = lapse * 0.001f;
+        float rho_rel = 0.0f;
+        if (abs(lapse_m) >= 1.0e-4f) {
+            float z_trop = clamp((temp_k - 216.65f) / lapse_m, 0.0f, 11000.0f);
+            float alpha = 9.80665f / (287.058f * lapse_m);
+            if (agl_hydro <= z_trop) {
+                float t_local = clamp(temp_k - lapse_m * agl_hydro, 210.0f, 340.0f);
+                float t_ratio = clamp(t_local / temp_k, 0.4f, 1.5f);
+                rho_rel = (press / 1013.25f) * (288.15f / temp_k) * pow(t_ratio, alpha - 1.0f);
+            } else {
+                float t_trop = max(210.0f, temp_k - lapse_m * z_trop);
+                float p_trop = press * pow(clamp(t_trop / temp_k, 0.4f, 1.5f), alpha);
+                float h_trop = 287.058f * t_trop / 9.80665f;
+                rho_rel = (p_trop / 1013.25f) * (288.15f / t_trop) * exp(-(agl_hydro - z_trop) / h_trop);
+            }
+        } else {
+            float h_iso = 287.058f * temp_k / 9.80665f;
+            rho_rel = (press / 1013.25f) * (288.15f / temp_k) * exp(-agl_hydro / h_iso);
+        }
+        float d_ray_base = (ds_path_m / h_ray0) * clamp(rho_rel, 0.0f, 1.35f);
 
         float oz_dz = (z_ray_m - 22500.0f) / 5200.0f;
         float d_oz_scale = ds_path_m * (exp(-0.5f * oz_dz * oz_dz) / (2.5066283f * 5200.0f)) * (oz / 300.0f);
@@ -880,30 +906,43 @@ kernel void kernel_corridor_radiative_lut(
                     float neg_ln = -log(max(0.012f, 1.0f - c));
                     float du_v = (dz_step_m / h_band) * neg_ln;
                     float du_g = (step_horiz_m / max(250.0f, cb.cell_d_m)) * neg_ln * (1.0f - 0.50f * c);
-                    sum_cloud_hazard += w_st * sqrt(du_v * du_v + du_g * du_g);
-                    float local_slant = min(ds_path_m / max(dz_step_m, 1.0e-3f), cb.max_slant_airmass);
-                    float eff_band_frac = (dz_step_m / h_band) * local_slant;
+                    float d_lam = w_st * sqrt(du_v * du_v + du_g * du_g);
+                    sum_cloud_hazard += d_lam;
+                    float eff_band_frac = min(
+                        ds_path_m / h_band,
+                        min(cb.max_slant_airmass * (max(dz_step_m, ds_path_m * 0.04f) / h_band), cb.max_slant_airmass)
+                    );
                     sum_uncond_cloudy_tau += w_st * c * cb.tau_core_vert * eff_band_frac * cb.delta_edd_factor;
+                    sum_hazard_weighted_single_tau += d_lam * cb.tau_core_vert * cb.delta_edd_factor;
                 }
             }
         }
     }
 
-    float p_clear = clamp(exp(-sum_cloud_hazard), 0.0f, 1.0f);
-    float mean_cloudy_tau = (p_clear < 0.998f && sum_uncond_cloudy_tau > 0.0f)
-        ? clamp(sum_uncond_cloudy_tau / max(0.01f, 1.0f - p_clear), 0.06f, 40.0f)
-        : 0.0f;
-    float t_cloudy = (mean_cloudy_tau > 0.0f) ? clamp(exp(-mean_cloudy_tau), 0.0f, 1.0f) : 1.0f;
-    float exp_cloud = p_clear + (1.0f - p_clear) * t_cloudy;
+    float r = 0.0f;
+    float g = 0.0f;
+    float bl = 0.0f;
+    if (!hit_earth) {
+        float p_clear = clamp(exp(-sum_cloud_hazard), 0.0f, 1.0f);
+        float mean_single_tau = (sum_cloud_hazard > 1.0e-6f)
+            ? (sum_hazard_weighted_single_tau / sum_cloud_hazard)
+            : 0.0f;
+        float tau_floor = max(0.05f, 0.50f * mean_single_tau);
+        float mean_cloudy_tau = (p_clear < 0.998f && sum_uncond_cloudy_tau > 0.0f)
+            ? clamp(sum_uncond_cloudy_tau / max(0.01f, 1.0f - p_clear), tau_floor, 40.0f)
+            : 0.0f;
+        float t_cloudy = (mean_cloudy_tau > 0.0f) ? clamp(exp(-mean_cloudy_tau), 0.0f, 1.0f) : 1.0f;
+        float exp_cloud = p_clear + (1.0f - p_clear) * t_cloudy;
 
-    float tr[6];
-    for (uint b = 0u; b < 6u; b++) {
-        tr[b] = clamp(exp(-tau_mol_aer[b]) * exp_cloud, 0.0f, 1.0f);
+        float tr[6];
+        for (uint b = 0u; b < 6u; b++) {
+            tr[b] = clamp(exp(-tau_mol_aer[b]) * exp_cloud, 0.0f, 1.0f);
+        }
+
+        r = clamp(0.18f * tr[3] + 0.47f * tr[4] + 0.35f * tr[5], 0.0f, 1.0f);
+        g = clamp(0.20f * tr[1] + 0.58f * tr[2] + 0.22f * tr[3], 0.0f, 1.0f);
+        bl = clamp(0.76f * tr[0] + 0.24f * tr[1], 0.0f, 1.0f);
     }
-
-    float r = clamp(0.18f * tr[3] + 0.47f * tr[4] + 0.35f * tr[5], 0.0f, 1.0f);
-    float g = clamp(0.20f * tr[1] + 0.58f * tr[2] + 0.22f * tr[3], 0.0f, 1.0f);
-    float bl = clamp(0.76f * tr[0] + 0.24f * tr[1], 0.0f, 1.0f);
     float h_norm = clamp((far_h_deg - (-6.0f)) / 32.0f, 0.0f, 1.0f);
 
     uint out_off = (gid.y * params.az_bins + gid.x) * 4u;
@@ -1822,8 +1861,8 @@ pub fn dispatch_corridor_lut_gpu(
                 let h_band = (b.top_asl_m - b.base_asl_m).max(80.0);
                 let cell_d_m = (b.characteristic_cell_km.max(0.25) * 1000.0)
                     .min((h_band / b.aspect_ratio_h_over_d.max(0.03)).max(250.0));
-                let delta_edd = 0.30 * (1.0 - b.ice_fraction) + 0.20 * b.ice_fraction;
-                let max_slant_airmass = 7.5 * (1.0 - b.ice_fraction) + 4.2 * b.ice_fraction;
+                let delta_edd = 0.26 * (1.0 - b.ice_fraction) + 0.14 * b.ice_fraction;
+                let max_slant_airmass = 6.5 * (1.0 - b.ice_fraction) + 3.2 * b.ice_fraction;
                 gpu_bands.push(GpuCloudBand {
                     base_asl_m: b.base_asl_m as f32,
                     top_asl_m: b.top_asl_m as f32,

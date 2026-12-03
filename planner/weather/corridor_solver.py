@@ -90,13 +90,29 @@ def _haversine_km(lat1: float, lon1: float, lat2: float, lon2: float) -> float:
     return 2.0 * r_km * math.asin(min(1.0, math.sqrt(a)))
 
 
-def _is_coastal_california(lat: float, lon: float) -> bool:
-    if not (31.5 <= lat <= 42.5):
-        return False
-    if 36.8 <= lat <= 38.4 and -130.5 <= lon <= -122.05:
+def _is_coastal_marine_zone(lat: float, lon: float) -> bool:
+    """Identifies coastal marine-boundary-layer zones (CA, OR/WA Olympic Coast, Maine/Acadia, Hawaii)."""
+    # California coast & SF Bay
+    if 31.5 <= lat <= 42.5:
+        if 36.8 <= lat <= 38.4 and -130.5 <= lon <= -122.05:
+            return True
+        coast_lon = -124.2 + max(0.0, 40.5 - lat) * 0.72
+        if -130.5 <= lon <= (coast_lon + 0.45):
+            return True
+    # Oregon & Washington Pacific / Strait of Juan de Fuca coast (keeps Cascade peaks alpine)
+    if 42.5 < lat <= 48.6 and -126.5 <= lon <= -123.15:
         return True
-    coast_lon = -124.2 + max(0.0, 40.5 - lat) * 0.72
-    return -130.5 <= lon <= (coast_lon + 0.45)
+    # Maine / Acadia Atlantic coast
+    if 43.3 <= lat <= 45.2 and -70.8 <= lon <= -66.9:
+        return True
+    # Hawaiian Islands
+    if 18.8 <= lat <= 22.4 and -160.5 <= lon <= -154.7:
+        return True
+    return False
+
+
+def _is_coastal_california(lat: float, lon: float) -> bool:
+    return _is_coastal_marine_zone(lat, lon)
 
 
 def _solar_ephemeris_local(
@@ -197,6 +213,9 @@ def _interp_hourly_entry(hourly_timeline: list[dict[str, Any]], minutes_local: f
         "p10_pct",
         "p50_pct",
         "p90_pct",
+        "calibrated_p10_pct",
+        "calibrated_p50_pct",
+        "calibrated_p90_pct",
         "cloud_low_pct",
         "cloud_mid_pct",
         "cloud_high_pct",
@@ -214,6 +233,10 @@ def _interp_hourly_entry(hourly_timeline: list[dict[str, Any]], minutes_local: f
         v0 = float(lo.get(k, 0.0) or 0.0)
         v1 = float(hi.get(k, v0) or v0)
         out[k] = v0 + (v1 - v0) * t
+    if lo.get("calibrated_p50_pct") is not None or hi.get("calibrated_p50_pct") is not None:
+        out["p10_pct"] = out["calibrated_p10_pct"]
+        out["p50_pct"] = out["calibrated_p50_pct"]
+        out["p90_pct"] = out["calibrated_p90_pct"]
     return out
 
 
@@ -374,23 +397,36 @@ def _blend_nowcast_into_station(
     w_nowcast: float,
     raob_obs: dict[str, Any] | None = None,
     is_coastal_loc: bool = False,
+    w_obs_fallback: float = 0.0,
 ) -> dict[str, Any]:
     """
     Fuses live/archived GOES-18/19 advected multi-layer cloud fractions (`CCLC` + `BTD` + `ACTP/ACHA/COD`),
     NWS/IEM ASOS laser ceilometer & visibility, and `00Z`/`12Z` NWS IGRA/RAOB weather-balloon soundings
     into a `CorridorStationProfile`.
     """
-    if w_nowcast <= 0.02 and raob_obs is None:
+    w_sensor = max(float(w_nowcast), float(w_obs_fallback))
+    if w_sensor <= 0.02 and raob_obs is None:
         return sounding
 
     st = json.loads(json.dumps(sounding))
     rs = st["rust_station"]
-    dist_km = float(rs["distance_km"])
+    corridor_dist_km = float(rs["distance_km"])
     elev_m = float(rs["surface_elevation_m"])
 
+    # Compute true distance from this corridor point to the METAR/ASOS station (never assume 0.0 km at origin!)
+    obs_dist_km = 999.0
+    if station_obs is not None:
+        st_lat_o = station_obs.get("station_lat")
+        st_lon_o = station_obs.get("station_lon")
+        if st_lat_o is not None and st_lon_o is not None:
+            obs_dist_km = _haversine_km(float(rs["lat"]), float(rs["lon"]), float(st_lat_o), float(st_lon_o))
+        else:
+            obs_dist_km = math.hypot(corridor_dist_km, float(station_obs.get("distance_km", 0.0)))
+
     # 1. Assimilate 00Z / 12Z RAOB radiosonde boundary-layer inversion & upper-air winds
+    #    Decoupled from GOES availability: uses `w_sensor` so RAOB still runs if GOES fails.
     w_raob = 0.0
-    if raob_obs is not None and w_nowcast > 0.02:
+    if raob_obs is not None and w_sensor > 0.02:
         raob_dist_km = _haversine_km(
             float(rs["lat"]),
             float(rs["lon"]),
@@ -401,7 +437,7 @@ def _blend_nowcast_into_station(
         if raob_dist_km <= 215.0 and dt_hr <= 9.5:
             dist_w = math.exp(-max(0.0, raob_dist_km - 15.0) / 145.0)
             time_w = 1.0 if dt_hr <= 4.0 else math.exp(-(dt_hr - 4.0) / 7.5)
-            w_raob = min(0.92, max(w_nowcast, 0.45) * dist_w * time_w)
+            w_raob = min(0.92, max(w_sensor, 0.45) * dist_w * time_w)
 
             for w_key in ("wind_850_uv_ms", "wind_500_uv_ms", "wind_250_uv_ms"):
                 r_uv = raob_obs.get(w_key)
@@ -438,20 +474,21 @@ def _blend_nowcast_into_station(
                 st["raob_weight"] = round(w_raob, 3)
                 st["raob_inv_strength_k"] = round(r_strength, 2)
 
-    if w_nowcast <= 0.02:
+    if w_sensor <= 0.02:
         return st
 
     # 2. Assimilate surface METAR / ASOS ceilometer, visibility, and boundary-layer LCL
-    if station_obs is not None and dist_km <= 65.0:
-        obs_dist_decay = math.exp(-dist_km / 45.0)
-        w_obs = min(0.88, w_nowcast * obs_dist_decay)
+    #    Uses true station distance `obs_dist_km` and runs even if GOES satellite is unavailable.
+    if station_obs is not None and obs_dist_km <= 65.0:
+        obs_dist_decay = math.exp(-obs_dist_km / 45.0)
+        w_obs = min(0.88, w_sensor * obs_dist_decay)
         st_elev_obs = float(station_obs.get("station_elevation_m", 0.0))
         elev_diff_m = abs(elev_m - st_elev_obs)
-        if station_obs.get("temp_c") is not None and dist_km <= 25.0 and elev_diff_m <= 240.0:
+        if station_obs.get("temp_c") is not None and obs_dist_km <= 25.0 and elev_diff_m <= 240.0:
             obs_t = float(station_obs["temp_c"]) - 0.0065 * (elev_m - st_elev_obs)
             st["temp_2m_c"] = round((1.0 - w_obs) * st["temp_2m_c"] + w_obs * obs_t, 2)
             rs["surface_temp_c"] = st["temp_2m_c"]
-        if station_obs.get("rh_pct") is not None and dist_km <= 25.0 and elev_diff_m <= 240.0:
+        if station_obs.get("rh_pct") is not None and obs_dist_km <= 25.0 and elev_diff_m <= 240.0:
             st["rh_2m_pct"] = round(
                 (1.0 - w_obs) * st["rh_2m_pct"] + w_obs * float(station_obs["rh_pct"]), 1
             )
@@ -461,19 +498,33 @@ def _blend_nowcast_into_station(
                 st["visibility_m"] = round(
                     (1.0 - w_obs) * st["visibility_m"] + w_obs * obs_vis_m, 0
                 )
-        if station_obs.get("aod_550nm_proxy") is not None:
+        if station_obs.get("aod_550nm_proxy") is not None and obs_dist_km <= 45.0 and elev_diff_m <= 450.0:
             rs["aod_550nm"] = round(
                 (1.0 - 0.55 * w_obs) * rs["aod_550nm"]
                 + 0.55 * w_obs * float(station_obs["aod_550nm_proxy"]),
                 3,
             )
-        if station_obs.get("lcl_asl_m") is not None and dist_km <= 25.0 and elev_diff_m <= 280.0:
+        if station_obs.get("lcl_asl_m") is not None and obs_dist_km <= 25.0 and elev_diff_m <= 280.0:
             st["lcl_asl_m"] = round(
                 (1.0 - w_obs) * st["lcl_asl_m"] + w_obs * float(station_obs["lcl_asl_m"]), 1
             )
+        # When GOES is unavailable, still assimilate nearby ASOS low cloud cover & ceilometer base into NWP
+        if goes_data is None and obs_dist_km <= 45.0:
+            has_sky = bool(
+                station_obs.get("cloud_layers")
+                or station_obs.get("visibility_m") is not None
+                or (station_obs.get("text_description") or "").strip().lower()
+                in ("clear", "sunny", "fair", "mostly clear", "few clouds")
+            )
+            if has_sky:
+                obs_low_pct = float(station_obs.get("low_cloud_fraction", 0.0)) * 100.0
+                w_lo_asos = min(0.75, 0.65 * w_obs)
+                st["cloud_low_pct"] = max(
+                    0, min(100, int(round((1.0 - w_lo_asos) * st["cloud_low_pct"] + w_lo_asos * obs_low_pct)))
+                )
 
     # 3. Assimilate 3-frame GOES-18/19 L2 (CCLC 5-layer + C13-C07 fog BTD + ACTP/ACHA/COD)
-    if goes_data is not None:
+    if goes_data is not None and w_nowcast > 0.02:
         adv = sample_advected_goes_state(
             goes_data,
             float(rs["lat"]),
@@ -503,7 +554,7 @@ def _blend_nowcast_into_station(
                 in ("clear", "sunny", "fair", "mostly clear", "few clouds")
             )
         )
-        if station_obs is not None and has_valid_sky_obs and dist_km <= 45.0:
+        if station_obs is not None and has_valid_sky_obs and obs_dist_km <= 45.0:
             obs_low_pct = float(station_obs.get("low_cloud_fraction", 0.0)) * 100.0
             obs_fog_pct = float(
                 station_obs.get("fog_cloud_fraction", station_obs.get("low_cloud_fraction", 0.0) * 0.65)
@@ -511,10 +562,10 @@ def _blend_nowcast_into_station(
             # Bottom-up laser ceilometer looks directly into the boundary layer without upper-cirrus/frontal masking
             if is_space_occluded:
                 base_asos_w = 0.56 + 0.32 * upper_shield
-                w_asos_used = base_asos_w * math.exp(-dist_km / 48.0)
+                w_asos_used = base_asos_w * math.exp(-obs_dist_km / 48.0)
             else:
                 base_asos_w = 0.56 if (sat_high_pct >= 55.0 and not has_cclc_ml) else (0.48 if sat_high_pct >= 60.0 else 0.38)
-                w_asos_used = base_asos_w * math.exp(-dist_km / 42.0)
+                w_asos_used = base_asos_w * math.exp(-obs_dist_km / 42.0)
             sat_low_pct = (1.0 - w_asos_used) * sat_low_pct + w_asos_used * obs_low_pct
             sat_fog_pct = (1.0 - w_asos_used) * sat_fog_pct + w_asos_used * obs_fog_pct
         elif raob_obs is not None and w_raob >= 0.35 and (sat_high_pct >= 55.0 or is_space_occluded):
@@ -559,12 +610,12 @@ def _blend_nowcast_into_station(
 
         ceil_asl = (
             float(station_obs["lowest_ceiling_asl_m"])
-            if (station_obs and station_obs.get("lowest_ceiling_asl_m") and dist_km <= 40.0)
+            if (station_obs and station_obs.get("lowest_ceiling_asl_m") and obs_dist_km <= 40.0)
             else None
         )
         fog_ceil_asl = (
             float(station_obs["fog_base_asl_m"])
-            if (station_obs and station_obs.get("fog_base_asl_m") and dist_km <= 40.0)
+            if (station_obs and station_obs.get("fog_base_asl_m") and obs_dist_km <= 40.0)
             else ceil_asl
         )
         is_cal_l2 = bool(goes_data.get("is_calibrated_l2", False))
@@ -1401,8 +1452,15 @@ def _build_64x64_multilayer_cloud_field(
 
     if station_obs is not None and station_obs.get("fog_base_asl_m") is not None:
         ceil_b = float(station_obs["fog_base_asl_m"])
-        d_origin_km = np.hypot(ex_grid, ny_grid)
-        w_ceil = 0.70 * np.exp(-d_origin_km / 28.0)
+        st_ex_km = 0.0
+        st_ny_km = 0.0
+        if station_obs.get("station_lat") is not None and station_obs.get("station_lon") is not None:
+            st_ny_km = (float(station_obs["station_lat"]) - center_lat) * 111.13292
+            st_ex_km = (float(station_obs["station_lon"]) - center_lon) * max(
+                22.0, 111.41284 * math.cos(math.radians(center_lat))
+            )
+        d_station_km = np.hypot(ex_grid - st_ex_km, ny_grid - st_ny_km)
+        w_ceil = 0.70 * np.exp(-d_station_km / 28.0)
         base_m = (1.0 - w_ceil) * base_m + w_ceil * ceil_b
         spatial_sources.append(f"{station_obs['station_id']} Ceilometer")
 
@@ -1660,6 +1718,9 @@ def _fuse_single_hybrid_grid_to_wire(
         g_mid_top = g_sp.get("mid_top_m", np.full_like(g_mid, 4800.0))
         g_hi_top = g_sp.get("high_top_m", np.full_like(g_hi, 9600.0))
         g_tau = np.clip(g_sp["tau_total"], 0.0, 32.0)
+        g_tau_low = np.clip(g_sp["tau_low"], 0.0, 30.0) if "tau_low" in g_sp else (g_tau * np.where(g_fog > 0.05, 0.72, 0.0))
+        g_tau_mid = np.clip(g_sp["tau_mid"], 0.0, 25.0) if "tau_mid" in g_sp else (g_mid * 4.5)
+        g_tau_high = np.clip(g_sp["tau_high"], 0.0, 14.0) if "tau_high" in g_sp else np.minimum(3.5, np.maximum(0.25 * g_hi, g_tau * 0.25))
 
         # Strengthened under-cirrus protection: when upper cirrus/mid shields GOES IR (`up_shield > 0.22`)
         # and GOES reports low < 38%, sharply suppress GOES low/BL weight so HRRR + RAOB carry the boundary layer!
@@ -1675,7 +1736,7 @@ def _fuse_single_hybrid_grid_to_wire(
         bl_cf = (1.0 - w_bl) * bl_cf + w_bl * g_fog
         has_g_ltop = (g_low >= 0.12) & (g_low_top > 130.0) & (g_low_top < 2600.0)
         bl_top_m = np.where(has_g_ltop, (1.0 - 0.35 * w_bl) * bl_top_m + (0.35 * w_bl) * g_low_top, bl_top_m)
-        bl_tau = (1.0 - 0.55 * w_bl) * bl_tau + (0.55 * w_bl) * np.minimum(26.0, g_tau * np.where(g_fog > 0.05, 0.72, 0.0))
+        bl_tau = (1.0 - 0.55 * w_bl) * bl_tau + (0.55 * w_bl) * np.minimum(26.0, g_tau_low * np.where(g_fog > 0.05, 1.0, 0.0))
 
         # Distribute GOES low/mid/high fractional updates onto the 9 stretched free-tropo slabs
         # anchored to GOES cloud-top altitude (`g_mid_top`, `g_hi_top`) when HRRR has a weak profile!
@@ -1700,7 +1761,7 @@ def _fuse_single_hybrid_grid_to_wire(
             h_rel = np.where(h_mid_peak > 0.05, layers_cf[k] / np.maximum(h_mid_peak, 0.05), g_rel)
             comb_rel = 0.55 * h_rel + 0.45 * g_rel
             layers_cf[k] = np.clip((1.0 - w_mi) * layers_cf[k] + w_mi * (g_mid * comb_rel), 0.0, 1.0)
-            layers_tau[k] = np.clip((1.0 - 0.45 * w_mi) * layers_tau[k] + (0.45 * w_mi) * (g_mid * comb_rel * 4.5), 0.0, 25.0)
+            layers_tau[k] = np.clip((1.0 - 0.45 * w_mi) * layers_tau[k] + (0.45 * w_mi) * (g_tau_mid * comb_rel), 0.0, 25.0)
 
         # High slabs (5..8: 5.8..12.5 km) guided by GOES ACHA `g_hi_top` (parallax-rectified!)
         h_hi_peak = np.max(layers_cf[5:9], axis=0)
@@ -1711,8 +1772,8 @@ def _fuse_single_hybrid_grid_to_wire(
             h_rel = np.where(h_hi_peak > 0.05, layers_cf[k] / np.maximum(h_hi_peak, 0.05), g_rel)
             comb_rel = 0.45 * h_rel + 0.55 * g_rel
             layers_cf[k] = np.clip((1.0 - w_hi) * layers_cf[k] + w_hi * (g_hi * comb_rel), 0.0, 1.0)
-            # Preserve realistic thin-cirrus COD (0.4..2.4) without inflating cirrus opacity
-            g_ci_tau = np.minimum(3.5, np.maximum(0.25 * g_hi, g_tau * 0.25)) * comb_rel
+            # Use jet-advected high-layer COD rather than low-level stratus optical depth!
+            g_ci_tau = np.minimum(4.5, np.maximum(0.25 * g_hi, g_tau_high)) * comb_rel
             layers_tau[k] = np.clip((1.0 - 0.50 * w_hi) * layers_tau[k] + (0.50 * w_hi) * g_ci_tau, 0.0, 25.0)
 
         resolved_conf = np.clip(np.maximum(resolved_conf, 0.65 + 0.35 * w_nowcast), 0.0, 1.0)
@@ -1728,7 +1789,14 @@ def _fuse_single_hybrid_grid_to_wire(
         u_1d = (np.arange(n, dtype=np.float32) + 0.5) / float(n) - 0.5
         ax_km = u_1d * (span_m / 1000.0)
         ex_g, ny_g = np.meshgrid(ax_km, ax_km, indexing="xy")
-        d_km = np.hypot(ex_g, ny_g)
+        st_ex_km = 0.0
+        st_ny_km = 0.0
+        if station_obs.get("station_lat") is not None and station_obs.get("station_lon") is not None:
+            st_ny_km = (float(station_obs["station_lat"]) - center_lat) * 111.13292
+            st_ex_km = (float(station_obs["station_lon"]) - center_lon) * max(
+                22.0, 111.41284 * math.cos(math.radians(center_lat))
+            )
+        d_km = np.hypot(ex_g - st_ex_km, ny_g - st_ny_km)
         w_ceil = (0.70 * np.exp(-d_km / 28.0)).astype(np.float32)
         bl_base_m = (1.0 - w_ceil) * bl_base_m + w_ceil * ceil_b
 
@@ -2098,7 +2166,7 @@ def solve_weather_and_corridor(
                 15.0,
                 is_coastal,
                 obs_query_utc,
-                enable_multilayer_goes,
+                enable_multilayer_fusion=enable_multilayer_goes,
             )
             if should_query_live_obs
             else None
@@ -2115,19 +2183,28 @@ def solve_weather_and_corridor(
             if should_query_raob
             else None
         )
-        nwp_bundle = f_nwp.result()
+        nwp_bundle = f_nwp.result(timeout=45.0)
         hrrr_s3_by_hr: dict[int, dict[str, Any]] = {}
         for h_req, fut_h in f_hrrr_map.items():
             try:
-                res_h = fut_h.result()
+                res_h = fut_h.result(timeout=40.0)
                 if res_h and res_h.get("ok"):
                     hrrr_s3_by_hr[h_req] = res_h
             except Exception:
                 pass
         hrrr_s3_data = hrrr_s3_by_hr.get(primary_hr_idx)
-        station_obs = f_obs.result() if f_obs else None
-        goes_data = f_goes.result() if f_goes else None
-        raob_obs = f_raob.result() if f_raob else None
+        try:
+            station_obs = f_obs.result(timeout=20.0) if f_obs else None
+        except Exception:
+            station_obs = None
+        try:
+            goes_data = f_goes.result(timeout=35.0) if f_goes else None
+        except Exception:
+            goes_data = None
+        try:
+            raob_obs = f_raob.result(timeout=25.0) if f_raob else None
+        except Exception:
+            raob_obs = None
 
     if not nwp_bundle["ok"]:
         hrrr_ok = bool(
@@ -2241,26 +2318,38 @@ def solve_weather_and_corridor(
     def _model_lmh_at_hr(
         suffix: str, hr_idx: int, fallback_low: int, fallback_mid: int, fallback_high: int
     ) -> tuple[int, int, int, bool]:
-        if suffix == "ncep_hrrr_conus" and has_hrrr_s3 and hrrr_s3_st0 is not None and abs(hr_idx - primary_hr_idx) <= 2:
-            s3_lo = int(hrrr_s3_st0["cloud_low_pct"])
-            s3_mi = int(hrrr_s3_st0["cloud_mid_pct"])
-            s3_hi = int(hrrr_s3_st0["cloud_high_pct"])
-            if hr_idx == primary_hr_idx:
+        if suffix == "ncep_hrrr_conus" and has_hrrr_s3 and hrrr_s3_st0 is not None:
+            # Prefer exact HRRR S3 bracket hour when fetched for `hr_idx` instead of smearing primary hour
+            h_exact = hrrr_s3_by_hr.get(hr_idx)
+            if h_exact and h_exact.get("ok") and h_exact.get("stations"):
+                h_st_ex = h_exact["stations"][0]
+                if "cloud_low_pct" in h_st_ex and "cloud_mid_pct" in h_st_ex and "cloud_high_pct" in h_st_ex:
+                    return (
+                        int(round(float(h_st_ex["cloud_low_pct"]))),
+                        int(round(float(h_st_ex["cloud_mid_pct"]))),
+                        int(round(float(h_st_ex["cloud_high_pct"]))),
+                        True,
+                    )
+            if abs(hr_idx - primary_hr_idx) <= 2:
+                s3_lo = int(hrrr_s3_st0["cloud_low_pct"])
+                s3_mi = int(hrrr_s3_st0["cloud_mid_pct"])
+                s3_hi = int(hrrr_s3_st0["cloud_high_pct"])
+                if hr_idx == primary_hr_idx:
+                    return s3_lo, s3_mi, s3_hi, True
+                arr_lo_chk = mm_h.get(f"cloud_cover_low_{suffix}") or []
+                if any(v is not None for v in arr_lo_chk):
+                    m_idx_h = max(0, min(23, hr_idx + mm_hr_shift))
+                    w_s3 = 0.75 if abs(hr_idx - primary_hr_idx) == 1 else 0.45
+                    om_lo = _safe_arr_val(mm_h, f"cloud_cover_low_{suffix}", m_idx_h, s3_lo)
+                    om_mi = _safe_arr_val(mm_h, f"cloud_cover_mid_{suffix}", m_idx_h, s3_mi)
+                    om_hi = _safe_arr_val(mm_h, f"cloud_cover_high_{suffix}", m_idx_h, s3_hi)
+                    return (
+                        int(round(w_s3 * s3_lo + (1.0 - w_s3) * om_lo)),
+                        int(round(w_s3 * s3_mi + (1.0 - w_s3) * om_mi)),
+                        int(round(w_s3 * s3_hi + (1.0 - w_s3) * om_hi)),
+                        True,
+                    )
                 return s3_lo, s3_mi, s3_hi, True
-            arr_lo_chk = mm_h.get(f"cloud_cover_low_{suffix}") or []
-            if any(v is not None for v in arr_lo_chk):
-                m_idx_h = max(0, min(23, hr_idx + mm_hr_shift))
-                w_s3 = 0.75 if abs(hr_idx - primary_hr_idx) == 1 else 0.45
-                om_lo = _safe_arr_val(mm_h, f"cloud_cover_low_{suffix}", m_idx_h, s3_lo)
-                om_mi = _safe_arr_val(mm_h, f"cloud_cover_mid_{suffix}", m_idx_h, s3_mi)
-                om_hi = _safe_arr_val(mm_h, f"cloud_cover_high_{suffix}", m_idx_h, s3_hi)
-                return (
-                    int(round(w_s3 * s3_lo + (1.0 - w_s3) * om_lo)),
-                    int(round(w_s3 * s3_mi + (1.0 - w_s3) * om_mi)),
-                    int(round(w_s3 * s3_hi + (1.0 - w_s3) * om_hi)),
-                    True,
-                )
-            return s3_lo, s3_mi, s3_hi, True
         arr_tot = mm_h.get(f"cloud_cover_{suffix}") or []
         arr_lo = mm_h.get(f"cloud_cover_low_{suffix}") or []
         if not any(v is not None for v in arr_tot) and not any(v is not None for v in arr_lo):
@@ -2339,10 +2428,20 @@ def solve_weather_and_corridor(
 
     decay_tau_hr = max(0.5, float(cal["nowcast_decay_hours"]))
     max_ens_w = max(0.0, min(0.96, float(cal["nowcast_max_ensemble_weight"])))
+    has_any_surface_or_raob = (station_obs is not None) or (raob_obs is not None)
     if has_live_nowcast and is_today_or_near:
         base_w_now = 1.0 / (1.0 + (max(0.0, lead_hours) / decay_tau_hr) ** 1.8)
     else:
         base_w_now = 0.0
+    # Independent observation weight for RAOB & METAR so a GOES outage never disables them
+    if has_any_surface_or_raob and is_today_or_near and model_engine in ("ensemble", "nowcast"):
+        w_obs_fallback_primary = (
+            0.94
+            if is_historical_truth_replay
+            else (max_ens_w / (1.0 + (max(0.0, lead_hours) / decay_tau_hr) ** 1.8))
+        )
+    else:
+        w_obs_fallback_primary = 0.0
 
     if is_historical_truth_replay and has_live_nowcast and model_engine in ("ensemble", "nowcast"):
         w_nowcast_primary = 0.94
@@ -2523,6 +2622,16 @@ def solve_weather_and_corridor(
         else:
             w_hr_now = 0.0
 
+        if has_any_surface_or_raob and min_hr_lead <= hr_lead_hr <= 4.5 and model_engine in ("ensemble", "nowcast"):
+            eff_lead_o = abs(hr_lead_hr) if is_historical_truth_replay else max(0.0, hr_lead_hr)
+            w_hr_obs_fallback = (
+                0.94
+                if (is_historical_truth_replay and abs(hr_lead_hr) <= 0.75)
+                else (max_ens_w / (1.0 + (eff_lead_o / decay_tau_hr) ** 1.8))
+            )
+        else:
+            w_hr_obs_fallback = 0.0
+
         h_left, h_right, h_alpha = (
             _interpolate_hrrr_bracket_dict(valid_hrrr_by_hr, hr)
             if use_hrrr_s3_sounding
@@ -2625,6 +2734,7 @@ def solve_weather_and_corridor(
                 w_hr_now,
                 raob_obs=raob_obs,
                 is_coastal_loc=pt_is_coastal,
+                w_obs_fallback=w_hr_obs_fallback,
             )
             rust_stations_hr.append(snd["rust_station"])
             if idx_pt in primary_idx_set:
@@ -2848,11 +2958,13 @@ def solve_weather_and_corridor(
 
     primary_col_aod = (
         0.65 * float(st0["rust_station"]["aod_550nm"])
-        + 0.35 * float(nwp_bundle["aod_100km_24h"][primary_hr_idx])
+        + 0.35 * float(nwp_bundle["aod_100km_24h"][primary_api_hr])
     )
 
     def _normalize_corridor_ray_pct(
-        ray_doc: dict[str, Any], col_aod_550: float = primary_col_aod
+        ray_doc: dict[str, Any],
+        col_aod_550: float = primary_col_aod,
+        epistemic_sigma_override: float | None = None,
     ) -> tuple[int, int, int, int, int]:
         c_rgb = ray_doc.get("clear_sky_rgb") or [0.0, 0.0, 0.0]
         clear_photopic = 0.24 * float(c_rgb[0]) + 0.68 * float(c_rgb[1]) + 0.08 * float(c_rgb[2])
@@ -2878,8 +2990,9 @@ def solve_weather_and_corridor(
         q50_sub = max(q10_sub, min(99.0, p50_rel * 100.0))
         q90_sub = max(q50_sub, min(99.0, p90_rel * 100.0))
 
-        if terr_vis > 0.05 and epistemic_sigma_pct > 0.05:
-            epi_eff = epistemic_sigma_pct * terr_vis
+        epi_sigma_use = epistemic_sigma_pct if epistemic_sigma_override is None else float(epistemic_sigma_override)
+        if terr_vis > 0.05 and epi_sigma_use > 0.05:
+            epi_eff = epi_sigma_use * terr_vis
             center_q = 0.55 * q50_sub + 0.45 * e_f
             lo_half = math.hypot(max(0.0, center_q - q10_sub), epi_eff)
             hi_half = math.hypot(max(0.0, q90_sub - center_q), epi_eff)
@@ -3208,6 +3321,7 @@ def solve_weather_and_corridor(
             w_nowcast_primary,
             raob_obs=raob_obs,
             is_coastal_loc=t_coastal,
+            w_obs_fallback=w_obs_fallback_primary,
         )
         east_km_val = [-11.0, -5.5, 0.0, 5.5, 11.0][pos_i]
         t_fog_ft = int(round(tsnd["inv_top_asl_m"] * 3.28084))
@@ -3497,8 +3611,10 @@ def solve_weather_and_corridor(
         hrrr_s3_meta=hrrr_s3_data if has_hrrr_s3 else None,
     )
 
+    _cal_bundle = load_calibration_bundle()
     hourly_timeline: list[dict[str, Any]] = []
     for hr in range(24):
+        ahr_h = max(0, min(23, hr + api_hr_shift))
         snd_h = hourly_soundings_0km[hr]
         r_out = hourly_rust_results[hr] if hr < len(hourly_rust_results) else None
         h_ray = (r_out or {}).get("ray") or {}
@@ -3506,11 +3622,8 @@ def solve_weather_and_corridor(
         h_blk = h_ray.get("dominant_blocker") or {}
         hr_col_aod = (
             0.65 * float(snd_h["rust_station"]["aod_550nm"])
-            + 0.35 * float(nwp_bundle["aod_100km_24h"][hr])
+            + 0.35 * float(nwp_bundle["aod_100km_24h"][ahr_h])
         )
-        h_exp_pct, h_prob_pct, h_p10, h_p50, h_p90 = _normalize_corridor_ray_pct(h_ray, hr_col_aod)
-        h_kelvin = int(round(float(h_ray.get("beam_color_kelvin") or 5400.0)))
-        h_glow = int(round(float(h_canv.get("composite_canvas_score") or 40.0)))
 
         hr_dt_loc = dt.datetime(req_date.year, req_date.month, req_date.day, hr, 30, tzinfo=tz_obj)
         hr_lead = (hr_dt_loc.astimezone(dt.timezone.utc) - now_utc).total_seconds() / 3600.0
@@ -3536,6 +3649,42 @@ def solve_weather_and_corridor(
         if not ok_mh and ok_mg:
             mh_lo, mh_mi, mh_hi = mg_lo, mg_mi, mg_hi
 
+        hr_spread_lo = max(mh_lo, me_lo, ma_lo) - min(mh_lo, me_lo, ma_lo)
+        hr_spread_hi = max(mh_hi, me_hi, ma_hi) - min(mh_hi, me_hi, ma_hi)
+        hr_model_dis = 0.65 * hr_spread_lo + 0.35 * hr_spread_hi
+        hr_epi_sigma = max(
+            0.0,
+            min(
+                32.0,
+                float(cal["epistemic_base_spread_pct"])
+                + float(cal["epistemic_lead_slope_pct_per_hr"]) * min(18.0, max(0.0, hr_lead))
+                + float(cal["epistemic_model_spread_gain"]) * hr_model_dis,
+            ),
+        )
+        h_exp_pct, h_prob_pct, h_p10, h_p50, h_p90 = _normalize_corridor_ray_pct(
+            h_ray, hr_col_aod, epistemic_sigma_override=hr_epi_sigma
+        )
+        h_kelvin = int(round(float(h_ray.get("beam_color_kelvin") or 5400.0)))
+        h_glow = int(round(float(h_canv.get("composite_canvas_score") or 40.0)))
+
+        if goes_data is not None and w_hr > 0.04:
+            adv_hr = sample_advected_goes_state(
+                goes_data,
+                lat,
+                lon,
+                min(220.0, max(0.0, hr_lead * 60.0)),
+                snd_h["wind_850_uv_ms"],
+                snd_h["wind_500_uv_ms"],
+                snd_h["wind_250_uv_ms"],
+            )
+            hr_now_lmh = (
+                int(round(adv_hr["low_cf"] * 100.0)),
+                int(round(adv_hr["mid_cf"] * 100.0)),
+                int(round(adv_hr["high_cf"] * 100.0)),
+            )
+        else:
+            hr_now_lmh = (mh_lo, mh_mi, mh_hi)
+
         hr_fluid_params = _build_fluid_params_from_sounding(snd_h, is_coastal, seed_int + hr)
         hr_layers = _build_atmospheric_layers_provenance(
             snd_h,
@@ -3546,17 +3695,17 @@ def solve_weather_and_corridor(
             w_nowcast=w_hr,
             has_live_nowcast=bool(has_live_nowcast and w_hr > 0.04),
             goes_data=goes_data if w_hr > 0.04 else None,
-            station_obs=station_obs if w_hr > 0.04 else None,
-            raob_obs=raob_obs if w_hr > 0.04 else None,
+            station_obs=station_obs if (w_hr > 0.04 or (has_any_surface_or_raob and min_hr_l <= hr_lead <= 4.5)) else None,
+            raob_obs=raob_obs if (w_hr > 0.04 or (has_any_surface_or_raob and min_hr_l <= hr_lead <= 4.5)) else None,
             has_hrrr=ok_mh,
             hrrr_lmh=(mh_lo, mh_mi, mh_hi),
             ecmwf_lmh=(me_lo, me_mi, me_hi),
             aifs_lmh=(ma_lo, ma_mi, ma_hi),
             gfs_lmh=(mg_lo, mg_mi, mg_hi),
-            nowcast_lmh=(nowcast_low, nowcast_mid, nowcast_high),
+            nowcast_lmh=hr_now_lmh,
             is_historical_truth_replay=is_historical_truth_replay,
             hindcast_lead_days=hindcast_lead_days,
-            hrrr_s3_meta=hrrr_s3_data if (has_hrrr_s3 and abs(hr - primary_hr_idx) <= 2) else None,
+            hrrr_s3_meta=hrrr_s3_by_hr.get(hr) or (hrrr_s3_data if (has_hrrr_s3 and abs(hr - primary_hr_idx) <= 2) else None),
         )
 
         hr_sun_el = float((r_out or {}).get("sun_el_deg") or 0.0)
@@ -3568,11 +3717,30 @@ def solve_weather_and_corridor(
         hr_inv_dt_f = float(snd_h.get("inv_jump_k", 0.0)) * 1.8
         hr_disk_vis = float(h_ray.get("terrain_disk_visibility", 1.0))
 
+        # Apply consistent OOS transmittance calibration to hourly daylight entries so primary
+        # and hourly_timeline light_archetypes share a single calibrated probability basis.
+        if _cal_bundle is not None and hr_sun_el > -1.0 and hr_disk_vis > 0.05:
+            _t_cal_hr = _cal_bundle[0]
+            hc_p10, hc_p50, hc_p90 = _t_cal_hr.predict_one(
+                raw_exp_pct=float(h_exp_pct),
+                raw_p10_pct=float(h_p10),
+                raw_p90_pct=float(h_p90),
+                cloud_low_pct=float(snd_h["cloud_low_pct"]),
+                cloud_mid_pct=float(snd_h["cloud_mid_pct"]),
+                cloud_high_pct=float(snd_h["cloud_high_pct"]),
+                is_coastal=bool(is_coastal),
+                lead_hours=max(0.0, float(hr_lead)),
+            )
+            arch_p10, arch_p50, arch_p90 = float(hc_p10), float(hc_p50), float(hc_p90)
+        else:
+            hc_p10, hc_p50, hc_p90 = float(h_p10), float(h_p50), float(h_p90)
+            arch_p10, arch_p50, arch_p90 = float(h_p10), float(h_p50), float(h_p90)
+
         hr_light_archetypes = compute_light_archetypes(
             sun_el_deg=hr_sun_el,
-            p10_pct=float(h_p10),
-            p50_pct=float(h_p50),
-            p90_pct=float(h_p90),
+            p10_pct=arch_p10,
+            p50_pct=arch_p50,
+            p90_pct=arch_p90,
             cloud_low_pct=float(snd_h["cloud_low_pct"]),
             cloud_mid_pct=float(snd_h["cloud_mid_pct"]),
             cloud_high_pct=float(snd_h["cloud_high_pct"]),
@@ -3614,6 +3782,9 @@ def solve_weather_and_corridor(
                 "p10_pct": h_p10,
                 "p50_pct": h_p50,
                 "p90_pct": h_p90,
+                "calibrated_p10_pct": round(hc_p10, 1),
+                "calibrated_p50_pct": round(hc_p50, 1),
+                "calibrated_p90_pct": round(hc_p90, 1),
                 "kelvin": h_kelvin,
                 "canvas_glow_score": h_glow,
                 "blocker_label": h_blk.get("blocker_type") or "clear",
@@ -3750,12 +3921,15 @@ def solve_weather_and_corridor(
             trust_parts.append(raw_sat.split(" ")[0])
     if station_obs and station_obs.get("station_id"):
         asos_id = str(station_obs["station_id"])
-        asos_vis = station_obs.get("visibility_mi")
-        asos_ceil = station_obs.get("ceiling_ft")
+        asos_vis = station_obs.get("visibility_miles")
+        if asos_vis is None:
+            asos_vis = station_obs.get("visibility_mi")
+        asos_ceil_m = station_obs.get("lowest_ceiling_asl_m")
+        asos_ceil = (float(asos_ceil_m) * 3.28084) if asos_ceil_m is not None else station_obs.get("ceiling_ft")
         if asos_ceil is not None:
-            trust_parts.append(f"{asos_id} ceil {int(round(asos_ceil)):,}ft")
+            trust_parts.append(f"{asos_id} ceil {int(round(float(asos_ceil))):,}ft")
         elif asos_vis is not None:
-            trust_parts.append(f"{asos_id} {asos_vis:.0f}mi")
+            trust_parts.append(f"{asos_id} {float(asos_vis):.0f}mi")
         else:
             trust_parts.append(asos_id)
 
@@ -3785,9 +3959,10 @@ def solve_weather_and_corridor(
         a_ray = r_arc.get("ray") or {}
         a_blk = a_ray.get("dominant_blocker") or {}
         a_snd = hourly_soundings_0km[hr_arc]
+        ahr_arc = max(0, min(23, hr_arc + api_hr_shift))
         a_col_aod = (
             0.65 * float(a_snd["rust_station"]["aod_550nm"])
-            + 0.35 * float(nwp_bundle["aod_100km_24h"][hr_arc])
+            + 0.35 * float(nwp_bundle["aod_100km_24h"][ahr_arc])
         )
         a_exp, a_prob, a_p10, a_p50, a_p90 = _normalize_corridor_ray_pct(a_ray, a_col_aod)
         a_disk = float(a_ray.get("terrain_disk_visibility", 1.0))
@@ -3852,7 +4027,6 @@ def solve_weather_and_corridor(
     }
 
     calibrated_probabilities: dict[str, Any] | None = None
-    _cal_bundle = load_calibration_bundle()
     if _cal_bundle is not None:
         _t_cal, _i_cal = _cal_bundle
         _cal_lead_h = max(0.0, float(lead_hours))
@@ -3871,7 +4045,7 @@ def solve_weather_and_corridor(
             lead_hours=_cal_lead_h,
         )
         calibrated_probabilities = {
-            "schema_version": "cal_v1",
+            "schema_version": "cal_v2",
             "transmittance_p10_pct": round(_c_p10, 1),
             "transmittance_p50_pct": round(_c_p50, 1),
             "transmittance_p90_pct": round(_c_p90, 1),
@@ -3893,6 +4067,7 @@ def solve_weather_and_corridor(
             if calibrated_probabilities is not None
             else None
         ),
+        fog_pct=float(fluid_atmosphere_params.get("fogCloudPct", st0["cloud_low_pct"])),
     )
     inversion_model.update(
         {

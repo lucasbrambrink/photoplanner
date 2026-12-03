@@ -450,6 +450,7 @@ def compute_light_archetypes(
         "ranked_ids": ranked_ids,
         "probabilities": probs_int,
         "probabilities_exact": probs_exact,
+        "calibration_status": "heuristic_model_derived",
     }
 
     if not compact:

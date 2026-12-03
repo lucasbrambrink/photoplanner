@@ -38,11 +38,48 @@ def _open_meteo_url(host_prefix: str, path_and_query: str) -> str:
 
 
 _MEM_CACHE: dict[str, tuple[float, dict[str, Any]]] = {}
+_MEM_LOCK = threading.Lock()
+_MEM_CACHE_MAX = 64
 _MEM_TTL_SECONDS = 1800.0  # 30 minutes (matches HRRR/IFS hourly update cadence)
 _PACING_LOCK = threading.Lock()
 _LAST_REQ_TS = 0.0
+_COOLDOWN_LOCK = threading.Lock()
 _HOST_429_COOLDOWN_UNTIL: dict[str, float] = {}
 _HOST_429_COOLDOWN_SECONDS = 75.0
+
+
+def _mem_cache_get(key: str, now_mono: float, is_historical: bool) -> dict[str, Any] | None:
+    with _MEM_LOCK:
+        entry = _MEM_CACHE.get(key)
+        if entry is None:
+            return None
+        ts, cached = entry
+        if is_historical or (now_mono - ts < _MEM_TTL_SECONDS):
+            return cached
+        _MEM_CACHE.pop(key, None)
+        return None
+
+
+def _mem_cache_put(key: str, now_mono: float, val: dict[str, Any]) -> None:
+    with _MEM_LOCK:
+        if key not in _MEM_CACHE and len(_MEM_CACHE) >= _MEM_CACHE_MAX:
+            oldest_k = min(_MEM_CACHE, key=lambda k: _MEM_CACHE[k][0])
+            _MEM_CACHE.pop(oldest_k, None)
+        _MEM_CACHE[key] = (now_mono, val)
+
+
+def _atomic_write_text(dest: Path, text: str) -> None:
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    tmp = dest.parent / f".{dest.name}.{os.getpid()}.{threading.get_ident()}.tmp"
+    try:
+        tmp.write_text(text, encoding="utf-8")
+        os.replace(tmp, dest)
+    except Exception:
+        try:
+            tmp.unlink(missing_ok=True)
+        except Exception:
+            pass
+        raise
 
 # 13 sensibly backed-off distances (km) along the primary 0-380 km solar corridor (for >48h / non-CONUS NWP fallback)
 CORRIDOR_DISTANCES_KM: list[float] = [
@@ -77,17 +114,40 @@ ARCHIVE_REANALYSIS_VARS = (
 )
 
 
-def local_tz_for_lon(lon: float) -> tuple[ZoneInfo, str]:
-    """Resolves IANA timezone for US/Pacific, Mountain, Central, Eastern, or UTC fallback."""
-    if -128.0 <= lon < -114.2:
-        return ZoneInfo("America/Los_Angeles"), "America/Los_Angeles"
-    if -114.2 <= lon < -102.0:
-        return ZoneInfo("America/Denver"), "America/Denver"
-    if -102.0 <= lon < -87.0:
-        return ZoneInfo("America/Chicago"), "America/Chicago"
-    if -87.0 <= lon < -65.0:
-        return ZoneInfo("America/New_York"), "America/New_York"
-    return ZoneInfo("UTC"), "UTC"
+def local_tz_for_lon(lon: float, lat: float | None = None) -> tuple[dt.tzinfo, str]:
+    """
+    Resolves IANA timezone for US/Pacific, Arizona (no DST), Mountain, Central, Eastern,
+    Alaska, Hawaii, or a proper longitude-based fixed-offset timezone outside the US.
+    """
+    if lat is not None:
+        if 18.0 <= lat <= 23.0 and -161.0 <= lon <= -154.0:
+            return ZoneInfo("Pacific/Honolulu"), "Pacific/Honolulu"
+        if 51.0 <= lat <= 72.0 and -170.0 <= lon <= -129.5:
+            return ZoneInfo("America/Anchorage"), "America/Anchorage"
+        if 31.3 <= lat <= 37.0 and -114.8 <= lon <= -109.05:
+            return ZoneInfo("America/Phoenix"), "America/Phoenix"
+    else:
+        if -161.0 <= lon <= -154.0:
+            return ZoneInfo("Pacific/Honolulu"), "Pacific/Honolulu"
+        if -170.0 <= lon < -128.0:
+            return ZoneInfo("America/Anchorage"), "America/Anchorage"
+
+    in_conus_lat = (lat is None) or (24.0 <= lat <= 50.5)
+    if in_conus_lat:
+        if -128.0 <= lon < -114.2:
+            return ZoneInfo("America/Los_Angeles"), "America/Los_Angeles"
+        if -114.2 <= lon < -102.0:
+            return ZoneInfo("America/Denver"), "America/Denver"
+        if -102.0 <= lon < -87.0:
+            return ZoneInfo("America/Chicago"), "America/Chicago"
+        if -87.0 <= lon < -65.0:
+            return ZoneInfo("America/New_York"), "America/New_York"
+
+    offset_h = max(-12, min(14, int(round(lon / 15.0))))
+    if offset_h == 0:
+        return dt.timezone.utc, "UTC"
+    tz_name = f"Etc/GMT{-offset_h:+d}"
+    return dt.timezone(dt.timedelta(hours=offset_h)), tz_name
 
 
 def offset_lat_lon_km(lat: float, lon: float, east_km: float, north_km: float) -> tuple[float, float]:
@@ -110,7 +170,8 @@ def _get_json(url: str, timeout: float = 10.0) -> Any:
 
     host = urllib.parse.urlsplit(url).netloc or "open-meteo"
     now_chk = time.monotonic()
-    cooldown_until = _HOST_429_COOLDOWN_UNTIL.get(host, 0.0)
+    with _COOLDOWN_LOCK:
+        cooldown_until = _HOST_429_COOLDOWN_UNTIL.get(host, 0.0)
     if now_chk < cooldown_until:
         rem = int(max(1.0, cooldown_until - now_chk))
         raise urllib.error.HTTPError(
@@ -140,14 +201,16 @@ def _get_json(url: str, timeout: float = 10.0) -> Any:
                         try:
                             hdr_val = float(retry_hdr)
                             if hdr_val > 6.0:
-                                _HOST_429_COOLDOWN_UNTIL[host] = time.monotonic() + min(120.0, hdr_val)
+                                with _COOLDOWN_LOCK:
+                                    _HOST_429_COOLDOWN_UNTIL[host] = time.monotonic() + min(120.0, hdr_val)
                                 raise
                             wait_s = max(wait_s, hdr_val)
                         except ValueError:
                             pass
                     time.sleep(min(4.0, wait_s))
                     continue
-                _HOST_429_COOLDOWN_UNTIL[host] = time.monotonic() + _HOST_429_COOLDOWN_SECONDS
+                with _COOLDOWN_LOCK:
+                    _HOST_429_COOLDOWN_UNTIL[host] = time.monotonic() + _HOST_429_COOLDOWN_SECONDS
                 raise
             if exc.code in (502, 503, 504) and attempt < 2:
                 time.sleep(1.2 * (attempt + 1) + random.uniform(0.1, 0.3))
@@ -206,7 +269,7 @@ def extract_hour_sounding(
     h = point_doc.get("hourly") or {}
     raw_elev = point_doc.get("elevation")
     elev_m = float(raw_elev) if raw_elev is not None else (0.0 if is_coastal else 1200.0)
-    if (is_coastal and dist_km >= 8.0 and lon < -122.45) or (31.5 <= lat <= 42.5 and lon < -124.45):
+    if is_coastal and 0.0 <= elev_m <= 5.0:
         elev_m = 0.0
 
     t2m_c = _safe_arr_val(h, "temperature_2m", hour_idx, 14.0 - 0.006 * elev_m)
@@ -301,11 +364,18 @@ def extract_hour_sounding(
         # Elevated coastal peaks (e.g. Mt. Tamalpais 784 m, Montara Mtn 578 m) frequently poke ABOVE
         # shallow 250–700 m marine stratus decks (`rh975/rh950` moist while `rh925/summit` is dry).
         t_above_max = max(above_sfc_low_temps) if above_sfc_low_temps else t2m_c
-        inv_jump_k = max(
-            0.0,
-            t_above_max - t2m_c,
-            max(t925, t850) - t950 + (1.2 if rh975 >= 78.0 and rh925 < 55.0 else 0.0),
-        )
+        aloft_jump = 0.0
+        if z950_est > elev_m + 15.0:
+            upper_above_950 = [
+                t_val for z_val, t_val in ((z925, t925), (z850, t850)) if z_val > elev_m + 15.0
+            ]
+            if upper_above_950:
+                aloft_jump = max(upper_above_950) - t950 + (
+                    1.2 if rh975 >= 78.0 and rh925 < 55.0 else 0.0
+                )
+        elif z925 > elev_m + 15.0 and z850 > elev_m + 15.0:
+            aloft_jump = t850 - t925
+        inv_jump_k = max(0.0, t_above_max - t2m_c, aloft_jump)
         z925_eff = max(720.0, z925)
         z850_eff = max(1350.0, z850)
         if elev_m >= 350.0 and rh2m >= 85.0 and rh975 < 75.0:
@@ -996,7 +1066,7 @@ def fetch_24h_corridor_and_models(
     When `is_historical` and `hindcast_lead_days >= 1`, queries Open-Meteo's Previous Runs API
     (`previous_day1..7`) to reconstruct the genuine forecast issued `24h..168h` prior!
     """
-    tz_obj, tz_name = local_tz_for_lon(lon)
+    tz_obj, tz_name = local_tz_for_lon(lon, lat=lat)
     today_local = dt.datetime.now(tz_obj).date()
     try:
         req_date = dt.date.fromisoformat(date_str)
@@ -1013,10 +1083,9 @@ def fetch_24h_corridor_and_models(
         f"{primary_az_deg:.0f}:{conjugate_az_deg:.0f}{lead_tag}"
     )
     now_mono = time.monotonic()
-    if cache_key in _MEM_CACHE:
-        ts, cached = _MEM_CACHE[cache_key]
-        if is_historical or (now_mono - ts < _MEM_TTL_SECONDS):
-            return cached
+    mem_hit = _mem_cache_get(cache_key, now_mono, is_historical)
+    if mem_hit is not None:
+        return mem_hit
 
     disk_path = NWP_CACHE_DIR / f"{cache_key.replace(':', '_')}.json"
     if disk_path.exists():
@@ -1024,18 +1093,25 @@ def fetch_24h_corridor_and_models(
             age_s = time.time() - disk_path.stat().st_mtime
             if is_historical or age_s < _MEM_TTL_SECONDS:
                 cached = json.loads(disk_path.read_text(encoding="utf-8"))
-                if cached.get("ok") and (not is_historical or cached.get("multimodel_doc") is not None):
-                    _MEM_CACHE[cache_key] = (now_mono, cached)
+                if cached.get("ok") and (
+                    not is_historical
+                    or days_delta < -1500
+                    or cached.get("multimodel_doc") is not None
+                ):
+                    _mem_cache_put(cache_key, now_mono, cached)
                     return cached
         except Exception:
             pass
+
+    doy_req = req_date.timetuple().tm_yday
+    seasonal_ozone_du = round(302.0 + 22.0 * math.cos(2.0 * math.pi * (doy_req - 95) / 365.0), 1)
 
     if eff_lead_days > 0:
         base_bundle = fetch_24h_corridor_and_models(
             lat, lon, date_str, primary_az_deg, conjugate_az_deg, is_coastal=is_coastal, hindcast_lead_days=0
         )
         if base_bundle.get("ok"):
-            tz_enc_prev = tz_name.replace("/", "%2F")
+            tz_enc_prev = tz_name.replace("/", "%2F").replace("+", "%2B")
             try:
                 applied = _apply_previous_runs_hindcast(
                     base_bundle["point_docs"],
@@ -1049,17 +1125,25 @@ def fetch_24h_corridor_and_models(
                 )
                 if applied is not None:
                     prev_docs, prev_mm, prev_label = applied
+                    # Use clean climatological/neutral baseline aerosols so Day-0 CAMS analysis
+                    # never leaks into +24h/+72h historical hindcasts.
                     hind_res = {
                         **base_bundle,
                         "hindcast_lead_days": eff_lead_days,
                         "source_label": prev_label,
                         "point_docs": prev_docs,
                         "multimodel_doc": prev_mm or {"hourly": {}},
+                        "has_live_aq": False,
+                        "aod_0km_24h": [0.07] * 24,
+                        "aod_100km_24h": [0.07] * 24,
+                        "pm25_24h": [4.5] * 24,
+                        "dust_24h": [3.0] * 24,
+                        "angstrom_24h": [0.92 if is_coastal else 1.25] * 24,
+                        "ozone_du_24h": [seasonal_ozone_du] * 24,
                     }
-                    _MEM_CACHE[cache_key] = (now_mono, hind_res)
-                    NWP_CACHE_DIR.mkdir(parents=True, exist_ok=True)
+                    _mem_cache_put(cache_key, now_mono, hind_res)
                     try:
-                        disk_path.write_text(json.dumps(hind_res), encoding="utf-8")
+                        _atomic_write_text(disk_path, json.dumps(hind_res))
                     except Exception:
                         pass
                     return hind_res
@@ -1072,7 +1156,7 @@ def fetch_24h_corridor_and_models(
     lats_csv = ",".join(f"{c[1]:.4f}" for c in coords)
     lons_csv = ",".join(f"{c[2]:.4f}" for c in coords)
     d_iso = req_date.isoformat()
-    tz_enc = tz_name.replace("/", "%2F")
+    tz_enc = tz_name.replace("/", "%2F").replace("+", "%2B")
 
     def _fetch_corridor_batch() -> tuple[list[dict[str, Any]], str]:
         if not is_historical:
@@ -1176,18 +1260,19 @@ def fetch_24h_corridor_and_models(
         try:
             stale_cached = json.loads(disk_path.read_text(encoding="utf-8"))
             if stale_cached.get("ok"):
-                _MEM_CACHE[cache_key] = (now_mono, stale_cached)
+                _mem_cache_put(cache_key, now_mono, stale_cached)
                 return stale_cached
         except Exception:
             pass
 
-    # Parse 24-hour CAMS aerosol & ozone time series
+    # Parse 24-hour CAMS aerosol time series (stratospheric column ozone DU stays cleanly seasonal,
+    # never perturbed by surface tropospheric smog concentration in ug/m^3).
     aod_0km_24h = [0.065] * 24
     aod_100km_24h = [0.065] * 24
     pm25_24h = [4.5] * 24
     dust_24h = [3.0] * 24
     angstrom_24h = [1.25] * 24
-    ozone_du_24h = [300.0] * 24
+    ozone_du_24h = [seasonal_ozone_du] * 24
     has_live_aq = False
 
     if aq_docs and len(aq_docs) >= 1:
@@ -1202,7 +1287,6 @@ def fetch_24h_corridor_and_models(
                 pm25 = max(0.5, _safe_arr_val(aq0, "pm2_5", hr, 4.5))
                 pm10 = max(pm25, _safe_arr_val(aq0, "pm10", hr, pm25 * 1.6))
                 dust = max(0.0, _safe_arr_val(aq0, "dust", hr, 2.5))
-                oz_ug = max(20.0, _safe_arr_val(aq0, "ozone", hr, 75.0))
 
                 fine_ratio = max(0.15, min(0.95, pm25 / max(1.0, pm10)))
                 alpha = 0.35 + 1.35 * fine_ratio - min(0.35, dust / 60.0)
@@ -1214,9 +1298,6 @@ def fetch_24h_corridor_and_models(
                 pm25_24h[hr] = round(pm25, 1)
                 dust_24h[hr] = round(dust, 1)
                 angstrom_24h[hr] = round(max(0.35, min(1.85, alpha)), 2)
-                doy = req_date.timetuple().tm_yday
-                seasonal_du = 302.0 + 22.0 * math.cos(2.0 * math.pi * (doy - 95) / 365.0)
-                ozone_du_24h[hr] = round(seasonal_du + (oz_ug - 70.0) * 0.12, 1)
 
     result: dict[str, Any] = {
         "ok": len(point_docs) == len(coords),
@@ -1241,11 +1322,9 @@ def fetch_24h_corridor_and_models(
     }
 
     if result["ok"]:
-        _MEM_CACHE[cache_key] = (now_mono, result)
-        NWP_CACHE_DIR.mkdir(parents=True, exist_ok=True)
+        _mem_cache_put(cache_key, now_mono, result)
         try:
-            disk_path = NWP_CACHE_DIR / f"{cache_key.replace(':', '_')}.json"
-            disk_path.write_text(json.dumps(result), encoding="utf-8")
+            _atomic_write_text(disk_path, json.dumps(result))
         except Exception:
             pass
 
@@ -1278,7 +1357,7 @@ def build_nwp_bundle_from_hrrr_s3(
     GRIB2 soundings (`stations` + optional multi-hour diurnal anchor HRRR forecasts) when Open-Meteo
     is rate-limited (`HTTP 429`) or unreachable. Zero synthetic weather values are invented.
     """
-    tz_obj, tz_name = local_tz_for_lon(lon)
+    tz_obj, tz_name = local_tz_for_lon(lon, lat=lat)
     today_local = dt.datetime.now(tz_obj).date()
     try:
         req_date = dt.date.fromisoformat(date_str)
@@ -1422,13 +1501,14 @@ def build_nwp_bundle_from_hrrr_s3(
             rh975 = _interp_station_field(idx, hr, "rh_975_pct", rh2m)
             rh950 = _interp_station_field(idx, hr, "rh_950_pct", rh2m * 0.92)
             rh925 = _interp_station_field(idx, hr, "rh_925_pct", rh2m * 0.85)
+            rh850 = _interp_station_field(idx, hr, "rh_850_pct", max(20.0, lo * 0.85))
             rh700 = _interp_station_field(idx, hr, "rh_700_pct", max(20.0, mi * 0.85))
             rh500 = _interp_station_field(idx, hr, "rh_500_pct", max(18.0, mi * 0.78))
             rh300 = _interp_station_field(idx, hr, "rh_300_pct", max(18.0, hi * 0.82))
             hourly["relative_humidity_975hPa"].append(round(rh975, 1))
             hourly["relative_humidity_950hPa"].append(round(rh950, 1))
             hourly["relative_humidity_925hPa"].append(round(rh925, 1))
-            hourly["relative_humidity_850hPa"].append(round(max(20.0, lo * 0.85), 1))
+            hourly["relative_humidity_850hPa"].append(round(rh850, 1))
             hourly["relative_humidity_700hPa"].append(round(rh700, 1))
             hourly["relative_humidity_500hPa"].append(round(rh500, 1))
             hourly["relative_humidity_300hPa"].append(round(rh300, 1))

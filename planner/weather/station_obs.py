@@ -14,6 +14,8 @@ from __future__ import annotations
 import datetime as dt
 import json
 import math
+import os
+import threading
 import time
 import urllib.request
 from pathlib import Path
@@ -24,7 +26,43 @@ OBS_CACHE_DIR = ROOT_DIR / "data" / "weather_cache" / "nws_obs"
 USER_AGENT = "PhotoPlanner/2.0 (landscape-optics-corridor; github.com/lucasbrambrink/photoplanner)"
 
 _MEM_CACHE: dict[str, tuple[float, dict[str, Any]]] = {}
+_MEM_LOCK = threading.Lock()
+_MEM_CACHE_MAX = 128
 _MEM_TTL_SECONDS = 600.0  # 10 minutes
+
+
+def _mem_cache_get(key: str, now_mono: float) -> dict[str, Any] | None:
+    with _MEM_LOCK:
+        entry = _MEM_CACHE.get(key)
+        if entry is None:
+            return None
+        ts, cached = entry
+        if now_mono - ts < _MEM_TTL_SECONDS:
+            return cached
+        _MEM_CACHE.pop(key, None)
+        return None
+
+
+def _mem_cache_put(key: str, now_mono: float, val: dict[str, Any]) -> None:
+    with _MEM_LOCK:
+        if key not in _MEM_CACHE and len(_MEM_CACHE) >= _MEM_CACHE_MAX:
+            oldest_k = min(_MEM_CACHE, key=lambda k: _MEM_CACHE[k][0])
+            _MEM_CACHE.pop(oldest_k, None)
+        _MEM_CACHE[key] = (now_mono, val)
+
+
+def _atomic_write_text(dest: Path, text: str) -> None:
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    tmp = dest.parent / f".{dest.name}.{os.getpid()}.{threading.get_ident()}.tmp"
+    try:
+        tmp.write_text(text, encoding="utf-8")
+        os.replace(tmp, dest)
+    except Exception:
+        try:
+            tmp.unlink(missing_ok=True)
+        except Exception:
+            pass
+        raise
 
 _CLOUD_AMOUNT_FRACTION: dict[str, float] = {
     "CLR": 0.0,
@@ -165,9 +203,10 @@ def fetch_historical_asos_observation(
 
     for dist_km, sid, sname, st_lat, st_lon, st_elev_m in candidates:
         mode_tag = "causal" if causal_only else "centered"
+        # Bucket cache key by hour so queries a few minutes apart reuse the downloaded 2-day ASOS CSV
         cache_file = (
             OBS_CACHE_DIR
-            / f"asos_v4_hist_{mode_tag}_{sid}_{target_utc.strftime('%Y%m%d_%H%M')}.json"
+            / f"asos_v5_hist_{mode_tag}_{sid}_{target_utc.strftime('%Y%m%d_%H')}.json"
         )
         if cache_file.exists():
             try:
@@ -289,7 +328,10 @@ def fetch_historical_asos_observation(
                 if base_agl_m < 650.0:
                     fog_frac = max(fog_frac, frac)
                     low_frac = max(low_frac, frac)
-                    if fog_base_asl_m is None or (base_asl_m is not None and base_asl_m < fog_base_asl_m):
+                    # Harmonize with live NWS parser: require SCT/BKN/OVC (frac >= 0.35), not FEW
+                    if frac >= 0.35 and base_asl_m is not None and (
+                        fog_base_asl_m is None or base_asl_m < fog_base_asl_m
+                    ):
                         fog_base_asl_m = base_asl_m
                 elif base_agl_m < 2200.0:
                     low_frac = max(low_frac, frac)
@@ -299,11 +341,11 @@ def fetch_historical_asos_observation(
                     high_frac = max(high_frac, frac)
 
         if vsby_mi is not None and vsby_mi < 2.5 and (rh_pct is None or rh_pct >= 86.0):
-            vis_fog = max(0.0, min(1.0, (2.5 - vsby_mi) / 2.0))
+            vis_fog = min(1.0, max(0.35, (2.5 - vsby_mi) / 2.2))
             fog_frac = max(fog_frac, vis_fog)
-            low_frac = max(low_frac, vis_fog * 0.85)
+            low_frac = max(low_frac, vis_fog)
             if fog_base_asl_m is None:
-                fog_base_asl_m = round(st_elev_m + 15.0, 1)
+                fog_base_asl_m = round(st_elev_m + 35.0, 1)
 
         lcl_asl_m: float | None = None
         if temp_c is not None and dew_c is not None:
@@ -342,7 +384,7 @@ def fetch_historical_asos_observation(
             "cloud_layers": parsed_layers,
         }
         try:
-            cache_file.write_text(json.dumps(result), encoding="utf-8")
+            _atomic_write_text(cache_file, json.dumps(result))
         except Exception:
             pass
         return result
@@ -449,10 +491,9 @@ def fetch_nearest_station_observation(
 
     cache_key = f"nws:{lat:.2f}:{lon:.2f}"
     now_mono = time.monotonic()
-    if cache_key in _MEM_CACHE:
-        ts, cached = _MEM_CACHE[cache_key]
-        if now_mono - ts < _MEM_TTL_SECONDS:
-            return cached
+    cached_mem = _mem_cache_get(cache_key, now_mono)
+    if cached_mem is not None:
+        return cached_mem
 
     OBS_CACHE_DIR.mkdir(parents=True, exist_ok=True)
     disk_file = OBS_CACHE_DIR / f"obs_{lat:.2f}_{lon:.2f}.json"
@@ -461,7 +502,7 @@ def fetch_nearest_station_observation(
         if age_s < _MEM_TTL_SECONDS:
             try:
                 cached = json.loads(disk_file.read_text(encoding="utf-8"))
-                _MEM_CACHE[cache_key] = (now_mono, cached)
+                _mem_cache_put(cache_key, now_mono, cached)
                 return cached
             except Exception:
                 pass
@@ -475,6 +516,11 @@ def fetch_nearest_station_observation(
         st_collection = _get_json(stations_url, timeout=5.0)
         features = st_collection.get("features") or []
         now_utc = dt.datetime.now(dt.timezone.utc)
+
+        # Inspect up to 4 nearest stations and prefer ASOS/METAR stations reporting actual
+        # ceilometer/cloud layers (or visibility) over a closer temp-only RAWS/buoy sensor.
+        fallback_result: dict[str, Any] | None = None
+        fallback_rank: tuple[int, float] = (-1, 1e9)
 
         for feat in features[:4]:
             props = feat.get("properties") or {}
@@ -600,12 +646,31 @@ def fetch_nearest_station_observation(
                 "cloud_layers": parsed_layers,
             }
 
-            _MEM_CACHE[cache_key] = (now_mono, result)
+            has_ceil = bool(parsed_layers)
+            has_vis = vis_m is not None
+            # Immediately accept the nearest station if it reports ceilometer/cloud layers + visibility
+            if has_ceil and has_vis:
+                _mem_cache_put(cache_key, now_mono, result)
+                try:
+                    _atomic_write_text(disk_file, json.dumps(result))
+                except Exception:
+                    pass
+                return result
+
+            # Otherwise rank quality tier (ceilometer > visibility > temp-only) and keep best fallback
+            tier = 2 if has_ceil else (1 if has_vis else 0)
+            cand_rank = (tier, -dist_km)
+            if cand_rank > fallback_rank:
+                fallback_rank = cand_rank
+                fallback_result = result
+
+        if fallback_result is not None:
+            _mem_cache_put(cache_key, now_mono, fallback_result)
             try:
-                disk_file.write_text(json.dumps(result), encoding="utf-8")
+                _atomic_write_text(disk_file, json.dumps(fallback_result))
             except Exception:
                 pass
-            return result
+            return fallback_result
     except Exception:
         return None
 

@@ -556,7 +556,7 @@ REGIONAL_SPOT_CATALOG: list[dict[str, Any]] = [
         "lat": 35.5629,
         "lon": -83.4985,
         "elev_m": 2025.0,
-        "archetype": "coastal_ridge",
+        "archetype": "mountain_overlook",
         "is_lake": False,
         "upwind_shelter_deg": 2.0,
         "best_phases": ("sunrise", "sunset"),
@@ -569,7 +569,7 @@ REGIONAL_SPOT_CATALOG: list[dict[str, Any]] = [
         "lat": 35.7064,
         "lon": -82.3788,
         "elev_m": 1796.0,
-        "archetype": "coastal_ridge",
+        "archetype": "mountain_overlook",
         "is_lake": False,
         "upwind_shelter_deg": 2.0,
         "best_phases": ("sunset", "sunrise"),
@@ -580,6 +580,8 @@ REGIONAL_SPOT_CATALOG: list[dict[str, Any]] = [
 def classify_spot_phenomena_and_attribution(
     spot: dict[str, Any],
     doc: dict[str, Any],
+    *,
+    eval_phase: str | None = None,
 ) -> dict[str, Any]:
     """
     Scores a solved spot document into specific photographic phenomenon tags, an overall
@@ -592,6 +594,8 @@ def classify_spot_phenomena_and_attribution(
     astro = doc.get("astro_atmosphere") or {}
 
     raw_exp = float(c_ray.get("expected_transmittance_pct", doc.get("ray_transmittance_pct", 0.0)))
+    raw_p10 = float(c_ray.get("transmittance_p10_pct", doc.get("transmittance_p10_pct", raw_exp)))
+    raw_p90 = float(c_ray.get("transmittance_p90_pct", doc.get("transmittance_p90_pct", raw_exp)))
     cal_p50 = float(cal.get("transmittance_p50_pct", raw_exp))
     cal_p10 = float(cal.get("transmittance_p10_pct", doc.get("transmittance_p10_pct", 0.0)))
     cal_p90 = float(cal.get("transmittance_p90_pct", doc.get("transmittance_p90_pct", 100.0)))
@@ -616,11 +620,17 @@ def classify_spot_phenomena_and_attribution(
 
     wind_mph = float(doc.get("wind_mph", 0.0))
     wind_dir_deg = float(doc.get("wind_dir_deg", 270.0))
-    mirror = compute_lake_mirror_index(
-        wind_speed_10m_mph=wind_mph,
-        wind_dir_deg=wind_dir_deg,
-        upwind_horizon_deg=max(float(spot.get("upwind_shelter_deg", 0.0)), terrain_hor_deg * 0.5),
-    )
+    # Prefer the directional 3D LUT upwind-sheltered mirror reflection computed by corridor_solver
+    # instead of overwriting it with solar-azimuth horizon!
+    solver_mirror = doc.get("lake_mirror_reflection")
+    if isinstance(solver_mirror, dict) and solver_mirror.get("mirror_index") is not None:
+        mirror = solver_mirror
+    else:
+        mirror = compute_lake_mirror_index(
+            wind_speed_10m_mph=wind_mph,
+            wind_dir_deg=wind_dir_deg,
+            upwind_horizon_deg=float(spot.get("upwind_shelter_deg", 0.0)),
+        )
 
     is_coastal_like = spot.get("archetype") in ("coastal_ridge", "coastal_headland")
     immersed_in_fog = bool(is_coastal_like and low_cf >= 45 and above_fog_prob < 35.0 and clearance_ft < -50)
@@ -638,7 +648,7 @@ def classify_spot_phenomena_and_attribution(
         phenomena.append({"tag": "Open-Horizon Cirrus Burner", "score": cb_score})
 
     # 3. Direct Granite / Alpine Alpenglow
-    if spot.get("archetype") in ("alpine_granite", "canyon_rim", "alpine_lake") and cal_p50 >= 50.0 and alpenglow >= 58:
+    if spot.get("archetype") in ("alpine_granite", "canyon_rim", "alpine_lake", "mountain_overlook") and cal_p50 >= 50.0 and alpenglow >= 58:
         ag_score = int(round(min(98.0, 0.55 * alpenglow + 0.45 * cal_p50)))
         phenomena.append({"tag": "Direct Alpine Alpenglow", "score": ag_score})
 
@@ -647,13 +657,23 @@ def classify_spot_phenomena_and_attribution(
         mr_score = int(round(min(98.0, 0.50 * mirror["mirror_index"] + 0.30 * alpenglow + 0.20 * cal_p50)))
         phenomena.append({"tag": "Alpine Mirror Reflection", "score": mr_score})
 
-    # 5. Moody Storm-Break Shafts
-    if (cal_p90 - cal_p10) >= 32.0 and cal_p90 >= 55.0 and not immersed_in_fog:
-        ms_score = int(round(min(92.0, 0.50 * cal_p90 + 0.30 * canvas + 10.0)))
+    # 5. Moody Storm-Break Shafts — require genuine fractured opaque cloud structure (low/mid broken cover)
+    # and physical bimodal beam spread rather than rewarding sheer 24-72h forecast uncertainty!
+    opaque_cf = 100.0 * (1.0 - (1.0 - low_cf / 100.0) * (1.0 - mid_cf / 100.0))
+    nowcast_meta = (doc.get("data_provenance") or {}).get("nowcast") or {}
+    epi_sigma = float(nowcast_meta.get("epistemic_sigma_pct", 10.0) or 10.0)
+    raw_spread = max(0.0, raw_p90 - raw_p10)
+    cal_spread = max(0.0, cal_p90 - cal_p10)
+    has_broken_storm_clouds = (20.0 <= opaque_cf <= 85.0) and (mid_cf >= 15 or low_cf >= 25)
+    has_physical_bimodal_breaks = (raw_spread >= max(24.0, 1.45 * epi_sigma)) or (
+        cal_spread >= max(34.0, 1.8 * epi_sigma) and 22.0 <= cal_p50 <= 74.0
+    )
+    if has_broken_storm_clouds and has_physical_bimodal_breaks and cal_p90 >= 55.0 and cal_p50 >= 22.0 and not immersed_in_fog:
+        ms_score = int(round(min(90.0, 0.35 * cal_p50 + 0.25 * cal_p90 + 0.30 * canvas + 8.0)))
         phenomena.append({"tag": "Moody Storm-Break Shafts", "score": ms_score})
 
-    # 6. Clear Dark-Sky Astro
-    seeing_idx = float(astro.get("seeing_index", 70.0)) if isinstance(astro, dict) else 70.0
+    # 6. Clear Dark-Sky Astro (read actual `seeing_score` emitted by corridor_solver)
+    seeing_idx = float(astro.get("seeing_score", astro.get("seeing_index", 70.0))) if isinstance(astro, dict) else 70.0
     if low_cf <= 18 and mid_cf <= 18 and high_cf <= 22:
         as_score = int(round(min(96.0, 0.50 * seeing_idx + 0.50 * (100.0 - 0.8 * (low_cf + mid_cf + high_cf)))))
         phenomena.append({"tag": "Clear Dark-Sky Astro", "score": as_score})
@@ -661,12 +681,25 @@ def classify_spot_phenomena_and_attribution(
     phenomena.sort(key=lambda x: x["score"], reverse=True)
     primary_phenomenon = phenomena[0]["tag"] if phenomena else "Muted / Flat Light"
 
-    # Overall Regional Opportunity Score (0..100)
+    # Overall Regional Opportunity Score (0..100):
+    # During sunrise/sunset golden-hour hunts, prefer active golden-hour lighting phenomena over
+    # cloudless Clear Dark-Sky Astro so a flat cloudless sunset doesn't outrank a cirrus burner.
     base_opp = 0.48 * alpenglow + 0.32 * cal_p50 + 0.20 * canvas
-    if phenomena:
-        opp_score = int(round(max(base_opp, 0.65 * phenomena[0]["score"] + 0.35 * base_opp)))
+    golden_phenomena = [p for p in phenomena if p["tag"] != "Clear Dark-Sky Astro"]
+    if golden_phenomena:
+        opp_score = int(round(max(base_opp, 0.65 * golden_phenomena[0]["score"] + 0.35 * base_opp)))
+    elif phenomena:
+        # Clear Dark-Sky Astro gets a modest boost without eclipsing real alpenglow
+        opp_score = int(round(max(base_opp, 0.30 * phenomena[0]["score"] + 0.70 * base_opp)))
     else:
         opp_score = int(round(base_opp))
+
+    best_phases = tuple(str(p).lower() for p in (spot.get("best_phases") or ("sunrise", "sunset")))
+    phase_match = True
+    if eval_phase and eval_phase.lower() in ("sunrise", "sunset") and eval_phase.lower() not in best_phases:
+        phase_match = False
+        opp_score = max(5, opp_score - 10)
+
     if immersed_in_fog:
         opp_score = min(opp_score, 32)
     if terrain_hor_deg > sun_el_deg + 1.8 and cal_p50 < 25.0:
@@ -722,6 +755,8 @@ def classify_spot_phenomena_and_attribution(
                 else (f", Mirror Index {mirror['mirror_index']}/100." if spot.get("is_lake") else ".")
             )
         )
+    if not phase_match:
+        causal_reason += f" Note: spot primarily favors {'/'.join(best_phases)} geometry rather than {eval_phase}."
 
     return {
         "spot_id": spot["id"],
@@ -733,6 +768,7 @@ def classify_spot_phenomena_and_attribution(
         "elev_m": spot["elev_m"],
         "elev_ft": elev_ft,
         "archetype": spot["archetype"],
+        "phase_match": phase_match,
         "verdict": verdict,
         "opportunity_score": opp_score,
         "primary_phenomenon": primary_phenomenon,
@@ -773,6 +809,7 @@ def hunt_regional_light(
     Task 4.1 & 4.2: Runs 3D inverse-raycasted regional light hunting across matching spots,
     returning ranked `top_picks` (GO / GAMBLE) and `bust_warnings` (BUST with causal reasons).
     """
+    phase_l = phase.strip().lower()
     spots = list(REGIONAL_SPOT_CATALOG)
     if region:
         reg_l = region.strip().lower()
@@ -785,15 +822,28 @@ def hunt_regional_light(
                 row = dict(s)
                 row["distance_miles"] = round(d_mi, 1)
                 with_dist.append(row)
-        with_dist.sort(key=lambda x: x["distance_miles"])
+        # Prefer phase-appropriate spots first, then proximity
+        with_dist.sort(
+            key=lambda x: (
+                0 if (phase_l not in ("sunrise", "sunset") or phase_l in x.get("best_phases", ("sunrise", "sunset"))) else 1,
+                x["distance_miles"],
+            )
+        )
         spots = with_dist
+    elif phase_l in ("sunrise", "sunset"):
+        # Prioritize spots whose geometry matches the requested sunrise/sunset phase before slicing max_spots
+        spots.sort(
+            key=lambda x: 0 if phase_l in x.get("best_phases", ("sunrise", "sunset")) else 1
+        )
     spots = spots[: max(1, max_spots)]
 
     if not spots:
         return {
             "date": date_str,
-            "phase": phase,
+            "phase": phase_l,
             "n_spots_evaluated": 0,
+            "n_spots_failed": 0,
+            "failed_spots": [],
             "top_picks": [],
             "bust_warnings": [],
             "all_ranked": [],
@@ -803,9 +853,9 @@ def hunt_regional_light(
         tz0, _ = local_tz_for_lon(spots[0]["lon"])
         date_str = dt.datetime.now(tz0).date().isoformat()
     req_d = dt.date.fromisoformat(date_str)
-    phase_l = phase.strip().lower()
 
-    # Deduplicate NWP solver calls on a 0.05° (~5.5 km) grid cell when two spots sit in the same cell
+    # Evaluate each spot's exact 3D terrain horizon & corridor independently (do not collapse
+    # distinct viewpoints across 5 km cells, as mountain ridge shadowing changes over hundreds of meters)
     def _eval_spot(spot: dict[str, Any]) -> dict[str, Any]:
         tz_obj, _ = local_tz_for_lon(spot["lon"])
         noon_loc = dt.datetime(req_d.year, req_d.month, req_d.day, 12, 0, tzinfo=tz_obj)
@@ -825,19 +875,21 @@ def hunt_regional_light(
             include_lut=bool(spot.get("is_lake", False)),
         )
         doc = json.loads(raw)
-        scored = classify_spot_phenomena_and_attribution(spot, doc)
+        scored = classify_spot_phenomena_and_attribution(spot, doc, eval_phase=phase_l)
         if "distance_miles" in spot:
             scored["distance_miles"] = spot["distance_miles"]
         return scored
 
     ranked: list[dict[str, Any]] = []
+    failed_spots: list[dict[str, str]] = []
     with ThreadPoolExecutor(max_workers=max(1, min(max_workers, len(spots)))) as pool:
-        futs = [pool.submit(_eval_spot, sp) for sp in spots]
-        for fut in as_completed(futs):
+        fut_to_spot = {pool.submit(_eval_spot, sp): sp for sp in spots}
+        for fut in as_completed(fut_to_spot):
+            sp_meta = fut_to_spot[fut]
             try:
                 ranked.append(fut.result())
-            except Exception:
-                continue
+            except Exception as exc:
+                failed_spots.append({"spot_id": str(sp_meta["id"]), "name": str(sp_meta["name"]), "error": str(exc)[:180]})
 
     ranked.sort(key=lambda r: (r["opportunity_score"], r["metrics"]["calibrated_p50_pct"]), reverse=True)
     for idx, item in enumerate(ranked, start=1):
@@ -849,6 +901,8 @@ def hunt_regional_light(
         "phase": phase_l,
         "region": region,
         "n_spots_evaluated": len(ranked),
+        "n_spots_failed": len(failed_spots),
+        "failed_spots": failed_spots,
         "top_picks": [r for r in ranked if r["verdict"] in ("GO", "GAMBLE")],
         "bust_warnings": [r for r in ranked if r["verdict"] == "BUST"],
         "all_ranked": ranked,

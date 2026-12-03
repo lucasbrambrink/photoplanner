@@ -22,7 +22,7 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
     PORT=8420 \
     PHOTOPLANNER_WORKERS=2 \
     PHOTOPLANNER_RATE_LIMIT_RPM=120 \
-    PHOTOPLANNER_SRTM_MAX_TILES=20
+    PHOTOPLANNER_MAX_SRTM_TILES=20
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
     ca-certificates curl libhdf5-dev \

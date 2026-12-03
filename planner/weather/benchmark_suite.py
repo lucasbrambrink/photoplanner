@@ -42,6 +42,7 @@ from .calibration import (
     TransmittanceCalibrator,
     brier_score,
     brier_skill_score,
+    canonical_site_group,
     crps_from_quantiles,
     evaluate_calibration_out_of_sample,
     expected_calibration_error,
@@ -152,7 +153,7 @@ CONUS_PHOTO_SITES: list[dict[str, Any]] = [
     },
     {
         "slug": "half_dome_sr",
-        "site": "Half Dome, Yosemite CA",
+        "site": "Half Dome",
         "region": "sierra",
         "subregion": "high_sierra",
         "lat": 37.7459,
@@ -162,7 +163,7 @@ CONUS_PHOTO_SITES: list[dict[str, Any]] = [
     },
     {
         "slug": "tam_sr",
-        "site": "Mt. Tamalpais East Peak, CA",
+        "site": "Mt. Tamalpais East Peak",
         "region": "coastal",
         "subregion": "coastal_summit",
         "lat": 37.9235,
@@ -192,6 +193,7 @@ def build_ca24_events() -> list[dict[str, Any]]:
         row.setdefault("phase", "sunset")
         row.setdefault("suite", "ca24")
         row.setdefault("surfrad_station", None)
+        row["site_group"] = canonical_site_group(row["site"], row.get("lat"), row.get("lon"))
         out.append(row)
     return out
 
@@ -210,6 +212,7 @@ def build_surfrad_events(
     events: list[dict[str, Any]] = []
     for st_code in stations:
         meta = SURFRAD_STATIONS[st_code]
+        sg = canonical_site_group(meta["name"], float(meta["lat"]), float(meta["lon"]))
         for season, dates in date_map.items():
             for d_str in dates[: max(1, dates_per_season)]:
                 for ph in phases:
@@ -217,6 +220,7 @@ def build_surfrad_events(
                         {
                             "id": f"surfrad_{st_code}_{d_str.replace('-', '_')}_{ph}",
                             "site": meta["name"],
+                            "site_group": sg,
                             "region": meta["region"],
                             "subregion": f"surfrad_{st_code}",
                             "season": season,
@@ -245,6 +249,7 @@ def build_conus_multi_events(
     date_map = seasonal_dates if seasonal_dates is not None else _SEASONAL_DATES_2025
     events: list[dict[str, Any]] = []
     for sp in CONUS_PHOTO_SITES:
+        sg = canonical_site_group(sp["site"], float(sp["lat"]), float(sp["lon"]))
         for season, dates in date_map.items():
             for d_str in dates[: max(1, dates_per_season)]:
                 for ph in sp["phases"]:
@@ -252,6 +257,7 @@ def build_conus_multi_events(
                         {
                             "id": f"conus_{sp['slug']}_{d_str.replace('-', '_')}_{ph}",
                             "site": sp["site"],
+                            "site_group": sg,
                             "region": sp["region"],
                             "subregion": sp["subregion"],
                             "season": season,
@@ -368,6 +374,7 @@ def build_stratified_events(
         # Site-first ordering maximizes persistent Rust worker SRTM i16 + 1m grid LRU cache hits
         for st_code in ALL_SURFRAD_STATION_CODES:
             meta = SURFRAD_STATIONS[st_code]
+            sg = canonical_site_group(meta["name"], float(meta["lat"]), float(meta["lon"]))
             for d in grid_dates:
                 d_str = d.isoformat()
                 seas = _season_for_date(d)
@@ -376,6 +383,7 @@ def build_stratified_events(
                         {
                             "id": f"scaled_surfrad_{st_code}_{d_str.replace('-', '_')}_{ph}",
                             "site": meta["name"],
+                            "site_group": sg,
                             "region": meta["region"],
                             "subregion": f"surfrad_{st_code}",
                             "season": seas,
@@ -390,6 +398,7 @@ def build_stratified_events(
                         }
                     )
         for sp in CONUS_PHOTO_SITES:
+            sg = canonical_site_group(sp["site"], float(sp["lat"]), float(sp["lon"]))
             for d in grid_dates:
                 d_str = d.isoformat()
                 seas = _season_for_date(d)
@@ -398,6 +407,7 @@ def build_stratified_events(
                         {
                             "id": f"scaled_{sp['slug']}_{d_str.replace('-', '_')}_{ph}",
                             "site": sp["site"],
+                            "site_group": sg,
                             "region": sp["region"],
                             "subregion": sp["subregion"],
                             "season": seas,
@@ -520,8 +530,9 @@ def evaluate_benchmark_event(
     ).astimezone(dt.timezone.utc)
 
     # --- Tier 1A: NOAA SURFRAD 1-minute ground pyrheliometer ---
+    requested_surfrad = bool(ev.get("surfrad_station"))
     surfrad_ref: dict[str, Any] | None = None
-    if ev.get("surfrad_station"):
+    if requested_surfrad:
         try:
             s_doc = fetch_surfrad_golden_hour_truth(str(ev["surfrad_station"]), d_str, phase=phase)
             if s_doc and s_doc.get("available"):
@@ -543,6 +554,7 @@ def evaluate_benchmark_event(
     primary_truth_pct: float | None = None
     primary_truth_tier: str | None = None
     primary_sun_hit: bool | None = None
+    truth_fallback_used = bool(requested_surfrad and surfrad_ref is None and nsrdb_ref is not None)
     if surfrad_ref is not None:
         primary_truth_pct = float(surfrad_ref["golden_hour_rel_transmittance_pct"])
         primary_truth_tier = "tier_1a_surfrad"
@@ -645,6 +657,7 @@ def evaluate_benchmark_event(
     result = {
         "id": ev["id"],
         "site": ev["site"],
+        "site_group": ev.get("site_group") or canonical_site_group(ev["site"], lat, lon),
         "suite": ev.get("suite", "custom"),
         "region": ev["region"],
         "subregion": ev.get("subregion", ev["region"]),
@@ -658,7 +671,9 @@ def evaluate_benchmark_event(
         "sun_az_deg": sun_az,
         "sun_el_deg": sun_el,
         "regime": ev.get("regime", "general"),
+        "requested_truth_tier": "tier_1a_surfrad" if requested_surfrad else "tier_1b_nsrdb_2km",
         "primary_truth_tier": primary_truth_tier,
+        "truth_fallback_used": truth_fallback_used,
         "dni_golden_truth_pct": primary_truth_pct,
         "golden_hour_sun_hit": primary_sun_hit,
         "surfrad_ref": surfrad_ref,
@@ -799,6 +814,8 @@ def _flatten_scored_rows(
                 {
                     "event_id": ev["id"],
                     "site": ev["site"],
+                    "site_group": ev.get("site_group")
+                    or canonical_site_group(ev["site"], ev.get("lat"), ev.get("lon")),
                     "suite": ev.get("suite", "custom"),
                     "region": ev["region"],
                     "subregion": ev["subregion"],
@@ -808,6 +825,7 @@ def _flatten_scored_rows(
                     "elev_m": float(ev.get("elev_m", 0.0)),
                     "mode": m_key,
                     "truth_tier": ev.get("primary_truth_tier", "unknown"),
+                    "truth_fallback_used": bool(ev.get("truth_fallback_used", False)),
                     "truth_pct": float(truth),
                     "truth_hit": ev.get("golden_hour_sun_hit"),
                     "golden_exp_pct": float(m_rec["golden_exp_pct"]),
@@ -1230,6 +1248,14 @@ def run_benchmark_suite(
     ts_tag = dt.datetime.now(dt.timezone.utc).strftime("%Y%m%dT%H%M%SZ")
     run_id = f"{ts_tag}_{run_name or suite}"
 
+    n_surfrad_requested = sum(
+        1
+        for e in event_results
+        if e.get("requested_truth_tier") == "tier_1a_surfrad"
+    )
+    fallback_events = [e for e in event_results if e.get("truth_fallback_used")]
+    n_fallback_rows = sum(1 for r in rows if r.get("truth_fallback_used"))
+
     report: dict[str, Any] = {
         "schema_version": "benchmark_suite_v1",
         "run_id": run_id,
@@ -1242,6 +1268,12 @@ def run_benchmark_suite(
         "n_events_requested": len(events),
         "n_events_scored": sum(1 for e in event_results if e.get("dni_golden_truth_pct") is not None),
         "n_scored_mode_rows": len(rows),
+        "truth_fallback_summary": {
+            "n_surfrad_requested_events": n_surfrad_requested,
+            "n_tier1a_to_tier1b_fallback_events": len(fallback_events),
+            "n_tier1a_to_tier1b_fallback_rows": n_fallback_rows,
+            "fallback_event_ids": [str(e["id"]) for e in fallback_events],
+        },
         "overall_independent_raw": overall_raw,
         "by_mode": by_mode,
         "by_truth_tier": by_tier,

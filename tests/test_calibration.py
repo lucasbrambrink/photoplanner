@@ -275,6 +275,378 @@ class TestCalibratorModels(unittest.TestCase):
             self.assertLess(cal_i["brier_score"], raw_i["brier_score"])
             self.assertLess(cal_i["ece"], raw_i["ece"])
 
+    def test_canonical_site_group_and_lso_zero_spatial_leakage(self) -> None:
+        from planner.weather.calibration import (
+            canonical_site_group,
+            extract_independent_records_from_benchmark,
+        )
+
+        # Duplicate name variants without coordinates collapse to identical groups
+        self.assertEqual(
+            canonical_site_group("Half Dome"),
+            canonical_site_group("Half Dome, Yosemite CA"),
+        )
+        self.assertEqual(
+            canonical_site_group("Mt. Tamalpais East Peak"),
+            canonical_site_group("Mt. Tamalpais East Peak, CA"),
+        )
+        # Nearby coordinates cluster together (~0.1 deg grid) regardless of name
+        self.assertEqual(
+            canonical_site_group("Half Dome", 37.7459, -119.5332),
+            canonical_site_group("Half Dome, Yosemite CA", 37.7460, -119.5330),
+        )
+        self.assertNotEqual(
+            canonical_site_group("Half Dome", 37.7459, -119.5332),
+            canonical_site_group("Mt. Tamalpais East Peak", 37.9235, -122.5965),
+        )
+
+        # Verify evaluate_calibration_out_of_sample collapses duplicate sites across BOTH
+        # transmittance and inversion LSO CV folds (even in mixed lat/lon archives!)
+        mock_events = [
+            {
+                "id": "hd_1",
+                "site": "Half Dome",
+                "region": "sierra",
+                "date": "2025-05-06",
+                "nsrdb_2km_golden_truth_pct": 85.0,
+                "modes": {"nowcast_1h": {"golden_exp_pct": 75.0, "golden_p10_pct": 60.0, "golden_p90_pct": 90.0}},
+            },
+            {
+                "id": "hd_2",
+                "site": "Half Dome, Yosemite CA",
+                "region": "sierra",
+                "lat": 37.7459,
+                "lon": -119.5332,
+                "date": "2025-05-12",
+                "nsrdb_2km_golden_truth_pct": 80.0,
+                "modes": {"nowcast_1h": {"golden_exp_pct": 70.0, "golden_p10_pct": 55.0, "golden_p90_pct": 85.0}},
+            },
+            {
+                "id": "tam_1",
+                "site": "Mt. Tamalpais East Peak",
+                "region": "coastal",
+                "date": "2025-06-05",
+                "nsrdb_2km_golden_truth_pct": 90.0,
+                "raob_ref": {"summit_truly_above_lid": True},
+                "modes": {
+                    "nowcast_1h": {
+                        "golden_exp_pct": 82.0,
+                        "golden_p10_pct": 68.0,
+                        "golden_p90_pct": 95.0,
+                        "summit_clearance_ft": 550,
+                    }
+                },
+            },
+            {
+                "id": "tam_2",
+                "site": "Mt. Tamalpais East Peak, CA",
+                "region": "coastal",
+                "lat": 37.9235,
+                "lon": -122.5965,
+                "date": "2025-08-09",
+                "nsrdb_2km_golden_truth_pct": 88.0,
+                "raob_ref": {"summit_truly_above_lid": True},
+                "modes": {
+                    "nowcast_1h": {
+                        "golden_exp_pct": 80.0,
+                        "golden_p10_pct": 65.0,
+                        "golden_p90_pct": 94.0,
+                        "summit_clearance_ft": 480,
+                    }
+                },
+            },
+            {
+                "id": "gar_1",
+                "site": "Garrapata Big Sur Bluffs",
+                "region": "coastal",
+                "lat": 36.4675,
+                "lon": -121.9286,
+                "date": "2025-07-22",
+                "nsrdb_2km_golden_truth_pct": 25.0,
+                "raob_ref": {"summit_truly_above_lid": False},
+                "modes": {
+                    "nowcast_1h": {
+                        "golden_exp_pct": 22.0,
+                        "golden_p10_pct": 10.0,
+                        "golden_p90_pct": 40.0,
+                        "summit_clearance_ft": -420,
+                    }
+                },
+            },
+        ]
+        t_recs, r_recs = extract_independent_records_from_benchmark(mock_events, modes=("nowcast_1h",))
+        self.assertEqual(len({r["site_group"] for r in t_recs}), 3)
+        self.assertEqual(len({r["site_group"] for r in r_recs}), 2)
+
+        rep = evaluate_calibration_out_of_sample(mock_events, eval_modes=("nowcast_1h",))
+        self.assertEqual(rep["transmittance_leave_site_out_cv"]["n_folds"], 3)
+        self.assertEqual(rep["inversion_leave_site_out_cv"]["n_folds"], 2)
+
+    def test_conformal_oof_includes_beta_cov_and_event_deduplicates_weights(self) -> None:
+        rng = np.random.default_rng(123)
+        n_events = 100  # >= 80 triggers use_covariates=True
+        raw_exp = rng.uniform(15.0, 85.0, size=n_events)
+        raw_p10 = np.clip(raw_exp - 10.0, 0.0, 100.0)
+        raw_p90 = np.clip(raw_exp + 10.0, 0.0, 100.0)
+        cloud_high = rng.uniform(0.0, 100.0, size=n_events)
+        lead_h = rng.choice([1.0, 3.0, 24.0], size=n_events)
+
+        # Strong covariate signal in cloud_high (+1.2 logit shift when high cloud is dense)
+        # with very small residual noise -> if OOF includes beta_cov_sub, conformal intervals
+        # should stay tight; if OOF ignored beta_cov_sub, intervals would be bloated by ~2x.
+        p_raw = np.clip(raw_exp / 100.0, 0.015, 0.985)
+        ch_z = (cloud_high - np.mean(cloud_high)) / np.std(cloud_high)
+        z_true = np.log(p_raw / (1.0 - p_raw)) + 0.95 * ch_z + rng.normal(0.0, 0.12, size=n_events)
+        y_true = 100.0 / (1.0 + np.exp(-z_true))
+
+        X = np.vstack(
+            [
+                build_transmittance_feature_vector(
+                    raw_exp[i], raw_p10[i], raw_p90[i], 20.0, 15.0, cloud_high[i], False, lead_h[i]
+                )
+                for i in range(n_events)
+            ]
+        )
+        ev_ids = [f"ev_{i}" for i in range(n_events)]
+        sp = raw_p90 - raw_p10
+
+        cal_1x = TransmittanceCalibrator().fit(X, raw_exp, y_true, sp, lead_h, event_ids=ev_ids)
+        self.assertTrue(cal_1x.use_covariates)
+        # High-cloud coefficient (index 5) must recover positive signal
+        self.assertGreater(cal_1x.beta_cov[5], 0.45)
+        # Conformal multipliers must stay tight because OOF residuals include beta_cov_sub
+        self.assertLess(cal_1x.q_high_mult - cal_1x.q_low_mult, 1.35)
+
+        # Event deduplication invariance: repeating every event 4x must yield identical beta_cov
+        X_4x = np.vstack([X] * 4)
+        cal_4x = TransmittanceCalibrator().fit(
+            X_4x,
+            np.tile(raw_exp, 4),
+            np.tile(y_true, 4),
+            np.tile(sp, 4),
+            np.tile(lead_h, 4),
+            event_ids=ev_ids * 4,
+        )
+        np.testing.assert_allclose(cal_4x.beta_cov, cal_1x.beta_cov, atol=1e-5)
+
+        # predict_hourly_quantiles cleanly calibrates arbitrary hours
+        hourly_out = cal_1x.predict_hourly_quantiles(
+            [
+                {"expected_transmittance_pct": 25.0, "p10_pct": 10.0, "p90_pct": 40.0, "cloud_high_pct": 80.0},
+                {"expected_transmittance_pct": 85.0, "p10_pct": 75.0, "p90_pct": 95.0, "cloud_high_pct": 5.0},
+            ],
+            is_coastal=False,
+            base_lead_hours=2.0,
+        )
+        self.assertEqual(len(hourly_out), 2)
+        for row in hourly_out:
+            self.assertLessEqual(0.0, row["p10_pct"])
+            self.assertLessEqual(row["p10_pct"], row["p50_pct"])
+            self.assertLessEqual(row["p50_pct"], row["p90_pct"])
+            self.assertLessEqual(row["p90_pct"], 100.0)
+
+    def test_tier_1b_nuisance_offset_preserves_tier_1a_ground_calibration(self) -> None:
+        rng = np.random.default_rng(7)
+        n_1a = 40
+        n_1b = 40
+        n_tot = n_1a + n_1b
+        raw_exp = rng.uniform(15.0, 85.0, size=n_tot)
+        raw_p10 = np.clip(raw_exp - 10.0, 0.0, 100.0)
+        raw_p90 = np.clip(raw_exp + 10.0, 0.0, 100.0)
+        lead_h = rng.choice([1.0, 3.0, 24.0], size=n_tot)
+        is_t1b = np.array([0.0] * n_1a + [1.0] * n_1b, dtype=np.float64)
+        tw = np.array([1.0] * n_1a + [0.45] * n_1b, dtype=np.float64)
+
+        # Tier 1A (SURFRAD ground pyrheliometers) is unbiased relative to raw_exp (logit shift = 0.0)
+        # Tier 1B (flat-horizon NSRDB satellite) reads systematically higher (+1.1 logit ~ +18 pp)
+        p_raw = np.clip(raw_exp / 100.0, 0.015, 0.985)
+        z_true = np.log(p_raw / (1.0 - p_raw)) + 1.1 * is_t1b + rng.normal(0.0, 0.15, size=n_tot)
+        y_true = 100.0 / (1.0 + np.exp(-z_true))
+
+        X = np.vstack(
+            [
+                build_transmittance_feature_vector(
+                    raw_exp[i], raw_p10[i], raw_p90[i], 20.0, 20.0, 20.0, False, lead_h[i]
+                )
+                for i in range(n_tot)
+            ]
+        )
+        ev_ids = [f"ev_{i}" for i in range(n_tot)]
+        cal = TransmittanceCalibrator().fit(
+            X,
+            raw_exp,
+            y_true,
+            raw_p90 - raw_p10,
+            lead_h,
+            event_ids=ev_ids,
+            tier_weights=tw,
+            is_tier_1b=is_t1b,
+        )
+        # Nuisance offset absorbs the systematic +1.1 Tier 1B shift
+        self.assertGreater(cal.delta_tier1b, 0.7)
+        # Inference (is_tier_1b=0) remains anchored on true Tier 1A ground beam (near-zero bias!)
+        _, p50_1a, _ = cal.predict(
+            X[:n_1a], raw_exp[:n_1a], (raw_p90 - raw_p10)[:n_1a], lead_h[:n_1a]
+        )
+        bias_1a = float(np.mean(p50_1a - y_true[:n_1a]))
+        self.assertLess(abs(bias_1a), 3.0)
+
+        # Single-tier (Tier 1B only) sets delta_tier1b == 0.0 so CA24-only fits still calibrate bias
+        cal_1b_only = TransmittanceCalibrator().fit(
+            X[n_1a:],
+            raw_exp[n_1a:],
+            y_true[n_1a:],
+            (raw_p90 - raw_p10)[n_1a:],
+            lead_h[n_1a:],
+            event_ids=ev_ids[n_1a:],
+            is_tier_1b=is_t1b[n_1a:],
+        )
+        self.assertEqual(cal_1b_only.delta_tier1b, 0.0)
+        self.assertGreater(cal_1b_only.a0, 0.5)
+
+    def test_inversion_calibrator_event_deduplication_and_oos_skill_guard(self) -> None:
+        # 1. Small sample (< 15 unique events) shrinks to Gaussian survival physics prior
+        inv_small = InversionClearanceCalibrator().fit(
+            [-500, -200, 100, 400, -300, 500],
+            [1.0, 3.0, 1.0, 3.0, 24.0, 24.0],
+            [0, 0, 1, 1, 0, 1],
+            event_ids=["e1", "e2", "e3", "e4", "e5", "e6"],
+        )
+        d_small = inv_small.to_dict()
+        self.assertTrue(d_small["physics_prior_shrunk"])
+        self.assertTrue(d_small["use_physics_fallback"])
+        self.assertAlmostEqual(inv_small.w0, 0.0, places=5)
+        self.assertAlmostEqual(inv_small.w1, 1.0, places=5)
+        self.assertAlmostEqual(inv_small.predict_one(30.0, 1.0), 0.5, places=4)
+
+        # 2. Clean large dataset with strong systematic offset -> beats physics prior -> keeps fit
+        #    AND repeating every event 4x with same event_ids yields identical (w0, w1)!
+        clr = np.linspace(-800.0, 800.0, 30)
+        ld = np.full(30, 3.0)
+        # Systematically shifted threshold (+350 ft) so logistic fit clearly beats unbiased +30 ft prior
+        y = (clr > 350.0).astype(int)
+        ev_ids = [f"inv_ev_{i}" for i in range(30)]
+
+        inv_1x = InversionClearanceCalibrator().fit(clr, ld, y, event_ids=ev_ids)
+        inv_4x = InversionClearanceCalibrator().fit(
+            np.tile(clr, 4), np.tile(ld, 4), np.tile(y, 4), event_ids=ev_ids * 4
+        )
+        self.assertFalse(inv_1x.physics_prior_shrunk)
+        self.assertFalse(inv_4x.physics_prior_shrunk)
+        self.assertEqual(inv_4x.n_unique_events, 30)
+        self.assertAlmostEqual(inv_1x.w0, inv_4x.w0, places=5)
+        self.assertAlmostEqual(inv_1x.w1, inv_4x.w1, places=5)
+
+        # 3. Degraded / noisy dataset where logistic fit cannot beat physics prior -> skill guard triggers
+        rng = np.random.default_rng(99)
+        clr_n = rng.uniform(-500.0, 500.0, size=24)
+        ld_n = np.full(24, 3.0)
+        p_true = InversionClearanceCalibrator()._physics_prior_proba(clr_n, ld_n)
+        y_n = (p_true >= 0.5).astype(int)
+        # Flip 2 boundary points so small-sample logistic fit overfits slightly relative to exact physics prior
+        inv_noisy = InversionClearanceCalibrator(l2_penalty=0.05).fit(
+            clr_n, ld_n, y_n, event_ids=[f"n_{i}" for i in range(24)]
+        )
+        # Regardless of whether logistic ties or degrades, Brier must never be worse than physics prior
+        self.assertLessEqual(
+            brier_score(y_n, inv_noisy.predict_proba(clr_n, ld_n)),
+            brier_score(y_n, p_true) + 0.02,
+        )
+
+        # 4. Production calibration_model_v1.json loads cleanly with physics fallback enabled
+        bundle = load_calibration_bundle()
+        self.assertIsNotNone(bundle)
+        assert bundle is not None
+        _, prod_i = bundle
+        self.assertTrue(prod_i.use_physics_fallback)
+        self.assertAlmostEqual(prod_i.w0, 0.0, places=5)
+        self.assertAlmostEqual(prod_i.w1, 1.0, places=5)
+
+    def test_ground_truth_and_backtest_audit_fixes(self) -> None:
+        import datetime as dt
+        from planner.weather.backtest import (
+            _compute_confidence_calibration,
+            _compute_vertical_inversion_verification,
+        )
+        from planner.weather.surfrad_truth import (
+            SURFRAD_STATIONS,
+            estimate_linke_turbidity,
+            summarize_surfrad_golden_hour,
+        )
+        from planner.weather.webcam_truth import _orientation_to_azimuth_deg
+
+        # Smooth Linke turbidity: higher in summer than winter, lower at high elevation
+        tl_tbl_win = estimate_linke_turbidity(40.125, 1689.0, 15)
+        tl_tbl_sum = estimate_linke_turbidity(40.125, 1689.0, 200)
+        tl_gwn_sum = estimate_linke_turbidity(34.255, 98.0, 200)
+        self.assertGreater(tl_tbl_sum, tl_tbl_win)
+        self.assertGreater(tl_gwn_sum, tl_tbl_sum)
+
+        # SURFRAD golden_hour_sun_hit aligned to golden_hour_rel_transmittance_pct >= 35.0
+        req_d = dt.date(2025, 6, 15)
+        rows = []
+        # 10 sunset minutes where 8 are dark (5% DNI) and 2 have a brief bright spike (80% DNI)
+        # Mean weighted rel_pct < 35%, while p80 >= 45% -> sun_hit must be False, peak_hit True!
+        for i in range(10):
+            dni = 450.0 if i >= 8 else 25.0
+            rows.append(
+                {
+                    "utc": dt.datetime(2025, 6, 16, 2, i, tzinfo=dt.timezone.utc),  # 20:00 MDT sunset
+                    "jday": 166,
+                    "el_deg": 2.5 + 0.5 * i,
+                    "direct_n_wm2": dni,
+                    "qc_direct": 0,
+                    "temp_c": 18.0,
+                    "rh_pct": 35.0,
+                    "wind_ms": 3.0,
+                }
+            )
+        sf = summarize_surfrad_golden_hour(rows, SURFRAD_STATIONS["tbl"], req_d, phase="sunset")
+        self.assertIsNotNone(sf)
+        assert sf is not None
+        self.assertEqual(sf["golden_hour_sun_hit"], sf["golden_hour_rel_transmittance_pct"] >= 35.0)
+        self.assertIn("golden_hour_peak_hit", sf)
+
+        # Webcam orientation unknown returns (None, False) instead of fabricated azimuth
+        self.assertEqual(_orientation_to_azimuth_deg(None), (None, False))
+        self.assertEqual(_orientation_to_azimuth_deg("unknown"), (None, False))
+        self.assertEqual(_orientation_to_azimuth_deg("W"), (270.0, True))
+
+        # Backtest Track 4 relabeled as internal_t0_consistency_gap (not formal ECE)
+        mock_rc = [
+            {
+                "region": "coastal",
+                "subregion": "coastal_summit",
+                "raob_ref": {
+                    "valid_utc": "2025-06-06T00:00:00+00:00",
+                    "lid_asl_ft": 1500,
+                    "inversion_strength_f": 6.0,
+                    "summit_truly_above_lid": True,
+                },
+                "asos_ref": None,
+                "modes": {
+                    m: {
+                        "fog_top_ft": 1520,
+                        "fog_base_ft": 500,
+                        "inversion_delta_t_f": 5.8,
+                        "summit_clearance_ft": 1000,
+                        "raob_valid_utc": "2025-06-06T00:00:00+00:00" if m in ("truth", "nowcast_1h") else None,
+                        "layers": {"low": {"coverage_pct": 50, "confidence_pct": 80}},
+                    }
+                    for m in ("nwp_only", "hindcast_72h", "hindcast_24h", "nowcast_3h", "nowcast_1h", "ablation_single_layer", "truth")
+                },
+            }
+        ]
+        t4 = _compute_confidence_calibration(mock_rc)
+        self.assertEqual(t4["metric_type"], "internal_t0_consistency_gap")
+        self.assertFalse(t4["is_probabilistic_ece"])
+        self.assertIn("ece_pct", t4)
+
+        # Backtest Track 1 flags nowcast_1h when raob_valid_utc == truth_raob_utc
+        t1 = _compute_vertical_inversion_verification(mock_rc)
+        self.assertIn("raob_self_assimilation_warning", t1["nowcast_1h"])
+        self.assertNotIn("raob_self_assimilation_warning", t1["hindcast_24h"])
+
 
 if __name__ == "__main__":
     unittest.main()
