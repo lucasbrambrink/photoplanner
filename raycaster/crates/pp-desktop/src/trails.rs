@@ -520,7 +520,7 @@ pub fn trail_vertex_color_and_width_with_canopy(
             // Slightly muted lighting spectrum + subtle dash modulation ("Tree Window — scout ±40 ft")
             let muted_hue = lerp3(hue_rgb, [0.74, 0.78, 0.72], 0.24);
             let rgb = lerp3(dull_grey, muted_hue, sat * 0.90);
-            let dash_on = (vertex_idx / 2) % 2 == 0;
+            let dash_on = (vertex_idx / 2).is_multiple_of(2);
             let base_alpha = 0.44 + 0.48 * vis.powf(0.65);
             let alpha = if dash_on { base_alpha } else { base_alpha * 0.48 };
             let half_width_m = if dash_on {

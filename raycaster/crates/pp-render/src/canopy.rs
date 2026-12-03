@@ -1060,7 +1060,7 @@ pub fn evaluate_canopy_horizon_for_scene(
 
     let (ring_c, ring_b, fg_max_opt, oh_m, dens_pct, source_lbl) = if let Some(patch) = live_patch {
         let (rc, rb, fg, oh, dn_pct) =
-            compute_canopy_horizon_ring(lat, lon, &patch, &elev_fn, 72, 1.8, 12.0);
+            compute_canopy_horizon_ring(lat, lon, &patch, elev_fn, 72, 1.8, 12.0);
         let src = if patch.source.contains("nlcd") {
             "NLCD 30m".to_string()
         } else {
