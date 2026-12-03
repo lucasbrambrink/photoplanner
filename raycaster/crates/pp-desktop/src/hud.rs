@@ -1288,7 +1288,7 @@ pub fn draw_hud(ctx: &egui::Context, hud: &mut HudState, hc: &mut HudContext<'_>
                     });
                 }
 
-                // ROW 2: Date Stepper + Time Slider + Real Golden Hour Jump Buttons
+                // ROW 2: Date Stepper + Live Time Readout + Sunrise / Sunset / Milky Way / Timelapse
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 4.0;
                     if pill_button(ui, "<", false)
@@ -1309,95 +1309,97 @@ pub fn draw_hud(ctx: &egui::Context, hud: &mut HudState, hc: &mut HudContext<'_>
                     {
                         actions.step_day = 1;
                     }
+                    ui.add_space(2.0);
                     ui.label(
                         egui::RichText::new(fmt_hour_hhmm(*hc.local_hour))
                             .monospace()
                             .strong()
-                            .size(11.5)
+                            .size(12.0)
                             .color(Color32::from_rgb(254, 249, 195)),
                     );
-                    ui.spacing_mut().slider_width = 84.0;
-                    ui.add(
-                        egui::Slider::new(hc.local_hour, 0.0..=23.95)
-                            .show_value(false)
-                            .step_by(0.05),
-                    );
-                    let sr_tip = format!(
-                        "Jump to Sunrise Golden Hour ({})",
-                        fmt_hour_hhmm(hc.sunrise_golden_hour)
-                    );
-                    if icon_pill_button(
-                        ui,
-                        UiIcon::Sunrise,
-                        "",
-                        (*hc.local_hour - hc.sunrise_golden_hour).abs() < 0.25,
-                    )
-                    .on_hover_text(sr_tip)
-                    .clicked()
-                    {
-                        actions.jump_hour = Some(hc.sunrise_golden_hour);
-                    }
-                    let ss_tip = format!(
-                        "Jump to Sunset Golden Hour ({}, ~21 min before sunset)",
-                        fmt_hour_hhmm(hc.sunset_golden_hour)
-                    );
-                    if icon_pill_button(
-                        ui,
-                        UiIcon::Sunset,
-                        "",
-                        (*hc.local_hour - hc.sunset_golden_hour).abs() < 0.25,
-                    )
-                    .on_hover_text(ss_tip)
-                    .clicked()
-                    {
-                        actions.jump_hour = Some(hc.sunset_golden_hour);
-                    }
-                    if icon_pill_button(ui, UiIcon::Moon, "", hc.sun_el_deg < -10.0)
-                        .on_hover_text(
-                            "Jump to tonight's best dark-sky Milky Way hour & tilt up into the night sky",
-                        )
-                        .clicked()
-                    {
-                        actions.jump_milky_way = true;
-                    }
-                    let play_lbl = if hc.timelapse_playing {
-                        "⏸"
-                    } else {
-                        "▶ Golden"
-                    };
-                    if pill_button(ui, play_lbl, hc.timelapse_playing)
-                        .on_hover_text(
-                            "Animate 3D terrain shadows, clouds & Camera POV smoothly across the golden window",
-                        )
-                        .clicked()
-                    {
-                        actions.toggle_timelapse = true;
-                    }
-                    if hc.timelapse_playing
-                        && pill_button(ui, hc.timelapse_speed_label, true)
-                            .on_hover_text("Cycle shadow-sweep time-lapse speed (1× / 2× / 4×)")
+
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.spacing_mut().item_spacing.x = 4.0;
+                        if hc.timelapse_playing
+                            && pill_button(ui, hc.timelapse_speed_label, true)
+                                .on_hover_text("Cycle shadow-sweep time-lapse speed (1× / 2× / 4×)")
+                                .clicked()
+                        {
+                            actions.cycle_timelapse_speed = true;
+                        }
+                        let play_lbl = if hc.timelapse_playing {
+                            "⏸"
+                        } else {
+                            "▶ Golden"
+                        };
+                        if pill_button(ui, play_lbl, hc.timelapse_playing)
+                            .on_hover_text(
+                                "Animate 3D terrain shadows, clouds & Camera POV smoothly across the golden window",
+                            )
                             .clicked()
-                    {
-                        actions.cycle_timelapse_speed = true;
-                    }
+                        {
+                            actions.toggle_timelapse = true;
+                        }
+                        if icon_pill_button(ui, UiIcon::Moon, "", hc.sun_el_deg < -10.0)
+                            .on_hover_text(
+                                "Jump to tonight's best dark-sky Milky Way hour & tilt up into the night sky",
+                            )
+                            .clicked()
+                        {
+                            actions.jump_milky_way = true;
+                        }
+                        let ss_tip = format!(
+                            "Jump to Sunset Golden Hour ({}, ~21 min before sunset)",
+                            fmt_hour_hhmm(hc.sunset_golden_hour)
+                        );
+                        if icon_pill_button(
+                            ui,
+                            UiIcon::Sunset,
+                            "",
+                            (*hc.local_hour - hc.sunset_golden_hour).abs() < 0.25,
+                        )
+                        .on_hover_text(ss_tip)
+                        .clicked()
+                        {
+                            actions.jump_hour = Some(hc.sunset_golden_hour);
+                        }
+                        let sr_tip = format!(
+                            "Jump to Sunrise Golden Hour ({})",
+                            fmt_hour_hhmm(hc.sunrise_golden_hour)
+                        );
+                        if icon_pill_button(
+                            ui,
+                            UiIcon::Sunrise,
+                            "",
+                            (*hc.local_hour - hc.sunrise_golden_hour).abs() < 0.25,
+                        )
+                        .on_hover_text(sr_tip)
+                        .clicked()
+                        {
+                            actions.jump_hour = Some(hc.sunrise_golden_hour);
+                        }
+                    });
                 });
 
-                // ROW 2b: Interactive 24h Burn-Index & True Light Cutoff Timeline Ribbon
+                // ROW 2b: Unified 24h Light-Indicator Time Scrubber (Burn-Index + True Light Cutoff)
                 {
                     let bar_w = ui.available_width().clamp(240.0, 465.0);
-                    let (rect, resp) = ui.allocate_exact_size(
-                        Vec2::new(bar_w, 12.0),
+                    let (hit_rect, resp) = ui.allocate_exact_size(
+                        Vec2::new(bar_w, 22.0),
                         egui::Sense::click_and_drag(),
                     );
-                    let p = ui.painter_at(rect);
-                    p.rect_filled(
-                        rect,
-                        CornerRadius::same(4),
-                        Color32::from_rgba_unmultiplied(15, 23, 42, 225),
-                    );
+                    let track_rect = hit_rect.shrink2(Vec2::new(4.0, 4.0));
+                    let p = ui.painter_at(hit_rect);
                     let x_of = |hr: f32| -> f32 {
-                        rect.left() + (hr.clamp(0.0, 24.0) / 24.0) * rect.width()
+                        track_rect.left() + (hr.clamp(0.0, 24.0) / 24.0) * track_rect.width()
                     };
+
+                    // Track base background
+                    p.rect_filled(
+                        track_rect,
+                        CornerRadius::same(4),
+                        Color32::from_rgba_unmultiplied(15, 23, 42, 230),
+                    );
                     let sr_off = hc
                         .target_light_cutoff
                         .and_then(|c| c.official_sunrise_h)
@@ -1406,13 +1408,13 @@ pub fn draw_hud(ctx: &egui::Context, hud: &mut HudState, hc: &mut HudContext<'_>
                         .target_light_cutoff
                         .and_then(|c| c.official_sunset_h)
                         .unwrap_or((hc.sunset_golden_hour + 0.35).min(21.5));
-                    let seg_w = rect.width() / 48.0;
+                    let seg_w = track_rect.width() / 48.0;
                     for slot in 0..48 {
                         let hr = (slot as f32 + 0.5) * 0.5;
                         let col = if hr < sr_off - 0.55 || hr > ss_off + 0.55 {
-                            Color32::from_rgba_unmultiplied(15, 23, 52, 215)
+                            Color32::from_rgba_unmultiplied(15, 23, 52, 220)
                         } else if hr < sr_off || hr > ss_off {
-                            Color32::from_rgba_unmultiplied(45, 76, 148, 200)
+                            Color32::from_rgba_unmultiplied(45, 76, 148, 205)
                         } else {
                             let near_gold =
                                 ((hr - sr_off).abs() < 1.1) || ((hr - ss_off).abs() < 1.1);
@@ -1426,22 +1428,43 @@ pub fn draw_hud(ctx: &egui::Context, hud: &mut HudState, hc: &mut HudContext<'_>
                                     })
                                     .unwrap_or(65);
                                 if sc >= 75 {
-                                    Color32::from_rgba_unmultiplied(245, 158, 11, 225)
+                                    Color32::from_rgba_unmultiplied(245, 158, 11, 230)
                                 } else if sc >= 55 {
-                                    Color32::from_rgba_unmultiplied(251, 191, 36, 195)
+                                    Color32::from_rgba_unmultiplied(251, 191, 36, 200)
                                 } else {
-                                    Color32::from_rgba_unmultiplied(148, 163, 184, 155)
+                                    Color32::from_rgba_unmultiplied(148, 163, 184, 160)
                                 }
                             } else {
-                                Color32::from_rgba_unmultiplied(56, 116, 178, 140)
+                                Color32::from_rgba_unmultiplied(56, 116, 178, 148)
                             }
                         };
                         let r = Rect::from_min_size(
-                            Pos2::new(rect.left() + slot as f32 * seg_w, rect.top() + 1.0),
-                            Vec2::new(seg_w + 0.5, rect.height() - 2.0),
+                            Pos2::new(
+                                track_rect.left() + slot as f32 * seg_w,
+                                track_rect.top() + 1.0,
+                            ),
+                            Vec2::new(seg_w + 0.5, track_rect.height() - 2.0),
                         );
-                        p.rect_filled(r, CornerRadius::ZERO, col);
+                        let rounding = if slot == 0 {
+                            CornerRadius {
+                                nw: 3,
+                                sw: 3,
+                                ne: 0,
+                                se: 0,
+                            }
+                        } else if slot == 47 {
+                            CornerRadius {
+                                nw: 0,
+                                sw: 0,
+                                ne: 3,
+                                se: 3,
+                            }
+                        } else {
+                            CornerRadius::ZERO
+                        };
+                        p.rect_filled(r, rounding, col);
                     }
+
                     // Highlight ridge-lost sunlight minutes & True First Light / True Cutoff markers
                     if let Some(c) = hc.target_light_cutoff {
                         if let (Some(o_sr), Some(t_sr)) =
@@ -1449,8 +1472,8 @@ pub fn draw_hud(ctx: &egui::Context, hud: &mut HudState, hc: &mut HudContext<'_>
                         {
                             if t_sr > o_sr + 0.03 {
                                 let lost = Rect::from_min_max(
-                                    Pos2::new(x_of(o_sr), rect.top() + 1.0),
-                                    Pos2::new(x_of(t_sr), rect.bottom() - 1.0),
+                                    Pos2::new(x_of(o_sr), track_rect.top() + 1.0),
+                                    Pos2::new(x_of(t_sr), track_rect.bottom() - 1.0),
                                 );
                                 p.rect_filled(
                                     lost,
@@ -1460,15 +1483,18 @@ pub fn draw_hud(ctx: &egui::Context, hud: &mut HudState, hc: &mut HudContext<'_>
                             }
                             let x = x_of(t_sr);
                             p.line_segment(
-                                [Pos2::new(x, rect.top()), Pos2::new(x, rect.bottom())],
+                                [
+                                    Pos2::new(x, track_rect.top() - 1.0),
+                                    Pos2::new(x, track_rect.bottom() + 1.0),
+                                ],
                                 Stroke::new(1.8, Color32::from_rgb(253, 224, 71)),
                             );
                         }
                         if let (Some(o_ss), Some(t_ss)) = (c.official_sunset_h, c.true_cutoff_h) {
                             if o_ss > t_ss + 0.03 {
                                 let lost = Rect::from_min_max(
-                                    Pos2::new(x_of(t_ss), rect.top() + 1.0),
-                                    Pos2::new(x_of(o_ss), rect.bottom() - 1.0),
+                                    Pos2::new(x_of(t_ss), track_rect.top() + 1.0),
+                                    Pos2::new(x_of(o_ss), track_rect.bottom() - 1.0),
                                 );
                                 p.rect_filled(
                                     lost,
@@ -1478,34 +1504,141 @@ pub fn draw_hud(ctx: &egui::Context, hud: &mut HudState, hc: &mut HudContext<'_>
                             }
                             let x = x_of(t_ss);
                             p.line_segment(
-                                [Pos2::new(x, rect.top()), Pos2::new(x, rect.bottom())],
+                                [
+                                    Pos2::new(x, track_rect.top() - 1.0),
+                                    Pos2::new(x, track_rect.bottom() + 1.0),
+                                ],
                                 Stroke::new(1.8, Color32::from_rgb(251, 146, 60)),
                             );
                         }
                     }
-                    // Current-hour glowing playhead needle
-                    let px = x_of(*hc.local_hour);
-                    p.line_segment(
-                        [Pos2::new(px, rect.top()), Pos2::new(px, rect.bottom())],
-                        Stroke::new(2.0, Color32::WHITE),
-                    );
+
+                    // Subtle 6a / 12p / 6p scale reference ticks & faint labels inside track
+                    for (tick_h, lbl) in [(6.0, "6a"), (12.0, "12p"), (18.0, "6p")] {
+                        let tx = x_of(tick_h);
+                        p.line_segment(
+                            [
+                                Pos2::new(tx, track_rect.bottom() - 3.0),
+                                Pos2::new(tx, track_rect.bottom()),
+                            ],
+                            Stroke::new(0.8, Color32::from_rgba_unmultiplied(248, 250, 252, 110)),
+                        );
+                        p.text(
+                            Pos2::new(tx, track_rect.center().y),
+                            egui::Align2::CENTER_CENTER,
+                            lbl,
+                            egui::FontId::monospace(8.0),
+                            Color32::from_rgba_unmultiplied(248, 250, 252, 140),
+                        );
+                    }
+
+                    // Track crisp border
+                    let border_col = if resp.hovered() || resp.dragged() {
+                        Color32::from_rgba_unmultiplied(253, 224, 71, 130)
+                    } else {
+                        Color32::from_rgba_unmultiplied(148, 163, 184, 85)
+                    };
                     p.rect_stroke(
-                        rect,
+                        track_rect,
                         CornerRadius::same(4),
-                        Stroke::new(0.7, Color32::from_rgba_unmultiplied(148, 163, 184, 75)),
+                        Stroke::new(0.8, border_col),
                         egui::StrokeKind::Inside,
                     );
-                    if resp.clicked() || resp.dragged() {
-                        if let Some(pos) = resp.interact_pointer_pos() {
-                            let frac =
-                                ((pos.x - rect.left()) / rect.width().max(1.0)).clamp(0.0, 1.0);
-                            let new_h = (frac * 23.5 * 20.0).round() / 20.0;
-                            actions.jump_hour = Some(new_h);
+
+                    // Faint hover hairline preview when hovering over track
+                    let hover_hr = resp.hover_pos().map(|pos| {
+                        let frac = ((pos.x - track_rect.left()) / track_rect.width().max(1.0))
+                            .clamp(0.0, 1.0);
+                        ((frac * 24.0 * 20.0).round() / 20.0).clamp(0.0, 23.95)
+                    });
+                    if let Some(hh) = hover_hr {
+                        if !resp.dragged() {
+                            let hx = x_of(hh);
+                            p.line_segment(
+                                [
+                                    Pos2::new(hx, track_rect.top()),
+                                    Pos2::new(hx, track_rect.bottom()),
+                                ],
+                                Stroke::new(
+                                    1.2,
+                                    Color32::from_rgba_unmultiplied(255, 255, 255, 135),
+                                ),
+                            );
                         }
                     }
-                    resp.on_hover_text(
-                        "24h Burn-Index & 3D Terrain Light Cutoff timeline (Gold = First Light · Orange = True Cutoff · Dark shade = ridge-lost sun)\nClick or drag to scrub time!",
+
+                    // Tactile draggable thumb handle at current local_hour
+                    let px = x_of(*hc.local_hour);
+                    let active = resp.hovered() || resp.dragged();
+                    if active {
+                        let glow_rect = Rect::from_center_size(
+                            Pos2::new(px, track_rect.center().y),
+                            Vec2::new(11.0, 20.0),
+                        );
+                        p.rect_filled(
+                            glow_rect,
+                            CornerRadius::same(5),
+                            Color32::from_rgba_unmultiplied(254, 240, 138, 65),
+                        );
+                    }
+                    let thumb_rect = Rect::from_center_size(
+                        Pos2::new(px, track_rect.center().y),
+                        Vec2::new(7.5, 18.0),
                     );
+                    p.rect_filled(
+                        thumb_rect,
+                        CornerRadius::same(3),
+                        if active {
+                            Color32::from_rgb(254, 249, 195)
+                        } else {
+                            Color32::WHITE
+                        },
+                    );
+                    p.rect_stroke(
+                        thumb_rect,
+                        CornerRadius::same(3),
+                        Stroke::new(1.3, Color32::from_rgb(15, 23, 42)),
+                        egui::StrokeKind::Outside,
+                    );
+                    p.line_segment(
+                        [
+                            Pos2::new(px, thumb_rect.top() + 4.5),
+                            Pos2::new(px, thumb_rect.bottom() - 4.5),
+                        ],
+                        Stroke::new(1.0, Color32::from_rgba_unmultiplied(15, 23, 42, 165)),
+                    );
+
+                    // Cursor feedback & smooth scrubbing
+                    if resp.dragged() {
+                        ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
+                        if let Some(pos) = resp.interact_pointer_pos() {
+                            let frac = ((pos.x - track_rect.left()) / track_rect.width().max(1.0))
+                                .clamp(0.0, 1.0);
+                            *hc.local_hour =
+                                ((frac * 24.0 * 20.0).round() / 20.0).clamp(0.0, 23.95);
+                        }
+                    } else if resp.drag_stopped() {
+                        actions.jump_hour = Some(*hc.local_hour);
+                    } else if resp.clicked() {
+                        if let Some(pos) = resp.interact_pointer_pos() {
+                            let frac = ((pos.x - track_rect.left()) / track_rect.width().max(1.0))
+                                .clamp(0.0, 1.0);
+                            let new_h = ((frac * 24.0 * 20.0).round() / 20.0).clamp(0.0, 23.95);
+                            actions.jump_hour = Some(new_h);
+                        }
+                    } else if resp.hovered() {
+                        ui.ctx().set_cursor_icon(egui::CursorIcon::Grab);
+                    }
+
+                    let tip = if let Some(hh) = hover_hr {
+                        format!(
+                            "Scrub to {} · 24h Burn-Index & 3D Light Cutoff\nGold = First Light · Orange = True Cutoff · Dark = ridge-lost sun",
+                            fmt_hour_hhmm(hh)
+                        )
+                    } else {
+                        "24h Burn-Index & 3D Terrain Light Cutoff scrubber (Gold = First Light · Orange = True Cutoff · Dark = ridge-lost sun)\nClick or drag to scrub time".to_string()
+                    };
+                    resp.on_hover_text(tip);
                 }
 
                 // ROW 3: Camera Mode + Layer Toggles + Surface Style

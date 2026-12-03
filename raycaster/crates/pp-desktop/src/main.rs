@@ -4262,6 +4262,7 @@ impl eframe::App for PhotoPlannerApp {
         }
         if (self.local_hour - prev_local_hour).abs() > 1e-3 {
             self.user_scrubbed_time = true;
+            self.timelapse_playing = false;
         }
         if let Some(load_view) = self.build_loading_checklist_view(Instant::now()) {
             if draw_loading_checklist_overlay(&ctx, &load_view) {
