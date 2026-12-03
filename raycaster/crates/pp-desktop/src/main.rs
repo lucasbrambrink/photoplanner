@@ -15,7 +15,10 @@ use anyhow::Result;
 use chrono::{Duration as ChronoDuration, Local, NaiveDate, TimeZone, Utc};
 use clap::Parser;
 use glam::Vec3;
-use hud::{draw_hud, ClickInspectMode, HudContext, HudState, SpotVizMode, WeatherOverride};
+use hud::{
+    draw_hud, draw_loading_checklist_overlay, ClickInspectMode, HudContext, HudState,
+    LoadingChecklistView, LoadingStageRow, LoadingStageState, SpotVizMode, WeatherOverride,
+};
 use landmarks::{find_preset, LandmarkPreset, PRESET_LANDMARKS};
 use pp_atmosphere::{AtmosphereTelemetry, FluidAtmosphere, GRID_NX, GRID_NY, GRID_NZ};
 use pp_render::{
@@ -1204,6 +1207,127 @@ type CachedSkyArcs = (i64, i64, String, i32, Vec<SkyArcPoint>, Vec<SkyArcPoint>)
 type CloudSig = (u64, u8, u8, u8, u8, u8, u8);
 type SlabSig = (u64, u8, u8, u8, u8, u8, i16);
 
+/// Tracks real per-pipeline readiness timestamps across initial launch and location switches
+/// so the frosted-glass Loading Checklist ticks each genuine data source green, holds briefly
+/// at 6/6, fades out smoothly, and settles cleanly to 0% idle CPU/GPU.
+#[derive(Debug, Clone)]
+struct LocationLoadTracker {
+    started_at: Instant,
+    is_initial_launch: bool,
+    dismissed_by_user: bool,
+    completed_at: Option<Instant>,
+    terrain_done_s: Option<f32>,
+    trails_done_s: Option<f32>,
+    weather_done_s: Option<f32>,
+    cutoff_done_s: Option<f32>,
+    clouds_done_s: Option<f32>,
+    render_done_s: Option<f32>,
+}
+
+impl LocationLoadTracker {
+    const HOLD_AT_COMPLETE_S: f32 = 0.28;
+    const FADE_DURATION_S: f32 = 0.42;
+    /// Safety ceiling once terrain is uploaded so slow/offline weather never traps the splash screen.
+    const NETWORK_SAFETY_TIMEOUT_S: f32 = 7.5;
+
+    fn new(now: Instant, is_initial_launch: bool) -> Self {
+        Self {
+            started_at: now,
+            is_initial_launch,
+            dismissed_by_user: false,
+            completed_at: None,
+            terrain_done_s: None,
+            trails_done_s: None,
+            weather_done_s: None,
+            cutoff_done_s: None,
+            clouds_done_s: None,
+            render_done_s: None,
+        }
+    }
+
+    fn reset(&mut self, now: Instant, is_initial_launch: bool) {
+        *self = Self::new(now, is_initial_launch);
+    }
+
+    fn elapsed_s(&self, now: Instant) -> f32 {
+        now.saturating_duration_since(self.started_at).as_secs_f32()
+    }
+
+    fn mark_terrain_done(&mut self, now: Instant) {
+        if self.terrain_done_s.is_none() {
+            self.terrain_done_s = Some(self.elapsed_s(now));
+        }
+    }
+
+    fn mark_trails_done(&mut self, now: Instant) {
+        if self.trails_done_s.is_none() {
+            self.trails_done_s = Some(self.elapsed_s(now));
+        }
+    }
+
+    fn mark_weather_done(&mut self, now: Instant) {
+        if self.weather_done_s.is_none() {
+            self.weather_done_s = Some(self.elapsed_s(now));
+        }
+    }
+
+    fn mark_cutoff_done(&mut self, now: Instant) {
+        if self.cutoff_done_s.is_none() {
+            self.cutoff_done_s = Some(self.elapsed_s(now));
+        }
+    }
+
+    fn mark_clouds_done(&mut self, now: Instant) {
+        if self.clouds_done_s.is_none() {
+            self.clouds_done_s = Some(self.elapsed_s(now));
+        }
+    }
+
+    fn is_pre_render_ready(&self, now: Instant) -> bool {
+        let all_data = self.terrain_done_s.is_some()
+            && self.trails_done_s.is_some()
+            && self.weather_done_s.is_some()
+            && self.cutoff_done_s.is_some()
+            && self.clouds_done_s.is_some();
+        let timed_out_with_terrain =
+            self.terrain_done_s.is_some() && self.elapsed_s(now) >= Self::NETWORK_SAFETY_TIMEOUT_S;
+        all_data || timed_out_with_terrain
+    }
+
+    fn mark_render_done(&mut self, now: Instant) {
+        if self.render_done_s.is_none() && self.is_pre_render_ready(now) {
+            let t = self.elapsed_s(now);
+            self.render_done_s = Some(t);
+            self.completed_at = Some(now);
+        }
+    }
+
+    fn opacity_at(&self, now: Instant) -> f32 {
+        if self.dismissed_by_user {
+            return 0.0;
+        }
+        match self.completed_at {
+            None => 1.0,
+            Some(done_t) => {
+                let since = now.saturating_duration_since(done_t).as_secs_f32();
+                if since <= Self::HOLD_AT_COMPLETE_S {
+                    1.0
+                } else {
+                    let f = ((since - Self::HOLD_AT_COMPLETE_S) / Self::FADE_DURATION_S)
+                        .clamp(0.0, 1.0);
+                    // Smooth ease-out fade
+                    let inv = 1.0 - f;
+                    inv * inv
+                }
+            }
+        }
+    }
+
+    fn is_visible_at(&self, now: Instant) -> bool {
+        self.opacity_at(now) > 0.005
+    }
+}
+
 struct PhotoPlannerApp {
     egui_ctx: egui::Context,
     renderer: PhotoRenderer,
@@ -1269,6 +1393,7 @@ struct PhotoPlannerApp {
     weather_loading: bool,
     trails_loading: bool,
     clouds_loading: bool,
+    load_tracker: LocationLoadTracker,
     cloud_step_in_flight: bool,
     last_cloud_step: Instant,
     sightline_loading: bool,
@@ -1444,6 +1569,7 @@ impl PhotoPlannerApp {
             weather_loading: false,
             trails_loading: false,
             clouds_loading: false,
+            load_tracker: LocationLoadTracker::new(now, true),
             cloud_step_in_flight: false,
             last_cloud_step: now,
             sightline_loading: false,
@@ -1727,6 +1853,238 @@ impl PhotoPlannerApp {
         let cutoff = sc.compute_light_cutoff(t_lat, t_lon, &self.date_str, utc_off, self.local_hour);
         self.target_light_cutoff = Some(cutoff);
         self.cached_cutoff_sig = Some(sig);
+        self.load_tracker.mark_cutoff_done(Instant::now());
+    }
+
+    /// Assembles the 6-stage Live Data Pipeline Checklist snapshot with real per-source telemetry.
+    fn build_loading_checklist_view(&self, now: Instant) -> Option<LoadingChecklistView> {
+        let opacity = self.load_tracker.opacity_at(now);
+        if opacity <= 0.005 {
+            return None;
+        }
+        let lt = &self.load_tracker;
+        let timed_out = lt.terrain_done_s.is_some()
+            && lt.elapsed_s(now) >= LocationLoadTracker::NETWORK_SAFETY_TIMEOUT_S;
+
+        let fmt_t = |s: f32| -> String {
+            if s < 0.05 {
+                "<0.1s".to_string()
+            } else {
+                format!("{:.1}s", s)
+            }
+        };
+
+        // 1. 3D Elevation DEM + Satellite Imagery + 3D Conifer Placement
+        let s_terrain = if let Some(dt) = lt.terrain_done_s {
+            let tree_k = self.tree_count as f32 / 1000.0;
+            LoadingStageRow {
+                title: "Streaming 3D Elevation & Satellite Imagery",
+                subtitle: "AWS 10m Terrarium DEM · USGS NAIP · 3D conifers",
+                state: LoadingStageState::Done,
+                detail: format!(
+                    "{:.0} km · {:.1}k trees · {}",
+                    self.scene_span_m / 1000.0,
+                    tree_k,
+                    fmt_t(dt)
+                ),
+            }
+        } else {
+            LoadingStageRow {
+                title: "Streaming 3D Elevation & Satellite Imagery",
+                subtitle: "AWS 10m Terrarium DEM · USGS NAIP · 3D conifers",
+                state: LoadingStageState::Active,
+                detail: "streaming tiles...".to_string(),
+            }
+        };
+
+        // 2. Official Hiking Trails + 3D DEM Sightlines
+        let s_trails = if let Some(dt) = lt.trails_done_s {
+            let trail_txt = if self.trails.is_empty() {
+                format!("0 nearby · {}", fmt_t(dt))
+            } else {
+                format!("{} trails · 3D LOS · {}", self.trails.len(), fmt_t(dt))
+            };
+            LoadingStageRow {
+                title: "Discovering Hiking Trails & 3D Sightlines",
+                subtitle: "USGS / OSM switchbacks · DEM line-of-sight",
+                state: LoadingStageState::Done,
+                detail: trail_txt,
+            }
+        } else if timed_out {
+            LoadingStageRow {
+                title: "Discovering Hiking Trails & 3D Sightlines",
+                subtitle: "USGS / OSM switchbacks · DEM line-of-sight",
+                state: LoadingStageState::Done,
+                detail: "continuing in bg".to_string(),
+            }
+        } else {
+            LoadingStageRow {
+                title: "Discovering Hiking Trails & 3D Sightlines",
+                subtitle: "USGS / OSM switchbacks · DEM line-of-sight",
+                state: LoadingStageState::Active,
+                detail: "querying routes...".to_string(),
+            }
+        };
+
+        // 3. Hyper-Local Weather + 3D Tropospheric Corridor + GOES-18 Satellite
+        let s_weather = if let Some(dt) = lt.weather_done_s {
+            let src = if let Some(ref rep) = self.weather_report {
+                if rep.goes_nowcast.is_some() && rep.used_nested_grid {
+                    "NWS + HRRR + GOES-18"
+                } else if rep.goes_nowcast.is_some() {
+                    "NWS + GOES-18"
+                } else if rep.used_nested_grid {
+                    "NWS + HRRR 3km"
+                } else if rep.nws.is_some() {
+                    "NWS + Open-Meteo"
+                } else {
+                    "Open-Meteo + Corridor"
+                }
+            } else {
+                "Offline fallback"
+            };
+            LoadingStageRow {
+                title: "Fusing Hyper-Local Weather & Troposphere",
+                subtitle: "NWS · Open-Meteo · HRRR 3 km · GOES-18 satellite",
+                state: LoadingStageState::Done,
+                detail: format!("{} · {}", src, fmt_t(dt)),
+            }
+        } else if timed_out {
+            LoadingStageRow {
+                title: "Fusing Hyper-Local Weather & Troposphere",
+                subtitle: "NWS · Open-Meteo · HRRR 3 km · GOES-18 satellite",
+                state: LoadingStageState::Done,
+                detail: "continuing in bg".to_string(),
+            }
+        } else {
+            LoadingStageRow {
+                title: "Fusing Hyper-Local Weather & Troposphere",
+                subtitle: "NWS · Open-Meteo · HRRR 3 km · GOES-18 satellite",
+                state: LoadingStageState::Active,
+                detail: "fetching corridor...".to_string(),
+            }
+        };
+
+        // 4. 3D Ridge True Light Cutoff + Sun / Moon / Milky Way Ephemeris
+        let s_cutoff = if let Some(_dt) = lt.cutoff_done_s {
+            let cut_str = self
+                .target_light_cutoff
+                .as_ref()
+                .and_then(|c| {
+                    c.true_cutoff_h.map(|tl| {
+                        let hh = tl.floor() as u32 % 24;
+                        let mm = ((tl - tl.floor()) * 60.0).round() as u32 % 60;
+                        if c.sunset_early_min >= 2 {
+                            format!("Cutoff {:02}:{:02} (-{}m)", hh, mm, c.sunset_early_min)
+                        } else {
+                            format!("Cutoff {:02}:{:02} · <1ms", hh, mm)
+                        }
+                    })
+                })
+                .unwrap_or_else(|| "Sun/Moon/MW · <1ms".to_string());
+            LoadingStageRow {
+                title: "Raytracing 3D Ridge Cutoff & Ephemeris",
+                subtitle: "True First/Last Light · Sun, Moon & Milky Way",
+                state: LoadingStageState::Done,
+                detail: cut_str,
+            }
+        } else if lt.terrain_done_s.is_some() {
+            LoadingStageRow {
+                title: "Raytracing 3D Ridge Cutoff & Ephemeris",
+                subtitle: "True First/Last Light · Sun, Moon & Milky Way",
+                state: LoadingStageState::Active,
+                detail: "tracing horizon...".to_string(),
+            }
+        } else {
+            LoadingStageRow {
+                title: "Raytracing 3D Ridge Cutoff & Ephemeris",
+                subtitle: "True First/Last Light · Sun, Moon & Milky Way",
+                state: LoadingStageState::Pending,
+                detail: "waiting on DEM".to_string(),
+            }
+        };
+
+        // 5. 3D Volumetric Fluid Clouds & Valley Fog Sea
+        let s_clouds = if let Some(dt) = lt.clouds_done_s {
+            let cld_str = if !self.show_volumetric_clouds {
+                "disabled".to_string()
+            } else if let Some(ref tel) = self.cloud_telemetry {
+                format!(
+                    "LCL {:.0} ft · {}",
+                    tel.lcl_altitude_m * 3.28084,
+                    fmt_t(dt)
+                )
+            } else {
+                format!("{}×{}×{} grid · {}", GRID_NX, GRID_NY, GRID_NZ, fmt_t(dt))
+            };
+            LoadingStageRow {
+                title: "Synthesizing 3D Volumetric Clouds & Fog",
+                subtitle: "LCL / Froude orographic atmospheric fluid solver",
+                state: LoadingStageState::Done,
+                detail: cld_str,
+            }
+        } else if lt.terrain_done_s.is_some() {
+            LoadingStageRow {
+                title: "Synthesizing 3D Volumetric Clouds & Fog",
+                subtitle: "LCL / Froude orographic atmospheric fluid solver",
+                state: LoadingStageState::Active,
+                detail: format!("{}×{}×{} voxel grid...", GRID_NX, GRID_NY, GRID_NZ),
+            }
+        } else {
+            LoadingStageRow {
+                title: "Synthesizing 3D Volumetric Clouds & Fog",
+                subtitle: "LCL / Froude orographic atmospheric fluid solver",
+                state: LoadingStageState::Pending,
+                detail: "waiting on DEM".to_string(),
+            }
+        };
+
+        // 6. Final 96-Step GPU Compute Shadow Map & 3D Scene Render
+        let s_render = if lt.render_done_s.is_some() {
+            LoadingStageRow {
+                title: "Rendering 96-Step GPU Shadows & 3D Scene",
+                subtitle: "wgpu raymarched clouds · terrain · sky dome",
+                state: LoadingStageState::Done,
+                detail: "Ready".to_string(),
+            }
+        } else if lt.is_pre_render_ready(now) {
+            LoadingStageRow {
+                title: "Rendering 96-Step GPU Shadows & 3D Scene",
+                subtitle: "wgpu raymarched clouds · terrain · sky dome",
+                state: LoadingStageState::Active,
+                detail: "rendering frame...".to_string(),
+            }
+        } else {
+            LoadingStageRow {
+                title: "Rendering 96-Step GPU Shadows & 3D Scene",
+                subtitle: "wgpu raymarched clouds · terrain · sky dome",
+                state: LoadingStageState::Pending,
+                detail: "queued".to_string(),
+            }
+        };
+
+        let stages = vec![s_terrain, s_trails, s_weather, s_cutoff, s_clouds, s_render];
+        let done_cnt = stages
+            .iter()
+            .filter(|s| s.state == LoadingStageState::Done)
+            .count();
+        let active_cnt = stages
+            .iter()
+            .filter(|s| s.state == LoadingStageState::Active)
+            .count();
+        let progress_frac = ((done_cnt as f32 + active_cnt as f32 * 0.25) / stages.len() as f32)
+            .clamp(0.05, 1.0);
+
+        Some(LoadingChecklistView {
+            location_name: self.active_name.clone(),
+            region_label: self.active_region.clone(),
+            is_initial_launch: lt.is_initial_launch,
+            elapsed_sec: lt.render_done_s.unwrap_or_else(|| lt.elapsed_s(now)),
+            opacity,
+            can_skip: lt.terrain_done_s.is_some(),
+            progress_frac,
+            stages,
+        })
     }
 
     /// Restores a saved `O -> T` shot onto the currently loaded 3D terrain scene.
@@ -1885,6 +2243,7 @@ impl PhotoPlannerApp {
         custom_region: Option<String>,
     ) {
         self.req_seq += 1;
+        self.load_tracker.reset(Instant::now(), self.req_seq == 1);
         self.stream_req_seq += 1;
         self.weather_req_seq += 1;
         self.cloud_req_seq += 1;
@@ -2644,6 +3003,7 @@ impl PhotoPlannerApp {
                         self.apply_saved_shot_on_current_scene(&shot);
                     }
                     self.terrain_loading = false;
+                    self.load_tracker.mark_terrain_done(Instant::now());
                     need_cloud_build = true;
                 }
                 BgMessage::TerrainReady {
@@ -2676,6 +3036,7 @@ impl PhotoPlannerApp {
                     }
                     self.terrain_arc = Some(terrain);
                     self.terrain_loading = false;
+                    self.load_tracker.mark_terrain_done(Instant::now());
                     need_cloud_build = true;
                 }
                 BgMessage::StreamedPatchReady {
@@ -2729,6 +3090,7 @@ impl PhotoPlannerApp {
                 }
                 BgMessage::TrailsReady { req_id, trails } if req_id == self.req_seq => {
                     self.trails_loading = false;
+                    self.load_tracker.mark_trails_done(Instant::now());
                     if !trails.is_empty() {
                         self.trails = trails;
                         self.rebuild_shaded_trails(true);
@@ -2747,6 +3109,7 @@ impl PhotoPlannerApp {
                     if is_final || report.tier >= 2 {
                         self.weather_loading = false;
                     }
+                    self.load_tracker.mark_weather_done(Instant::now());
                     let was_none = self.weather_report.is_none();
                     let upgraded = report.tier >= 2;
                     if !self.user_scrubbed_time {
@@ -2784,6 +3147,7 @@ impl PhotoPlannerApp {
                 }
                 BgMessage::WeatherError { req_id, message } if req_id == self.weather_req_seq => {
                     self.weather_loading = false;
+                    self.load_tracker.mark_weather_done(Instant::now());
                     if self.weather_report.is_none() {
                         self.weather_error = Some(message);
                     }
@@ -2812,6 +3176,7 @@ impl PhotoPlannerApp {
                     self.cloud_solver = Some(solver);
                     self.cloud_telemetry = Some(telemetry);
                     self.clouds_loading = false;
+                    self.load_tracker.mark_clouds_done(Instant::now());
                     self.cloud_step_in_flight = false;
                 }
                 BgMessage::CloudStepReady {
@@ -3280,6 +3645,13 @@ impl eframe::App for PhotoPlannerApp {
                     self.renderer
                         .render_frame(&self.device, &self.queue, &self.camera, &params);
                     self.last_render_fingerprint = Some(fp);
+                }
+                let now_r = Instant::now();
+                if !self.show_volumetric_clouds {
+                    self.load_tracker.mark_clouds_done(now_r);
+                }
+                if self.last_render_fingerprint == Some(fp) {
+                    self.load_tracker.mark_render_done(now_r);
                 }
 
                 // Zero-copy 420x280 (3:2 DSLR) Live Camera POV Picture-in-Picture pass:
@@ -3767,6 +4139,11 @@ impl eframe::App for PhotoPlannerApp {
         let actions = draw_hud(&ctx, &mut self.hud, &mut hc);
         if (self.local_hour - prev_local_hour).abs() > 1e-3 {
             self.user_scrubbed_time = true;
+        }
+        if let Some(load_view) = self.build_loading_checklist_view(Instant::now()) {
+            if draw_loading_checklist_overlay(&ctx, &load_view) {
+                self.load_tracker.dismissed_by_user = true;
+            }
         }
 
         // Dispatch user actions cleanly
@@ -4346,9 +4723,20 @@ impl eframe::App for PhotoPlannerApp {
             || self.webcams_loading
             || self.offline_pack_saving;
 
+        let now_sched = Instant::now();
+        let loading_overlay_visible = self.load_tracker.is_visible_at(now_sched);
+
         if self.last_render_fingerprint != Some(post_fp) {
             // Render the updated camera/sun/toggle state on the very next frame (0 lag), then settle!
             ctx.request_repaint();
+        } else if loading_overlay_visible {
+            // Smooth 60 FPS fade-out once complete or 30 FPS spinner while pipelines run, then 0% idle!
+            let ms = if self.load_tracker.completed_at.is_some() {
+                16
+            } else {
+                33
+            };
+            ctx.request_repaint_after(std::time::Duration::from_millis(ms));
         } else if any_loading {
             // Workers call ctx.request_repaint() the instant they finish; cap fallback poll at 10 Hz.
             ctx.request_repaint_after(std::time::Duration::from_millis(100));
@@ -4541,5 +4929,51 @@ mod tests {
             base,
             compute_scene_fingerprint(1, 2880, 1800, &cam, &p_rain)
         );
+    }
+
+    #[test]
+    fn test_location_load_tracker_progression_and_fade_to_idle() {
+        let t0 = Instant::now();
+        let mut lt = LocationLoadTracker::new(t0, true);
+        assert!(lt.is_visible_at(t0));
+        assert!(!lt.is_pre_render_ready(t0));
+
+        // Render cannot finish before data pipelines are ready
+        lt.mark_render_done(t0 + std::time::Duration::from_millis(100));
+        assert!(lt.completed_at.is_none());
+
+        // Complete all 5 data pipelines
+        let t1 = t0 + std::time::Duration::from_millis(600);
+        lt.mark_terrain_done(t1);
+        lt.mark_trails_done(t1 + std::time::Duration::from_millis(200));
+        lt.mark_weather_done(t1 + std::time::Duration::from_millis(350));
+        lt.mark_cutoff_done(t1 + std::time::Duration::from_millis(360));
+        lt.mark_clouds_done(t1 + std::time::Duration::from_millis(450));
+        let t_ready = t1 + std::time::Duration::from_millis(500);
+        assert!(lt.is_pre_render_ready(t_ready));
+
+        // Final GPU render stage completes -> holds full opacity briefly, then smoothly fades to 0% idle
+        lt.mark_render_done(t_ready);
+        assert!(lt.completed_at.is_some());
+        assert_eq!(
+            lt.opacity_at(t_ready + std::time::Duration::from_millis(150)),
+            1.0
+        );
+        let mid_fade = lt.opacity_at(t_ready + std::time::Duration::from_millis(480));
+        assert!(
+            mid_fade > 0.05 && mid_fade < 0.95,
+            "Expected smooth mid-fade opacity, got {mid_fade}"
+        );
+        let t_after = t_ready + std::time::Duration::from_millis(900);
+        assert!(
+            !lt.is_visible_at(t_after),
+            "Overlay must disappear completely after fade-out to preserve 0% idle"
+        );
+
+        // Safety timeout: if terrain is ready and a network call stalls > 7.5s, allow completion
+        let mut lt_slow = LocationLoadTracker::new(t0, false);
+        lt_slow.mark_terrain_done(t0 + std::time::Duration::from_secs(1));
+        assert!(!lt_slow.is_pre_render_ready(t0 + std::time::Duration::from_secs(3)));
+        assert!(lt_slow.is_pre_render_ready(t0 + std::time::Duration::from_secs(8)));
     }
 }

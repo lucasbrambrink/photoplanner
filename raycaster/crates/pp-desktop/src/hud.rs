@@ -6485,6 +6485,379 @@ fn draw_sky_dome_compass(ui: &mut egui::Ui, sdf: &SkyDomeFireReport, sun_az_deg:
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LoadingStageState {
+    Pending,
+    Active,
+    Done,
+}
+
+#[derive(Debug, Clone)]
+pub struct LoadingStageRow {
+    pub title: &'static str,
+    pub subtitle: &'static str,
+    pub state: LoadingStageState,
+    pub detail: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct LoadingChecklistView {
+    pub location_name: String,
+    pub region_label: String,
+    pub is_initial_launch: bool,
+    pub elapsed_sec: f32,
+    pub opacity: f32,
+    pub can_skip: bool,
+    pub progress_frac: f32,
+    pub stages: Vec<LoadingStageRow>,
+}
+
+/// Renders a sleek, frosted-glass Live Data Pipeline Checklist overlay during initial launch
+/// and location switches so users see each real terrain, trail, meteorology, cloud, and GPU
+/// stage tick green with live telemetry. Returns `true` if the user clicked "Enter now".
+pub fn draw_loading_checklist_overlay(
+    ctx: &egui::Context,
+    view: &LoadingChecklistView,
+) -> bool {
+    let alpha = view.opacity.clamp(0.0, 1.0);
+    if alpha <= 0.005 {
+        return false;
+    }
+    let mut skipped = false;
+    let screen = ctx.content_rect();
+    let t = ctx.input(|i| i.time) as f32;
+
+    let fade = |c: Color32, scale: f32| -> Color32 {
+        Color32::from_rgba_unmultiplied(
+            c.r(),
+            c.g(),
+            c.b(),
+            ((c.a() as f32) * alpha * scale).round().clamp(0.0, 255.0) as u8,
+        )
+    };
+
+    // Full-viewport backdrop scrim + subtle atmospheric twilight/gold radial accents
+    egui::Area::new(egui::Id::unique("pp_loading_backdrop"))
+        .order(egui::Order::Foreground)
+        .fixed_pos(screen.min)
+        .interactable(true)
+        .show(ctx, |ui| {
+            let (rect, _resp) = ui.allocate_exact_size(screen.size(), egui::Sense::hover());
+            let p = ui.painter_at(rect);
+            let scrim_a = if view.is_initial_launch { 234 } else { 172 };
+            p.rect_filled(
+                rect,
+                CornerRadius::ZERO,
+                fade(Color32::from_rgba_unmultiplied(7, 11, 22, scrim_a), 1.0),
+            );
+            // Subtle atmospheric glow behind the mission card (warm golden sunset + twilight indigo)
+            let c = rect.center();
+            p.circle_filled(
+                Pos2::new(c.x - 140.0, c.y - 120.0),
+                240.0,
+                fade(Color32::from_rgba_unmultiplied(245, 158, 11, 18), 1.0),
+            );
+            p.circle_filled(
+                Pos2::new(c.x + 160.0, c.y + 110.0),
+                260.0,
+                fade(Color32::from_rgba_unmultiplied(56, 189, 248, 16), 1.0),
+            );
+        });
+
+    let card_w = (screen.width() - 48.0).clamp(360.0, 488.0);
+    egui::Area::new(egui::Id::unique("pp_loading_checklist_card"))
+        .order(egui::Order::Tooltip)
+        .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
+        .interactable(true)
+        .show(ctx, |ui| {
+            Frame::NONE
+                .fill(fade(Color32::from_rgba_unmultiplied(11, 18, 34, 244), 1.0))
+                .stroke(Stroke::new(
+                    1.0,
+                    fade(Color32::from_rgba_unmultiplied(251, 191, 36, 95), 1.0),
+                ))
+                .corner_radius(CornerRadius::same(14))
+                .inner_margin(Margin::symmetric(20, 18))
+                .show(ui, |ui| {
+                    ui.set_width(card_w);
+
+                    // Header: brand emblem + location title + elapsed timer
+                    ui.horizontal(|ui| {
+                        let (emblem_rect, _) =
+                            ui.allocate_exact_size(Vec2::splat(30.0), egui::Sense::hover());
+                        let ep = ui.painter_at(emblem_rect);
+                        let ec = emblem_rect.center();
+                        ep.circle_filled(
+                            ec,
+                            14.5,
+                            fade(Color32::from_rgba_unmultiplied(245, 158, 11, 36), 1.0),
+                        );
+                        ep.circle_stroke(
+                            ec,
+                            14.5,
+                            Stroke::new(1.1, fade(Color32::from_rgba_unmultiplied(251, 191, 36, 170), 1.0)),
+                        );
+                        // Crisp minimal alpine peak + glowing sun emblem
+                        ep.circle_filled(
+                            Pos2::new(ec.x + 4.5, ec.y - 4.5),
+                            3.2,
+                            fade(Color32::from_rgb(253, 224, 71), 1.0),
+                        );
+                        ep.add(egui::Shape::convex_polygon(
+                            vec![
+                                Pos2::new(ec.x - 8.5, ec.y + 6.5),
+                                Pos2::new(ec.x - 1.5, ec.y - 4.5),
+                                Pos2::new(ec.x + 6.5, ec.y + 6.5),
+                            ],
+                            fade(Color32::from_rgb(226, 232, 240), 0.92),
+                            Stroke::NONE,
+                        ));
+
+                        ui.add_space(4.0);
+                        ui.vertical(|ui| {
+                            ui.spacing_mut().item_spacing.y = 1.5;
+                            ui.label(
+                                egui::RichText::new(format!("Preparing {}", view.location_name))
+                                    .strong()
+                                    .size(16.0)
+                                    .color(fade(Color32::from_rgb(248, 250, 252), 1.0)),
+                            );
+                            ui.label(
+                                egui::RichText::new(format!(
+                                    "{} · Multi-source terrain & meteorology pipeline",
+                                    view.region_label
+                                ))
+                                .size(11.0)
+                                .color(fade(Color32::from_rgb(148, 163, 184), 1.0)),
+                            );
+                        });
+
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::TOP), |ui| {
+                            ui.label(
+                                egui::RichText::new(format!("{:.1}s", view.elapsed_sec))
+                                    .monospace()
+                                    .size(11.5)
+                                    .color(fade(Color32::from_rgb(253, 224, 71), 0.92)),
+                            );
+                        });
+                    });
+
+                    ui.add_space(12.0);
+
+                    // Luminous thin progress bar
+                    let (bar_rect, _) = ui.allocate_exact_size(
+                        Vec2::new(ui.available_width(), 4.5),
+                        egui::Sense::hover(),
+                    );
+                    let bp = ui.painter_at(bar_rect);
+                    bp.rect_filled(
+                        bar_rect,
+                        CornerRadius::same(3),
+                        fade(Color32::from_rgba_unmultiplied(30, 41, 59, 220), 1.0),
+                    );
+                    let fill_frac = view.progress_frac.clamp(0.04, 1.0);
+                    let fill_rect = Rect::from_min_size(
+                        bar_rect.min,
+                        Vec2::new(bar_rect.width() * fill_frac, bar_rect.height()),
+                    );
+                    let bar_col = if fill_frac >= 0.99 {
+                        Color32::from_rgb(52, 211, 153)
+                    } else {
+                        Color32::from_rgb(251, 191, 36)
+                    };
+                    bp.rect_filled(fill_rect, CornerRadius::same(3), fade(bar_col, 1.0));
+
+                    ui.add_space(12.0);
+
+                    // Live 6-stage pipeline checklist
+                    for row in &view.stages {
+                        let row_bg = match row.state {
+                            LoadingStageState::Active => {
+                                fade(Color32::from_rgba_unmultiplied(30, 41, 59, 130), 1.0)
+                            }
+                            LoadingStageState::Done => {
+                                fade(Color32::from_rgba_unmultiplied(16, 185, 129, 18), 1.0)
+                            }
+                            LoadingStageState::Pending => Color32::TRANSPARENT,
+                        };
+                        Frame::NONE
+                            .fill(row_bg)
+                            .corner_radius(CornerRadius::same(8))
+                            .inner_margin(Margin::symmetric(8, 6))
+                            .show(ui, |ui| {
+                                ui.set_width(ui.available_width());
+                                ui.horizontal(|ui| {
+                                    // Vector status indicator: emerald check, animated gold arc spinner, or muted ring
+                                    let (ic_rect, _) = ui.allocate_exact_size(
+                                        Vec2::splat(18.0),
+                                        egui::Sense::hover(),
+                                    );
+                                    let ip = ui.painter_at(ic_rect);
+                                    let ic = ic_rect.center();
+                                    match row.state {
+                                        LoadingStageState::Done => {
+                                            ip.circle_filled(
+                                                ic,
+                                                7.8,
+                                                fade(Color32::from_rgba_unmultiplied(16, 185, 129, 44), 1.0),
+                                            );
+                                            ip.circle_stroke(
+                                                ic,
+                                                7.8,
+                                                Stroke::new(
+                                                    1.2,
+                                                    fade(Color32::from_rgb(52, 211, 153), 1.0),
+                                                ),
+                                            );
+                                            let chk = Stroke::new(
+                                                1.7,
+                                                fade(Color32::from_rgb(110, 231, 183), 1.0),
+                                            );
+                                            ip.line_segment(
+                                                [
+                                                    Pos2::new(ic.x - 3.6, ic.y + 0.2),
+                                                    Pos2::new(ic.x - 1.0, ic.y + 3.0),
+                                                ],
+                                                chk,
+                                            );
+                                            ip.line_segment(
+                                                [
+                                                    Pos2::new(ic.x - 1.0, ic.y + 3.0),
+                                                    Pos2::new(ic.x + 3.8, ic.y - 2.6),
+                                                ],
+                                                chk,
+                                            );
+                                        }
+                                        LoadingStageState::Active => {
+                                            ip.circle_stroke(
+                                                ic,
+                                                7.5,
+                                                Stroke::new(
+                                                    1.2,
+                                                    fade(Color32::from_rgba_unmultiplied(148, 163, 184, 55), 1.0),
+                                                ),
+                                            );
+                                            let base_a = t * 5.2;
+                                            let segs = 10;
+                                            let arc_span = 2.1_f32;
+                                            let pts: Vec<Pos2> = (0..=segs)
+                                                .map(|k| {
+                                                    let a = base_a + (k as f32 / segs as f32) * arc_span;
+                                                    Pos2::new(ic.x + 7.5 * a.cos(), ic.y + 7.5 * a.sin())
+                                                })
+                                                .collect();
+                                            ip.add(egui::Shape::line(
+                                                pts,
+                                                Stroke::new(
+                                                    1.9,
+                                                    fade(Color32::from_rgb(251, 191, 36), 1.0),
+                                                ),
+                                            ));
+                                        }
+                                        LoadingStageState::Pending => {
+                                            ip.circle_stroke(
+                                                ic,
+                                                6.8,
+                                                Stroke::new(
+                                                    1.1,
+                                                    fade(Color32::from_rgba_unmultiplied(100, 116, 139, 110), 1.0),
+                                                ),
+                                            );
+                                        }
+                                    }
+
+                                    ui.add_space(4.0);
+                                    let title_col = match row.state {
+                                        LoadingStageState::Done => {
+                                            fade(Color32::from_rgb(226, 232, 240), 1.0)
+                                        }
+                                        LoadingStageState::Active => {
+                                            fade(Color32::from_rgb(254, 249, 195), 1.0)
+                                        }
+                                        LoadingStageState::Pending => {
+                                            fade(Color32::from_rgb(100, 116, 139), 1.0)
+                                        }
+                                    };
+                                    ui.vertical(|ui| {
+                                        ui.spacing_mut().item_spacing.y = 0.5;
+                                        ui.label(
+                                            egui::RichText::new(row.title)
+                                                .strong()
+                                                .size(12.2)
+                                                .color(title_col),
+                                        );
+                                        ui.label(
+                                            egui::RichText::new(row.subtitle)
+                                                .size(10.0)
+                                                .color(fade(Color32::from_rgb(148, 163, 184), 0.85)),
+                                        );
+                                    });
+
+                                    ui.with_layout(
+                                        egui::Layout::right_to_left(egui::Align::Center),
+                                        |ui| {
+                                            let det_col = match row.state {
+                                                LoadingStageState::Done => {
+                                                    fade(Color32::from_rgb(110, 231, 183), 1.0)
+                                                }
+                                                LoadingStageState::Active => {
+                                                    fade(Color32::from_rgb(253, 224, 71), 0.92)
+                                                }
+                                                LoadingStageState::Pending => {
+                                                    fade(Color32::from_rgb(100, 116, 139), 0.78)
+                                                }
+                                            };
+                                            ui.label(
+                                                egui::RichText::new(&row.detail)
+                                                    .monospace()
+                                                    .size(10.2)
+                                                    .color(det_col),
+                                            );
+                                        },
+                                    );
+                                });
+                            });
+                        ui.add_space(2.0);
+                    }
+
+                    ui.add_space(8.0);
+                    ui.horizontal(|ui| {
+                        let done_cnt = view
+                            .stages
+                            .iter()
+                            .filter(|s| s.state == LoadingStageState::Done)
+                            .count();
+                        ui.label(
+                            egui::RichText::new(format!(
+                                "{}/{} live datasets fused · cached locally for offline use",
+                                done_cnt,
+                                view.stages.len()
+                            ))
+                            .size(10.2)
+                            .color(fade(Color32::from_rgb(148, 163, 184), 0.9)),
+                        );
+                        if view.can_skip && alpha > 0.35 {
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    if pill_button(ui, "Enter now →", false)
+                                        .on_hover_text(
+                                            "Jump straight into the 3D scene while remaining datasets finish in the background",
+                                        )
+                                        .clicked()
+                                    {
+                                        skipped = true;
+                                    }
+                                },
+                            );
+                        }
+                    });
+                });
+        });
+
+    skipped
+}
+
 #[cfg(test)]
 mod tests {
     use super::estimate_exposure_readout;
