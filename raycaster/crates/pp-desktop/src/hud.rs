@@ -2406,7 +2406,7 @@ fn draw_clicked_spot_card(
             if hc.composition_cone.is_none() {
                 ui.label(
                     egui::RichText::new(
-                        "2-finger click (right-click) anywhere on terrain to cast 3D lens cones (20-400mm)",
+                        "2-finger click terrain to aim 3D lens cones · 1-finger click map (or Esc) to reset",
                     )
                     .size(9.5)
                     .color(Color32::from_rgb(125, 211, 252)),
@@ -7150,7 +7150,7 @@ pub fn draw_loading_checklist_overlay(
         .show(ctx, |ui| {
             let (rect, _resp) = ui.allocate_exact_size(screen.size(), egui::Sense::hover());
             let p = ui.painter_at(rect);
-            let scrim_a = if view.is_initial_launch { 234 } else { 172 };
+            let scrim_a = 255u8;
             p.rect_filled(
                 rect,
                 CornerRadius::ZERO,
@@ -7222,8 +7222,13 @@ pub fn draw_loading_checklist_overlay(
                         ui.add_space(4.0);
                         ui.vertical(|ui| {
                             ui.spacing_mut().item_spacing.y = 1.5;
+                            let heading = if view.is_initial_launch {
+                                format!("Preparing {}", view.location_name)
+                            } else {
+                                format!("Switching to {}", view.location_name)
+                            };
                             ui.label(
-                                egui::RichText::new(format!("Preparing {}", view.location_name))
+                                egui::RichText::new(heading)
                                     .strong()
                                     .size(16.0)
                                     .color(fade(Color32::from_rgb(248, 250, 252), 1.0)),

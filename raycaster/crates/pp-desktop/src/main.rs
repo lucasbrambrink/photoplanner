@@ -1137,6 +1137,7 @@ enum BgMessage {
     WeatherError {
         req_id: u64,
         message: String,
+        is_final: bool,
     },
     TrailsReady {
         req_id: u64,
@@ -1231,8 +1232,9 @@ struct LocationLoadTracker {
 impl LocationLoadTracker {
     const HOLD_AT_COMPLETE_S: f32 = 0.28;
     const FADE_DURATION_S: f32 = 0.42;
-    /// Safety ceiling once terrain is uploaded so slow/offline weather never traps the splash screen.
-    const NETWORK_SAFETY_TIMEOUT_S: f32 = 7.5;
+    /// Generous offline/stalled-network safety ceiling once terrain is uploaded so full Tier-2
+    /// weather + snowpack + HRRR + 3D clouds finish before rendering and revealing the scene.
+    const NETWORK_SAFETY_TIMEOUT_S: f32 = 45.0;
 
     fn new(now: Instant, is_initial_launch: bool) -> Self {
         Self {
@@ -1973,11 +1975,16 @@ impl PhotoPlannerApp {
                 detail: "continuing in bg".to_string(),
             }
         } else {
+            let detail = if self.weather_report.is_some() {
+                "fusing HRRR 3 km & snowpack...".to_string()
+            } else {
+                "fetching corridor...".to_string()
+            };
             LoadingStageRow {
                 title: "Fusing Hyper-Local Weather & Troposphere",
-                subtitle: "NWS · Open-Meteo · HRRR 3 km · GOES-18 satellite",
+                subtitle: "NWS · Open-Meteo · HRRR 3 km · GOES-18 · snowpack",
                 state: LoadingStageState::Active,
-                detail: "fetching corridor...".to_string(),
+                detail,
             }
         };
 
@@ -2039,7 +2046,7 @@ impl PhotoPlannerApp {
                 state: LoadingStageState::Done,
                 detail: cld_str,
             }
-        } else if lt.terrain_done_s.is_some() {
+        } else if lt.terrain_done_s.is_some() && lt.weather_done_s.is_some() {
             LoadingStageRow {
                 title: "Synthesizing 3D Volumetric Clouds & Fog",
                 subtitle: "LCL / Froude orographic atmospheric fluid solver",
@@ -2051,7 +2058,11 @@ impl PhotoPlannerApp {
                 title: "Synthesizing 3D Volumetric Clouds & Fog",
                 subtitle: "LCL / Froude orographic atmospheric fluid solver",
                 state: LoadingStageState::Pending,
-                detail: "waiting on DEM".to_string(),
+                detail: if lt.terrain_done_s.is_some() {
+                    "waiting on weather".to_string()
+                } else {
+                    "waiting on DEM".to_string()
+                },
             }
         };
 
@@ -2252,6 +2263,25 @@ impl PhotoPlannerApp {
         self.render_gen = self.render_gen.wrapping_add(1);
     }
 
+    /// Cleanly resets the active 2-point composition light cones, GPU footprint, and Camera POV aim offsets.
+    fn clear_composition_cone(&mut self, clear_custom_target: bool) {
+        self.composition_cone = None;
+        self.composition_telemetry = None;
+        self.composition_mini_3d = None;
+        self.composition_alignments.clear();
+        self.last_pip_fingerprint = None;
+        self.hud.pov_sky_tilt_deg = 0.0;
+        self.hud.pov_yaw_offset_deg = 0.0;
+        self.renderer.upload_composition_cone(&self.device, &[]);
+        if clear_custom_target && self.custom_target.is_some() {
+            self.custom_target = None;
+            if !self.trails.is_empty() {
+                self.rebuild_shaded_trails(false);
+            }
+        }
+        self.render_gen = self.render_gen.wrapping_add(1);
+    }
+
     fn start_location_load(
         &mut self,
         lat: f64,
@@ -2287,6 +2317,7 @@ impl PhotoPlannerApp {
         self.composition_telemetry = None;
         self.composition_mini_3d = None;
         self.composition_alignments.clear();
+        self.last_render_fingerprint = None;
         self.last_pip_fingerprint = None;
         self.hud.pov_sky_tilt_deg = 0.0;
         self.hud.pov_yaw_offset_deg = 0.0;
@@ -2426,6 +2457,7 @@ impl PhotoPlannerApp {
                     let _ = tx_w.send(BgMessage::WeatherError {
                         req_id: w_req_id,
                         message: e.to_string(),
+                        is_final: false,
                     });
                 }
             }
@@ -2484,6 +2516,7 @@ impl PhotoPlannerApp {
                     let _ = tx.send(BgMessage::WeatherError {
                         req_id: w_req_id,
                         message: e.to_string(),
+                        is_final: true,
                     });
                 }
             }
@@ -2580,6 +2613,7 @@ impl PhotoPlannerApp {
                     let _ = tx.send(BgMessage::WeatherError {
                         req_id: w_req_id,
                         message: e.to_string(),
+                        is_final: true,
                     });
                 }
             }
@@ -2657,8 +2691,12 @@ impl PhotoPlannerApp {
             self.render_gen = self.render_gen.wrapping_add(1);
         }
 
-        // Automatically trigger a background 3D FluidAtmosphere rebuild whenever clouds/precip/override change!
-        if self.show_volumetric_clouds && self.scene_arc.is_some() {
+        // Automatically trigger a background 3D FluidAtmosphere rebuild whenever clouds/precip/override change
+        // (waits for final Tier-2 weather/snowpack during initial location load so clouds are built once cleanly).
+        if self.show_volumetric_clouds
+            && self.scene_arc.is_some()
+            && (self.load_tracker.weather_done_s.is_some() || self.load_tracker.dismissed_by_user)
+        {
             let cloud_sig: CloudSig = (self.req_seq, ov_id, cl_q, cm_q, ch_q, precip_q, fog_q);
             if self.last_cloud_sig != Some(cloud_sig) {
                 self.start_cloud_volume_build(weather, sun_az, sun_el, false);
@@ -3034,13 +3072,7 @@ impl PhotoPlannerApp {
         });
     }
 
-    fn poll_background(
-        &mut self,
-        ctx: &egui::Context,
-        active_visual: WeatherVisualState,
-        sun_az: f32,
-        sun_el: f32,
-    ) {
+    fn poll_background(&mut self, ctx: &egui::Context) -> bool {
         let mut msgs = Vec::new();
         while let Ok(m) = self.bg_rx.try_recv() {
             msgs.push(m);
@@ -3064,7 +3096,11 @@ impl PhotoPlannerApp {
                     }
                     self.terrain_loading = false;
                     self.load_tracker.mark_terrain_done(Instant::now());
-                    need_cloud_build = true;
+                    if self.load_tracker.weather_done_s.is_some()
+                        || self.load_tracker.dismissed_by_user
+                    {
+                        need_cloud_build = true;
+                    }
                 }
                 BgMessage::TerrainReady {
                     req_id,
@@ -3097,7 +3133,11 @@ impl PhotoPlannerApp {
                     self.terrain_arc = Some(terrain);
                     self.terrain_loading = false;
                     self.load_tracker.mark_terrain_done(Instant::now());
-                    need_cloud_build = true;
+                    if self.load_tracker.weather_done_s.is_some()
+                        || self.load_tracker.dismissed_by_user
+                    {
+                        need_cloud_build = true;
+                    }
                 }
                 BgMessage::StreamedPatchReady {
                     req_id,
@@ -3166,12 +3206,11 @@ impl PhotoPlannerApp {
                             .upload_corridor_lut(&self.device, &self.queue, lut);
                         self.render_gen = self.render_gen.wrapping_add(1);
                     }
-                    if is_final || report.tier >= 2 {
+                    let final_weather = is_final || report.tier >= 2;
+                    if final_weather {
                         self.weather_loading = false;
+                        self.load_tracker.mark_weather_done(Instant::now());
                     }
-                    self.load_tracker.mark_weather_done(Instant::now());
-                    let was_none = self.weather_report.is_none();
-                    let upgraded = report.tier >= 2;
                     if !self.user_scrubbed_time {
                         let (_, exact_golden_ss) =
                             self.golden_hours_cached(Some(report.utc_offset_seconds));
@@ -3201,13 +3240,25 @@ impl PhotoPlannerApp {
                     if self.clicked_hit.is_some() {
                         self.refresh_spot_inspection(None);
                     }
-                    if (was_none || upgraded) && self.scene_arc.is_some() {
+                    if final_weather && self.scene_arc.is_some() {
+                        if self.show_volumetric_clouds {
+                            self.load_tracker.clouds_done_s = None;
+                        }
                         need_cloud_build = true;
                     }
                 }
-                BgMessage::WeatherError { req_id, message } if req_id == self.weather_req_seq => {
-                    self.weather_loading = false;
-                    self.load_tracker.mark_weather_done(Instant::now());
+                BgMessage::WeatherError {
+                    req_id,
+                    message,
+                    is_final,
+                } if req_id == self.weather_req_seq => {
+                    if is_final {
+                        self.weather_loading = false;
+                        self.load_tracker.mark_weather_done(Instant::now());
+                        if self.scene_arc.is_some() {
+                            need_cloud_build = true;
+                        }
+                    }
                     if self.weather_report.is_none() {
                         self.weather_error = Some(message);
                     }
@@ -3236,7 +3287,11 @@ impl PhotoPlannerApp {
                     self.cloud_solver = Some(solver);
                     self.cloud_telemetry = Some(telemetry);
                     self.clouds_loading = false;
-                    self.load_tracker.mark_clouds_done(Instant::now());
+                    if self.load_tracker.weather_done_s.is_some()
+                        || self.load_tracker.dismissed_by_user
+                    {
+                        self.load_tracker.mark_clouds_done(Instant::now());
+                    }
                     self.cloud_step_in_flight = false;
                 }
                 BgMessage::CloudStepReady {
@@ -3361,9 +3416,7 @@ impl PhotoPlannerApp {
                 _ => {}
             }
         }
-        if need_cloud_build && self.show_volumetric_clouds {
-            self.start_cloud_volume_build(active_visual, sun_az, sun_el, false);
-        }
+        need_cloud_build
     }
 }
 
@@ -3424,31 +3477,9 @@ impl eframe::App for PhotoPlannerApp {
             ctx.request_repaint_after(std::time::Duration::from_millis(33));
         }
 
-        let utc_off = self.weather_report.as_ref().map(|r| r.utc_offset_seconds);
-        let (sun_az, sun_el) =
-            compute_sun(self.lat, self.lon, &self.date_str, self.local_hour, utc_off);
+        let need_cloud_build = self.poll_background(&ctx);
 
-        let scrubbed_verdict = self
-            .weather_report
-            .as_ref()
-            .map(|r| {
-                r.verdict_for_hour_with_sat(
-                    self.local_hour.round() as usize,
-                    self.use_satellite_nowcast,
-                )
-                .1
-            });
-        let base_visual = scrubbed_verdict
-            .as_ref()
-            .map(|v| v.visual_state_for_quantile(self.forecast_quantile))
-            .unwrap_or_default();
-        let active_visual = self
-            .weather_override
-            .visual_state_override(base_visual, self.center_elev_m);
-
-        self.poll_background(&ctx, active_visual, sun_az, sun_el);
-
-        // Re-evaluate active visual state after poll_background in case live weather just arrived,
+        // Evaluate active visual state after poll_background so live weather/snowpack applies immediately,
         // then sync the curved-Earth 1..100 km tropospheric slab & 3D fluid cloud volume!
         let utc_off = self.weather_report.as_ref().map(|r| r.utc_offset_seconds);
         let (sun_az, sun_el) =
@@ -3475,6 +3506,9 @@ impl eframe::App for PhotoPlannerApp {
             .weather_override
             .visual_state_override(base_visual, self.center_elev_m);
         self.sync_tropospheric_atmosphere(active_visual, sun_az, sun_el);
+        if need_cloud_build && self.show_volumetric_clouds {
+            self.start_cloud_volume_build(active_visual, sun_az, sun_el, false);
+        }
 
         // Seamless Floating-Origin US-Wide Tile Streaming trigger (infinite pan + adaptive zoom LOD!)
         if !self.terrain_loading
@@ -3527,7 +3561,8 @@ impl eframe::App for PhotoPlannerApp {
             let dt = ctx.input(|i| i.stable_dt.clamp(0.004, 0.05));
             let pan_px = 420.0 * dt;
             let rot_px = 260.0 * dt;
-            let (mut dx, mut dy, mut rot, mut reset) = (0.0f32, 0.0f32, 0.0f32, false);
+            let (mut dx, mut dy, mut rot, mut reset, mut clear_cone) =
+                (0.0f32, 0.0f32, 0.0f32, false, false);
             ctx.input(|i| {
                 if i.key_down(egui::Key::W) || i.key_down(egui::Key::ArrowUp) {
                     dy += pan_px;
@@ -3550,7 +3585,14 @@ impl eframe::App for PhotoPlannerApp {
                 if i.key_pressed(egui::Key::R) {
                     reset = true;
                 }
+                if i.key_pressed(egui::Key::Escape) && self.composition_cone.is_some() {
+                    clear_cone = true;
+                }
             });
+            if clear_cone {
+                self.clear_composition_cone(true);
+                ctx.request_repaint();
+            }
             if dx != 0.0 || dy != 0.0 {
                 self.camera.pan_drag(dx, dy);
                 ctx.request_repaint();
@@ -3713,19 +3755,23 @@ impl eframe::App for PhotoPlannerApp {
                     gal_north_world,
                     weather: active_visual,
                 };
-                // Skip full 3D wgpu pass (terrain + 31k trees + 50k trail verts + volumetric cloud raymarch)
-                // whenever nothing affecting the 3D scene changed (e.g. HUD hovers, tooltips, idle, spinners)!
-                let fp = self.compute_frame_fingerprint(target_w, target_h, &params);
-                if self.last_render_fingerprint != Some(fp) {
-                    self.renderer
-                        .render_frame(&self.device, &self.queue, &self.camera, &params);
-                    self.last_render_fingerprint = Some(fp);
-                }
                 let now_r = Instant::now();
                 if !self.show_volumetric_clouds {
                     self.load_tracker.mark_clouds_done(now_r);
                 }
-                if self.last_render_fingerprint == Some(fp) {
+                // Wait for ALL data (DEM + trails + final Tier-2 weather/snowpack + light cutoff + 3D clouds)
+                // before rendering the 3D scene so snow & clouds are present on frame #1 with zero pop-in!
+                let ready_to_render_scene =
+                    self.load_tracker.is_pre_render_ready(now_r) || self.load_tracker.dismissed_by_user;
+                // Skip full 3D wgpu pass (terrain + 31k trees + 50k trail verts + volumetric cloud raymarch)
+                // whenever nothing affecting the 3D scene changed (e.g. HUD hovers, tooltips, idle, spinners)!
+                let fp = self.compute_frame_fingerprint(target_w, target_h, &params);
+                if ready_to_render_scene && self.last_render_fingerprint != Some(fp) {
+                    self.renderer
+                        .render_frame(&self.device, &self.queue, &self.camera, &params);
+                    self.last_render_fingerprint = Some(fp);
+                }
+                if ready_to_render_scene && self.last_render_fingerprint == Some(fp) {
                     self.load_tracker.mark_render_done(now_r);
                 }
 
@@ -3829,21 +3875,13 @@ impl eframe::App for PhotoPlannerApp {
                                             hit.north_m =
                                                 ((sn.lat - sc.origin_lat) * METERS_PER_DEG_LAT) as f32;
                                         }
+                                        // 1-finger click on a new map point cleanly exits & resets any active 2-point light cones!
+                                        if self.composition_cone.is_some() {
+                                            self.clear_composition_cone(true);
+                                        }
                                         self.clicked_hit = Some(hit);
                                         self.refresh_spot_inspection(trail_snap);
                                         self.start_sightline_analysis(hit.lat, hit.lon);
-                                        // If an open-ended composition aim already exists, keep cones live from the new tripod!
-                                        if let Some(prev_cone) = self.composition_cone {
-                                            let prev_target = TerrainHit {
-                                                east_m: prev_cone.target_world.x,
-                                                elev_m: prev_cone.target_elev_m,
-                                                north_m: -prev_cone.target_world.z,
-                                                lat: prev_cone.target_lat,
-                                                lon: prev_cone.target_lon,
-                                                slope_deg: 0.0,
-                                            };
-                                            self.set_composition_from_hits(hit, prev_target);
-                                        }
                                     }
                                     ClickInspectMode::Target => {
                                         let lbl = format!("{:.0} ft Aim", hit.elev_m * 3.28084);
@@ -4267,6 +4305,7 @@ impl eframe::App for PhotoPlannerApp {
         if let Some(load_view) = self.build_loading_checklist_view(Instant::now()) {
             if draw_loading_checklist_overlay(&ctx, &load_view) {
                 self.load_tracker.dismissed_by_user = true;
+                ctx.request_repaint();
             }
         }
 
@@ -4595,15 +4634,7 @@ impl eframe::App for PhotoPlannerApp {
             }
         }
         if actions.clear_composition_cone {
-            self.composition_cone = None;
-            self.composition_telemetry = None;
-            self.composition_mini_3d = None;
-            self.composition_alignments.clear();
-            self.last_pip_fingerprint = None;
-            self.hud.pov_sky_tilt_deg = 0.0;
-            self.hud.pov_yaw_offset_deg = 0.0;
-            self.renderer.upload_composition_cone(&self.device, &[]);
-            self.render_gen = self.render_gen.wrapping_add(1);
+            self.clear_composition_cone(false);
         }
         if let Some(q) = actions.set_forecast_quantile {
             self.forecast_quantile = q;
@@ -5139,10 +5170,11 @@ mod tests {
             "Overlay must disappear completely after fade-out to preserve 0% idle"
         );
 
-        // Safety timeout: if terrain is ready and a network call stalls > 7.5s, allow completion
+        // Safety timeout: keep waiting at 20s so full Tier-2 weather + snowpack + clouds load
+        // before rendering; only unlock safety ceiling if a network call stalls > 45s.
         let mut lt_slow = LocationLoadTracker::new(t0, false);
         lt_slow.mark_terrain_done(t0 + std::time::Duration::from_secs(1));
-        assert!(!lt_slow.is_pre_render_ready(t0 + std::time::Duration::from_secs(3)));
-        assert!(lt_slow.is_pre_render_ready(t0 + std::time::Duration::from_secs(8)));
+        assert!(!lt_slow.is_pre_render_ready(t0 + std::time::Duration::from_secs(20)));
+        assert!(lt_slow.is_pre_render_ready(t0 + std::time::Duration::from_secs(46)));
     }
 }
