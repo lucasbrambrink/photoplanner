@@ -144,6 +144,9 @@ pub struct PhotoRenderer {
     shadow_cs_bgl: wgpu::BindGroupLayout,
     cloud_raymarch_bgl: wgpu::BindGroupLayout,
     cloud_comp_bgl: wgpu::BindGroupLayout,
+    post_bloom_bgl: wgpu::BindGroupLayout,
+    post_blur_bgl: wgpu::BindGroupLayout,
+    post_comp_bgl: wgpu::BindGroupLayout,
 
     sky_bg: wgpu::BindGroup,
     terrain_bg: Option<wgpu::BindGroup>,
@@ -153,6 +156,14 @@ pub struct PhotoRenderer {
     cloud_comp_bg: wgpu::BindGroup,
     pip_cloud_raymarch_bg: wgpu::BindGroup,
     pip_cloud_comp_bg: wgpu::BindGroup,
+    post_bloom_bg: wgpu::BindGroup,
+    post_blur_h_bg: wgpu::BindGroup,
+    post_blur_v_bg: wgpu::BindGroup,
+    post_comp_bg: wgpu::BindGroup,
+    pip_post_bloom_bg: wgpu::BindGroup,
+    pip_post_blur_h_bg: wgpu::BindGroup,
+    pip_post_blur_v_bg: wgpu::BindGroup,
+    pip_post_comp_bg: wgpu::BindGroup,
 
     shadow_compute_pipeline: wgpu::ComputePipeline,
     sky_pipeline: wgpu::RenderPipeline,
@@ -164,6 +175,10 @@ pub struct PhotoRenderer {
     clouds_comp_pipeline: wgpu::RenderPipeline,
     light_rays_pipeline: wgpu::RenderPipeline,
     precip_pipeline: wgpu::RenderPipeline,
+    post_bloom_pipeline: wgpu::RenderPipeline,
+    post_blur_h_pipeline: wgpu::RenderPipeline,
+    post_blur_v_pipeline: wgpu::RenderPipeline,
+    post_comp_pipeline: wgpu::RenderPipeline,
 
     terrain_vb: wgpu::Buffer,
     terrain_ib: wgpu::Buffer,
@@ -220,15 +235,21 @@ pub struct PhotoRenderer {
     max_elev_m: f32,
     has_imagery: f32,
 
-    // Offscreen render targets (full-res color/depth + half-res volumetric cloud buffer)
+    // Offscreen render targets (HDR Rgba16Float + LDR Rgba8Unorm + depth + half-res clouds + quarter-res bloom/god-rays)
     pub width: u32,
     pub height: u32,
+    hdr_tex: wgpu::Texture,
+    hdr_view: wgpu::TextureView,
     color_tex: wgpu::Texture,
     pub color_view: wgpu::TextureView,
     depth_tex: wgpu::Texture,
     depth_view: wgpu::TextureView,
     cloud_half_tex: wgpu::Texture,
     cloud_half_view: wgpu::TextureView,
+    bloom_a_tex: wgpu::Texture,
+    bloom_a_view: wgpu::TextureView,
+    bloom_b_tex: wgpu::Texture,
+    bloom_b_view: wgpu::TextureView,
 
     // Fixed 420x280 (3:2 DSLR) Picture-in-Picture Camera POV offscreen targets (zero-copy egui texture)
     pip_targets: RenderTargets,
@@ -236,17 +257,39 @@ pub struct PhotoRenderer {
 
 #[allow(dead_code)]
 struct RenderTargets {
+    hdr_tex: wgpu::Texture,
+    hdr_view: wgpu::TextureView,
     color_tex: wgpu::Texture,
     color_view: wgpu::TextureView,
     depth_tex: wgpu::Texture,
     depth_view: wgpu::TextureView,
     cloud_half_tex: wgpu::Texture,
     cloud_half_view: wgpu::TextureView,
+    bloom_a_tex: wgpu::Texture,
+    bloom_a_view: wgpu::TextureView,
+    bloom_b_tex: wgpu::Texture,
+    bloom_b_view: wgpu::TextureView,
 }
 
 fn create_targets(device: &wgpu::Device, width: u32, height: u32) -> RenderTargets {
     let w = width.max(64);
     let h = height.max(64);
+    let hdr_tex = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("pp_scene_hdr"),
+        size: wgpu::Extent3d {
+            width: w,
+            height: h,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::Rgba16Float,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+        view_formats: &[],
+    });
+    let hdr_view = hdr_tex.create_view(&wgpu::TextureViewDescriptor::default());
+
     let color_tex = device.create_texture(&wgpu::TextureDescriptor {
         label: Some("pp_scene_color"),
         size: wgpu::Extent3d {
@@ -282,7 +325,7 @@ fn create_targets(device: &wgpu::Device, width: u32, height: u32) -> RenderTarge
     let depth_view = depth_tex.create_view(&wgpu::TextureViewDescriptor::default());
 
     let cloud_half_tex = device.create_texture(&wgpu::TextureDescriptor {
-        label: Some("pp_cloud_half_color"),
+        label: Some("pp_cloud_half_hdr"),
         size: wgpu::Extent3d {
             width: (w / 2).max(32),
             height: (h / 2).max(32),
@@ -291,19 +334,59 @@ fn create_targets(device: &wgpu::Device, width: u32, height: u32) -> RenderTarge
         mip_level_count: 1,
         sample_count: 1,
         dimension: wgpu::TextureDimension::D2,
-        format: wgpu::TextureFormat::Rgba8Unorm,
+        format: wgpu::TextureFormat::Rgba16Float,
         usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
         view_formats: &[],
     });
     let cloud_half_view = cloud_half_tex.create_view(&wgpu::TextureViewDescriptor::default());
 
+    let bw = (w / 4).max(16);
+    let bh = (h / 4).max(16);
+    let bloom_a_tex = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("pp_bloom_a_hdr"),
+        size: wgpu::Extent3d {
+            width: bw,
+            height: bh,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::Rgba16Float,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+        view_formats: &[],
+    });
+    let bloom_a_view = bloom_a_tex.create_view(&wgpu::TextureViewDescriptor::default());
+
+    let bloom_b_tex = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("pp_bloom_b_hdr"),
+        size: wgpu::Extent3d {
+            width: bw,
+            height: bh,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::Rgba16Float,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+        view_formats: &[],
+    });
+    let bloom_b_view = bloom_b_tex.create_view(&wgpu::TextureViewDescriptor::default());
+
     RenderTargets {
+        hdr_tex,
+        hdr_view,
         color_tex,
         color_view,
         depth_tex,
         depth_view,
         cloud_half_tex,
         cloud_half_view,
+        bloom_a_tex,
+        bloom_a_view,
+        bloom_b_tex,
+        bloom_b_view,
     }
 }
 
@@ -398,7 +481,8 @@ fn create_rgba8_texture_view(
 
 impl PhotoRenderer {
     pub fn new(device: &wgpu::Device, queue: &wgpu::Queue, width: u32, height: u32) -> Self {
-        let target_format = wgpu::TextureFormat::Rgba8Unorm;
+        let target_format = wgpu::TextureFormat::Rgba16Float;
+        let ldr_format = wgpu::TextureFormat::Rgba8Unorm;
 
         let init_uniform = SceneUniforms {
             view_proj: Mat4::IDENTITY.to_cols_array_2d(),
@@ -1334,6 +1418,280 @@ impl PhotoRenderer {
             ],
         });
 
+        // Cinematic HDR Post-Processing Pipelines (Quarter-Res Bloom + God Rays -> Separable Blur -> AgX + FXAA)
+        let post_bloom_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("pp_post_bloom_bgl"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 2,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Depth,
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 3,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+            ],
+        });
+
+        let post_blur_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("pp_post_blur_bgl"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+            ],
+        });
+
+        let post_comp_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("pp_post_comp_bgl"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 2,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 3,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+            ],
+        });
+
+        let post_mod = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("post_process.wgsl"),
+            source: wgpu::ShaderSource::Wgsl(include_str!("shaders/post_process.wgsl").into()),
+        });
+
+        let post_bloom_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("pp_post_bloom_pl"),
+            bind_group_layouts: &[Some(&post_bloom_bgl)],
+            immediate_size: 0,
+        });
+        let post_bloom_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("pp_post_bloom_pipeline"),
+            layout: Some(&post_bloom_pl),
+            vertex: wgpu::VertexState {
+                module: &post_mod,
+                entry_point: Some("vs_fullscreen"),
+                buffers: &[],
+                compilation_options: Default::default(),
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &post_mod,
+                entry_point: Some("fs_bloom_godrays"),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: target_format,
+                    blend: Some(wgpu::BlendState::REPLACE),
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+                compilation_options: Default::default(),
+            }),
+            primitive: wgpu::PrimitiveState::default(),
+            depth_stencil: None,
+            multisample: Default::default(),
+            multiview_mask: None,
+            cache: None,
+        });
+
+        let post_blur_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("pp_post_blur_pl"),
+            bind_group_layouts: &[Some(&post_blur_bgl)],
+            immediate_size: 0,
+        });
+        let post_blur_h_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("pp_post_blur_h_pipeline"),
+            layout: Some(&post_blur_pl),
+            vertex: wgpu::VertexState {
+                module: &post_mod,
+                entry_point: Some("vs_fullscreen"),
+                buffers: &[],
+                compilation_options: Default::default(),
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &post_mod,
+                entry_point: Some("fs_blur_h"),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: target_format,
+                    blend: Some(wgpu::BlendState::REPLACE),
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+                compilation_options: Default::default(),
+            }),
+            primitive: wgpu::PrimitiveState::default(),
+            depth_stencil: None,
+            multisample: Default::default(),
+            multiview_mask: None,
+            cache: None,
+        });
+        let post_blur_v_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("pp_post_blur_v_pipeline"),
+            layout: Some(&post_blur_pl),
+            vertex: wgpu::VertexState {
+                module: &post_mod,
+                entry_point: Some("vs_fullscreen"),
+                buffers: &[],
+                compilation_options: Default::default(),
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &post_mod,
+                entry_point: Some("fs_blur_v"),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: target_format,
+                    blend: Some(wgpu::BlendState::REPLACE),
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+                compilation_options: Default::default(),
+            }),
+            primitive: wgpu::PrimitiveState::default(),
+            depth_stencil: None,
+            multisample: Default::default(),
+            multiview_mask: None,
+            cache: None,
+        });
+
+        let post_comp_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("pp_post_comp_pl"),
+            bind_group_layouts: &[Some(&post_comp_bgl)],
+            immediate_size: 0,
+        });
+        let post_comp_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("pp_post_comp_pipeline"),
+            layout: Some(&post_comp_pl),
+            vertex: wgpu::VertexState {
+                module: &post_mod,
+                entry_point: Some("vs_fullscreen"),
+                buffers: &[],
+                compilation_options: Default::default(),
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &post_mod,
+                entry_point: Some("fs_composite"),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: ldr_format,
+                    blend: Some(wgpu::BlendState::REPLACE),
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+                compilation_options: Default::default(),
+            }),
+            primitive: wgpu::PrimitiveState::default(),
+            depth_stencil: None,
+            multisample: Default::default(),
+            multiview_mask: None,
+            cache: None,
+        });
+
+        let mk_post_bgs = |prefix: &str, t: &RenderTargets| {
+            let bloom_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some(&format!("{prefix}_post_bloom_bg")),
+                layout: &post_bloom_bgl,
+                entries: &[
+                    wgpu::BindGroupEntry { binding: 0, resource: uniform_buf.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&t.hdr_view) },
+                    wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(&t.depth_view) },
+                    wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::Sampler(&sampler_linear) },
+                ],
+            });
+            let blur_h_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some(&format!("{prefix}_post_blur_h_bg")),
+                layout: &post_blur_bgl,
+                entries: &[
+                    wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&t.bloom_a_view) },
+                    wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::Sampler(&sampler_linear) },
+                ],
+            });
+            let blur_v_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some(&format!("{prefix}_post_blur_v_bg")),
+                layout: &post_blur_bgl,
+                entries: &[
+                    wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&t.bloom_b_view) },
+                    wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::Sampler(&sampler_linear) },
+                ],
+            });
+            let comp_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some(&format!("{prefix}_post_comp_bg")),
+                layout: &post_comp_bgl,
+                entries: &[
+                    wgpu::BindGroupEntry { binding: 0, resource: uniform_buf.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&t.hdr_view) },
+                    wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(&t.bloom_a_view) },
+                    wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::Sampler(&sampler_linear) },
+                ],
+            });
+            (bloom_bg, blur_h_bg, blur_v_bg, comp_bg)
+        };
+        let (post_bloom_bg, post_blur_h_bg, post_blur_v_bg, post_comp_bg) =
+            mk_post_bgs("pp_main", &targets);
+        let (pip_post_bloom_bg, pip_post_blur_h_bg, pip_post_blur_v_bg, pip_post_comp_bg) =
+            mk_post_bgs("pp_pip", &pip_targets);
+
         Self {
             uniform_buf,
             shadow_uniform_buf,
@@ -1342,6 +1700,9 @@ impl PhotoRenderer {
             shadow_cs_bgl,
             cloud_raymarch_bgl,
             cloud_comp_bgl,
+            post_bloom_bgl,
+            post_blur_bgl,
+            post_comp_bgl,
             sky_bg,
             terrain_bg: None,
             trees_bg: None,
@@ -1350,6 +1711,14 @@ impl PhotoRenderer {
             cloud_comp_bg,
             pip_cloud_raymarch_bg,
             pip_cloud_comp_bg,
+            post_bloom_bg,
+            post_blur_h_bg,
+            post_blur_v_bg,
+            post_comp_bg,
+            pip_post_bloom_bg,
+            pip_post_blur_h_bg,
+            pip_post_blur_v_bg,
+            pip_post_comp_bg,
             shadow_compute_pipeline,
             sky_pipeline,
             terrain_pipeline,
@@ -1360,6 +1729,10 @@ impl PhotoRenderer {
             clouds_comp_pipeline,
             light_rays_pipeline,
             precip_pipeline,
+            post_bloom_pipeline,
+            post_blur_h_pipeline,
+            post_blur_v_pipeline,
+            post_comp_pipeline,
             terrain_vb,
             terrain_ib,
             terrain_index_count: t_idx.len() as u32,
@@ -1403,12 +1776,18 @@ impl PhotoRenderer {
             has_imagery: 0.0,
             width: width.max(64),
             height: height.max(64),
+            hdr_tex: targets.hdr_tex,
+            hdr_view: targets.hdr_view,
             color_tex: targets.color_tex,
             color_view: targets.color_view,
             depth_tex: targets.depth_tex,
             depth_view: targets.depth_view,
             cloud_half_tex: targets.cloud_half_tex,
             cloud_half_view: targets.cloud_half_view,
+            bloom_a_tex: targets.bloom_a_tex,
+            bloom_a_view: targets.bloom_a_view,
+            bloom_b_tex: targets.bloom_b_tex,
+            bloom_b_view: targets.bloom_b_view,
             pip_targets,
         }
     }
@@ -1465,6 +1844,45 @@ impl PhotoRenderer {
         });
     }
 
+    fn rebuild_post_bind_groups(&mut self, device: &wgpu::Device) {
+        self.post_bloom_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("pp_main_post_bloom_bg"),
+            layout: &self.post_bloom_bgl,
+            entries: &[
+                wgpu::BindGroupEntry { binding: 0, resource: self.uniform_buf.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&self.hdr_view) },
+                wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(&self.depth_view) },
+                wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::Sampler(&self.sampler_linear) },
+            ],
+        });
+        self.post_blur_h_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("pp_main_post_blur_h_bg"),
+            layout: &self.post_blur_bgl,
+            entries: &[
+                wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&self.bloom_a_view) },
+                wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::Sampler(&self.sampler_linear) },
+            ],
+        });
+        self.post_blur_v_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("pp_main_post_blur_v_bg"),
+            layout: &self.post_blur_bgl,
+            entries: &[
+                wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&self.bloom_b_view) },
+                wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::Sampler(&self.sampler_linear) },
+            ],
+        });
+        self.post_comp_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("pp_main_post_comp_bg"),
+            layout: &self.post_comp_bgl,
+            entries: &[
+                wgpu::BindGroupEntry { binding: 0, resource: self.uniform_buf.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&self.hdr_view) },
+                wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(&self.bloom_a_view) },
+                wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::Sampler(&self.sampler_linear) },
+            ],
+        });
+    }
+
     pub fn resize(&mut self, device: &wgpu::Device, width: u32, height: u32) -> bool {
         let w = width.max(64);
         let h = height.max(64);
@@ -1474,13 +1892,20 @@ impl PhotoRenderer {
         let targets = create_targets(device, w, h);
         self.width = w;
         self.height = h;
+        self.hdr_tex = targets.hdr_tex;
+        self.hdr_view = targets.hdr_view;
         self.color_tex = targets.color_tex;
         self.color_view = targets.color_view;
         self.depth_tex = targets.depth_tex;
         self.depth_view = targets.depth_view;
         self.cloud_half_tex = targets.cloud_half_tex;
         self.cloud_half_view = targets.cloud_half_view;
+        self.bloom_a_tex = targets.bloom_a_tex;
+        self.bloom_a_view = targets.bloom_a_view;
+        self.bloom_b_tex = targets.bloom_b_tex;
+        self.bloom_b_view = targets.bloom_b_view;
         self.rebuild_cloud_bind_groups(device);
+        self.rebuild_post_bind_groups(device);
         true
     }
 
@@ -1929,34 +2354,61 @@ impl PhotoRenderer {
             }
         }
 
-        let (color_view, depth_view, cloud_half_view, cloud_rm_bg, cloud_comp_bg) = if is_pip {
+        let (
+            hdr_view,
+            color_view,
+            depth_view,
+            cloud_half_view,
+            bloom_a_view,
+            bloom_b_view,
+            cloud_rm_bg,
+            cloud_comp_bg,
+            post_bloom_bg,
+            post_blur_h_bg,
+            post_blur_v_bg,
+            post_comp_bg,
+        ) = if is_pip {
             (
+                &self.pip_targets.hdr_view,
                 &self.pip_targets.color_view,
                 &self.pip_targets.depth_view,
                 &self.pip_targets.cloud_half_view,
+                &self.pip_targets.bloom_a_view,
+                &self.pip_targets.bloom_b_view,
                 &self.pip_cloud_raymarch_bg,
                 &self.pip_cloud_comp_bg,
+                &self.pip_post_bloom_bg,
+                &self.pip_post_blur_h_bg,
+                &self.pip_post_blur_v_bg,
+                &self.pip_post_comp_bg,
             )
         } else {
             (
+                &self.hdr_view,
                 &self.color_view,
                 &self.depth_view,
                 &self.cloud_half_view,
+                &self.bloom_a_view,
+                &self.bloom_b_view,
                 &self.cloud_raymarch_bg,
                 &self.cloud_comp_bg,
+                &self.post_bloom_bg,
+                &self.post_blur_h_bg,
+                &self.post_blur_v_bg,
+                &self.post_comp_bg,
             )
         };
 
-        // Pass 1: Opaque Sky, Terrain, Conifer Forest, 3D City Landmarks & Ground-Draped Trail Ribbons (populates hardware depth!)
+        // Pass 1: Opaque Sky, Terrain, Conifer Forest, 3D City Landmarks & Ground-Draped Trail Ribbons -> HDR Rgba16Float
         {
             let mut rpass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some(if is_pip { "pp_pip_main_pass" } else { "pp_main_pass" }),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: color_view,
+                    view: hdr_view,
                     depth_slice: None,
                     resolve_target: None,
                     ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(wgpu::Color { r: 0.02, g: 0.04, b: 0.08, a: 1.0 }),
+                        load: wgpu::LoadOp::Clear(wgpu::Color { r: 0.005, g: 0.01, b: 0.025, a: 1.0 }),
                         store: wgpu::StoreOp::Store,
                     },
                 })],
@@ -1973,7 +2425,7 @@ impl PhotoRenderer {
                 multiview_mask: None,
             });
 
-            // 1. Atmospheric Sky Dome (pure Rayleigh/Mie/Ozone; all 3D clouds render in Pass 2)
+            // 1. Atmospheric Sky Dome + Infinite Curved-Earth Coastal Ocean (linear HDR)
             rpass.set_pipeline(&self.sky_pipeline);
             rpass.set_bind_group(0, &self.sky_bg, &[]);
             rpass.draw(0..3, 0..1);
@@ -2020,7 +2472,7 @@ impl PhotoRenderer {
             }
         }
 
-        // Pass 2: Half-Resolution Depth-Aware Two-Scale Curved-Earth 3D Tropospheric Cloud Raymarch
+        // Pass 2: Half-Resolution Depth-Aware Two-Scale Curved-Earth 3D Tropospheric Cloud Raymarch -> Rgba16Float
         let render_clouds =
             params.show_volumetric_clouds && (self.cloud_domain_m > 500.0 || self.has_corridor_slab > 0.5);
         if render_clouds {
@@ -2045,7 +2497,7 @@ impl PhotoRenderer {
             cpass.draw(0..3, 0..1);
         }
 
-        // Pass 3: Atmospheric & Composition Overlays (Cloud Composite -> Light Rays -> Terrain-Clipped Composition Cones -> Rain/Snow)
+        // Pass 3: Atmospheric & Composition Overlays -> HDR Rgba16Float
         let render_rays =
             params.show_light_rays && params.light_ray_opacity > 0.01 && self.light_rays_vert_count > 0;
         let render_comp_cone = params.composition_cone.is_some() && self.comp_cone_vert_count > 0;
@@ -2055,7 +2507,7 @@ impl PhotoRenderer {
             let mut opass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some(if is_pip { "pp_pip_overlay_pass" } else { "pp_overlay_pass" }),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: color_view,
+                    view: hdr_view,
                     depth_slice: None,
                     resolve_target: None,
                     ops: wgpu::Operations {
@@ -2109,6 +2561,98 @@ impl PhotoRenderer {
                 opass.set_bind_group(0, &self.sky_bg, &[]);
                 opass.draw(0..6, 0..PRECIP_PARTICLE_COUNT);
             }
+        }
+
+        // Pass 4a: Quarter-Res HDR Bright-Pass + Screen-Space Crepuscular God Rays -> bloom_a_view
+        {
+            let mut bpass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some(if is_pip { "pp_pip_post_bloom" } else { "pp_post_bloom" }),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: bloom_a_view,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+            bpass.set_pipeline(&self.post_bloom_pipeline);
+            bpass.set_bind_group(0, post_bloom_bg, &[]);
+            bpass.draw(0..3, 0..1);
+        }
+
+        // Pass 4b: Quarter-Res Horizontal Gaussian Blur (bloom_a -> bloom_b)
+        {
+            let mut hpass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some(if is_pip { "pp_pip_post_blur_h" } else { "pp_post_blur_h" }),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: bloom_b_view,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+            hpass.set_pipeline(&self.post_blur_h_pipeline);
+            hpass.set_bind_group(0, post_blur_h_bg, &[]);
+            hpass.draw(0..3, 0..1);
+        }
+
+        // Pass 4c: Quarter-Res Vertical Gaussian Blur (bloom_b -> bloom_a)
+        {
+            let mut vpass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some(if is_pip { "pp_pip_post_blur_v" } else { "pp_post_blur_v" }),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: bloom_a_view,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+            vpass.set_pipeline(&self.post_blur_v_pipeline);
+            vpass.set_bind_group(0, post_blur_v_bg, &[]);
+            vpass.draw(0..3, 0..1);
+        }
+
+        // Pass 5: Full-Res HDR Bloom + God-Ray Composite + AgX Filmic Tonemap + Single-Pass FXAA -> color_view (Rgba8Unorm)
+        {
+            let mut fpass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some(if is_pip { "pp_pip_post_composite" } else { "pp_post_composite" }),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: color_view,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+            fpass.set_pipeline(&self.post_comp_pipeline);
+            fpass.set_bind_group(0, post_comp_bg, &[]);
+            fpass.draw(0..3, 0..1);
         }
 
         queue.submit(std::iter::once(encoder.finish()));

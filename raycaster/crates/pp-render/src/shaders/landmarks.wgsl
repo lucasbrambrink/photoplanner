@@ -178,7 +178,7 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let night_fac = 1.0 - smoothstep(-2.5, 4.5, sun_el);
     let bridge_beacon = smoothstep(0.35, 0.65, in.color.r) * (1.0 - smoothstep(0.20, 0.45, in.color.g)) * smoothstep(180.0, 224.0, z);
     let window_glow = smoothstep(0.55, 0.95, mat_gloss) * is_wall * fract(sin(floor(z * 0.25) * 12.9898 + floor(in.world_pos.x * 0.12) * 78.233) * 43758.5453);
-    let emissive = vec3<f32>(1.0, 0.68, 0.30) * (window_glow * 0.16 + bridge_beacon * 0.45) * night_fac;
+    let emissive = vec3<f32>(1.0, 0.68, 0.30) * (window_glow * 0.55 + bridge_beacon * 1.65) * night_fac;
 
     var color = albedo * (ambient + direct) + specular + glass_refl + emissive;
 
@@ -233,8 +233,11 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let sun_az_align = clamp(dot(normalize(ray_dir.xz + vec2<f32>(1e-5)), normalize(sun_dir.xz + vec2<f32>(1e-5))) * 0.5 + 0.5, 0.0, 1.0);
     let aod = u.fog_params.w;
     let haze_k = (0.000014 + aod * 0.000062 + overcast_scatter * 0.000024 + u.weather_a.x * 0.000022 + u.weather_a.y * 0.000032);
-    let height_falloff = exp(-max(z - min_z, 0.0) / 3600.0);
-    let haze = 1.0 - exp(-cam_dist * haze_k * (0.42 + 0.58 * height_falloff));
+    let h0 = max(u.camera_pos.y - min_z, 0.0) / 2400.0;
+    let h1 = max(z - min_z, 0.0) / 2400.0;
+    let dh = h1 - h0;
+    let height_integ = select(exp(-h0), (exp(-h0) - exp(-h1)) / dh, abs(dh) > 0.01);
+    let haze = 1.0 - exp(-cam_dist * haze_k * (0.42 + 0.58 * height_integ));
 
     let horiz_cool = vec3<f32>(0.34, 0.48, 0.72);
     let horiz_warm = mix(vec3<f32>(0.96, 0.52, 0.22), vec3<f32>(1.00, 0.36, 0.18), u.wind_storm.w * 0.7);
@@ -245,8 +248,8 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let storm_mist = mix(vec3<f32>(0.135, 0.160, 0.205), vec3<f32>(0.082, 0.100, 0.138), clamp(precip_amt * 0.85 + (1.0 - low_sun_dim) * 0.55, 0.0, 1.0))
         * (0.18 + 0.82 * day_fac);
     let haze_col = mix(horiz_clear, storm_mist, overcast_scatter * 0.95);
-    color = mix(color, haze_col, clamp(haze * mix(0.78, 0.82, overcast_scatter), 0.0, 0.85));
+    color = mix(color, haze_col, clamp(haze * mix(0.84, 0.86, overcast_scatter), 0.0, 0.90));
 
-    let mapped = clamp((color * (2.51 * color + 0.03)) / (color * (2.43 * color + 0.59) + 0.14), vec3<f32>(0.0), vec3<f32>(1.0));
-    return vec4<f32>(linear_to_srgb(mapped), 1.0);
+    // Output pure linear HDR radiance (AgX tonemap + bloom + FXAA run in post_process.wgsl!)
+    return vec4<f32>(max(color, vec3<f32>(0.0)), 1.0);
 }

@@ -192,13 +192,13 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let venus_col = mix(vec3<f32>(0.38, 0.15, 0.26), fire_rgb * vec3<f32>(0.62, 0.34, 0.56), u.sky_fire_color.w * 0.55);
     sky += venus_col * venus_band * (warm_beam_fac * 0.42 + twilight * 0.55 * (1.0 - overcast)) * (1.0 - overcast * 0.95);
 
-    // Mie forward-scattering solar aureole & crisp sun disc (vanishes cleanly when overcast/snow blocks beam!)
+    // Mie forward-scattering solar aureole & HDR sun disc (blooms naturally in post_process.wgsl!)
     let collimated = clamp(beam_trans * (1.0 - overcast * 0.90), 0.0, 1.0);
     let mie_wide = pow(cos_sun, 6.0) * (0.24 + 0.52 * golden) * collimated;
-    let mie_core = pow(cos_sun, 128.0) * 1.15 * collimated * (1.0 - overcast * 0.95);
-    let sun_disc = smoothstep(0.99978, 0.99993, dot(dir, sun_dir)) * 6.0 * collimated * (1.0 - overcast * 0.98);
+    let mie_core = pow(cos_sun, 128.0) * 1.25 * collimated * (1.0 - overcast * 0.95);
+    let sun_disc = smoothstep(0.99978, 0.99993, dot(dir, sun_dir)) * 10.5 * collimated * (1.0 - overcast * 0.98);
     let sun_col = mix(vec3<f32>(1.0, 0.95, 0.85), vec3<f32>(1.0, 0.56, 0.18), warm_beam_fac * 0.88 + twilight * 0.9 * (1.0 - overcast));
-    sky += sun_col * (mie_wide * 0.55 + mie_core * 0.88 + sun_disc) * day_fac;
+    sky += sun_col * (mie_wide * 0.55 + mie_core * 0.95 + sun_disc) * day_fac;
 
     // -------------------------------------------------------------------------
     // Astronomically Exact Night Sky: Milky Way Core, Great Rift Dust Lanes,
@@ -274,9 +274,9 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
 
         // 2. Three-tier 3D Celestial-Sphere Starfield (denser along the Milky Way band, crisp through dust gaps!)
         let mw_star_boost = 1.0 + plane_broad * 1.85 * (0.35 + 0.65 * dust_trans);
-        let stars_bright = star_layer(g_dir, 58.0, 0.905, 1.95, 0.068);
-        let stars_med = star_layer(g_dir, 128.0, 0.86 - plane_broad * 0.09, 0.95 * mw_star_boost, 0.088);
-        let stars_fine = star_layer(g_dir, 240.0, 0.82 - plane_spine * 0.13, 0.50 * mw_star_boost, 0.105);
+        let stars_bright = star_layer(g_dir, 58.0, 0.905, 2.25, 0.068);
+        let stars_med = star_layer(g_dir, 128.0, 0.86 - plane_broad * 0.09, 1.05 * mw_star_boost, 0.088);
+        let stars_fine = star_layer(g_dir, 240.0, 0.82 - plane_spine * 0.13, 0.54 * mw_star_boost, 0.105);
         let star_vis = night_vis * clear_sky * smoothstep(-0.01, 0.11, dir.y);
         sky += (stars_bright + (stars_med + stars_fine) * (0.45 + 0.55 * mw_darkness)) * star_vis;
     }
@@ -287,19 +287,87 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         // Slightly magnified photographic 0.58° lunar angular radius so Moon reads crisply on wide lenses
         let moon_ang_cos = 0.999935;
         let moon_aureole = pow(max(cos_m, 0.0), 48.0) * 0.18 * moon_illum * (0.25 + 0.75 * night_vis) * clear_sky;
-        let moon_glow = pow(max(cos_m, 0.0), 650.0) * 0.55 * moon_illum * (0.25 + 0.75 * night_vis) * clear_sky;
+        let moon_glow = pow(max(cos_m, 0.0), 650.0) * 0.65 * moon_illum * (0.25 + 0.75 * night_vis) * clear_sky;
         sky += vec3<f32>(0.76, 0.83, 0.96) * (moon_aureole + moon_glow);
         if (cos_m > moon_ang_cos - 0.00004) {
             let disc = smoothstep(moon_ang_cos - 0.000035, moon_ang_cos + 0.00001, cos_m);
             // Subtle lunar maria shading + phase limb brightness
             let maria = 0.78 + 0.22 * vnoise3(dir * 95.0);
             let lit_moon = vec3<f32>(0.94, 0.95, 0.98) * maria * (0.35 + 0.65 * moon_illum);
-            let moon_strength = mix(0.28, 1.85, night_vis + twilight * 0.6);
+            let moon_strength = mix(0.32, 2.45, night_vis + twilight * 0.6);
             sky = mix(sky, lit_moon * moon_strength, disc * clear_sky);
         }
     }
 
-    // Filmic ACES tonemap + exact linear->sRGB gamma encode
-    let mapped = clamp((sky * (2.51 * sky + 0.03)) / (sky * (2.43 * sky + 0.59) + 0.14), vec3<f32>(0.0), vec3<f32>(1.0));
-    return vec4<f32>(linear_to_srgb(mapped), 1.0);
+    // 4. Seamless Infinite Coastal Ocean Plane (eliminates square 28 km sea-level patch corners!)
+    // Active whenever the terrain has sea-level ocean (`min_elev_m < 6.0`) and camera looks below geometric horizon.
+    let min_z = u.terrain_params.z;
+    if (min_z < 6.0 && u.camera_pos.y > 1.0) {
+        // Exact curved-Earth geometric horizon dip angle: sin(dip) ≈ sqrt(2*h / R_earth)
+        let h_cam = max(u.camera_pos.y, 1.0);
+        let horizon_dip = -sqrt(2.0 * h_cam / 6371000.0);
+        if (dir.y < horizon_dip) {
+            let t_sea = clamp(-h_cam / min(dir.y, -0.0004), 50.0, 220000.0);
+            let hit_xz = u.camera_pos.xz + dir.xz * t_sea;
+            let wt = u.camera_pos.w;
+
+            // Organic multi-octave rotated FBM wave gradients (ZERO periodic parallel stripes!)
+            let d_fade = 1.0 - smoothstep(8000.0, 58000.0, t_sea) * 0.80;
+            let p_a = hit_xz * 0.0042 + vec2<f32>(wt * 0.14, -wt * 0.09);
+            let p_b = mat2x2<f32>(0.80, -0.60, 0.60, 0.80) * (hit_xz * 0.0115) + vec2<f32>(-wt * 0.22, wt * 0.16);
+            let e_w = 0.18;
+            let h0_a = vnoise3(vec3<f32>(p_a, wt * 0.06));
+            let hx_a = vnoise3(vec3<f32>(p_a + vec2<f32>(e_w, 0.0), wt * 0.06));
+            let hz_a = vnoise3(vec3<f32>(p_a + vec2<f32>(0.0, e_w), wt * 0.06));
+            let h0_b = vnoise3(vec3<f32>(p_b, -wt * 0.09));
+            let hx_b = vnoise3(vec3<f32>(p_b + vec2<f32>(e_w, 0.0), -wt * 0.09));
+            let hz_b = vnoise3(vec3<f32>(p_b + vec2<f32>(0.0, e_w), -wt * 0.09));
+            let gx = ((hx_a - h0_a) * 0.22 + (hx_b - h0_b) * 0.16) * d_fade;
+            let gz = ((hz_a - h0_a) * 0.22 + (hz_b - h0_b) * 0.16) * d_fade;
+            let ocean_n = normalize(vec3<f32>(gx, 1.0, gz));
+
+            let view_dir = -dir;
+            let ndotv = max(dot(ocean_n, view_dir), 0.0);
+            let fresnel = 0.03 + 0.97 * pow(1.0 - ndotv, 5.0);
+
+            let deep_col = vec3<f32>(0.008, 0.028, 0.064) * (0.18 + 0.82 * day_fac) * (1.0 - overcast * 0.42);
+            let refl_dir = reflect(dir, ocean_n);
+            let refl_sun_az = clamp(
+                dot(normalize(refl_dir.xz + vec2<f32>(1e-5)), normalize(sun_dir.xz + vec2<f32>(1e-5))) * 0.5 + 0.5,
+                0.0,
+                1.0,
+            );
+            let sky_refl_clear = mix(
+                vec3<f32>(0.09, 0.21, 0.44),
+                horiz_warm,
+                warm_beam_fac * (0.26 + 0.74 * pow(refl_sun_az, 1.7)),
+            );
+            let sky_refl = mix(sky_refl_clear, storm_horiz * 0.92, overcast * 0.92) * (0.15 + 0.85 * day_fac);
+
+            let half_v = normalize(sun_dir + view_dir);
+            let ndoth = max(dot(ocean_n, half_v), 0.0);
+            let spec_tight = pow(ndoth, 340.0) * 6.5;
+            let spec_broad = pow(ndoth, 32.0) * 0.48 * (0.5 + 0.5 * warm_beam_fac);
+            let beam_tint = mix(vec3<f32>(1.0), clamp(u.sun_beam_rgb.rgb * 1.4, vec3<f32>(0.30), vec3<f32>(1.30)), 0.52);
+            let water_spec = (spec_tight + spec_broad) * sun_col * beam_tint * collimated * day_fac;
+
+            var sea_col = mix(deep_col, sky_refl, clamp(0.14 + 0.82 * fresnel, 0.0, 0.96)) + water_spec;
+
+            // Exact matching atmospheric aerial perspective into the curved horizon
+            let aod = u.fog_params.w;
+            let haze_k = 0.000014 + aod * 0.000062 + overcast * 0.000024 + u.weather_a.x * 0.000022 + u.weather_a.y * 0.000032;
+            let h_cam_s = h_cam / 2400.0;
+            let height_integ = select(1.0, (1.0 - exp(-h_cam_s)) / h_cam_s, h_cam_s > 0.01);
+            let sea_haze = 1.0 - exp(-t_sea * haze_k * (0.42 + 0.58 * height_integ));
+            let horiz_clear_h = (mix(horiz_cool, horiz_warm, warm_beam_fac * (0.28 + 0.72 * pow(sun_az_align, 1.6))) + sun_col * mie_wide * 0.55) * (0.14 + 0.86 * day_fac);
+            let haze_col = mix(horiz_clear_h, storm_horiz, overcast * 0.95);
+            // Soft feather right at the curved horizon line so sea melts invisibly into sky
+            let horiz_feather = smoothstep(horizon_dip, horizon_dip - 0.0045, dir.y);
+            sea_col = mix(sea_col, haze_col, clamp(sea_haze * mix(0.84, 0.86, overcast), 0.0, 0.94));
+            sky = mix(sky, sea_col, horiz_feather);
+        }
+    }
+
+    // Output pure linear HDR radiance (tonemapped + bloomed + FXAA'd in post_process.wgsl!)
+    return vec4<f32>(max(sky, vec3<f32>(0.0)), 1.0);
 }

@@ -170,6 +170,6 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let haze_col = mix(haze_clear, storm_mist, overcast_scatter * 0.95);
     color = mix(color, haze_col, clamp(haze * mix(0.78, 0.82, overcast_scatter), 0.0, 0.84));
 
-    let mapped = clamp((color * (2.51 * color + 0.03)) / (color * (2.43 * color + 0.59) + 0.14), vec3<f32>(0.0), vec3<f32>(1.0));
-    return vec4<f32>(linear_to_srgb(mapped), 1.0);
+    // Output pure linear HDR radiance (AgX tonemap + bloom + FXAA run in post_process.wgsl!)
+    return vec4<f32>(max(color, vec3<f32>(0.0)), 1.0);
 }

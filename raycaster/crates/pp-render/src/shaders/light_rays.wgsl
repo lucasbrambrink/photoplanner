@@ -556,5 +556,6 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     if (a <= 0.002) {
         discard;
     }
-    return vec4<f32>(rgb, a);
+    let lin_rgb = pow(clamp(rgb, vec3<f32>(0.0), vec3<f32>(1.4)), vec3<f32>(2.0)) * 1.18;
+    return vec4<f32>(lin_rgb, a);
 }

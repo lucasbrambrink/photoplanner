@@ -455,9 +455,7 @@ fn fs_raymarch(in: VsOut) -> @location(0) vec4<f32> {
     if (alpha < 0.004) {
         return vec4<f32>(0.0);
     }
-    let straight_rad = accum / max(raw_alpha, 0.004);
-    let mapped = clamp((straight_rad * (2.51 * straight_rad + 0.03)) / (straight_rad * (2.43 * straight_rad + 0.59) + 0.14), vec3<f32>(0.0), vec3<f32>(1.0));
-    let srgb = pow(mapped, vec3<f32>(1.0 / 2.2));
-    // Output premultiplied sRGB so half-res bilinear filtering in clouds_composite.wgsl has ZERO dark fringes!
-    return vec4<f32>(srgb * alpha, alpha);
+    let straight_rad = max(accum / max(raw_alpha, 0.004), vec3<f32>(0.0));
+    // Output premultiplied linear HDR radiance into Rgba16Float so half-res denoising & HDR bloom preserve fiery cloud rims!
+    return vec4<f32>(straight_rad * alpha, alpha);
 }

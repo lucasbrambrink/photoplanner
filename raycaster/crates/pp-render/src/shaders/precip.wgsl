@@ -140,7 +140,7 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
             discard;
         }
         let col = mix(vec3<f32>(0.76, 0.82, 0.90), vec3<f32>(1.0, 0.88, 0.76), warm_fac * 0.45) * (0.35 + 0.65 * day_fac) * dim_winter;
-        return vec4<f32>(col, mask * base_alpha * 0.62);
+        return vec4<f32>(pow(max(col, vec3<f32>(0.0)), vec3<f32>(2.2)), mask * base_alpha * 0.62);
     } else {
         let x_mask = smoothstep(1.0, 0.10, abs(in.quad_uv.x));
         let y_mask = smoothstep(1.0, 0.0, abs(in.quad_uv.y));
@@ -149,6 +149,6 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
             discard;
         }
         let col = mix(vec3<f32>(0.66, 0.74, 0.84), vec3<f32>(1.0, 0.86, 0.72), warm_fac * 0.40) * (0.35 + 0.65 * day_fac) * dim_winter;
-        return vec4<f32>(col, mask * base_alpha * 0.40);
+        return vec4<f32>(pow(max(col, vec3<f32>(0.0)), vec3<f32>(2.2)), mask * base_alpha * 0.40);
     }
 }

@@ -277,10 +277,10 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     );
     let diffuse_frac = 1.0 - collimated_beam;
 
-    // Physical 3D cloud shadows along `sun_dir` through `t_cloud_vol` (active when collimated sun exists)
+    // Physical 3D cloud shadows along `sun_dir` through `t_cloud_vol` (5-step sun-march for crisp dappled sunlight pools!)
     let cloud_cov = max(u.weather_b.x, u.weather_b.y * 0.85);
     var cloud_shadow = 1.0;
-    if (cloud_cov > 0.10 && sun_dir.y > 0.03 && collimated_beam > 0.03) {
+    if (cloud_cov > 0.08 && sun_dir.y > 0.03 && collimated_beam > 0.03) {
         let dom_xy = u.ray_params.y;
         let z_b = u.ray_params.z;
         let z_t = max(u.ray_params.w, z_b + 1200.0);
@@ -290,8 +290,8 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
             let half_dom = dom_xy * 0.5;
             let cloud_base = max(u.cloud_params.x, z + 260.0);
             let t_base = clamp((cloud_base - z) / max(sun_dir.y, 0.10), 120.0, 14000.0);
-            for (var cs = 0; cs < 3; cs = cs + 1) {
-                let t_c = t_base + f32(cs) * 1450.0;
+            for (var cs = 0; cs < 5; cs = cs + 1) {
+                let t_c = t_base + f32(cs) * 820.0;
                 let cp = in.world_pos + sun_dir * t_c;
                 let ux = (cp.x + half_dom) / dom_xy;
                 let uy = (-cp.z + half_dom) / dom_xy;
@@ -300,23 +300,23 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
                     let disc = 0.26 * 0.26 + 4.0 * 0.74 * zeta;
                     let sz = clamp((-0.26 + sqrt(disc)) / (2.0 * 0.74), 0.0, 1.0);
                     let vs = textureSampleLevel(t_cloud_vol, s_linear, vec3<f32>(ux, uy, sz), 0.0);
-                    vol_od += vs.r * 0.88 + vs.g * 0.34;
+                    vol_od += vs.r * 0.95 + vs.g * 0.38;
                     vol_hits += 1.0;
                 }
             }
         }
-        let vol_shadow = exp(-vol_od * 1.15);
+        let vol_shadow = exp(-vol_od * 1.12);
 
         let cloud_h = max(u.cloud_params.x, z + 350.0);
         let proj_d = clamp((cloud_h - z) / max(sun_dir.y, 0.14), 0.0, 14000.0);
         let drift_xz = vec2<f32>(u.wind_storm.x, -u.wind_storm.y) * (u.camera_pos.w * 2.2);
         let c_xz = in.world_pos.xz + sun_dir.xz * proj_d + drift_xz;
         let cn = fbm3(c_xz * 0.00018);
-        let mask = smoothstep(0.72 - cloud_cov * 0.52, 0.92 - cloud_cov * 0.35, cn);
-        let proc_shadow = mix(1.0, 0.38, mask * clamp(cloud_cov * 1.15, 0.0, 0.92));
+        let mask = smoothstep(0.70 - cloud_cov * 0.52, 0.90 - cloud_cov * 0.35, cn);
+        let proc_shadow = mix(1.0, 0.34, mask * clamp(cloud_cov * 1.18, 0.0, 0.94));
 
-        let vol_w = clamp(vol_hits / 3.0, 0.0, 1.0);
-        cloud_shadow = mix(proc_shadow, mix(proc_shadow, vol_shadow, 0.72), vol_w);
+        let vol_w = clamp(vol_hits / 4.0, 0.0, 1.0);
+        cloud_shadow = mix(proc_shadow, mix(proc_shadow, vol_shadow, 0.78), vol_w);
     }
 
     let sh_sample = textureSample(t_shadow, s_linear, in.uv);
@@ -383,7 +383,7 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         * clamp(u.sky_fire_color.w, 0.0, 1.0)
         * (0.35 + 0.65 * direct_vis)
         * (1.0 - overcast_scatter * 0.92);
-    color += albedo * peak_fire_rgb * summit_alpenglow * 0.24;
+    color += albedo * peak_fire_rgb * summit_alpenglow * 0.28;
 
     // Night illumination: faint crisp starlight ambient floor + directional cool-silver Moonlight
     // so ridges, granite faces, and snowfields stay sculptural & legible for astro framing.
@@ -406,54 +406,107 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let shadow_tint = mix(vec3<f32>(0.80, 0.89, 1.12), vec3<f32>(0.92, 0.86, 1.04), alpenglow_bounce * 0.48 * gate_warmth);
     color *= mix(vec3<f32>(1.0), shadow_tint * umbra_scale, sharp_umbra_w * 0.86);
 
-    // 6. Photorealistic Ocean Water Shading (3-octave wave normals + dual-lobe GGX sun glitter + coastal surf foam!)
+    // 6. Photorealistic Ocean Water Shading (organic multi-octave FBM waves + HDR sun glitter + seamless horizon handoff!)
+    let patch_edge = max(abs(in.uv.x - 0.5), abs(in.uv.y - 0.5));
+    let ocean_edge_match = smoothstep(0.32, 0.494, patch_edge) * is_ocean;
+    // Exact sky-dome beam parameters (matches sky.wgsl identically at the 28 km sea perimeter!)
+    let sky_golden = smoothstep(-4.0, 2.5, sun_el) * (1.0 - smoothstep(8.0, 20.0, sun_el));
+    let sky_day_fac = smoothstep(-4.5, 6.5, sun_el);
+    let sky_raw_bt = u.sun_beam_rgb.w;
+    let sky_gate_cl = 1.0 - clamp(sky_raw_bt * 1.15, 0.0, 1.0);
+    let sky_overcast = clamp(max(storm, max(precip_amt * 0.88, low_mid_cld * (0.35 + 0.65 * sky_gate_cl))), 0.0, 1.0);
+    let sky_warm_fac = sky_golden * clamp(sky_raw_bt * 1.25, 0.0, 1.0) * (1.0 - sky_overcast * 0.92);
+    let sky_collimated = clamp(sky_raw_bt * (1.0 - sky_overcast * 0.90), 0.0, 1.0);
+
     if (is_ocean > 0.01) {
+        // Sea-level perimeter pixels beyond 0.494 hand off invisibly to sky.wgsl's curved-Earth infinite ocean!
+        if (is_ocean > 0.96 && patch_edge > 0.494) {
+            discard;
+        }
         let wt = u.camera_pos.w;
         let wp = in.world_pos.xz;
-        // 3 directional swell + capillary wave octaves for crisp animated ocean ripples
-        let w1 = noise2(wp * 0.018 + vec2<f32>(wt * 0.28, -wt * 0.16));
-        let w2 = noise2(wp * 0.052 + vec2<f32>(-wt * 0.36, wt * 0.22));
-        let w3 = noise2(wp * 0.135 + vec2<f32>(wt * 0.52, wt * 0.44));
-        let w_dx = (w1 - 0.5) * 0.055 + (w2 - 0.5) * 0.042 + (w3 - 0.5) * 0.026;
-        let w_dz = (w2 - 0.5) * 0.052 + (w3 - 0.5) * 0.036 + (gran.z - 0.5) * 0.022;
-        // Gentle distance damping prevents sub-pixel specular aliasing near horizon
-        let ripple_fade = 1.0 - smoothstep(6000.0, 22000.0, cam_dist) * 0.55;
-        let ocean_n = normalize(vec3<f32>(w_dx * ripple_fade, 1.0, w_dz * ripple_fade));
+        let wind_spd = clamp(length(u.wind_storm.xy) * 0.08, 0.55, 2.0);
+
+        // Organic multi-octave rotated FBM wave gradients (ZERO periodic parallel stripes!)
+        let p_a = wp * 0.0042 + vec2<f32>(wt * 0.14, -wt * 0.09);
+        let p_b = mat2x2<f32>(0.80, -0.60, 0.60, 0.80) * (wp * 0.0115) + vec2<f32>(-wt * 0.22, wt * 0.16);
+        let p_c = mat2x2<f32>(0.60, 0.80, -0.80, 0.60) * (wp * 0.042) + vec2<f32>(wt * 0.36, wt * 0.28);
+        let e_w = 0.18;
+        let h0_a = noise2(p_a);
+        let hx_a = noise2(p_a + vec2<f32>(e_w, 0.0));
+        let hz_a = noise2(p_a + vec2<f32>(0.0, e_w));
+        let h0_b = noise2(p_b);
+        let hx_b = noise2(p_b + vec2<f32>(e_w, 0.0));
+        let hz_b = noise2(p_b + vec2<f32>(0.0, e_w));
+        let h0_c = noise2(p_c);
+        let hx_c = noise2(p_c + vec2<f32>(e_w, 0.0));
+        let hz_c = noise2(p_c + vec2<f32>(0.0, e_w));
+        let cap_n = noise2(wp * 0.16 + vec2<f32>(-wt * 0.48, wt * 0.34));
+
+        // Distance-adaptive damping matches sky.wgsl identically at perimeter
+        let far_fade = 1.0 - smoothstep(8000.0, 58000.0, cam_dist) * 0.80;
+        let near_chop = (1.0 - smoothstep(2200.0, 12500.0, cam_dist)) * (1.0 - ocean_edge_match) * wind_spd;
+        let w_dx = ((hx_a - h0_a) * 0.22 + (hx_b - h0_b) * 0.16) * far_fade
+            + ((hx_c - h0_c) * 0.24 + (cap_n - 0.5) * 0.065) * near_chop;
+        let w_dz = ((hz_a - h0_a) * 0.22 + (hz_b - h0_b) * 0.16) * far_fade
+            + ((hz_c - h0_c) * 0.24 - (cap_n - 0.5) * 0.065) * near_chop;
+        let ocean_n = normalize(vec3<f32>(w_dx, 1.0, w_dz));
 
         let ndotv = max(dot(ocean_n, view_dir), 0.0);
         let fresnel = 0.03 + 0.97 * pow(1.0 - ndotv, 5.0);
-        // Deep Pacific teal-indigo absorption vs shallow emerald-slate coastal shelf
-        let shallow_fac = smoothstep(0.05, 1.9, z);
-        let deep_col = mix(vec3<f32>(0.008, 0.028, 0.062), vec3<f32>(0.018, 0.056, 0.072), shallow_fac)
-            * (0.20 + 0.80 * day_fac)
-            * (1.0 - overcast_scatter * 0.42);
-        // Directional sunset reflection (warm horizon gold toward sun, deep cobalt opposite!)
+
+        // Synchronize ocean reflection warmth & transmittance smoothly to sky.wgsl across sea perimeter!
+        let w_warm = mix(warm_beam_fac, sky_warm_fac, ocean_edge_match);
+        let w_day = mix(day_fac, sky_day_fac, ocean_edge_match);
+        let w_ovc = mix(overcast_scatter, sky_overcast, ocean_edge_match);
+        let w_coll = mix(collimated_beam, sky_collimated, ocean_edge_match);
+        let w_btint = mix(
+            beam_tint,
+            mix(vec3<f32>(1.0), clamp(u.sun_beam_rgb.rgb * 1.4, vec3<f32>(0.30), vec3<f32>(1.30)), 0.52),
+            ocean_edge_match,
+        );
+
+        // Deep Pacific sapphire-teal absorption vs shallow coastal emerald shelf
+        let shallow_fac = smoothstep(0.05, 1.9, z) * (1.0 - ocean_edge_match);
+        let water_shadow = mix(terrain_shadow * cloud_shadow, 1.0, ocean_edge_match);
+        let deep_col = mix(vec3<f32>(0.008, 0.028, 0.064), vec3<f32>(0.018, 0.064, 0.080), shallow_fac)
+            * (0.18 + 0.82 * w_day)
+            * (0.58 + 0.42 * water_shadow)
+            * (1.0 - w_ovc * 0.42);
+
+        // Physically coupled directional sky & sunset reflection (matches sky.wgsl identically at perimeter!)
         let refl_dir = reflect(-view_dir, ocean_n);
         let refl_sun_az = clamp(dot(normalize(refl_dir.xz + vec2<f32>(1e-5)), normalize(sun_dir.xz + vec2<f32>(1e-5))) * 0.5 + 0.5, 0.0, 1.0);
-        let sky_refl_clear = mix(
-            vec3<f32>(0.11, 0.22, 0.42),
-            mix(vec3<f32>(0.96, 0.52, 0.22), vec3<f32>(1.00, 0.36, 0.18), u.wind_storm.w * 0.65),
-            warm_beam_fac * (0.24 + 0.76 * pow(refl_sun_az, 1.8)),
+        let fire_w = max(u.wind_storm.w, u.sky_fire_color.w);
+        let horiz_warm_w = mix(
+            mix(vec3<f32>(0.96, 0.52, 0.22), vec3<f32>(1.00, 0.36, 0.18), fire_w * 0.7),
+            peak_fire_rgb * 1.05,
+            clamp(u.sky_fire_color.w * 0.52, 0.0, 0.52),
         );
-        let sky_refl = mix(
-            sky_refl_clear,
-            vec3<f32>(0.11, 0.135, 0.175),
-            overcast_scatter * 0.92,
-        ) * (0.16 + 0.84 * day_fac);
+        let sky_refl_clear = mix(
+            vec3<f32>(0.09, 0.21, 0.44),
+            horiz_warm_w,
+            w_warm * (0.26 + 0.74 * pow(refl_sun_az, 1.7)),
+        );
+        let storm_refl = mix(vec3<f32>(0.135, 0.160, 0.205), vec3<f32>(0.082, 0.100, 0.138), clamp(precip_amt * 0.85 + (1.0 - low_sun_dim) * 0.55, 0.0, 1.0)) * 0.92;
+        let sky_refl = mix(sky_refl_clear, storm_refl, w_ovc * 0.92) * (0.15 + 0.85 * w_day);
 
-        // Dual-lobe GGX sun glitter track: crisp wave-crest sparkle + broad warm solar shimmer path
+        // Dual-lobe HDR GGX sun glitter track: razor wave-crest sparkles bloom in HDR + warm solar shimmer path
         let ndoth_w = max(dot(ocean_n, half_vec), 0.0);
-        let spec_tight = pow(ndoth_w, 260.0) * 3.8;
-        let spec_broad = pow(ndoth_w, 34.0) * 0.42 * (0.5 + 0.5 * warm_beam_fac);
-        let water_spec = (spec_tight + spec_broad) * sun_color_base * beam_tint * direct_vis * collimated_beam * day_fac;
+        let spec_tight = pow(ndoth_w, 340.0) * mix(8.2, 6.5, ocean_edge_match);
+        let spec_broad = pow(ndoth_w, 32.0) * 0.48 * (0.5 + 0.5 * w_warm);
+        let w_sun_col = mix(vec3<f32>(1.0, 0.95, 0.85), vec3<f32>(1.0, 0.56, 0.18), w_warm * 0.88);
+        let water_spec = (spec_tight + spec_broad) * w_sun_col * w_btint * water_shadow * w_coll * w_day;
 
-        // Organic coastal shoreline surf / whitewater foam along rocky headlands & beaches
-        let foam_n = fbm3(wp * 0.016 + vec2<f32>(wt * 0.08, -wt * 0.05));
-        let shore_band = smoothstep(0.12, 0.95, z) * (1.0 - smoothstep(1.35, 2.45, z));
-        let foam_mask = smoothstep(0.42, 0.72, foam_n) * shore_band * 0.68;
-        let foam_col = mix(vec3<f32>(0.74, 0.80, 0.86), vec3<f32>(0.98, 0.76, 0.58), warm_beam_fac * 0.60)
-            * (0.22 + 0.78 * day_fac)
-            * (1.0 - overcast_scatter * 0.52);
+        // Animated coastal surf breakers & lacy whitewater foam along beaches & rocky headlands
+        let foam_n = fbm3(wp * 0.018 + vec2<f32>(wt * 0.09, -wt * 0.06));
+        let wave_lap = 0.5 + 0.5 * sin(z * 5.2 - wt * 1.8 + foam_n * 5.0);
+        let shore_band = smoothstep(0.08, 0.85, z) * (1.0 - smoothstep(1.30, 2.40, z)) * (1.0 - ocean_edge_match);
+        let foam_mask = clamp(smoothstep(0.38, 0.70, foam_n) * shore_band * (0.58 + 0.35 * wave_lap), 0.0, 0.82);
+        let foam_col = mix(vec3<f32>(0.76, 0.82, 0.88), vec3<f32>(1.00, 0.78, 0.58), w_warm * 0.62)
+            * (0.22 + 0.78 * w_day)
+            * (0.55 + 0.45 * water_shadow)
+            * (1.0 - w_ovc * 0.50);
 
         var ocean_col = mix(deep_col, sky_refl, clamp(0.14 + 0.82 * fresnel, 0.0, 0.96)) + water_spec;
         ocean_col = mix(ocean_col, foam_col, foam_mask);
@@ -502,29 +555,36 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         color = mix(color, fog_col, fog_amt);
     }
 
-    // 9. Physically-Coupled Rayleigh/Mie Aerial Perspective (ZERO warm golden haze during snow/overcast!)
+    // 9. Physically-Coupled Layered Rayleigh/Mie Aerial Perspective (exact exponential height integral!)
     let ray_dir = normalize(in.world_pos - u.camera_pos.xyz);
     let sun_az_align = clamp(dot(normalize(ray_dir.xz + vec2<f32>(1e-5)), normalize(sun_dir.xz + vec2<f32>(1e-5))) * 0.5 + 0.5, 0.0, 1.0);
     let aod = u.fog_params.w;
-    let haze_k = (0.000014 + aod * 0.000062 + overcast_scatter * 0.000024 + u.weather_a.x * 0.000022 + u.weather_a.y * 0.000032);
-    let height_falloff = exp(-max(z - min_z, 0.0) / 3600.0);
-    let haze = 1.0 - exp(-cam_dist * haze_k * (0.42 + 0.58 * height_falloff));
+    let h_ovc = mix(overcast_scatter, sky_overcast, ocean_edge_match);
+    let h_warm = mix(warm_beam_fac, sky_warm_fac, ocean_edge_match);
+    let h_coll = mix(collimated_beam, sky_collimated, ocean_edge_match);
+    let h_day = mix(day_fac, sky_day_fac, ocean_edge_match);
+    let h_gold = mix(golden, sky_golden, ocean_edge_match);
+    let haze_k = (0.000014 + aod * 0.000062 + h_ovc * 0.000024 + u.weather_a.x * 0.000022 + u.weather_a.y * 0.000032);
+    // Exact analytical path integral of exp(-(y - min_z) / H) along camera->terrain ray separates overlapping ridges!
+    let h0 = max(u.camera_pos.y - min_z, 0.0) / 2400.0;
+    let h1 = max(z - min_z, 0.0) / 2400.0;
+    let dh = h1 - h0;
+    let height_integ = select(exp(-h0), (exp(-h0) - exp(-h1)) / dh, abs(dh) > 0.01);
+    let haze = 1.0 - exp(-cam_dist * haze_k * (0.42 + 0.58 * height_integ));
 
     let horiz_cool = vec3<f32>(0.34, 0.48, 0.72);
-    let horiz_warm = mix(vec3<f32>(0.96, 0.52, 0.22), vec3<f32>(1.00, 0.36, 0.18), u.wind_storm.w * 0.7);
+    let horiz_warm_base_h = mix(vec3<f32>(0.96, 0.52, 0.22), vec3<f32>(1.00, 0.36, 0.18), max(u.wind_storm.w, u.sky_fire_color.w) * 0.7);
+    let horiz_warm = mix(horiz_warm_base_h, peak_fire_rgb * 1.05, clamp(u.sky_fire_color.w * 0.52, 0.0, 0.52));
     let cos_sun_h = max(dot(ray_dir, sun_dir), 0.0);
-    let mie_wide_h = pow(cos_sun_h, 6.0) * (0.24 + 0.52 * golden) * collimated_beam;
-    let sun_col_h = mix(vec3<f32>(1.0, 0.95, 0.85), vec3<f32>(1.0, 0.56, 0.18), warm_beam_fac * 0.88);
-    let horiz_clear = (mix(horiz_cool, horiz_warm, warm_beam_fac * (0.28 + 0.72 * pow(sun_az_align, 1.6))) + sun_col_h * mie_wide_h * 0.55) * (0.14 + 0.86 * day_fac);
+    let mie_wide_h = pow(cos_sun_h, 6.0) * (0.24 + 0.52 * h_gold) * h_coll;
+    let sun_col_h = mix(vec3<f32>(1.0, 0.95, 0.85), vec3<f32>(1.0, 0.56, 0.18), h_warm * 0.88);
+    let horiz_clear = (mix(horiz_cool, horiz_warm, h_warm * (0.28 + 0.72 * pow(sun_az_align, 1.6))) + sun_col_h * mie_wide_h * 0.55) * (0.14 + 0.86 * h_day);
     // Dim cool slate winter/storm mist (darker than snow-dusted ridges so peaks read crisply!)
     let storm_mist = mix(vec3<f32>(0.135, 0.160, 0.205), vec3<f32>(0.082, 0.100, 0.138), clamp(precip_amt * 0.85 + (1.0 - low_sun_dim) * 0.55, 0.0, 1.0))
-        * (0.18 + 0.82 * day_fac);
-    let haze_col = mix(horiz_clear, storm_mist, overcast_scatter * 0.95);
+        * (0.18 + 0.82 * h_day);
+    let haze_col = mix(horiz_clear, storm_mist, h_ovc * 0.95);
 
-    let patch_edge = max(abs(in.uv.x - 0.5), abs(in.uv.y - 0.5));
-    // Smoothly dissolve sea-level perimeter into exact sky horizon color (zero corner seams!)
-    let ocean_edge_fade = smoothstep(0.32, 0.492, patch_edge) * smoothstep(25.0, 0.0, z - min_z) * select(0.0, 1.0, min_z < 6.0);
-    let total_haze = clamp(max(haze * mix(0.78, 0.82, overcast_scatter), ocean_edge_fade), 0.0, 1.0);
+    let total_haze = clamp(haze * mix(0.84, 0.86, h_ovc), 0.0, 0.94);
     color = mix(color, haze_col, total_haze);
 
     // 10. Open-Ended Composition Frustum: GPU-Raycasted Visible Ground Footprint (Nested 20–400mm!)
@@ -628,6 +688,6 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         }
     }
 
-    let mapped = clamp((color * (2.51 * color + 0.03)) / (color * (2.43 * color + 0.59) + 0.14), vec3<f32>(0.0), vec3<f32>(1.0));
-    return vec4<f32>(linear_to_srgb(mapped), 1.0);
+    // Output pure linear HDR radiance (AgX tonemap + bloom + FXAA run in post_process.wgsl!)
+    return vec4<f32>(max(color, vec3<f32>(0.0)), 1.0);
 }
