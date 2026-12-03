@@ -4525,11 +4525,13 @@ impl eframe::App for PhotoPlannerApp {
             }
         }
 
-        // Open-Ended Composition Light Cone HUD Actions (20–400 mm focal slider, nested trio, Preview Lens!)
+        // Open-Ended Composition Light Cone HUD Actions (14–400 mm single cone OR 3-cone triplet!)
         if let Some(f_mm) = actions.set_composition_focal_mm {
             if let Some(ref mut cone) = self.composition_cone {
                 cone.set_focal_mm(f_mm);
+                cone.show_nested = false;
                 self.comp_focal_mm = cone.focal_mm;
+                self.comp_show_nested = false;
                 self.comp_nested_focals = cone.nested_focals_mm;
                 self.comp_primary_idx = cone.primary_idx;
                 self.refresh_composition_cone_mesh();
@@ -4548,6 +4550,18 @@ impl eframe::App for PhotoPlannerApp {
                 self.comp_focal_mm = cone.focal_mm;
                 self.comp_show_nested = cone.show_nested;
                 self.comp_nested_focals = cone.nested_focals_mm;
+                self.comp_primary_idx = cone.primary_idx;
+                self.refresh_composition_cone_mesh();
+            }
+        }
+        if let Some(slot) = actions.select_triplet_slot {
+            if let Some(ref mut cone) = self.composition_cone {
+                let idx = (slot as usize).min(2);
+                cone.show_nested = true;
+                cone.primary_idx = idx as u8;
+                cone.focal_mm = cone.nested_focals_mm[idx];
+                self.comp_focal_mm = cone.focal_mm;
+                self.comp_show_nested = true;
                 self.comp_primary_idx = cone.primary_idx;
                 self.refresh_composition_cone_mesh();
             }

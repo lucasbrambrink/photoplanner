@@ -592,7 +592,7 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
                         let sy = abs(ny) / hyk;
                         let box_d = max(sx, sy);
                         if (box_d <= 1.015) {
-                            let ck = cone_cols[k];
+                            let ck = select(cone_cols[1], cone_cols[k], n_loop > 1);
                             let is_prim = (k == prim_idx) || (n_loop == 1);
                             if (box_d <= 1.0) {
                                 // Layered translucent ground visibility fill (nested inner lenses get richer tint!)

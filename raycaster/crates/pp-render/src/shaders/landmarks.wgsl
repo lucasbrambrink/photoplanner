@@ -207,8 +207,8 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
             let hx0 = 18.0 / max(u.comp_focals.x, 12.0);
             let hy0 = 12.0 / max(u.comp_focals.x, 12.0);
             if (nx <= hx0 && ny <= hy0) {
-                var tint = vec3<f32>(0.22, 0.74, 0.97);
-                var w_t = 0.14;
+                var tint = select(vec3<f32>(0.98, 0.75, 0.14), vec3<f32>(0.22, 0.74, 0.97), u.comp_up.w > 1.5);
+                var w_t = select(0.18, 0.14, u.comp_up.w > 1.5);
                 if (u.comp_up.w > 1.5) {
                     let hx1 = 18.0 / max(u.comp_focals.y, 12.0);
                     let hy1 = 12.0 / max(u.comp_focals.y, 12.0);

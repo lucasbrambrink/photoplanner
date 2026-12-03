@@ -302,6 +302,7 @@ pub struct HudActions {
     pub set_composition_focal_mm: Option<f32>,
     pub set_composition_nested: Option<bool>,
     pub apply_lens_trio: Option<LensTrioPreset>,
+    pub select_triplet_slot: Option<u8>,
     pub preview_composition_shot: bool,
     pub clear_composition_cone: bool,
     pub set_forecast_quantile: Option<ForecastQuantile>,
@@ -1757,25 +1758,11 @@ pub fn draw_hud(ctx: &egui::Context, hud: &mut HudState, hc: &mut HudContext<'_>
                     }
                 }
 
-                // INLINE OPEN-ENDED 3D COMPOSITION LIGHT CONE CARD (20-400mm Nested Frustums)
-                if let Some(cone) = hc.composition_cone {
-                    draw_composition_card(
-                        ui,
-                        hud,
-                        cone,
-                        hc.composition_telemetry,
-                        if hc.clicked_hit.is_none() {
-                            hc.composition_mini_3d
-                        } else {
-                            None
-                        },
-                        &mut actions,
-                    );
-                }
-
-                // INLINE CLICKED TRAIL-POINT / SPOT SIGHTLINE + BEST TIMES CARD
+                // UNIFIED COMPOSITION CONE + CAMERA POV + SPOT CARD (no duplicate stacked cards!)
                 if let Some(hit) = hc.clicked_hit {
                     draw_clicked_spot_card(ui, hud, hc, hit, &mut actions);
+                } else if let Some(cone) = hc.composition_cone.copied() {
+                    draw_composition_card(ui, hud, hc, &cone, &mut actions);
                 }
 
                 ui.separator();
@@ -1937,12 +1924,148 @@ pub fn draw_hud(ctx: &egui::Context, hud: &mut HudState, hc: &mut HudContext<'_>
     actions
 }
 
+/// Compact, mutually-exclusive Lens & Triplet controls rendered right beneath the Camera POV preview:
+/// - Selecting any single focal length (`14..400mm`) or dragging the slider renders ONLY that 1 cone.
+/// - Selecting any Triplet (`20/35/70`, `35/70/135`, `70/200/400`) renders all 3 color-coded nested cones.
+fn draw_lens_controls_inline(
+    ui: &mut egui::Ui,
+    cone: &CompositionCone,
+    telemetry: Option<&CompositionTelemetry>,
+    actions: &mut HudActions,
+) {
+    ui.add_space(3.0);
+    // Continuous Focal Length Slider (14mm - 400mm) + active cone-count pill
+    ui.horizontal(|ui| {
+        let mut f_mm = cone.focal_mm;
+        let resp = ui.add(
+            egui::Slider::new(&mut f_mm, 14.0..=400.0)
+                .logarithmic(true)
+                .fixed_decimals(0)
+                .suffix(" mm"),
+        );
+        if resp.changed() {
+            actions.set_composition_focal_mm = Some(f_mm);
+        }
+        let mode_lbl = if cone.show_nested {
+            "3-Cone Trio"
+        } else {
+            "Single Cone"
+        };
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            ui.label(
+                egui::RichText::new(mode_lbl)
+                    .size(9.4)
+                    .strong()
+                    .color(if cone.show_nested {
+                        Color32::from_rgb(125, 211, 252)
+                    } else {
+                        Color32::from_rgb(253, 224, 71)
+                    }),
+            );
+        });
+    });
+
+    // Single-cone focal length chips (clicking ANY renders ONLY that single cone!)
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = Vec2::new(3.0, 3.0);
+        for fl in [14.0_f32, 20.0, 35.0, 50.0, 70.0, 135.0, 200.0, 400.0] {
+            let active = !cone.show_nested && (cone.focal_mm - fl).abs() <= 2.0;
+            if pill_button(ui, &format!("{:.0}", fl), active)
+                .on_hover_text(format!("Render only the {:.0}mm single light cone", fl))
+                .clicked()
+            {
+                actions.set_composition_focal_mm = Some(fl);
+            }
+        }
+    });
+
+    // Triplet presets (clicking ANY renders all 3 nested cones simultaneously!)
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 4.0;
+        ui.label(
+            egui::RichText::new("Trio:")
+                .size(9.2)
+                .color(Color32::from_rgb(148, 163, 184)),
+        );
+        for preset in [
+            LensTrioPreset::Wide20_35_70,
+            LensTrioPreset::Mid35_70_135,
+            LensTrioPreset::Tele70_200_400,
+        ] {
+            let p_f = preset.focals_mm();
+            let active = cone.show_nested
+                && (cone.nested_focals_mm[0] - p_f[0]).abs() < 2.0
+                && (cone.nested_focals_mm[1] - p_f[1]).abs() < 2.0
+                && (cone.nested_focals_mm[2] - p_f[2]).abs() < 2.0;
+            if pill_button(ui, preset.label(), active)
+                .on_hover_text("Render all 3 nested focal-length cones simultaneously")
+                .clicked()
+            {
+                actions.apply_lens_trio = Some(preset);
+            }
+        }
+    });
+
+    if cone.show_nested {
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 8.0;
+            for (i, &f) in cone.nested_focals_mm.iter().enumerate() {
+                let rgb = NESTED_CONE_COLORS_RGB[i];
+                let col = Color32::from_rgb(
+                    (rgb[0] * 255.0) as u8,
+                    (rgb[1] * 255.0) as u8,
+                    (rgb[2] * 255.0) as u8,
+                );
+                let is_p = i as u8 == cone.primary_idx;
+                let lbl = if is_p {
+                    format!("● {:.0}mm*", f)
+                } else {
+                    format!("● {:.0}mm", f)
+                };
+                let mut rt = egui::RichText::new(lbl).size(9.6).color(col);
+                if is_p {
+                    rt = rt.strong();
+                }
+                if ui
+                    .add(egui::Label::new(rt).sense(egui::Sense::click()))
+                    .on_hover_text("Preview this lens inside the active 3-cone triplet")
+                    .clicked()
+                {
+                    actions.select_triplet_slot = Some(i as u8);
+                }
+            }
+        });
+    }
+
+    if let Some(tel) = telemetry {
+        let dist_mi = tel.distance_m / 1609.34;
+        let frame_w_str = if tel.frame_width_at_target_m >= 1600.0 {
+            format!("{:.2} mi", tel.frame_width_at_target_m / 1609.34)
+        } else {
+            format!("{:.0} m", tel.frame_width_at_target_m)
+        };
+        ui.label(
+            egui::RichText::new(format!(
+                "{:.2} mi · {} {:.0}° · Frame {} ({:.0}° HFOV) · {:.0}% ground · {}",
+                dist_mi,
+                compass_cardinal(tel.bearing_deg),
+                tel.bearing_deg,
+                frame_w_str,
+                tel.hfov_deg,
+                tel.visible_ground_pct,
+                tel.light_label,
+            ))
+            .size(9.4)
+            .color(Color32::from_rgb(186, 204, 224)),
+        );
+    }
+}
+
 fn draw_composition_card(
     ui: &mut egui::Ui,
     hud: &mut HudState,
+    hc: &mut HudContext<'_>,
     cone: &CompositionCone,
-    telemetry: Option<&CompositionTelemetry>,
-    mini_3d_inline: Option<&CompositionMini3D>,
     actions: &mut HudActions,
 ) {
     Frame::NONE
@@ -1959,7 +2082,7 @@ fn draw_composition_card(
                 ui.spacing_mut().item_spacing.x = 5.0;
                 draw_icon(ui, UiIcon::Camera, 13.0);
                 ui.label(
-                    egui::RichText::new(format!("COMPOSITION CONE · {:.0}mm", cone.focal_mm))
+                    egui::RichText::new(format!("COMPOSITION · {:.0}mm", cone.focal_mm))
                         .strong()
                         .size(11.0)
                         .color(Color32::from_rgb(125, 211, 252)),
@@ -1967,12 +2090,12 @@ fn draw_composition_card(
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if ui
                         .small_button("x")
-                        .on_hover_text("Clear composition light cones")
+                        .on_hover_text("Clear composition cone")
                         .clicked()
                     {
                         actions.clear_composition_cone = true;
                     }
-                    if pill_button(ui, "Save Shot", false)
+                    if pill_button(ui, "Save", false)
                         .on_hover_text("Save this tripod -> target shot & lens to your Shots tab & Offline Packs")
                         .clicked()
                     {
@@ -1983,10 +2106,8 @@ fn draw_composition_card(
                         };
                         actions.save_current_shot = Some(default_name);
                     }
-                    if icon_pill_button(ui, UiIcon::Camera, "Preview Lens", true)
-                        .on_hover_text(
-                            "Teleport 3D Viewfinder to your tripod aiming at your target at this exact focal length",
-                        )
+                    if pill_button(ui, "Fullscreen", true)
+                        .on_hover_text("Jump main 3D viewport into this exact camera lens")
                         .clicked()
                     {
                         actions.preview_composition_shot = true;
@@ -1994,149 +2115,31 @@ fn draw_composition_card(
                 });
             });
 
-            // Continuous Focal Length Slider (14mm - 400mm) + Nested Lenses Toggle
-            ui.horizontal(|ui| {
-                let mut f_mm = cone.focal_mm;
-                let resp = ui.add(
-                    egui::Slider::new(&mut f_mm, 14.0..=400.0)
-                        .logarithmic(true)
-                        .fixed_decimals(0)
-                        .suffix(" mm"),
-                );
-                if resp.changed() {
-                    actions.set_composition_focal_mm = Some(f_mm);
-                }
-                let mut nested = cone.show_nested;
-                if ui
-                    .checkbox(&mut nested, "3 Nested")
-                    .on_hover_text("Paint 3 nested focal-length cones & ground footprints simultaneously")
-                    .changed()
-                {
-                    actions.set_composition_nested = Some(nested);
-                }
-            });
-
-            // Quick standard focal length chips (14..400 mm, including 14mm ultra-wide astro)
-            ui.horizontal_wrapped(|ui| {
-                ui.spacing_mut().item_spacing = Vec2::new(3.0, 3.0);
-                for fl in [14.0_f32, 20.0, 35.0, 50.0, 70.0, 135.0, 200.0, 400.0] {
-                    let active = (cone.focal_mm - fl).abs() <= 2.0;
-                    if pill_button(ui, &format!("{:.0}", fl), active).clicked() {
-                        actions.set_composition_focal_mm = Some(fl);
-                    }
-                }
-            });
-
-            // Nested Trio Presets + Color Legend matching the 3D cones & GPU visible ground paint!
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 4.0;
-                for preset in [
-                    LensTrioPreset::Wide20_35_70,
-                    LensTrioPreset::Mid35_70_135,
-                    LensTrioPreset::Tele70_200_400,
-                ] {
-                    let p_f = preset.focals_mm();
-                    let active = cone.show_nested
-                        && (cone.nested_focals_mm[0] - p_f[0]).abs() < 2.0
-                        && (cone.nested_focals_mm[1] - p_f[1]).abs() < 2.0
-                        && (cone.nested_focals_mm[2] - p_f[2]).abs() < 2.0;
-                    if pill_button(ui, preset.label(), active).clicked() {
-                        actions.apply_lens_trio = Some(preset);
-                    }
-                }
-            });
-
-            if cone.show_nested {
+            if let Some(mini) = hc.composition_mini_3d {
                 ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 8.0;
-                    for (i, &f) in cone.nested_focals_mm.iter().enumerate() {
-                        let rgb = NESTED_CONE_COLORS_RGB[i];
-                        let col = Color32::from_rgb(
-                            (rgb[0] * 255.0) as u8,
-                            (rgb[1] * 255.0) as u8,
-                            (rgb[2] * 255.0) as u8,
-                        );
-                        let is_p = i as u8 == cone.primary_idx;
-                        let lbl = if is_p {
-                            format!("● {:.0}mm*", f)
-                        } else {
-                            format!("● {:.0}mm", f)
-                        };
-                        let mut rt = egui::RichText::new(lbl).size(9.8).color(col);
-                        if is_p {
-                            rt = rt.strong();
-                        }
-                        if ui
-                            .add(egui::Label::new(rt).sense(egui::Sense::click()))
-                            .on_hover_text("Click to select this lens as primary")
-                            .clicked()
-                        {
-                            actions.set_composition_focal_mm = Some(f);
-                        }
+                    ui.spacing_mut().item_spacing.x = 3.5;
+                    if pill_button(ui, "Camera POV", hud.spot_viz_mode == SpotVizMode::CameraPov)
+                        .clicked()
+                    {
+                        hud.spot_viz_mode = SpotVizMode::CameraPov;
+                    }
+                    if pill_button(ui, "3D Cone", hud.spot_viz_mode == SpotVizMode::Mini3DCone)
+                        .clicked()
+                    {
+                        hud.spot_viz_mode = SpotVizMode::Mini3DCone;
                     }
                 });
-            }
-
-            if let Some(tel) = telemetry {
-                let dist_mi = tel.distance_m / 1609.34;
-                let frame_w_mi = tel.frame_width_at_target_m / 1609.34;
-                let frame_w_str = if tel.frame_width_at_target_m >= 1600.0 {
-                    format!("{:.2} mi", frame_w_mi)
+                if hud.spot_viz_mode == SpotVizMode::Mini3DCone {
+                    draw_interactive_mini_3d_cone(ui, hud, mini);
                 } else {
-                    format!("{:.0} m", tel.frame_width_at_target_m)
-                };
-                let los_col = if tel.target_los_clear {
-                    Color32::from_rgb(52, 211, 153)
-                } else {
-                    Color32::from_rgb(248, 113, 113)
-                };
-                ui.label(
-                    egui::RichText::new(format!(
-                        "{:.2} mi · {} {:.0}° · Pitch {:+.1}° · Frame {} wide ({:.0}° HFOV)",
-                        dist_mi,
-                        compass_cardinal(tel.bearing_deg),
-                        tel.bearing_deg,
-                        tel.pitch_deg,
-                        frame_w_str,
-                        tel.hfov_deg,
-                    ))
-                    .size(9.8)
-                    .color(Color32::from_rgb(203, 213, 225)),
-                );
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 6.0;
-                    ui.label(
-                        egui::RichText::new(format!(
-                            "{} · {:.0}% ground in frame",
-                            tel.light_label, tel.visible_ground_pct
-                        ))
-                        .size(9.8)
-                        .color(Color32::from_rgb(253, 224, 71)),
-                    );
-                    ui.label(
-                        egui::RichText::new(if tel.target_los_clear {
-                            "LOS Clear"
-                        } else {
-                            "Ridge Blocks Aim"
-                        })
-                        .strong()
-                        .size(9.6)
-                        .color(los_col),
-                    );
-                });
+                    draw_camera_pov_pip(ui, hud, hc, cone, actions);
+                }
+            } else {
+                draw_camera_pov_pip(ui, hud, hc, cone, actions);
             }
 
-            if let Some(mini) = mini_3d_inline {
-                draw_interactive_mini_3d_cone(ui, hud, mini);
-            }
-
-            ui.label(
-                egui::RichText::new(
-                    "Left-click trail/ridge = move tripod · 2-finger click / right-click = re-aim",
-                )
-                .size(9.2)
-                .color(Color32::from_rgb(148, 163, 184)),
-            );
+            draw_lens_controls_inline(ui, cone, hc.composition_telemetry, actions);
+            draw_alignment_finder_section(ui, hc, actions);
         });
     ui.add_space(3.0);
 }
@@ -2194,8 +2197,13 @@ fn draw_clicked_spot_card(
                 }
 
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui.small_button("x").clicked() {
+                    if ui
+                        .small_button("x")
+                        .on_hover_text("Clear tripod spot & composition light cone")
+                        .clicked()
+                    {
                         actions.clear_clicked_hit = true;
+                        actions.clear_composition_cone = true;
                     }
                     if pill_button(ui, "Target", hud.click_mode == ClickInspectMode::Target)
                         .on_hover_text("Next map click sets a new subject peak")
@@ -2209,7 +2217,19 @@ fn draw_clicked_spot_card(
                     {
                         hud.click_mode = ClickInspectMode::Tripod;
                     }
-                    if icon_pill_button(ui, UiIcon::Camera, "Stand", true)
+                    if let Some(cone) = hc.composition_cone {
+                        if pill_button(ui, "Save", false)
+                            .on_hover_text("Save this tripod -> target shot & lens to your Shots tab & Offline Packs")
+                            .clicked()
+                        {
+                            let default_name = if hud.shot_name_draft.trim().is_empty() {
+                                format!("{:.0}mm Shot", cone.focal_mm)
+                            } else {
+                                hud.shot_name_draft.trim().to_string()
+                            };
+                            actions.save_current_shot = Some(default_name);
+                        }
+                    } else if icon_pill_button(ui, UiIcon::Camera, "Stand", true)
                         .on_hover_text("Jump 3D viewfinder camera to eye-level at this spot")
                         .clicked()
                     {
@@ -2454,6 +2474,8 @@ fn draw_clicked_spot_card(
                             }
                         }
                     }
+                    // Tight unified Lens & Triplet Controls directly beneath the Camera POV / 3D Cone!
+                    draw_lens_controls_inline(ui, cone, hc.composition_telemetry, actions);
                     // Reverse Sun & Moon Alignment Finder (365-day O -> T calendar chips)
                     draw_alignment_finder_section(ui, hc, actions);
                 } else if let Some(rep) = hc.sightline_report {

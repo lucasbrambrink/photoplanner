@@ -363,7 +363,7 @@ pub fn build_composition_cone_mesh(
             .map(|i| (i, cone.nested_focals_mm[i], i as u8 == cone.primary_idx))
             .collect()
     } else {
-        vec![(cone.primary_idx.min(2) as usize, cone.focal_mm, true)]
+        vec![(1, cone.focal_mm, true)]
     };
 
     // Build perimeter sample coordinates `(sx, sy)` in `[-1, 1]^2` around the 3:2 frame (80 rays!)
@@ -669,7 +669,7 @@ pub fn build_composition_mini_3d(
             .map(|i| (i as u8, cone.nested_focals_mm[i], i as u8 == cone.primary_idx))
             .collect()
     } else {
-        vec![(cone.primary_idx.min(2), cone.focal_mm, true)]
+        vec![(1, cone.focal_mm, true)]
     };
 
     // World-space bounding box covering origin, target, and clipped cone strikes (clamped reasonably near target)
@@ -856,7 +856,7 @@ pub fn build_composition_mini_3d(
                                 cone_band = 0;
                             }
                         } else {
-                            cone_band = cone.primary_idx.min(2) as i8;
+                            cone_band = 1;
                         }
                     } else {
                         occluded_in_cone = true;
