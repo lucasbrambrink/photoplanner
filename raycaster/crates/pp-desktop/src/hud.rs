@@ -211,8 +211,10 @@ pub struct HudState {
     pub advanced_pro_mode: bool,
     /// Inline ND filter stop density (`0`, `3`, `6`, `10` stops) on the Camera POV exposure bar.
     pub nd_filter_stops: u8,
-    /// Upward sky-pitch offset (`-15°..=+55°`) applied to the Camera POV PiP for astro / Milky Way framing.
+    /// Pitch offset (`-65°..=+85°`) applied to the Camera POV PiP for free vertical / sky framing.
     pub pov_sky_tilt_deg: f32,
+    /// Horizontal azimuth pan offset (`-180°..=+180°`) applied to the Camera POV PiP for full 360° ball-head panning.
+    pub pov_yaw_offset_deg: f32,
     pub shot_name_draft: String,
     pub show_custom_coords: bool,
     pub custom_lat_str: String,
@@ -243,6 +245,7 @@ impl Default for HudState {
             advanced_pro_mode: false,
             nd_filter_stops: 0,
             pov_sky_tilt_deg: 0.0,
+            pov_yaw_offset_deg: 0.0,
             shot_name_draft: String::new(),
             show_custom_coords: false,
             custom_lat_str: String::new(),
@@ -2493,16 +2496,25 @@ fn draw_camera_pov_pip(
     let h = (w * 2.0 / 3.0).round();
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, h), egui::Sense::click_and_drag());
     if resp.dragged() {
-        let dy = resp.drag_delta().y;
-        if dy.abs() > 0.01 {
-            hud.pov_sky_tilt_deg = (hud.pov_sky_tilt_deg - dy * 0.28).clamp(-15.0, 55.0);
+        ui.ctx().set_cursor_icon(egui::CursorIcon::Move);
+        let d = resp.drag_delta();
+        // Focal-length-aware ball-head sensitivity: crisp wide pan at 14mm, fine micro-framing at 200mm
+        let sens = (11.0 / cone.focal_mm.clamp(14.0, 400.0)).clamp(0.05, 0.42);
+        if d.x.abs() > 0.01 {
+            let raw_yaw = hud.pov_yaw_offset_deg + d.x * sens;
+            hud.pov_yaw_offset_deg = ((raw_yaw + 180.0).rem_euclid(360.0)) - 180.0;
         }
+        if d.y.abs() > 0.01 {
+            hud.pov_sky_tilt_deg = (hud.pov_sky_tilt_deg - d.y * sens).clamp(-65.0, 85.0);
+        }
+    } else if resp.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::Grab);
     }
     if resp.double_clicked() {
         actions.preview_composition_shot = true;
     }
     resp.on_hover_text(
-        "Live GPU 3:2 Camera Viewfinder · Drag up/down to tilt into the sky · Double-click for Fullscreen Lens",
+        "Live GPU 3:2 Camera Viewfinder · Drag in any direction to pan & tilt on tripod · Double-click for Fullscreen Lens",
     );
 
     let p = ui.painter_at(rect);
@@ -2584,9 +2596,10 @@ fn draw_camera_pov_pip(
         }
     }
 
-    // 3. Projected Sun & Moon Sky Arc inside the PiP Camera Viewfinder (matching active Sky Tilt)!
+    // 3. Projected Sun & Moon Sky Arc inside the PiP Camera Viewfinder (matching active Pan & Tilt)!
     let mut pov_cam =
         SceneCamera::viewfinder_from_points(cone.origin_world, cone.target_world, cone.focal_mm);
+    pov_cam.look_az_deg = (pov_cam.look_az_deg + hud.pov_yaw_offset_deg).rem_euclid(360.0);
     pov_cam.look_pitch_deg = (pov_cam.look_pitch_deg + hud.pov_sky_tilt_deg).clamp(-75.0, 85.0);
     let max_pip_seg = rect.width() * 0.6;
     if hc.moon_arc.len() >= 2 {
@@ -2649,8 +2662,11 @@ fn draw_camera_pov_pip(
     }
 
     // 4. Crisp top-left lens badge + outer glass stroke
-    let tilt_tag = if hud.pov_sky_tilt_deg.abs() >= 0.5 {
-        format!(" · Sky {:+.0}°", hud.pov_sky_tilt_deg)
+    let offset_tag = if hud.pov_yaw_offset_deg.abs() >= 0.5 || hud.pov_sky_tilt_deg.abs() >= 0.5 {
+        format!(
+            " · Δ{:+.0}°/{:+.0}°",
+            hud.pov_yaw_offset_deg, hud.pov_sky_tilt_deg
+        )
     } else {
         String::new()
     };
@@ -2660,7 +2676,7 @@ fn draw_camera_pov_pip(
         pov_cam.look_az_deg,
         compass_cardinal(pov_cam.look_az_deg),
         pov_cam.look_pitch_deg,
-        tilt_tag
+        offset_tag
     );
     let galley = p.layout_no_wrap(
         top_tag,
@@ -2750,17 +2766,25 @@ fn draw_camera_pov_pip(
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 3.0;
         ui.label(
-            egui::RichText::new("Sky Tilt:")
+            egui::RichText::new("Sky:")
                 .size(9.2)
                 .color(Color32::from_rgb(148, 163, 184)),
         );
         for (deg, lbl) in [(0.0_f32, "0°"), (15.0, "+15°"), (30.0, "+30°"), (45.0, "+45°")] {
             if pill_button(ui, lbl, (hud.pov_sky_tilt_deg - deg).abs() < 2.5)
-                .on_hover_text("Tilt Camera POV upward into the sky (or drag vertically on the preview)")
+                .on_hover_text("Quick sky pitch preset (or drag in any direction on the preview to pan & tilt freely)")
                 .clicked()
             {
                 hud.pov_sky_tilt_deg = deg;
             }
+        }
+        if (hud.pov_yaw_offset_deg.abs() >= 0.5 || hud.pov_sky_tilt_deg.abs() >= 0.5)
+            && pill_button(ui, "Reset", false)
+                .on_hover_text("Re-center Camera POV directly onto Target T")
+                .clicked()
+        {
+            hud.pov_yaw_offset_deg = 0.0;
+            hud.pov_sky_tilt_deg = 0.0;
         }
         ui.separator();
         ui.label(

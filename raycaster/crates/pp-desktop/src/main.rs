@@ -2270,6 +2270,8 @@ impl PhotoPlannerApp {
         self.composition_mini_3d = None;
         self.composition_alignments.clear();
         self.last_pip_fingerprint = None;
+        self.hud.pov_sky_tilt_deg = 0.0;
+        self.hud.pov_yaw_offset_deg = 0.0;
         self.osm_buildings.clear();
         self.renderer.upload_composition_cone(&self.device, &[]);
         self.start_buildings_fetch(req_id, lat, lon);
@@ -3667,6 +3669,8 @@ impl eframe::App for PhotoPlannerApp {
                                 cone.focal_mm,
                             )
                         };
+                        pov_cam.look_az_deg =
+                            (pov_cam.look_az_deg + self.hud.pov_yaw_offset_deg).rem_euclid(360.0);
                         pov_cam.look_pitch_deg =
                             (pov_cam.look_pitch_deg + self.hud.pov_sky_tilt_deg).clamp(-75.0, 85.0);
                         let mut pip_params = params.clone();
@@ -4136,7 +4140,13 @@ impl eframe::App for PhotoPlannerApp {
             offline_pack_saving: self.offline_pack_saving,
             offline_pack_status: self.offline_pack_status.as_deref(),
         };
+        let prev_pov_pan_tilt = (self.hud.pov_yaw_offset_deg, self.hud.pov_sky_tilt_deg);
         let actions = draw_hud(&ctx, &mut self.hud, &mut hc);
+        if (self.hud.pov_yaw_offset_deg - prev_pov_pan_tilt.0).abs() > 1e-3
+            || (self.hud.pov_sky_tilt_deg - prev_pov_pan_tilt.1).abs() > 1e-3
+        {
+            ctx.request_repaint();
+        }
         if (self.local_hour - prev_local_hour).abs() > 1e-3 {
             self.user_scrubbed_time = true;
         }
@@ -4435,6 +4445,8 @@ impl eframe::App for PhotoPlannerApp {
                     cone.target_lon,
                     cone.focal_mm,
                 );
+                self.camera.look_az_deg =
+                    (self.camera.look_az_deg + self.hud.pov_yaw_offset_deg).rem_euclid(360.0);
                 self.camera.look_pitch_deg =
                     (self.camera.look_pitch_deg + self.hud.pov_sky_tilt_deg).clamp(-75.0, 85.0);
             }
@@ -4445,6 +4457,8 @@ impl eframe::App for PhotoPlannerApp {
             self.composition_mini_3d = None;
             self.composition_alignments.clear();
             self.last_pip_fingerprint = None;
+            self.hud.pov_sky_tilt_deg = 0.0;
+            self.hud.pov_yaw_offset_deg = 0.0;
             self.renderer.upload_composition_cone(&self.device, &[]);
             self.render_gen = self.render_gen.wrapping_add(1);
         }
