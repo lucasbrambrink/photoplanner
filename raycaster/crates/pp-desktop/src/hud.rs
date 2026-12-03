@@ -3132,37 +3132,15 @@ fn draw_camera_pov_pip(
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 3.0;
         ui.label(
-            egui::RichText::new("Sky:")
-                .size(9.2)
-                .color(Color32::from_rgb(148, 163, 184)),
-        );
-        for (deg, lbl) in [(0.0_f32, "0°"), (15.0, "+15°"), (30.0, "+30°"), (45.0, "+45°")] {
-            if pill_button(ui, lbl, (hud.pov_sky_tilt_deg - deg).abs() < 2.5)
-                .on_hover_text("Quick sky pitch preset (or drag in any direction on the preview to pan & tilt freely)")
-                .clicked()
-            {
-                hud.pov_sky_tilt_deg = deg;
-            }
-        }
-        if (hud.pov_yaw_offset_deg.abs() >= 0.5 || hud.pov_sky_tilt_deg.abs() >= 0.5)
-            && pill_button(ui, "Reset", false)
-                .on_hover_text("Re-center Camera POV directly onto Target T")
-                .clicked()
-        {
-            hud.pov_yaw_offset_deg = 0.0;
-            hud.pov_sky_tilt_deg = 0.0;
-        }
-        ui.separator();
-        ui.label(
             egui::RichText::new("ND:")
                 .size(9.2)
                 .color(Color32::from_rgb(148, 163, 184)),
         );
         for (stops, lbl, tip) in [
-            (0u8, "0", "No ND filter (native exposure)"),
-            (3, "3", "ND8 (8× shutter — silky streams)"),
-            (6, "6", "ND64 (64× shutter — smooth ocean/clouds)"),
-            (10, "10", "ND1000 (1024× shutter — glassy water & streaked clouds)"),
+            (0u8, "Off", "No ND filter (native exposure)"),
+            (3, "3-stop", "ND8 (8× shutter — silky streams)"),
+            (6, "6-stop", "ND64 (64× shutter — smooth ocean/clouds)"),
+            (10, "10-stop", "ND1000 (1024× shutter — glassy water & streaked clouds)"),
         ] {
             if pill_button(ui, lbl, hud.nd_filter_stops == stops)
                 .on_hover_text(tip)
@@ -3170,6 +3148,17 @@ fn draw_camera_pov_pip(
             {
                 hud.nd_filter_stops = stops;
             }
+        }
+        if hud.pov_yaw_offset_deg.abs() >= 0.5 || hud.pov_sky_tilt_deg.abs() >= 0.5 {
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if pill_button(ui, "Reset Aim", false)
+                    .on_hover_text("Re-center Camera POV directly onto Target T")
+                    .clicked()
+                {
+                    hud.pov_yaw_offset_deg = 0.0;
+                    hud.pov_sky_tilt_deg = 0.0;
+                }
+            });
         }
     });
     ui.horizontal(|ui| {
