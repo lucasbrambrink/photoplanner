@@ -30,3 +30,9 @@ ENV/
 /data/field_reports.sqlite3
 /data/weather_benchmarks/experiments/
 
+# Mobile build artifacts (generated locally by scripts/build-ios-core.sh / cargo-ndk)
+/mobile/ios/Frameworks/
+/mobile/ios/*.xcodeproj/
+/mobile/ios/*.xcworkspace/
+/mobile/ios/DerivedData/
+/mobile/android/app/src/main/jniLibs/

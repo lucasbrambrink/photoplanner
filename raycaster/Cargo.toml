@@ -9,6 +9,7 @@ members = [
     "crates/pp-weather",
     "crates/pp-render",
     "crates/pp-desktop",
+    "crates/pp-mobile-core",
     "crates/pp-api",
     "crates/pp-wasm",
     "crates/pp-cli",
@@ -36,6 +37,7 @@ image = "0.25"
 byteorder = "1.5"
 flate2 = "1.0"
 wgpu = "30.0"
+raw-window-handle = "0.6"
 egui = "0.37"
 egui-wgpu = "0.37"
 eframe = { version = "0.37", default-features = false, features = ["wgpu", "default_fonts", "accesskit"] }

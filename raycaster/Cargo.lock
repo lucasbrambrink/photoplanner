@@ -3272,6 +3272,27 @@ dependencies = [
 ]
 
 [[package]]
+name = "pp-mobile-core"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "chrono",
+ "glam",
+ "pollster",
+ "pp-atmosphere",
+ "pp-raycast",
+ "pp-render",
+ "pp-solar",
+ "pp-terrain",
+ "pp-trails",
+ "pp-weather",
+ "raw-window-handle",
+ "serde",
+ "serde_json",
+ "wgpu",
+]
+
+[[package]]
 name = "pp-raycast"
 version = "0.1.0"
 dependencies = [

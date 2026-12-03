@@ -1,0 +1,46 @@
+name: LightFinder
+options:
+  bundleIdPrefix: app.lightfinder
+  deploymentTarget:
+    iOS: "16.0"
+  xcodeVersion: "15.0"
+
+settings:
+  base:
+    SWIFT_VERSION: "5.9"
+    TARGETED_DEVICE_FAMILY: "1,2"
+    ENABLE_BITCODE: "NO"
+    HEADER_SEARCH_PATHS:
+      - "$(SRCROOT)/../../raycaster/crates/pp-mobile-core/include"
+
+targets:
+  LightFinder:
+    type: application
+    platform: iOS
+    sources:
+      - path: LightFinder
+    settings:
+      base:
+        INFOPLIST_FILE: LightFinder/Info.plist
+        PRODUCT_BUNDLE_IDENTIFIER: app.lightfinder.ios
+        SWIFT_OBJC_BRIDGING_HEADER: LightFinder/Bridging/LightFinder-Bridging-Header.h
+        OTHER_LDFLAGS:
+          - "$(inherited)"
+          - "-lc++"
+          - "-framework"
+          - "Metal"
+          - "-framework"
+          - "QuartzCore"
+          - "-framework"
+          - "CoreGraphics"
+          - "-framework"
+          - "CoreLocation"
+          - "-framework"
+          - "CoreMotion"
+          - "-framework"
+          - "Security"
+          - "-framework"
+          - "SystemConfiguration"
+    dependencies:
+      - framework: Frameworks/LightFinderCore.xcframework
+        embed: false

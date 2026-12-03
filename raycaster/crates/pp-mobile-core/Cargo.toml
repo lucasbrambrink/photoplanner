@@ -1,0 +1,27 @@
+[package]
+name = "pp-mobile-core"
+version.workspace = true
+edition.workspace = true
+description = "Cross-platform Rust 3D terrain, volumetric weather & light engine core for LightFinder iOS (Metal/SwiftUI) and Android (Vulkan/Compose)"
+
+[lib]
+name = "pp_mobile_core"
+crate-type = ["rlib", "staticlib", "cdylib"]
+
+[dependencies]
+anyhow.workspace = true
+chrono.workspace = true
+glam.workspace = true
+pollster.workspace = true
+raw-window-handle.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+wgpu.workspace = true
+
+pp-solar = { path = "../pp-solar" }
+pp-terrain = { path = "../pp-terrain" }
+pp-raycast = { path = "../pp-raycast" }
+pp-trails = { path = "../pp-trails" }
+pp-atmosphere = { path = "../pp-atmosphere" }
+pp-weather = { path = "../pp-weather" }
+pp-render = { path = "../pp-render" }
