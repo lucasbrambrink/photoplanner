@@ -1361,10 +1361,13 @@ pub fn draw_hud(ctx: &egui::Context, hud: &mut HudState, hc: &mut HudContext<'_>
                     });
                 });
 
-                let body_max_h = (screen_h - (ui.cursor().top() - 12.0) - 28.0).max(220.0);
+                let header_used_h = (ui.cursor().top() - 12.0).clamp(88.0, 260.0);
+                let target_body_h = ((screen_h * 0.75) - header_used_h)
+                    .clamp(280.0, (screen_h - header_used_h - 36.0).max(280.0));
                 egui::ScrollArea::vertical()
                     .id_salt("pp_left_panel_scroll")
-                    .max_height(body_max_h)
+                    .min_scrolled_height(target_body_h)
+                    .max_height(target_body_h)
                     .auto_shrink([false, true])
                     .show(ui, |ui| {
                 if let Some(v) = active_v {
