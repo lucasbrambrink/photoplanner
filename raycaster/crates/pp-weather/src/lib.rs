@@ -372,60 +372,73 @@ impl WeatherEngine {
             + chrono::Duration::hours(local_hour as i64 - approx_offset_h);
         let sp = solar_position(lat, lon, approx_utc);
 
-        // Fan out ALL external weather/sensor/satellite/HRRR fetches concurrently!
-        let (((om_res, nws_res), (metar_res, aq_res)), (goes_raw, hrrr_res)) = rayon::join(
-            || {
-                rayon::join(
-                    || {
-                        rayon::join(
-                            || {
-                                fetch_open_meteo_corridor(
-                                    lat,
-                                    lon,
-                                    sp.azimuth_deg,
-                                    date_str,
-                                    local_hour,
-                                    &self.cache_dir,
-                                )
-                            },
-                            || fetch_nws_summary(lat, lon, &self.cache_dir),
-                        )
-                    },
-                    || {
-                        rayon::join(
-                            || fetch_nearest_metar(lat, lon, target_elev_m, &self.cache_dir),
-                            || fetch_air_quality(lat, lon, date_str, &self.cache_dir),
-                        )
-                    },
-                )
-            },
-            || {
-                rayon::join(
-                    || {
-                        fetch_goes_nowcast(
-                            lat,
-                            lon,
-                            target_elev_m as f32,
-                            approx_utc,
-                            sp.azimuth_deg,
-                            sp.apparent_elevation_deg.max(0.5),
-                            10.0,
-                            14.0,
-                            270.0,
-                            &[],
-                            &self.cache_dir,
-                        )
-                    },
-                    || {
-                        if include_hrrr {
-                            fetch_hrrr_s3_corridor(lat, lon, approx_utc, &self.cache_dir).ok()
-                        } else {
-                            None
-                        }
-                    },
-                )
-            },
-        );
+        // Fan out ALL external weather/sensor/satellite/HRRR fetches on a dedicated 16-worker I/O pool
+        // so weather HTTP requests NEVER starve or deadlock against terrain tile downloads!
+        static WEATHER_IO_POOL: std::sync::OnceLock<rayon::ThreadPool> = std::sync::OnceLock::new();
+        let io_pool = WEATHER_IO_POOL.get_or_init(|| {
+            rayon::ThreadPoolBuilder::new()
+                .num_threads(16)
+                .thread_name(|i| format!("pp-wx-io-{}", i))
+                .build()
+                .expect("weather io thread pool")
+        });
+        let approx_temp_c = (15.0 - target_elev_m * 0.0065).clamp(-15.0, 22.0) as f32;
+
+        let (((om_res, nws_res), (metar_res, aq_res)), (goes_raw, hrrr_res)) = io_pool.install(|| {
+            rayon::join(
+                || {
+                    rayon::join(
+                        || {
+                            rayon::join(
+                                || {
+                                    fetch_open_meteo_corridor(
+                                        lat,
+                                        lon,
+                                        sp.azimuth_deg,
+                                        date_str,
+                                        local_hour,
+                                        &self.cache_dir,
+                                    )
+                                },
+                                || fetch_nws_summary(lat, lon, &self.cache_dir),
+                            )
+                        },
+                        || {
+                            rayon::join(
+                                || fetch_nearest_metar(lat, lon, target_elev_m, &self.cache_dir),
+                                || fetch_air_quality(lat, lon, date_str, &self.cache_dir),
+                            )
+                        },
+                    )
+                },
+                || {
+                    rayon::join(
+                        || {
+                            fetch_goes_nowcast(
+                                lat,
+                                lon,
+                                target_elev_m as f32,
+                                approx_utc,
+                                sp.azimuth_deg,
+                                sp.apparent_elevation_deg.max(0.5),
+                                approx_temp_c,
+                                14.0,
+                                270.0,
+                                &[],
+                                &self.cache_dir,
+                            )
+                        },
+                        || {
+                            if include_hrrr {
+                                fetch_hrrr_s3_corridor(lat, lon, approx_utc, &self.cache_dir).ok()
+                            } else {
+                                None
+                            }
+                        },
+                    )
+                },
+            )
+        });
 
         let mut om = match om_res {
             Ok(b) => b,
@@ -539,9 +552,12 @@ impl WeatherEngine {
             )
         });
 
-        // Receive terrain (if streamed concurrently on another thread) right before the ~15 ms LUT step
-        let terrain_owned: Option<Arc<HybridTerrain>> =
-            terrain_rx.and_then(|rx| rx.recv().ok().flatten());
+        // Receive terrain (bounded to 6s so slow SRTM/3DEP downloads NEVER hang WeatherReady!)
+        let terrain_owned: Option<Arc<HybridTerrain>> = terrain_rx.and_then(|rx| {
+            rx.recv_timeout(std::time::Duration::from_secs(6))
+                .ok()
+                .flatten()
+        });
         let terrain_opt: Option<&HybridTerrain> =
             terrain_ref.or(terrain_owned.as_deref());
 

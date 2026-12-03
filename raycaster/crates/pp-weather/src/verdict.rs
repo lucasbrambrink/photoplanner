@@ -688,25 +688,6 @@ pub fn synthesize_verdict_full(
         }
     }
 
-    // Confidence tier from quantile spread + multi-model consensus
-    let confidence = if spread <= 22.0 && consensus.spread_cloud_pct <= 25.0 {
-        ConfidenceTier::High
-    } else if spread <= 40.0 && consensus.spread_cloud_pct <= 45.0 {
-        ConfidenceTier::Medium
-    } else {
-        ConfidenceTier::Low
-    };
-
-    // Plain-English boom-or-bust callout ONLY when spread is genuinely wide
-    let swing_warning = if spread >= 32.0 {
-        Some(
-            "Boom-or-bust sky: horizon gaps could ignite dramatic spotlighting or stay socked in."
-                .to_string(),
-        )
-    } else {
-        None
-    };
-
     let (best_fire_label, best_fire_score) = sky_dome
         .map(|d| {
             let best_s = d.alpenglow_best_score.max(d.best_fire_score);
@@ -930,6 +911,30 @@ pub fn synthesize_verdict_full(
         .max(raw_light_score.min(probabilistic.quality_p90));
     let light_quality_grade = SunsetQualityGrade::from_score(light_quality_score);
 
+    // Post-fusion Confidence & Boom-or-Bust check from actual fused p10..p90 spread & consensus!
+    // Unanimous 100% snow/rain storms (`p10/p50/p90 = 9/9/9`) are HIGH confidence with ZERO boom-or-bust!
+    let q_spread = probabilistic.quality_p90.saturating_sub(probabilistic.quality_p10);
+    let unanimous_storm = precip_kind != PrecipKind::None
+        && surface.precip_prob_pct >= 70.0
+        && probabilistic.quality_p90 <= 28;
+    let confidence = if unanimous_storm
+        || (q_spread <= 18 && probabilistic.model_agreement_pct >= 70.0)
+    {
+        ConfidenceTier::High
+    } else if q_spread <= 34 && probabilistic.model_agreement_pct >= 45.0 {
+        ConfidenceTier::Medium
+    } else {
+        ConfidenceTier::Low
+    };
+    let swing_warning = if !unanimous_storm && q_spread >= 28 && probabilistic.quality_p90 >= 50 {
+        Some(
+            "Boom-or-bust sky: horizon gaps could ignite dramatic spotlighting or stay socked in."
+                .to_string(),
+        )
+    } else {
+        None
+    };
+
     // Build explainable 3-factor "Why This Score?" breakdown + per-model votes
     let why_score = build_why_this_score(
         &s_fused,
@@ -1089,11 +1094,29 @@ fn synthesize_continuous_visual_state(
         PrecipKind::Drizzle
     };
 
+    // Physical Precip-Cloud Coupling Law: rain and snow CANNOT fall from a clear blue sky!
+    // Whenever precipitation is active (`total_precip_int > 0.06`), enforce a realistic
+    // nimbostratus low/mid cloud deck and overcast attenuation so the 3D sky matches the snow/rain.
+    let (low_frac, mid_frac, total_frac) = if total_precip_int > 0.06 {
+        let p_floor = (0.68 + total_precip_int * 0.30).clamp(0.68, 0.98);
+        let lf = low_frac.max(p_floor * 0.88);
+        let mf = mid_frac.max(p_floor * 0.94);
+        (lf, mf, lf.max(mf).max(high_frac * 0.85))
+    } else {
+        (low_frac, mid_frac, total_frac)
+    };
+
     // Continuous Beer-Lambert optical-depth attenuation from multi-layer clouds + precip + horizon gate
     let local_tau = low_frac * 2.15 + mid_frac * 1.35 + high_frac * 0.28 + total_precip_int * 2.40;
     let local_trans = (-local_tau * 0.58).exp().clamp(0.01, 1.0);
     let gate_trans = (gate_trans_pct / 100.0).clamp(0.01, 1.0);
+    let precip_trans_cap = if total_precip_int > 0.06 {
+        (0.24 - total_precip_int * 0.18).clamp(0.04, 0.24)
+    } else {
+        1.0
+    };
     let direct_trans = (0.62 * gate_trans + 0.38 * local_trans)
+        .min(precip_trans_cap)
         .min(if total_precip_int > 0.25 && total_frac > 0.78 {
             0.14
         } else {
@@ -1107,7 +1130,12 @@ fn synthesize_continuous_visual_state(
         + mid_frac * (0.35 + 0.65 * gate_blocked)
         + total_precip_int * 1.95
         + if is_thunder { 0.85 } else { 0.0 };
-    let storm_darkening = (1.0 - (-tau_dark).exp()).clamp(0.0, 0.94);
+    let precip_dark_floor = if total_precip_int > 0.06 {
+        (0.60 + total_precip_int * 0.34).clamp(0.60, 0.95)
+    } else {
+        0.0
+    };
+    let storm_darkening = (1.0 - (-tau_dark).exp()).max(precip_dark_floor).clamp(0.0, 0.95);
 
     // Continuous LCL cloud base & thickness (refined with real METAR ceiling ASL when available)
     let spread_c = (surface.temp_c - surface.dewpoint_c).max(0.35) as f32;
@@ -1119,7 +1147,7 @@ fn synthesize_continuous_visual_state(
         (target_elev_m as f32 + 1450.0).clamp(2500.0, 4600.0)
     };
     let storm_base =
-        (target_elev_m as f32 + 380.0 + (75.0 * spread_c).min(360.0)).clamp(950.0, 4200.0);
+        (target_elev_m as f32 + 190.0 + (60.0 * spread_c).min(240.0)).clamp(750.0, 4000.0);
     let fog_density = (base_fog_density
         + (low_frac - 0.55).max(0.0)
             * if target_elev_m < 1100.0 && spread_c < 3.5 {
@@ -1155,12 +1183,12 @@ fn synthesize_continuous_visual_state(
         * (1.0 - (storm_darkening - 0.45).max(0.0) * 2.2).clamp(0.0, 1.0))
     .clamp(0.0, 1.0);
 
-    // Continuous beam color interpolation from warm open-gate sunset -> cool overcast storm slate
+    // Continuous beam color interpolation from warm open-gate sunset -> neutral cool winter storm slate
     let cool_blend = ((storm_darkening - 0.35) / 0.45).clamp(0.0, 1.0);
     let sun_beam_rgb = [
-        beam_rgb[0] * (1.0 - cool_blend) + 0.64 * cool_blend,
-        beam_rgb[1] * (1.0 - cool_blend) + 0.70 * cool_blend,
-        beam_rgb[2] * (1.0 - cool_blend) + 0.78 * cool_blend,
+        beam_rgb[0] * (1.0 - cool_blend) + 0.72 * cool_blend,
+        beam_rgb[1] * (1.0 - cool_blend) + 0.74 * cool_blend,
+        beam_rgb[2] * (1.0 - cool_blend) + 0.77 * cool_blend,
     ];
 
     // Real ground snowpack (`snow_depth_m` from Open-Meteo / HRRR SNOD) + active snowfall.
@@ -1322,21 +1350,46 @@ fn build_probabilistic_forecast(
     );
 
     // 1. Apply time-decaying Bayesian GOES-18 / GOES-19 satellite fusion when within 0..4.5 hr!
+    // Physical Satellite Occlusion Law: a top-down IR satellite CANNOT see beneath an opaque
+    // cold storm top (`overhead_high_pct >= 65%`) or erase low/mid nimbostratus during active
+    // surface precipitation (e.g. a Sierra snowstorm whose cold anvil reads as `L=0 M=0 H=100%`)!
     let active_goes = goes.filter(|g| g.fusion_weight > 0.02);
+    let precip_lock = precip_mm >= 0.25
+        || snow_cm >= 0.10
+        || (precip_kind != PrecipKind::None && surface.precip_prob_pct >= 55.0);
     let (mut low_q, mid_q, high_q, mut gate_q, mut fused_fog_density, sat_w) =
         if let Some(g) = active_goes {
             let w = g.fusion_weight.clamp(0.0, 0.80);
-            let lq = fuse_quantile_with_sat(raw_low_q, g.overhead_low_pct, w, 5.0, 0.0, 100.0);
-            let mq = fuse_quantile_with_sat(raw_mid_q, g.overhead_mid_pct, w, 6.0, 0.0, 100.0);
+            let upper_occludes = ((g.overhead_high_pct.max(g.overhead_mid_pct * 0.90) - 58.0)
+                / 32.0)
+                .clamp(0.0, 1.0);
+            let w_low = if precip_lock && g.overhead_low_pct < raw_low_q[1] {
+                0.0
+            } else {
+                w * (1.0 - upper_occludes)
+            };
+            let w_mid = if precip_lock && g.overhead_mid_pct < raw_mid_q[1] {
+                0.0
+            } else {
+                w * (1.0 - upper_occludes * 0.85)
+            };
+            let w_gate = if precip_lock && g.gate_transmittance_pct > raw_gate_q[1] {
+                0.0
+            } else {
+                w * (1.0 - upper_occludes * 0.75)
+            };
+            let lq = fuse_quantile_with_sat(raw_low_q, g.overhead_low_pct, w_low, 5.0, 0.0, 100.0);
+            let mq = fuse_quantile_with_sat(raw_mid_q, g.overhead_mid_pct, w_mid, 6.0, 0.0, 100.0);
             let hq = fuse_quantile_with_sat(raw_high_q, g.overhead_high_pct, w, 6.0, 0.0, 100.0);
             let gq =
-                fuse_quantile_with_sat(raw_gate_q, g.gate_transmittance_pct, w, 5.0, 2.0, 99.0);
+                fuse_quantile_with_sat(raw_gate_q, g.gate_transmittance_pct, w_gate, 5.0, 2.0, 99.0);
             let sat_fog = if target_elev_m < 1400.0 && g.overhead_low_pct >= 42.0 {
                 ((g.overhead_low_pct - 25.0) / 100.0).clamp(0.12, 0.78)
             } else {
                 0.0
             };
-            let fg = (base_fog_density * (1.0 - w * 0.72) + sat_fog * (w * 0.72)).clamp(0.0, 0.92);
+            let fg = (base_fog_density * (1.0 - w_low * 0.72) + sat_fog * (w_low * 0.72))
+                .clamp(0.0, 0.92);
             (lq, mq, hq, gq, fg, w)
         } else {
             (
@@ -2436,5 +2489,116 @@ mod tests {
             md.score_delta
         );
         assert!(v_metar.visual_state.fog_density > 0.35);
+    }
+
+    #[test]
+    fn test_snowstorm_never_shows_blue_sky_or_uncertain_boom_or_bust_under_goes_ir() {
+        use crate::goes::{GoesMotionVector, GoesSatellite};
+
+        // Reproduces Half Dome 2026-12-03 midday screenshot:
+        // NWS + all 4 models agree 100% Snow Showers (0.3"/hr), while GOES-18 IR sees cold
+        // storm anvil top as `L=0%, M=0%, H=100%, Gate=59%` with live fusion weight `0.78`!
+        let mut pt = sample_point(73, 1.1, -1.2);
+        pt.cloud_total_pct = 100.0;
+        pt.cloud_low_pct = 100.0;
+        pt.cloud_mid_pct = 100.0;
+        pt.cloud_high_pct = 100.0;
+        pt.precip_prob_pct = 100.0;
+        pt.snowfall_cm_hr = 0.77;
+        pt.snow_depth_m = 0.14;
+
+        let cons = ModelConsensus {
+            model_names: vec![
+                "HRRR/Best".into(),
+                "ECMWF IFS".into(),
+                "NOAA GFS".into(),
+                "DWD ICON".into(),
+            ],
+            cloud_total_pcts: vec![100.0, 100.0, 100.0, 100.0],
+            cloud_low_pcts: vec![100.0, 100.0, 100.0, 100.0],
+            cloud_mid_pcts: vec![100.0, 84.0, 100.0, 100.0],
+            cloud_high_pcts: vec![100.0, 90.0, 100.0, 100.0],
+            precip_mm_vals: vec![1.1, 1.5, 1.1, 0.8],
+            spread_cloud_pct: 0.0,
+            ..Default::default()
+        };
+
+        let goes_cold_anvil = GoesNowcastReport {
+            satellite: GoesSatellite::Goes18West,
+            scan_utc_iso: "2026-12-03T19:15Z".into(),
+            scan_unix_secs: 1_796_325_300,
+            scan_age_minutes: 2,
+            origin_lat: 37.75,
+            origin_lon: -119.53,
+            solar_azimuth_deg: 178.0,
+            solar_elevation_deg: 29.0,
+            overhead_low_pct: 0.0,
+            overhead_mid_pct: 0.0,
+            overhead_high_pct: 100.0,
+            corridor_now: Vec::new(),
+            corridor_advected: Vec::new(),
+            gate_transmittance_pct: 59.0,
+            cloud_edge_distance_km: None,
+            clearing_approaching: None,
+            edge_eta_minutes: None,
+            motion: GoesMotionVector {
+                east_ms: 5.0,
+                north_ms: 1.0,
+                speed_mph: 12.0,
+                direction_from_deg: 260.0,
+                used_optical_flow: false,
+            },
+            lead_hours: 0.1,
+            fusion_weight: 0.78,
+            summary_line: "GOES-18 (2m ago): Uniform overcast deck".into(),
+            radar_rgba: Vec::new(),
+            radar_dim: 0,
+            decoded_field: None,
+        };
+
+        let v = synthesize_verdict_full(
+            &pt,
+            2690.0,
+            None,
+            None,
+            &cons,
+            None,
+            Some(1.1),
+            Some(true),
+            None,
+            Some(0.08),
+            &SynthesisExtras {
+                goes: Some(&goes_cold_anvil),
+                hourly_gate_trans_pct: Some(7.0),
+                ..Default::default()
+            },
+        );
+        assert!(
+            v.visual_state.cloud_low >= 0.80 && v.visual_state.cloud_mid >= 0.85,
+            "GOES cold anvil MUST NOT erase low/mid snowstorm deck (got L={:.2} M={:.2})",
+            v.visual_state.cloud_low,
+            v.visual_state.cloud_mid
+        );
+        assert!(
+            v.visual_state.storm_darkening >= 0.72,
+            "Active snowstorm must strongly darken sky, got {:.2}",
+            v.visual_state.storm_darkening
+        );
+        assert!(
+            v.visual_state.direct_transmittance <= 0.16,
+            "Active snowstorm must block direct sun, got {:.2}",
+            v.visual_state.direct_transmittance
+        );
+        assert_eq!(
+            v.confidence,
+            ConfidenceTier::High,
+            "Unanimous 4-model 100% snowstorm must be High Confidence, not {:?}",
+            v.confidence
+        );
+        assert!(
+            v.swing_warning.is_none(),
+            "Unanimous 100% snowstorm must NEVER emit Boom-or-bust warning, got {:?}",
+            v.swing_warning
+        );
     }
 }

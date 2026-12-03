@@ -24,8 +24,8 @@ use std::collections::{HashMap, VecDeque};
 use std::f64::consts::PI;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 pub const DEFAULT_TERRARIUM_URL: &str =
     "https://s3.amazonaws.com/elevation-tiles-prod/terrarium/{z}/{x}/{y}.png";
@@ -35,6 +35,27 @@ pub const FALLBACK_ESRI_IMAGERY_URL: &str =
     "https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}";
 
 const UA: &str = "PhotoPlannerDesktop/5.1 (Tiled Terrain Engine)";
+
+fn tile_http_agent() -> &'static ureq::Agent {
+    static AGENT: OnceLock<ureq::Agent> = OnceLock::new();
+    AGENT.get_or_init(|| {
+        ureq::AgentBuilder::new()
+            .timeout_connect(Duration::from_millis(2500))
+            .timeout_read(Duration::from_millis(4500))
+            .build()
+    })
+}
+
+fn tile_io_pool() -> &'static rayon::ThreadPool {
+    static POOL: OnceLock<rayon::ThreadPool> = OnceLock::new();
+    POOL.get_or_init(|| {
+        rayon::ThreadPoolBuilder::new()
+            .num_threads(16)
+            .thread_name(|i| format!("pp-tile-io-{}", i))
+            .build()
+            .expect("tile io thread pool")
+    })
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TileSourceConfig {
@@ -63,22 +84,22 @@ impl Default for TileSourceConfig {
                 (
                     custom_elev.unwrap_or_else(|| format!("{}/v1/tiles/elevation/{{z}}/{{x}}/{{y}}", b)),
                     custom_img.unwrap_or_else(|| format!("{}/v1/tiles/imagery/{{z}}/{{x}}/{{y}}", b)),
-                    Some(DEFAULT_USGS_IMAGERY_URL.to_string()),
+                    Some(FALLBACK_ESRI_IMAGERY_URL.to_string()),
                     format!("API Tile Edge ({})", b),
                 )
             } else if custom_elev.is_some() || custom_img.is_some() {
                 (
                     custom_elev.unwrap_or_else(|| DEFAULT_TERRARIUM_URL.to_string()),
-                    custom_img.unwrap_or_else(|| DEFAULT_USGS_IMAGERY_URL.to_string()),
-                    Some(FALLBACK_ESRI_IMAGERY_URL.to_string()),
+                    custom_img.unwrap_or_else(|| FALLBACK_ESRI_IMAGERY_URL.to_string()),
+                    Some(DEFAULT_USGS_IMAGERY_URL.to_string()),
                     "Custom R2/CDN Tile Pyramid".to_string(),
                 )
             } else {
                 (
                     DEFAULT_TERRARIUM_URL.to_string(),
-                    DEFAULT_USGS_IMAGERY_URL.to_string(),
-                    Some(FALLBACK_ESRI_IMAGERY_URL.to_string()),
-                    "Public CDN (AWS 10m Terrarium + USGS NAIP)".to_string(),
+                    FALLBACK_ESRI_IMAGERY_URL.to_string(),
+                    Some(DEFAULT_USGS_IMAGERY_URL.to_string()),
+                    "Public CDN (AWS 10m Terrarium + ESRI/USGS)".to_string(),
                 )
             };
 
@@ -300,10 +321,7 @@ impl TilePyramidCache {
             }
         }
         let url = format_tile_url(&self.config.elevation_url_template, z, x, y);
-        let agent = ureq::AgentBuilder::new()
-            .timeout_connect(Duration::from_secs(4))
-            .timeout_read(Duration::from_secs(8))
-            .build();
+        let agent = tile_http_agent();
         if let Ok(resp) = agent.get(&url).set("User-Agent", UA).call() {
             let mut bytes = Vec::with_capacity(48_000);
             if std::io::Read::read_to_end(&mut resp.into_reader(), &mut bytes).is_ok()
@@ -346,10 +364,7 @@ impl TilePyramidCache {
                 return Some(bytes);
             }
         }
-        let agent = ureq::AgentBuilder::new()
-            .timeout_connect(Duration::from_secs(4))
-            .timeout_read(Duration::from_secs(8))
-            .build();
+        let agent = tile_http_agent();
         let mut urls = vec![format_tile_url(&self.config.imagery_url_template, z, x, y)];
         if let Some(ref fb) = self.config.imagery_fallback_url_template {
             urls.push(format_tile_url(fb, z, x, y));
@@ -391,7 +406,7 @@ impl TilePyramidCache {
     }
 
     /// Streams & samples a `res × res` row-major f32 elevation heightmap (south-up, west-to-east)
-    /// directly from the Terrarium XYZ tile pyramid using Rayon parallelism.
+    /// directly from the Terrarium XYZ tile pyramid using dedicated I/O pool parallelism.
     pub fn sample_heightmap_grid(
         &self,
         origin_lat: f64,
@@ -421,13 +436,19 @@ impl TilePyramidCache {
                 coords.push((tx, ty));
             }
         }
-        let fetched: HashMap<(u32, u32), Arc<TerrariumTile>> = coords
-            .into_par_iter()
-            .filter_map(|(tx, ty)| {
-                self.fetch_elevation_tile(zoom, tx, ty)
-                    .map(|t| ((tx, ty), t))
-            })
-            .collect();
+        let deadline = Instant::now() + Duration::from_secs(8);
+        let fetched: HashMap<(u32, u32), Arc<TerrariumTile>> = tile_io_pool().install(|| {
+            coords
+                .into_par_iter()
+                .filter_map(|(tx, ty)| {
+                    if Instant::now() > deadline {
+                        return None;
+                    }
+                    self.fetch_elevation_tile(zoom, tx, ty)
+                        .map(|t| ((tx, ty), t))
+                })
+                .collect()
+        });
         if fetched.is_empty() {
             return (vec![0.0; res * res], false);
         }
@@ -487,13 +508,19 @@ impl TilePyramidCache {
                 coords.push((tx, ty));
             }
         }
-        let fetched: HashMap<(u32, u32), Arc<RgbaImage>> = coords
-            .into_par_iter()
-            .filter_map(|(tx, ty)| {
-                self.fetch_imagery_tile(zoom, tx, ty)
-                    .map(|img| ((tx, ty), img))
-            })
-            .collect();
+        let deadline = Instant::now() + Duration::from_millis(6500);
+        let fetched: HashMap<(u32, u32), Arc<RgbaImage>> = tile_io_pool().install(|| {
+            coords
+                .into_par_iter()
+                .filter_map(|(tx, ty)| {
+                    if Instant::now() > deadline {
+                        return None;
+                    }
+                    self.fetch_imagery_tile(zoom, tx, ty)
+                        .map(|img| ((tx, ty), img))
+                })
+                .collect()
+        });
         if fetched.is_empty() {
             return (vec![128u8; (out_res * out_res * 4) as usize], false);
         }

@@ -355,8 +355,11 @@ pub fn classify_goes_pixel(
         return (0.0, 0.0, 0.0, 0.0, t13, alt_m);
     }
 
-    // Smooth vertical altitude partition into Low (< 2.4 km), Mid (2.2–6.2 km), High (> 6.0 km)
-    let w_low = 1.0 - smoothstep(1800.0, 3100.0, alt_m);
+    // Smooth vertical altitude partition relative to terrain elevation (AGL) so alpine low clouds
+    // hovering above 2.5–3.5 km mountain peaks are classified as Low rather than Mid/High!
+    let base_elev = surface_elev_m.clamp(0.0, 3500.0);
+    let agl_m = (alt_m - base_elev).max(0.0);
+    let w_low = 1.0 - smoothstep(1800.0, 3100.0, agl_m);
     let w_high = smoothstep(5400.0, 7600.0, alt_m);
     let w_mid = (1.0 - w_low - w_high).max(0.0);
 

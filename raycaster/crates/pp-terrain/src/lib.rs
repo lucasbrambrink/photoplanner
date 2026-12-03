@@ -502,8 +502,8 @@ impl SrtmCache {
 
         if !has_proxy_env {
             let agent = ureq::AgentBuilder::new()
-                .timeout_connect(Duration::from_secs(4))
-                .timeout_read(Duration::from_secs(12))
+                .timeout_connect(Duration::from_millis(2500))
+                .timeout_read(Duration::from_secs(5))
                 .build();
 
             match agent
@@ -534,9 +534,9 @@ impl SrtmCache {
             .args([
                 "-sSL",
                 "--connect-timeout",
-                "4",
+                "3",
                 "--max-time",
-                "15",
+                "6",
                 "-A",
                 "PhotoPlanner-Rust-Engine/0.2",
                 "-o",
@@ -901,8 +901,8 @@ impl MaxMipmapGrid1m {
                 origin_lon, origin_lat, max_lon, max_lat, w, h
             );
             let agent = ureq::AgentBuilder::new()
-                .timeout_connect(Duration::from_secs(4))
-                .timeout_read(Duration::from_secs(10))
+                .timeout_connect(Duration::from_millis(2500))
+                .timeout_read(Duration::from_secs(5))
                 .build();
             if let Ok(resp) = agent
                 .get(&url)

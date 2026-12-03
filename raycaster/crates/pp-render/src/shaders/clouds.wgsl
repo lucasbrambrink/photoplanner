@@ -172,8 +172,9 @@ fn sample_tropospheric_cloud(
             let edge = smoothstep(0.0, 0.22, min(min(u_x, 1.0 - u_x), min(u_y, 1.0 - u_y)));
             let s_z = alt_to_s(z_asl, z_base, z_top);
             let vol = textureSampleLevel(t_cloud_vol, s_linear, vec3<f32>(u_x, u_y, s_z), 0.0);
-            // Let near-field fluid dynamics sculpt real orographic structure while honoring forecasted slab ceiling!
-            let storm_floor = smoothstep(0.55, 0.92, max(slab.r, slab.g)) * 0.62;
+            // Let near-field fluid dynamics sculpt real orographic structure while honoring solid storm ceilings!
+            let active_storm = clamp(max(u.wind_storm.z, max(u.weather_a.x, u.weather_a.y) * 1.4), 0.0, 1.0);
+            let storm_floor = max(smoothstep(0.50, 0.88, max(slab.r, slab.g)) * 0.72, active_storm * 0.92);
             liq_macro = mix(liq_macro, max(vol.r, slab.r * storm_floor), edge * 0.65);
             ice_macro = mix(ice_macro, max(vol.g, slab.g * storm_floor), edge * 0.65);
         }
@@ -213,9 +214,11 @@ fn sample_tropospheric_cloud(
 
     let shape = mix(bank_n, alto_n, mid_band * 0.55) * 0.60 + billow * 0.40;
 
-    // Marine fog sea keeps smooth continuous valley-hugging tops; cumulus/nimbostratus get sculpted rolls!
+    // Marine fog & overcast nimbostratus ceilings keep continuous unbroken coverage (zero blue holes!)
     let is_fog = smoothstep(u.fog_params.y + 180.0, u.fog_params.y - 60.0, z_asl) * smoothstep(0.25, 0.65, u.fog_params.z);
-    let liq_erode_amp = mix(mix(0.68, 0.24, smoothstep(0.25, 0.88, liq_macro)), 0.10, is_fog);
+    let precip_overcast = clamp(max(u.weather_a.x, u.weather_a.y) * 2.2 + smoothstep(0.68, 0.92, u.wind_storm.z), 0.0, 1.0);
+    let base_erode = mix(0.68, 0.20, smoothstep(0.25, 0.85, liq_macro));
+    let liq_erode_amp = mix(mix(base_erode, 0.07, precip_overcast), 0.09, is_fog);
     let liq_raw = clamp((liq_macro - (1.0 - shape) * liq_erode_amp) / max(1.0 - liq_erode_amp * 0.60, 0.25), 0.0, 1.0);
     // Sculptural contrast curve separates billowy turrets cleanly from open sky
     let liq = smoothstep(0.04, 0.72, liq_raw) * far_fade;
@@ -317,10 +320,10 @@ fn fs_raymarch(in: VsOut) -> @location(0) vec4<f32> {
     let beam_tint = mix(vec3<f32>(1.0), clamp(u.sun_beam_rgb.rgb * 1.35, vec3<f32>(0.45), vec3<f32>(1.35)), 0.48);
     base_sun_col *= beam_tint * day_fac * (1.0 - overcast * 0.72);
 
-    // High-contrast volumetric hemisphere shading: luminous sunlit tops vs dark brooding storm bases!
+    // High-contrast volumetric hemisphere shading: luminous sunlit tops vs neutral brooding storm bases!
     let winter_dim = clamp(precip * 0.85 + (1.0 - low_sun_dim) * 0.55, 0.0, 1.0);
-    let storm_top_col = mix(vec3<f32>(0.34, 0.38, 0.46), vec3<f32>(0.18, 0.21, 0.27), winter_dim);
-    let storm_bot_col = mix(vec3<f32>(0.085, 0.105, 0.145), vec3<f32>(0.048, 0.060, 0.085), winter_dim);
+    let storm_top_col = mix(vec3<f32>(0.36, 0.375, 0.395), vec3<f32>(0.21, 0.22, 0.235), winter_dim);
+    let storm_bot_col = mix(vec3<f32>(0.115, 0.122, 0.132), vec3<f32>(0.072, 0.077, 0.085), winter_dim);
     let sky_amb_top = mix(vec3<f32>(0.48, 0.62, 0.86), storm_top_col, overcast)
         * (0.14 + 0.86 * day_fac);
     let sky_amb_bot = mix(
@@ -332,11 +335,11 @@ fn fs_raymarch(in: VsOut) -> @location(0) vec4<f32> {
     // Horizon aerial perspective color (exact match to sky.wgsl & terrain.wgsl)
     let sun_az_align = clamp(dot(normalize(rd.xz + vec2<f32>(1e-5)), sun_horiz) * 0.5 + 0.5, 0.0, 1.0);
     let horiz_clear = mix(vec3<f32>(0.34, 0.48, 0.72), vec3<f32>(0.96, 0.52, 0.22), warm_beam_fac * (0.28 + 0.72 * pow(sun_az_align, 1.6)));
-    let storm_horiz = mix(vec3<f32>(0.135, 0.160, 0.205), vec3<f32>(0.082, 0.100, 0.138), winter_dim) * (0.18 + 0.82 * day_fac);
+    let storm_horiz = mix(vec3<f32>(0.215, 0.222, 0.232), vec3<f32>(0.138, 0.144, 0.154), winter_dim) * (0.18 + 0.82 * day_fac);
     let horiz_haze = mix(
         horiz_clear * (0.14 + 0.86 * day_fac),
         storm_horiz,
-        overcast * 0.95,
+        smoothstep(0.0, 0.88, overcast),
     );
 
     // When an elevated 3D orbit camera sits ABOVE the storm cloud base looking DOWN at terrain
