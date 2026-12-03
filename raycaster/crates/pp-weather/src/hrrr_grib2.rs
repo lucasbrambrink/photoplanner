@@ -352,6 +352,8 @@ pub struct HrrrSurfaceSample {
     pub precip_rate_mm_hr: f64,
     pub is_snow: bool,
     pub is_rain: bool,
+    #[serde(default)]
+    pub snow_depth_m: f64,
     pub aod_550: f64,
     pub bl_cloud_pct: f64,
     pub low_cloud_pct: f64,
@@ -845,6 +847,7 @@ pub fn fetch_hrrr_s3_corridor(
         ("PRATE", "surface"),
         ("CSNOW", "surface"),
         ("CRAIN", "surface"),
+        ("SNOD", "surface"),
         ("HPBL", "surface"),
         ("AOTK", "entire atmosphere"),
         ("TCOLW", "entire atmosphere"),
@@ -909,6 +912,7 @@ pub fn fetch_hrrr_s3_corridor(
     let prate_mm_hr = (sample_origin("PRATE:surface", 0.0).max(0.0) * 3600.0).clamp(0.0, 120.0);
     let csnow = sample_origin("CSNOW:surface", 0.0) >= 0.5;
     let crain = sample_origin("CRAIN:surface", 0.0) >= 0.5;
+    let snow_depth_m = sample_origin("SNOD:surface", 0.0).clamp(0.0, 12.0);
 
     let origin_surface = HrrrSurfaceSample {
         temp_c: tmp_k - 273.15,
@@ -920,6 +924,7 @@ pub fn fetch_hrrr_s3_corridor(
         precip_rate_mm_hr: prate_mm_hr,
         is_snow: csnow,
         is_rain: crain,
+        snow_depth_m,
         aod_550: sample_origin("AOTK:entire atmosphere", 0.08).clamp(0.02, 2.0),
         bl_cloud_pct: sample_origin("TCDC:boundary layer cloud layer", 0.0).clamp(0.0, 100.0),
         low_cloud_pct: sample_origin("LCDC:low cloud layer", 0.0).clamp(0.0, 100.0),

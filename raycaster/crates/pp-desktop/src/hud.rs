@@ -36,8 +36,8 @@ use pp_weather::{
     hunt::{HuntPhase, HuntRegion, HuntScope, RegionalHuntReport},
     webcams::{LoadedWebcamFrame, WebcamCandidate},
     ActionableVerdict, ConfidenceTier, ForecastQuantile, GoesNowcastReport, HazardSeverity,
-    LightPhase, PrecipKind, SunsetQualityGrade, TroposphericCorridorSlab, WeatherReport,
-    WeatherVisualState, GOES_HALF_SPAN_KM,
+    LightPhase, PeakCurvePoint, PeakMomentKind, PrecipKind, SunsetQualityGrade,
+    TroposphericCorridorSlab, WeatherReport, WeatherVisualState, GOES_HALF_SPAN_KM,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -328,6 +328,8 @@ pub struct HudContext<'a> {
     pub local_hour: &'a mut f32,
     pub sunrise_golden_hour: f32,
     pub sunset_golden_hour: f32,
+    pub peak_curve_phase: LightPhase,
+    pub peak_curve: &'a [PeakCurvePoint],
     pub sun_az_deg: f32,
     pub sun_el_deg: f32,
     pub surface_style: &'a mut SurfaceStyle,
@@ -4019,6 +4021,214 @@ fn build_four_part_forecast(
     ]
 }
 
+fn format_clock_hhmm(local_hour: f32) -> String {
+    let total_min = (local_hour.clamp(0.0, 23.99) * 60.0).round() as u32;
+    format!("{:02}:{:02}", (total_min / 60) % 24, total_min % 60)
+}
+
+fn draw_five_minute_peak_curve_card(
+    ui: &mut egui::Ui,
+    phase: LightPhase,
+    curve: &[PeakCurvePoint],
+    current_hour: f32,
+    actions: &mut HudActions,
+) {
+    let Some(peak) = curve.iter().max_by_key(|p| p.score) else {
+        return;
+    };
+    let phase_lbl = match phase {
+        LightPhase::Sunrise => "SUNRISE 5M PEAK CURVE",
+        LightPhase::Sunset => "SUNSET 5M PEAK CURVE",
+    };
+    let peak_kind_lbl = if peak.milestone != PeakMomentKind::None {
+        peak.milestone.short_label()
+    } else if peak.sky_fire_pct > peak.terrain_light_pct {
+        "Alpenglow"
+    } else {
+        "Golden"
+    };
+
+    Frame::NONE
+        .fill(Color32::from_rgba_unmultiplied(15, 23, 42, 165))
+        .stroke(Stroke::new(0.75, Color32::from_rgba_unmultiplied(148, 163, 184, 70)))
+        .corner_radius(CornerRadius::same(7))
+        .inner_margin(Margin::symmetric(8, 5))
+        .show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.label(
+                    egui::RichText::new(phase_lbl)
+                        .strong()
+                        .size(9.1)
+                        .color(Color32::from_rgb(186, 204, 224)),
+                );
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let pk_col = if peak.score >= 76 {
+                        Color32::from_rgb(251, 146, 60)
+                    } else if peak.score >= 55 {
+                        Color32::from_rgb(251, 191, 36)
+                    } else {
+                        Color32::from_rgb(148, 163, 184)
+                    };
+                    ui.label(
+                        egui::RichText::new(format!(
+                            "Peak {} · {} ({})",
+                            format_clock_hhmm(peak.local_hour),
+                            peak.score,
+                            peak_kind_lbl
+                        ))
+                        .strong()
+                        .size(9.2)
+                        .color(pk_col),
+                    );
+                });
+            });
+
+            ui.add_space(2.0);
+            let w = ui.available_width().clamp(210.0, 344.0);
+            let h = 42.0;
+            let (rect, resp) =
+                ui.allocate_exact_size(Vec2::new(w, h), egui::Sense::click_and_drag());
+            let p = ui.painter_at(rect);
+
+            // Subtle dark chart backdrop + horizontal 50% guide
+            p.rect_filled(
+                rect,
+                CornerRadius::same(4),
+                Color32::from_rgba_unmultiplied(9, 14, 26, 200),
+            );
+            let mid_y = rect.bottom() - rect.height() * 0.5;
+            p.line_segment(
+                [Pos2::new(rect.left() + 2.0, mid_y), Pos2::new(rect.right() - 2.0, mid_y)],
+                Stroke::new(0.5, Color32::from_rgba_unmultiplied(148, 163, 184, 38)),
+            );
+
+            let n = curve.len().max(1);
+            let pad_x = 4.0;
+            let usable_w = (rect.width() - pad_x * 2.0).max(20.0);
+            let step_w = usable_w / n as f32;
+            let bar_w = (step_w - 2.0).max(3.0);
+
+            for (i, pt) in curve.iter().enumerate() {
+                let x0 = rect.left() + pad_x + i as f32 * step_w + 1.0;
+                let frac = (pt.score as f32 / 100.0).clamp(0.04, 1.0);
+                let bh = (rect.height() - 10.0) * frac;
+                let y0 = rect.bottom() - 2.0 - bh;
+
+                // Blend gold (direct terrain) vs crimson-coral (sky-fire / alpenglow)
+                let fire_w = if pt.sky_fire_pct + pt.terrain_light_pct > 0 {
+                    pt.sky_fire_pct as f32 / (pt.sky_fire_pct + pt.terrain_light_pct) as f32
+                } else {
+                    0.0
+                };
+                let bar_col = if pt.score < 28 {
+                    Color32::from_rgba_unmultiplied(100, 116, 139, 175)
+                } else {
+                    let r = (251.0 * (1.0 - fire_w) + 244.0 * fire_w) as u8;
+                    let g = (191.0 * (1.0 - fire_w) + 92.0 * fire_w) as u8;
+                    let b = (36.0 * (1.0 - fire_w) + 128.0 * fire_w) as u8;
+                    Color32::from_rgba_unmultiplied(r, g, b, 215)
+                };
+
+                let bar_rect = Rect::from_min_max(
+                    Pos2::new(x0, y0),
+                    Pos2::new(x0 + bar_w, rect.bottom() - 2.0),
+                );
+                p.rect_filled(bar_rect, CornerRadius::same(2), bar_col);
+
+                // Milestone diamond/dot markers above the peak bar
+                if pt.milestone != PeakMomentKind::None {
+                    let m_col = match pt.milestone {
+                        PeakMomentKind::AlpenglowPeak | PeakMomentKind::SkyFirePeak => {
+                            Color32::from_rgb(251, 113, 133)
+                        }
+                        PeakMomentKind::GoldenPeak => Color32::from_rgb(253, 224, 71),
+                        PeakMomentKind::TrueFirstLight | PeakMomentKind::TrueRidgeCutoff => {
+                            Color32::from_rgb(56, 189, 248)
+                        }
+                        PeakMomentKind::None => Color32::TRANSPARENT,
+                    };
+                    p.circle_filled(
+                        Pos2::new(x0 + bar_w * 0.5, (y0 - 3.5).max(rect.top() + 3.5)),
+                        2.6,
+                        m_col,
+                    );
+                }
+            }
+
+            // Vertical cursor for current scrubbed local_hour (when inside curve range)
+            if let (Some(first), Some(last)) = (curve.first(), curve.last()) {
+                let span_h = (last.local_hour - first.local_hour).max(0.01);
+                if current_hour >= first.local_hour - 0.04 && current_hour <= last.local_hour + 0.04
+                {
+                    let t = ((current_hour - first.local_hour) / span_h).clamp(0.0, 1.0);
+                    let cx = rect.left() + pad_x + t * usable_w;
+                    p.line_segment(
+                        [Pos2::new(cx, rect.top() + 1.0), Pos2::new(cx, rect.bottom() - 1.0)],
+                        Stroke::new(1.4, Color32::WHITE),
+                    );
+                }
+            }
+
+            // Hover tooltip + click/drag to jump to exact 5-minute timestamp!
+            if let Some(pos) = resp.hover_pos() {
+                let idx = (((pos.x - rect.left() - pad_x) / step_w).floor() as isize)
+                    .clamp(0, (n - 1) as isize) as usize;
+                let pt = &curve[idx];
+                if resp.clicked() || resp.dragged() {
+                    actions.jump_hour = Some(pt.local_hour);
+                }
+                let off_str = if pt.offset_min >= 0 {
+                    format!("+{}m", pt.offset_min)
+                } else {
+                    format!("{}m", pt.offset_min)
+                };
+                let ms_str = if pt.milestone != PeakMomentKind::None {
+                    format!(" · {}", pt.milestone.short_label())
+                } else {
+                    String::new()
+                };
+                resp.on_hover_text(format!(
+                    "{} ({}) · Score {}/100{}\nSun el {:+.1}° · Terrain {}% · Sky-Fire {}%\nClick to jump 3D scene to this moment",
+                    format_clock_hhmm(pt.local_hour),
+                    off_str,
+                    pt.score,
+                    ms_str,
+                    pt.sun_el_deg,
+                    pt.terrain_light_pct,
+                    pt.sky_fire_pct,
+                ));
+            }
+
+            // Axis legend (`-45m`, official event `0m`, `+45m`)
+            if let (Some(first), Some(mid), Some(last)) =
+                (curve.first(), curve.get(n / 2), curve.last())
+            {
+                ui.horizontal(|ui| {
+                    ui.label(
+                        egui::RichText::new(format_clock_hhmm(first.local_hour))
+                            .size(8.4)
+                            .color(Color32::from_rgb(148, 163, 184)),
+                    );
+                    ui.with_layout(egui::Layout::centered_and_justified(egui::Direction::LeftToRight), |ui| {
+                        ui.label(
+                            egui::RichText::new(format!(
+                                "{} (0m) · gold=terrain · rose=alpenglow",
+                                format_clock_hhmm(mid.local_hour)
+                            ))
+                            .size(8.3)
+                            .color(Color32::from_rgb(148, 163, 184)),
+                        );
+                    });
+                    ui.label(
+                        egui::RichText::new(format_clock_hhmm(last.local_hour))
+                            .size(8.4)
+                            .color(Color32::from_rgb(148, 163, 184)),
+                    );
+                });
+            }
+        });
+}
+
 fn draw_brief_tab(
     ui: &mut egui::Ui,
     hud: &mut HudState,
@@ -4134,6 +4344,105 @@ fn draw_brief_tab(
                         .size(9.3)
                         .color(Color32::from_rgb(148, 163, 184)),
                     );
+
+                    // Explainable 3-Factor "Why This Score?" Bar (Gate · Canvas · Clarity) + Per-Model Votes
+                    let why = &v.why_score;
+                    ui.add_space(3.0);
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 6.0;
+                        let draw_factor = |ui: &mut egui::Ui, label: &str, pct: u8, col: Color32| {
+                            ui.vertical(|ui| {
+                                ui.spacing_mut().item_spacing.y = 1.5;
+                                ui.label(
+                                    egui::RichText::new(format!("{} {}%", label, pct))
+                                        .strong()
+                                        .size(8.9)
+                                        .color(col),
+                                );
+                                let (r, _) = ui.allocate_exact_size(
+                                    Vec2::new(72.0, 4.5),
+                                    egui::Sense::hover(),
+                                );
+                                let p = ui.painter_at(r);
+                                p.rect_filled(
+                                    r,
+                                    CornerRadius::same(2),
+                                    Color32::from_rgba_unmultiplied(15, 23, 42, 190),
+                                );
+                                let fill_w = (r.width() * (pct.min(100) as f32 / 100.0)).max(2.0);
+                                p.rect_filled(
+                                    Rect::from_min_size(r.min, Vec2::new(fill_w, r.height())),
+                                    CornerRadius::same(2),
+                                    col,
+                                );
+                            });
+                        };
+                        let gate_col = if why.horizon_gate_pct >= 60 {
+                            Color32::from_rgb(251, 191, 36)
+                        } else if why.horizon_gate_pct >= 35 {
+                            Color32::from_rgb(125, 211, 252)
+                        } else {
+                            Color32::from_rgb(148, 163, 184)
+                        };
+                        let canvas_col = if why.cloud_canvas_pct >= 55 {
+                            Color32::from_rgb(251, 113, 133)
+                        } else if why.cloud_canvas_pct >= 28 {
+                            Color32::from_rgb(253, 186, 116)
+                        } else {
+                            Color32::from_rgb(148, 163, 184)
+                        };
+                        let clarity_col = if why.clarity_pct >= 72 {
+                            Color32::from_rgb(52, 211, 153)
+                        } else if why.clarity_pct >= 45 {
+                            Color32::from_rgb(251, 191, 36)
+                        } else {
+                            Color32::from_rgb(248, 113, 113)
+                        };
+                        draw_factor(ui, "Gate", why.horizon_gate_pct, gate_col);
+                        draw_factor(ui, "Canvas", why.cloud_canvas_pct, canvas_col);
+                        draw_factor(ui, "Clarity", why.clarity_pct, clarity_col);
+                    });
+                    if !why.primary_driver.is_empty() {
+                        ui.label(
+                            egui::RichText::new(&why.primary_driver)
+                                .size(9.4)
+                                .color(Color32::from_rgb(226, 232, 240)),
+                        );
+                    }
+                    if !why.model_votes.is_empty() {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing = Vec2::new(4.0, 2.0);
+                            ui.label(
+                                egui::RichText::new("Models:")
+                                    .size(8.8)
+                                    .color(Color32::from_rgb(148, 163, 184)),
+                            );
+                            for (m_name, m_score) in &why.model_votes {
+                                let m_col = if *m_score >= 74 {
+                                    Color32::from_rgb(251, 191, 36)
+                                } else if *m_score >= 55 {
+                                    Color32::from_rgb(125, 211, 252)
+                                } else if *m_score >= 35 {
+                                    Color32::from_rgb(203, 213, 225)
+                                } else {
+                                    Color32::from_rgb(148, 163, 184)
+                                };
+                                Frame::NONE
+                                    .fill(Color32::from_rgba_unmultiplied(15, 23, 42, 160))
+                                    .stroke(Stroke::new(0.6, m_col.gamma_multiply(0.55)))
+                                    .corner_radius(CornerRadius::same(4))
+                                    .inner_margin(Margin::symmetric(4, 1))
+                                    .show(ui, |ui| {
+                                        ui.label(
+                                            egui::RichText::new(format!("{} {}", m_name, m_score))
+                                                .strong()
+                                                .size(8.6)
+                                                .color(m_col),
+                                        );
+                                    });
+                            }
+                        });
+                    }
 
                     // Continuous Multi-Model Probabilistic Distribution (`p10 — p50* — p90`)
                     let pf = &v.probabilistic;
@@ -4254,6 +4563,82 @@ fn draw_brief_tab(
                         .color(Color32::from_rgb(148, 163, 184)),
                     );
 
+                    // Live Ground Truth Strip: NOAA METAR/ASOS Airport Sensor + Wildfire Smoke/AQI
+                    if rep.metar.is_some() || why.smoke_badge.is_some() {
+                        ui.add_space(2.5);
+                        if let Some(ref m) = rep.metar {
+                            ui.horizontal_wrapped(|ui| {
+                                ui.spacing_mut().item_spacing = Vec2::new(5.0, 2.0);
+                                let dot_col = if pf.metar_delta.is_some() {
+                                    Color32::from_rgb(52, 211, 153)
+                                } else {
+                                    Color32::from_rgb(148, 163, 184)
+                                };
+                                let (dr, _) =
+                                    ui.allocate_exact_size(Vec2::splat(7.0), egui::Sense::hover());
+                                ui.painter().circle_filled(dr.center(), 3.2, dot_col);
+                                ui.label(
+                                    egui::RichText::new(format!(
+                                        "METAR {} ({:.0} km)",
+                                        m.compact_summary(),
+                                        m.distance_km
+                                    ))
+                                    .strong()
+                                    .size(9.1)
+                                    .color(Color32::from_rgb(209, 250, 229)),
+                                )
+                                .on_hover_text(format!(
+                                    "{} ({:.0} m ASL, Δelev {:.0} m)\nRaw: {}",
+                                    m.station_name, m.station_elev_m, m.elev_diff_m, m.raw_metar
+                                ));
+                                if let Some(ref md) = pf.metar_delta {
+                                    let (tag, col) = if md.score_delta >= 3 {
+                                        (
+                                            format!("{:+} pts", md.score_delta),
+                                            Color32::from_rgb(52, 211, 153),
+                                        )
+                                    } else if md.score_delta <= -3 {
+                                        (
+                                            format!("{:+} pts", md.score_delta),
+                                            Color32::from_rgb(248, 113, 113),
+                                        )
+                                    } else {
+                                        ("Fused".to_string(), Color32::from_rgb(125, 211, 252))
+                                    };
+                                    ui.label(egui::RichText::new(tag).strong().size(8.9).color(col));
+                                } else if !m.fusion_eligible {
+                                    ui.label(
+                                        egui::RichText::new("(ref)")
+                                            .size(8.6)
+                                            .color(Color32::from_rgb(148, 163, 184)),
+                                    );
+                                }
+                            });
+                        }
+                        if let Some(ref sb) = why.smoke_badge {
+                            let is_heavy = sb.contains("Heavy");
+                            let (bg, fg) = if is_heavy {
+                                (
+                                    Color32::from_rgba_unmultiplied(127, 29, 29, 180),
+                                    Color32::from_rgb(254, 202, 202),
+                                )
+                            } else {
+                                (
+                                    Color32::from_rgba_unmultiplied(120, 53, 15, 165),
+                                    Color32::from_rgb(253, 230, 138),
+                                )
+                            };
+                            Frame::NONE
+                                .fill(bg)
+                                .stroke(Stroke::new(0.7, fg.gamma_multiply(0.6)))
+                                .corner_radius(CornerRadius::same(4))
+                                .inner_margin(Margin::symmetric(5, 2))
+                                .show(ui, |ui| {
+                                    ui.label(egui::RichText::new(sb).strong().size(8.9).color(fg));
+                                });
+                        }
+                    }
+
                     // Live NOAA GOES-18 (West) / GOES-19 (East) Satellite Nowcast Strip + A/B Toggle
                     if let Some(goes) = hc.active_goes_nowcast {
                         ui.add_space(2.5);
@@ -4327,6 +4712,18 @@ fn draw_brief_tab(
                         );
                     }
                 });
+
+            // Clickable 5-Minute Golden & Alpenglow Peak Curve (`-45m .. +45m` around Sunrise/Sunset)
+            if hc.peak_curve.len() >= 5 {
+                ui.add_space(4.0);
+                draw_five_minute_peak_curve_card(
+                    ui,
+                    hc.peak_curve_phase,
+                    hc.peak_curve,
+                    *hc.local_hour,
+                    actions,
+                );
+            }
             ui.add_space(4.0);
 
             ui.label(

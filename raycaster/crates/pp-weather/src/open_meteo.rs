@@ -36,6 +36,10 @@ pub struct TroposphericLevel {
     pub wind_north_ms: f32,
 }
 
+fn default_aod_550() -> f32 {
+    0.09
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct HourlySurfacePoint {
     pub time_iso: String,
@@ -50,6 +54,9 @@ pub struct HourlySurfacePoint {
     pub precip_mm_hr: f64,
     pub rain_mm_hr: f64,
     pub snowfall_cm_hr: f64,
+    /// Actual modeled snow depth on ground in meters (Open-Meteo `snow_depth` / HRRR `SNOD`).
+    #[serde(default)]
+    pub snow_depth_m: f64,
     pub weather_code: i32,
     pub wind_speed_kmh: f64,
     pub wind_gust_kmh: f64,
@@ -58,6 +65,46 @@ pub struct HourlySurfacePoint {
     pub freezing_level_m: f64,
     pub cape_jkg: f64,
     pub pbl_height_m: f64,
+    /// Column 550 nm Aerosol Optical Depth (populated from Open-Meteo Air Quality or HRRR AOTK).
+    #[serde(default = "default_aod_550")]
+    pub aod_550: f32,
+    /// Surface fine particulate matter (`µg/m³`, wildfire smoke / haze).
+    #[serde(default)]
+    pub pm2_5_ugm3: f32,
+    /// US EPA Air Quality Index (`0..500`).
+    #[serde(default)]
+    pub us_aqi: u16,
+}
+
+impl Default for HourlySurfacePoint {
+    fn default() -> Self {
+        Self {
+            time_iso: String::new(),
+            temp_c: 12.0,
+            dewpoint_c: 4.0,
+            rh_pct: 55.0,
+            cloud_total_pct: 20.0,
+            cloud_low_pct: 10.0,
+            cloud_mid_pct: 10.0,
+            cloud_high_pct: 15.0,
+            precip_prob_pct: 0.0,
+            precip_mm_hr: 0.0,
+            rain_mm_hr: 0.0,
+            snowfall_cm_hr: 0.0,
+            snow_depth_m: 0.0,
+            weather_code: 1,
+            wind_speed_kmh: 8.0,
+            wind_gust_kmh: 12.0,
+            wind_dir_deg: 270.0,
+            visibility_m: 24000.0,
+            freezing_level_m: 2800.0,
+            cape_jkg: 0.0,
+            pbl_height_m: 1200.0,
+            aod_550: default_aod_550(),
+            pm2_5_ugm3: 5.0,
+            us_aqi: 20,
+        }
+    }
 }
 
 /// Per-hour multi-model ensemble snapshot across up to 4 independent NWP models
@@ -146,6 +193,13 @@ pub struct OpenMeteoCorridorBundle {
     /// Real 7-day Sunrise & Sunset light-tracing windows (`14 windows`) scored with `70 km` horizon light gates!
     #[serde(default)]
     pub seven_day_light_windows: Vec<DayLightWindow>,
+    /// Per-hour (`0..23`) 1..365 km corridor horizon-gate transmittance (`0..100%`) computed directly
+    /// from the 16-station Open-Meteo batch so scrubbing ANY hour retains corridor physics!
+    #[serde(default)]
+    pub hourly_gate_trans_pct: Vec<f32>,
+    /// Optional primary blocking cloud-wall distance (`km`) per hour (`0..23`) when corridor is blocked.
+    #[serde(default)]
+    pub hourly_corridor_blocker_km: Vec<Option<f32>>,
 }
 
 fn http_agent() -> ureq::Agent {
@@ -572,7 +626,7 @@ pub fn fetch_open_meteo_corridor(
     cache_dir: &Path,
 ) -> Result<OpenMeteoCorridorBundle> {
     let key = format!(
-        "om_v4_{:.2}_{:.2}_{:.0}_{}_{}",
+        "om_v5_{:.2}_{:.2}_{:.0}_{}_{}",
         lat, lon, sun_az_deg, date_str, target_hour_local
     );
     if let Some(cached) = cache::get_json::<OpenMeteoCorridorBundle>(cache_dir, &key, 1200) {
@@ -607,6 +661,7 @@ pub fn fetch_open_meteo_corridor(
         "precipitation",
         "rain",
         "snowfall",
+        "snow_depth",
         "weather_code",
         "wind_speed_10m",
         "wind_gusts_10m",
@@ -780,6 +835,7 @@ pub fn fetch_open_meteo_corridor(
             precip_mm_hr: arr_f64(origin_hourly, "precipitation", i, 0.0),
             rain_mm_hr: arr_f64(origin_hourly, "rain", i, 0.0),
             snowfall_cm_hr: arr_f64(origin_hourly, "snowfall", i, 0.0),
+            snow_depth_m: arr_f64(origin_hourly, "snow_depth", i, 0.0).clamp(0.0, 12.0),
             weather_code: arr_i32(origin_hourly, "weather_code", i, 0),
             wind_speed_kmh: arr_f64(origin_hourly, "wind_speed_10m", i, 8.0),
             wind_gust_kmh: arr_f64(origin_hourly, "wind_gusts_10m", i, 12.0),
@@ -788,6 +844,9 @@ pub fn fetch_open_meteo_corridor(
             freezing_level_m: arr_f64(origin_hourly, "freezing_level_height", i, freezing_est),
             cape_jkg: arr_f64(origin_hourly, "cape", i, 0.0),
             pbl_height_m: arr_f64(origin_hourly, "boundary_layer_height", i, 1200.0),
+            aod_550: default_aod_550(),
+            pm2_5_ugm3: 5.0,
+            us_aqi: 20,
         });
     }
 
@@ -812,6 +871,72 @@ pub fn fetch_open_meteo_corridor(
                 h_idx,
             ));
         }
+    }
+
+    // Compute lightweight 24-hour 1..365 km horizon-gate transmittance & blocker wall distance
+    // directly from the already-fetched 16-station Open-Meteo batch (zero extra network calls!).
+    let mut hourly_gate_trans_pct = Vec::with_capacity(n_hours);
+    let mut hourly_corridor_blocker_km = Vec::with_capacity(n_hours);
+    for hr in 0..n_hours {
+        let mut weighted_tau = 0.0f64;
+        let mut total_w = 0.0f64;
+        let mut max_wall_tau = 0.0f64;
+        let mut best_blocker: Option<(f64, f64)> = None; // (opacity_score, dist_km)
+        for (idx, item) in items.iter().enumerate().skip(1) {
+            let Some(h_obj) = item.get("hourly") else {
+                continue;
+            };
+            let dist_km = CORRIDOR_BACKOFF_KM.get(idx).copied().unwrap_or(0.0);
+            let low = (arr_f64(h_obj, "cloud_cover_low", hr, 0.0) / 100.0).clamp(0.0, 1.0);
+            let mid = (arr_f64(h_obj, "cloud_cover_mid", hr, 0.0) / 100.0).clamp(0.0, 1.0);
+            let high = (arr_f64(h_obj, "cloud_cover_high", hr, 0.0) / 100.0).clamp(0.0, 1.0);
+            let precip = arr_f64(h_obj, "precipitation", hr, 0.0).max(0.0);
+            let tau = (low * 1.15 + mid * 0.65 + high * 0.12 + (precip * 0.65).min(1.5))
+                .clamp(0.0, 2.2);
+            let w = if dist_km <= 5.0 {
+                0.45
+            } else if dist_km <= 125.0 {
+                1.0
+            } else if dist_km <= 205.0 {
+                0.75
+            } else {
+                0.45
+            };
+            weighted_tau += tau * w;
+            total_w += w;
+            if (10.0..=160.0).contains(&dist_km) && tau > max_wall_tau {
+                max_wall_tau = tau;
+            }
+            let wall_score = low * 0.80 + mid * 0.55 + (precip * 0.40).min(0.80);
+            if wall_score >= 0.55 {
+                let replace = match best_blocker {
+                    None => true,
+                    Some((prev_score, prev_dist)) => {
+                        wall_score > prev_score + 0.12
+                            || ((wall_score - prev_score).abs() <= 0.12 && dist_km < prev_dist)
+                    }
+                };
+                if replace {
+                    best_blocker = Some((wall_score, dist_km));
+                }
+            }
+        }
+        let trans_pct = if total_w > 1e-3 {
+            let mean_tau = weighted_tau / total_w;
+            let eff_tau = mean_tau * 0.55 + max_wall_tau * 0.45;
+            (100.0 * (-1.35 * eff_tau).exp()).clamp(0.0, 100.0) as f32
+        } else {
+            let pt = target_hourly.get(hr);
+            let l = pt.map(|p| p.cloud_low_pct / 100.0).unwrap_or(0.0);
+            let m = pt.map(|p| p.cloud_mid_pct / 100.0).unwrap_or(0.0);
+            (100.0 * (1.0 - (l * 0.75 + m * 0.45).clamp(0.0, 0.96))) as f32
+        };
+        hourly_gate_trans_pct.push(trans_pct);
+        hourly_corridor_blocker_km.push(if trans_pct < 55.0 {
+            best_blocker.map(|(_, d)| d as f32)
+        } else {
+            None
+        });
     }
 
     // Parse 4-model ensemble spread across all 24 hours (HRRR/Best, ECMWF IFS, NOAA GFS, DWD ICON)
@@ -973,6 +1098,8 @@ pub fn fetch_open_meteo_corridor(
         },
         daily_outlook,
         seven_day_light_windows,
+        hourly_gate_trans_pct,
+        hourly_corridor_blocker_km,
     };
     cache::put_json(cache_dir, &key, &bundle);
     Ok(bundle)

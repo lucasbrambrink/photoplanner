@@ -2380,6 +2380,7 @@ mod tests {
             freezing_level_m: 2900.0,
             cape_jkg: 0.0,
             pbl_height_m: 1000.0,
+            ..Default::default()
         };
         let consensus = ModelConsensus {
             model_names: vec!["HRRR".into()],
@@ -2417,6 +2418,11 @@ mod tests {
             tropospheric_hourly: Vec::new(),
             corridor_slab: None,
             goes_nowcast: None,
+            metar: None,
+            hrrr_surface: None,
+            hrrr_valid_hour: None,
+            hourly_gate_trans_pct: Vec::new(),
+            hourly_corridor_blocker_km: Vec::new(),
             verdict,
         };
 

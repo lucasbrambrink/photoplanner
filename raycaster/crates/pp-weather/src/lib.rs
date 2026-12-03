@@ -8,6 +8,7 @@
 //!   in-process via `pp-raycast::corridor` (`evaluate_corridor_ray`, `evaluate_sky_dome_fire`,
 //!   and `compute_corridor_radiative_lut`).
 
+pub mod air_quality;
 pub mod api_client;
 pub mod cache;
 pub mod calendar;
@@ -16,10 +17,12 @@ pub mod geocode;
 pub mod goes;
 pub mod hrrr_grib2;
 pub mod hunt;
+pub mod metar;
 pub mod nws;
 pub mod open_meteo;
 pub mod troposphere;
 pub mod verdict;
+pub mod verify;
 pub mod webcams;
 
 use anyhow::Result;
@@ -33,8 +36,10 @@ use pp_solar::solar_position;
 use pp_terrain::HybridTerrain;
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
+use std::sync::{mpsc, Arc};
 use std::time::Instant;
 
+pub use air_quality::{fetch_air_quality, AirQualityBundle, HourlyAirQuality, SmokeRegime};
 pub use goes::{
     fetch_goes_nowcast, satellite_fusion_weight, GoesCorridorSample, GoesMotionVector,
     GoesNowcastReport, GoesSatellite, GOES_GRID_DIM, GOES_HALF_SPAN_KM,
@@ -43,20 +48,26 @@ pub use hrrr_grib2::{
     fetch_hrrr_s3_bracket, fetch_hrrr_s3_corridor, HrrrBracketResult, HrrrCorridorResult,
     HrrrSurfaceSample,
 };
+pub use metar::{fetch_nearest_metar, metar_fusion_weight, MetarCloudLayer, MetarObservation};
 pub use nws::{fetch_nws_summary, NwsAlert, NwsForecastSummary, NwsHourlyPeriod, NwsPeriod};
 pub use open_meteo::{
     fetch_open_meteo_corridor, DailyForecastDay, HourlySurfacePoint, ModelConsensus,
     OpenMeteoCorridorBundle, TroposphericLevel, CORRIDOR_BACKOFF_KM, TROPOSPHERIC_PRESSURE_HPA,
 };
 pub use troposphere::{
-    score_day_light_window, CorridorGateSummary, DayLightWindow, LightPhase, LightWindowInputs,
-    TroposphericCorridorSlab, CANONICAL_LIGHT_GATES_KM, SLAB_ALT_BINS, SLAB_DIST_BINS,
-    SLAB_MAX_ALT_M, SLAB_MAX_DIST_KM,
+    compute_five_minute_light_curve, score_day_light_window, CorridorGateSummary, DayLightWindow,
+    LightPhase, LightWindowInputs, PeakCurvePoint, PeakMomentKind, TroposphericCorridorSlab,
+    CANONICAL_LIGHT_GATES_KM, SLAB_ALT_BINS, SLAB_DIST_BINS, SLAB_MAX_ALT_M, SLAB_MAX_DIST_KM,
 };
 pub use verdict::{
-    synthesize_verdict, synthesize_verdict_with_satellite, ActionableVerdict, ConfidenceTier,
-    ForecastQuantile, HazardBadge, HazardSeverity, PrecipKind, ProbabilisticForecast,
-    SatelliteFusionDelta, SunsetQualityGrade, WeatherVisualState,
+    synthesize_verdict, synthesize_verdict_full, synthesize_verdict_with_satellite,
+    ActionableVerdict, ConfidenceTier, ForecastQuantile, HazardBadge, HazardSeverity,
+    MetarFusionDelta, PrecipKind, ProbabilisticForecast, SatelliteFusionDelta, SunsetQualityGrade,
+    SynthesisExtras, WeatherVisualState, WhyThisScore,
+};
+pub use verify::{
+    append_verification_sample, summarize_verification_stats, ForecastVerificationEntry,
+    VerificationSummary,
 };
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -99,20 +110,39 @@ pub struct WeatherReport {
     /// Live NOAA GOES-18 (West) / GOES-19 (East) satellite nowcast (`0..4.5 hr` offshore corridor fusion)
     #[serde(default)]
     pub goes_nowcast: Option<GoesNowcastReport>,
+    /// Live nearest NOAA Aviation Weather METAR/ASOS surface sensor observation
+    #[serde(default)]
+    pub metar: Option<MetarObservation>,
+    /// HRRR 3 km surface sample (`PRATE`, `CSNOW`, `GUST`, `AOTK`, `SNOD`) retained for scrubbing
+    #[serde(default)]
+    pub hrrr_surface: Option<HrrrSurfaceSample>,
+    /// Local hour (`0..23`) at which `hrrr_surface` is valid
+    #[serde(default)]
+    pub hrrr_valid_hour: Option<usize>,
+    /// Per-hour (`0..23`) 1..365 km corridor horizon-gate transmittance (`0..100%`)
+    #[serde(default)]
+    pub hourly_gate_trans_pct: Vec<f32>,
+    /// Per-hour (`0..23`) primary blocking cloud-wall distance (`km`) along solar corridor
+    #[serde(default)]
+    pub hourly_corridor_blocker_km: Vec<Option<f32>>,
     pub verdict: ActionableVerdict,
 }
 
 impl WeatherReport {
+    fn valid_utc_for_hour(&self, local_hour: usize) -> DateTime<Utc> {
+        let naive = NaiveDate::parse_from_str(&self.date_str, "%Y-%m-%d")
+            .unwrap_or_else(|_| Utc::now().date_naive());
+        Utc.from_utc_datetime(&naive.and_hms_opt(0, 0, 0).unwrap())
+            + chrono::Duration::seconds(
+                (local_hour as i64) * 3600 - self.utc_offset_seconds as i64,
+            )
+    }
+
     /// Dynamically re-advects the cached live GOES-18 / GOES-19 satellite field (`< 0.05 ms`, zero network)
     /// to any scrubbed `local_hour`, updating `lead_hours`, `fusion_weight`, and offshore cloud edge!
     pub fn goes_for_hour(&self, local_hour: usize) -> Option<GoesNowcastReport> {
         let g = self.goes_nowcast.as_ref()?;
-        let naive = NaiveDate::parse_from_str(&self.date_str, "%Y-%m-%d")
-            .unwrap_or_else(|_| Utc::now().date_naive());
-        let valid_utc = Utc.from_utc_datetime(&naive.and_hms_opt(0, 0, 0).unwrap())
-            + chrono::Duration::seconds(
-                (local_hour as i64) * 3600 - self.utc_offset_seconds as i64,
-            );
+        let valid_utc = self.valid_utc_for_hour(local_hour);
         let sp = solar_position(self.lat, self.lon, valid_utc);
         Some(g.re_advect_for_time(
             valid_utc,
@@ -123,7 +153,7 @@ impl WeatherReport {
     }
 
     /// Instant zero-network hour scrub (`<0.1 ms`): updates `surface` and `verdict`
-    /// cleanly for any hour `0..23` with live GOES satellite fusion enabled when within `0..4.5 hr`!
+    /// cleanly for any hour `0..23` with live GOES/METAR fusion, 24h corridor gates, and real AOD/snowpack!
     pub fn verdict_for_hour(&self, local_hour: usize) -> (HourlySurfacePoint, ActionableVerdict) {
         self.verdict_for_hour_with_sat(local_hour, true)
     }
@@ -141,24 +171,63 @@ impl WeatherReport {
             .cloned()
             .unwrap_or_else(|| self.surface.clone());
         let near_center = (local_hour as isize - self.local_hour as isize).abs() <= 1;
+        let near_hrrr = self
+            .hrrr_valid_hour
+            .is_some_and(|hv| (local_hour as isize - hv as isize).abs() <= 1);
         let hour_consensus = self.consensus.for_hour(idx);
         let advected_goes = if use_satellite {
             self.goes_for_hour(local_hour)
         } else {
             None
         };
-        let v = synthesize_verdict_with_satellite(
+        let valid_utc = self.valid_utc_for_hour(local_hour);
+        let metar_lead_hours = ((valid_utc - Utc::now()).num_minutes() as f32 / 60.0).abs();
+
+        let (hrrr_precip, hrrr_snow, hrrr_gust, hrrr_aod, hrrr_snod) = if near_hrrr {
+            if let Some(ref hs) = self.hrrr_surface {
+                (
+                    Some(hs.precip_rate_mm_hr),
+                    Some(hs.is_snow),
+                    Some(hs.wind_gust_kmh),
+                    Some(hs.aod_550),
+                    Some(hs.snow_depth_m),
+                )
+            } else {
+                (None, None, None, None, None)
+            }
+        } else {
+            (None, None, None, None, None)
+        };
+
+        let extras = SynthesisExtras {
+            goes: advected_goes.as_ref(),
+            metar: self.metar.as_ref(),
+            metar_lead_hours,
+            hourly_gate_trans_pct: self.hourly_gate_trans_pct.get(idx).copied(),
+            corridor_blocker_km: self.hourly_corridor_blocker_km.get(idx).copied().flatten(),
+            hrrr_snow_depth_m: hrrr_snod,
+        };
+
+        let v = synthesize_verdict_full(
             &pt,
             self.target_elev_m,
-            if near_center { self.corridor_ray.as_ref() } else { None },
-            if near_center { self.sky_dome_fire.as_ref() } else { None },
+            if near_center {
+                self.corridor_ray.as_ref()
+            } else {
+                None
+            },
+            if near_center {
+                self.sky_dome_fire.as_ref()
+            } else {
+                None
+            },
             &hour_consensus,
             self.nws.as_ref(),
-            None,
-            None,
-            None,
-            None,
-            advected_goes.as_ref(),
+            hrrr_precip,
+            hrrr_snow,
+            hrrr_gust,
+            hrrr_aod,
+            &extras,
         );
         (pt, v)
     }
@@ -222,13 +291,28 @@ impl Default for WeatherEngine {
     }
 }
 
+fn inject_air_quality(hourly: &mut [HourlySurfacePoint], aq: Option<&AirQualityBundle>) {
+    let Some(bundle) = aq else {
+        return;
+    };
+    for (i, pt) in hourly.iter_mut().enumerate() {
+        if let Some(a) = bundle.hourly.get(i) {
+            if a.aod_550 > 0.01 {
+                pt.aod_550 = a.aod_550.clamp(0.04, 2.5);
+            }
+            pt.pm2_5_ugm3 = a.pm2_5_ugm3.max(0.0);
+            pt.us_aqi = a.us_aqi;
+        }
+    }
+}
+
 impl WeatherEngine {
     pub fn new(cache_dir: PathBuf) -> Self {
         Self { cache_dir }
     }
 
-    /// **Tier 1 Fast Fetch (~250–450 ms)**: Fetches NOAA NWS + Open-Meteo 13-station backoff corridor
-    /// concurrently and evaluates `pp-raycast` in-process (station-backed).
+    /// **Tier 1 Fast Fetch (~0.5–1.5 s)**: Fetches Open-Meteo 16-station corridor, NOAA NWS,
+    /// NOAA METAR/ASOS, Open-Meteo Air Quality, and NOAA GOES-18/19 all concurrently in parallel!
     pub fn fetch_tier1_fast(
         &self,
         lat: f64,
@@ -237,6 +321,47 @@ impl WeatherEngine {
         date_str: &str,
         local_hour: usize,
         terrain: Option<&HybridTerrain>,
+    ) -> Result<WeatherReport> {
+        self.fetch_parallel_internal(lat, lon, target_elev_m, date_str, local_hour, terrain, None, false)
+    }
+
+    /// **Unified Single-Pass Full Weather + HRRR 3 km S3 Fetch (~2.5–4.5 s)**:
+    /// Launches ALL 6 network data sources in parallel immediately (Open-Meteo 16-station +
+    /// NOAA NWS + NOAA METAR + Open-Meteo Air Quality + NOAA GOES-18/19 + single-hour HRRR 3 km S3)
+    /// while the caller streams USGS 3DEP Terrain DEM concurrently. Only waits for `terrain_rx`
+    /// right before the ~15 ms in-process `pp-raycast` LUT evaluation!
+    pub fn fetch_full_parallel_for_terrain(
+        &self,
+        lat: f64,
+        lon: f64,
+        target_elev_m: f64,
+        date_str: &str,
+        local_hour: usize,
+        terrain_rx: Option<mpsc::Receiver<Option<Arc<HybridTerrain>>>>,
+    ) -> Result<WeatherReport> {
+        self.fetch_parallel_internal(
+            lat,
+            lon,
+            target_elev_m,
+            date_str,
+            local_hour,
+            None,
+            terrain_rx,
+            true,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn fetch_parallel_internal(
+        &self,
+        lat: f64,
+        lon: f64,
+        target_elev_m: f64,
+        date_str: &str,
+        local_hour: usize,
+        terrain_ref: Option<&HybridTerrain>,
+        terrain_rx: Option<mpsc::Receiver<Option<Arc<HybridTerrain>>>>,
+        include_hrrr: bool,
     ) -> Result<WeatherReport> {
         let t0 = Instant::now();
         let naive = NaiveDate::parse_from_str(date_str, "%Y-%m-%d")
@@ -247,18 +372,59 @@ impl WeatherEngine {
             + chrono::Duration::hours(local_hour as i64 - approx_offset_h);
         let sp = solar_position(lat, lon, approx_utc);
 
-        let (om_res, nws_res) = rayon::join(
+        // Fan out ALL external weather/sensor/satellite/HRRR fetches concurrently!
+        let (((om_res, nws_res), (metar_res, aq_res)), (goes_raw, hrrr_res)) = rayon::join(
             || {
-                fetch_open_meteo_corridor(
-                    lat,
-                    lon,
-                    sp.azimuth_deg,
-                    date_str,
-                    local_hour,
-                    &self.cache_dir,
+                rayon::join(
+                    || {
+                        rayon::join(
+                            || {
+                                fetch_open_meteo_corridor(
+                                    lat,
+                                    lon,
+                                    sp.azimuth_deg,
+                                    date_str,
+                                    local_hour,
+                                    &self.cache_dir,
+                                )
+                            },
+                            || fetch_nws_summary(lat, lon, &self.cache_dir),
+                        )
+                    },
+                    || {
+                        rayon::join(
+                            || fetch_nearest_metar(lat, lon, target_elev_m, &self.cache_dir),
+                            || fetch_air_quality(lat, lon, date_str, &self.cache_dir),
+                        )
+                    },
                 )
             },
-            || fetch_nws_summary(lat, lon, &self.cache_dir),
+            || {
+                rayon::join(
+                    || {
+                        fetch_goes_nowcast(
+                            lat,
+                            lon,
+                            target_elev_m as f32,
+                            approx_utc,
+                            sp.azimuth_deg,
+                            sp.apparent_elevation_deg.max(0.5),
+                            10.0,
+                            14.0,
+                            270.0,
+                            &[],
+                            &self.cache_dir,
+                        )
+                    },
+                    || {
+                        if include_hrrr {
+                            fetch_hrrr_s3_corridor(lat, lon, approx_utc, &self.cache_dir).ok()
+                        } else {
+                            None
+                        }
+                    },
+                )
+            },
         );
 
         let mut om = match om_res {
@@ -317,6 +483,7 @@ impl WeatherEngine {
                             freezing_level_m: (target_elev_m + (temp_c / 0.0065)).clamp(0.0, 5500.0),
                             cape_jkg: 0.0,
                             pbl_height_m: 1200.0,
+                            ..Default::default()
                         })
                         .collect();
                     OpenMeteoCorridorBundle {
@@ -337,6 +504,8 @@ impl WeatherEngine {
                         },
                         daily_outlook: Vec::new(),
                         seven_day_light_windows: Vec::new(),
+                        hourly_gate_trans_pct: Vec::new(),
+                        hourly_corridor_blocker_km: Vec::new(),
                     }
                 } else {
                     return Err(om_err);
@@ -344,8 +513,10 @@ impl WeatherEngine {
             }
         };
 
+        // Inject live Open-Meteo Air Quality (AOD 550nm, PM2.5, US AQI) into all 24 hours
+        inject_air_quality(&mut om.target_hourly, aq_res.as_ref());
+
         // Fuse official NOAA NWS hourly + 12h period forecasts into Open-Meteo for US locations
-        // so rain/snow probabilities, weather codes, cloud decks, and 7-day light windows match weather.gov!
         if let Some(ref nws) = nws_res {
             fuse_nws_into_hourly(&mut om.target_hourly, nws, target_elev_m);
             fuse_nws_into_daily(&mut om.daily_outlook, nws);
@@ -358,14 +529,47 @@ impl WeatherEngine {
         let h_idx = local_hour.min(om.target_hourly.len().saturating_sub(1));
         let surface = om.target_hourly[h_idx].clone();
 
+        // Re-advect the already-downloaded GOES satellite field to DST-exact UTC & solar azimuth (<0.05 ms!)
+        let goes_nowcast = goes_raw.map(|g| {
+            g.re_advect_for_time(
+                exact_utc,
+                target_elev_m as f32,
+                sp_exact.azimuth_deg,
+                sp_exact.apparent_elevation_deg.max(0.5),
+            )
+        });
+
+        // Receive terrain (if streamed concurrently on another thread) right before the ~15 ms LUT step
+        let terrain_owned: Option<Arc<HybridTerrain>> =
+            terrain_rx.and_then(|rx| rx.recv().ok().flatten());
+        let terrain_opt: Option<&HybridTerrain> =
+            terrain_ref.or(terrain_owned.as_deref());
+
+        let (hrrr_grid, hrrr_surface, hrrr_cycle, tier) = if let Some(hrrr) = hrrr_res {
+            (
+                Some(hrrr.nested_grid),
+                Some(hrrr.origin_surface),
+                Some(hrrr.cycle_tag),
+                2u8,
+            )
+        } else {
+            (None, None, None, 1u8)
+        };
+        let used_nested_grid = hrrr_grid.is_some();
+        let hrrr_valid_hour = if hrrr_surface.is_some() {
+            Some(local_hour)
+        } else {
+            None
+        };
+
         let corridor_state = AtmosphericCorridorState {
             azimuth_center_deg: sp_exact.azimuth_deg,
             max_corridor_km: DEFAULT_MAX_CORRIDOR_KM,
             stations: om.corridor_stations.clone(),
-            nested_grid: None,
+            nested_grid: hrrr_grid,
         };
 
-        let (corridor_ray, sky_dome_fire, corridor_lut) = if let Some(terr) = terrain {
+        let (corridor_ray, sky_dome_fire, corridor_lut) = if let Some(terr) = terrain_opt {
             let eval_el = sp_exact.apparent_elevation_deg.max(0.2);
             let cr = evaluate_corridor_ray(
                 terr,
@@ -384,15 +588,13 @@ impl WeatherEngine {
                 sp_exact.azimuth_deg,
                 eval_el,
             );
-            // Always build Tier-1 station-backed 360° radiative LUT so days 3-7 & fast startup
-            // still receive curved-Earth horizon & corridor beam transmittance!
             let lut = compute_corridor_radiative_lut(
                 terr,
                 &corridor_state,
                 lat,
                 lon,
                 eval_el,
-                72,
+                if used_nested_grid { 90 } else { 72 },
                 24,
             );
             (Some(cr), Some(sdf), Some(lut))
@@ -406,33 +608,32 @@ impl WeatherEngine {
             .map(|v| v.as_slice())
             .unwrap_or(&[]);
 
-        // Fetch live NOAA GOES-18 (West) / GOES-19 (East) satellite nowcast when within 18h of now
-        let goes_nowcast = fetch_goes_nowcast(
-            lat,
-            lon,
-            target_elev_m as f32,
-            exact_utc,
-            sp_exact.azimuth_deg,
-            sp_exact.apparent_elevation_deg.max(0.5),
-            surface.temp_c as f32,
-            surface.wind_speed_kmh,
-            surface.wind_dir_deg,
-            tropo_now,
-            &self.cache_dir,
-        );
+        let metar_lead_hours = ((exact_utc - Utc::now()).num_minutes() as f32 / 60.0).abs();
+        let extras = SynthesisExtras {
+            goes: goes_nowcast.as_ref(),
+            metar: metar_res.as_ref(),
+            metar_lead_hours,
+            hourly_gate_trans_pct: om.hourly_gate_trans_pct.get(h_idx).copied(),
+            corridor_blocker_km: om
+                .hourly_corridor_blocker_km
+                .get(h_idx)
+                .copied()
+                .flatten(),
+            hrrr_snow_depth_m: hrrr_surface.as_ref().map(|hs| hs.snow_depth_m),
+        };
 
-        let verdict = synthesize_verdict_with_satellite(
+        let verdict = synthesize_verdict_full(
             &surface,
             target_elev_m,
             corridor_ray.as_ref(),
             sky_dome_fire.as_ref(),
             &om.consensus,
             nws_res.as_ref(),
-            None,
-            None,
-            None,
-            None,
-            goes_nowcast.as_ref(),
+            hrrr_surface.as_ref().map(|hs| hs.precip_rate_mm_hr),
+            hrrr_surface.as_ref().map(|hs| hs.is_snow),
+            hrrr_surface.as_ref().map(|hs| hs.wind_gust_kmh),
+            hrrr_surface.as_ref().map(|hs| hs.aod_550),
+            &extras,
         );
 
         let corridor_slab = Some(TroposphericCorridorSlab::from_forecast_with_goes(
@@ -453,11 +654,14 @@ impl WeatherEngine {
             utc_offset_seconds: om.utc_offset_seconds,
             sun_azimuth_deg: sp_exact.azimuth_deg,
             sun_elevation_deg: sp_exact.apparent_elevation_deg,
-            tier: 1,
+            tier,
             fetch_ms: t0.elapsed().as_millis() as u64,
-            used_nested_grid: false,
-            hrrr_cycle: None,
-            hrrr_bracket_count: 0,
+            used_nested_grid: corridor_ray
+                .as_ref()
+                .map(|c| c.used_nested_grid)
+                .unwrap_or(used_nested_grid),
+            hrrr_cycle,
+            hrrr_bracket_count: if hrrr_surface.is_some() { 1 } else { 0 },
             surface,
             hourly: om.target_hourly,
             daily_outlook: om.daily_outlook,
@@ -471,33 +675,32 @@ impl WeatherEngine {
             tropospheric_hourly: om.tropospheric_hourly,
             corridor_slab,
             goes_nowcast,
+            metar: metar_res,
+            hrrr_surface,
+            hrrr_valid_hour,
+            hourly_gate_trans_pct: om.hourly_gate_trans_pct,
+            hourly_corridor_blocker_km: om.hourly_corridor_blocker_km,
             verdict,
         })
     }
 
-    /// **Tier 2 Upgrade**: Enriches a Tier 1 report with live NOAA HRRR 3 km S3 **3-hour bracket**
-    /// (`wrfsfc` + `wrfprs` 9-slab soundings -> `NestedAtmosphericGrid`), re-evaluates `pp-raycast`
+    /// **Tier 2 Upgrade**: Enriches a Tier 1 report with live NOAA HRRR 3 km S3 single-hour
+    /// (`wrfsfc` + `wrfprs` 9-slab sounding -> `NestedAtmosphericGrid`), re-evaluates `pp-raycast`
     /// (`evaluate_corridor_ray` + `evaluate_sky_dome_fire`), and builds the 360° `CorridorRadiativeLut`
-    /// for live GPU alpenglow rendering!
+    /// for live GPU alpenglow rendering (3× faster than legacy 3-hour bracket!).
     pub fn upgrade_to_tier2_hrrr(
         &self,
         mut report: WeatherReport,
         terrain: &HybridTerrain,
     ) -> WeatherReport {
         let t0 = Instant::now();
-        let naive = NaiveDate::parse_from_str(&report.date_str, "%Y-%m-%d")
-            .unwrap_or_else(|_| Utc::now().date_naive());
-        let valid_utc = Utc.from_utc_datetime(&naive.and_hms_opt(0, 0, 0).unwrap())
-            + chrono::Duration::seconds(
-                (report.local_hour as i64) * 3600 - report.utc_offset_seconds as i64,
-            );
+        let valid_utc = report.valid_utc_for_hour(report.local_hour);
 
-        let Ok(bracket) = fetch_hrrr_s3_bracket(report.lat, report.lon, valid_utc, &self.cache_dir)
+        let Ok(hrrr) = fetch_hrrr_s3_corridor(report.lat, report.lon, valid_utc, &self.cache_dir)
         else {
             return report;
         };
 
-        let hrrr = bracket.center;
         let eval_el = report.sun_elevation_deg.max(0.2);
         let mut stations = report.corridor_stations.clone();
         if stations.is_empty() {
@@ -546,8 +749,22 @@ impl WeatherEngine {
             24,
         );
 
-        let hs = &hrrr.origin_surface;
-        report.verdict = synthesize_verdict_with_satellite(
+        let hs = hrrr.origin_surface.clone();
+        let metar_lead_hours = ((valid_utc - Utc::now()).num_minutes() as f32 / 60.0).abs();
+        let h_idx = report.local_hour.min(report.hourly.len().saturating_sub(1));
+        let extras = SynthesisExtras {
+            goes: report.goes_nowcast.as_ref(),
+            metar: report.metar.as_ref(),
+            metar_lead_hours,
+            hourly_gate_trans_pct: report.hourly_gate_trans_pct.get(h_idx).copied(),
+            corridor_blocker_km: report
+                .hourly_corridor_blocker_km
+                .get(h_idx)
+                .copied()
+                .flatten(),
+            hrrr_snow_depth_m: Some(hs.snow_depth_m),
+        };
+        report.verdict = synthesize_verdict_full(
             &report.surface,
             report.target_elev_m,
             Some(&cr),
@@ -558,7 +775,7 @@ impl WeatherEngine {
             Some(hs.is_snow),
             Some(hs.wind_gust_kmh),
             Some(hs.aod_550),
-            report.goes_nowcast.as_ref(),
+            &extras,
         );
         let tropo_now = report.tropospheric_levels_for_hour(report.local_hour);
         report.corridor_slab = Some(TroposphericCorridorSlab::from_forecast_with_goes(
@@ -575,7 +792,9 @@ impl WeatherEngine {
         report.sky_dome_fire = Some(sdf);
         report.corridor_lut = Some(lut);
         report.hrrr_cycle = Some(hrrr.cycle_tag);
-        report.hrrr_bracket_count = bracket.bracket_hours_utc.len();
+        report.hrrr_bracket_count = 1;
+        report.hrrr_surface = Some(hs);
+        report.hrrr_valid_hour = Some(report.local_hour);
         report.tier = 2;
         report.fetch_ms += t0.elapsed().as_millis() as u64;
         report
@@ -826,6 +1045,7 @@ mod tests {
             freezing_level_m: 2950.0,
             cape_jkg: 0.0,
             pbl_height_m: 1100.0,
+            ..Default::default()
         }];
         let nws = NwsForecastSummary {
             office: "HNX".into(),
@@ -905,5 +1125,101 @@ mod tests {
         assert!(windows[0].is_bust);
         assert!(windows[0].light_score <= 22);
         assert!(windows[0].phenomenon.contains("Rain"));
+    }
+
+    #[test]
+    fn test_full_24h_scrubbing_preserves_corridor_gates_and_aod() {
+        let mut hourly = Vec::with_capacity(24);
+        for h in 0..24 {
+            hourly.push(HourlySurfacePoint {
+                time_iso: format!("2026-12-03T{:02}:00", h),
+                cloud_total_pct: 42.0,
+                cloud_low_pct: 12.0,
+                cloud_mid_pct: 28.0,
+                cloud_high_pct: 48.0,
+                rh_pct: 55.0,
+                visibility_m: 28_000.0,
+                aod_550: if h == 17 { 1.10 } else { 0.08 },
+                pm2_5_ugm3: if h == 17 { 95.0 } else { 5.0 },
+                us_aqi: if h == 17 { 172 } else { 22 },
+                ..Default::default()
+            });
+        }
+        let mut gate_pcts = vec![85.0f32; 24];
+        gate_pcts[8] = 14.0; // Blocked eastern horizon wall at 08:00 (9 hours away from local_hour=17!)
+        let mut blockers = vec![None; 24];
+        blockers[8] = Some(46.0);
+
+        let consensus = ModelConsensus {
+            model_names: vec!["HRRR/Best".into(), "ECMWF IFS".into()],
+            cloud_total_pcts: vec![42.0, 40.0],
+            cloud_low_pcts: vec![12.0, 10.0],
+            cloud_mid_pcts: vec![28.0, 26.0],
+            cloud_high_pcts: vec![48.0, 46.0],
+            precip_mm_vals: vec![0.0, 0.0],
+            spread_cloud_pct: 4.0,
+            ..Default::default()
+        };
+        let surface = hourly[16].clone();
+        let verdict = synthesize_verdict(&surface, 2690.0, None, None, &consensus, None, None, None, None, None);
+
+        let report = WeatherReport {
+            lat: 37.7459,
+            lon: -119.5332,
+            target_elev_m: 2690.0,
+            date_str: "2026-12-03".into(),
+            local_hour: 16,
+            utc_offset_seconds: -28800,
+            sun_azimuth_deg: 242.0,
+            sun_elevation_deg: 4.5,
+            tier: 2,
+            fetch_ms: 1200,
+            used_nested_grid: true,
+            hrrr_cycle: Some("20261203_18z".into()),
+            hrrr_bracket_count: 1,
+            surface,
+            hourly,
+            daily_outlook: Vec::new(),
+            seven_day_light_windows: Vec::new(),
+            consensus,
+            nws: None,
+            corridor_ray: None,
+            sky_dome_fire: None,
+            corridor_lut: None,
+            corridor_stations: Vec::new(),
+            tropospheric_hourly: Vec::new(),
+            corridor_slab: None,
+            goes_nowcast: None,
+            metar: None,
+            hrrr_surface: None,
+            hrrr_valid_hour: Some(16),
+            hourly_gate_trans_pct: gate_pcts,
+            hourly_corridor_blocker_km: blockers,
+            verdict,
+        };
+
+        // Scrubbing far from report.local_hour (08:00 vs 16:00) MUST still see the 14% blocked gate at 46 km!
+        let (_, v_blocked) = report.verdict_for_hour_with_sat(8, false);
+        let (_, v_open) = report.verdict_for_hour_with_sat(12, false);
+        assert!(
+            v_blocked.why_score.horizon_gate_pct + 20 < v_open.why_score.horizon_gate_pct,
+            "Scrubbing to blocked 08:00 gate should sharply drop transmittance ({}% vs open {}%)",
+            v_blocked.why_score.horizon_gate_pct,
+            v_open.why_score.horizon_gate_pct
+        );
+        assert!(
+            v_blocked.why_score.primary_driver.contains("46 km"),
+            "Expected corridor blocker callout in primary_driver, got '{}'",
+            v_blocked.why_score.primary_driver
+        );
+
+        // Scrubbing to smoky 17:00 MUST pick up real hourly AOD=1.10 / PM2.5=95 instead of hardcoded 0.09!
+        let (_, v_smoke) = report.verdict_for_hour_with_sat(17, false);
+        assert!(
+            v_smoke.visual_state.aod_550 >= 1.0,
+            "Expected real hourly AOD 1.10, got {:.2}",
+            v_smoke.visual_state.aod_550
+        );
+        assert!(v_smoke.light_quality_score + 15 < v_open.light_quality_score);
     }
 }

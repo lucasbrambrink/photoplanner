@@ -841,6 +841,189 @@ pub fn score_day_light_window(
     }
 }
 
+/// Key photographic milestone tagged along the 5-minute Sunrise / Sunset light-quality curve.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum PeakMomentKind {
+    None,
+    TrueFirstLight,
+    GoldenPeak,
+    TrueRidgeCutoff,
+    SkyFirePeak,
+    AlpenglowPeak,
+}
+
+impl PeakMomentKind {
+    pub fn short_label(self) -> &'static str {
+        match self {
+            Self::None => "",
+            Self::TrueFirstLight => "1st Light",
+            Self::GoldenPeak => "Golden Peak",
+            Self::TrueRidgeCutoff => "Ridge Cutoff",
+            Self::SkyFirePeak => "Sky Fire",
+            Self::AlpenglowPeak => "Alpenglow",
+        }
+    }
+}
+
+/// One 5-minute sample along the Sunrise or Sunset golden/alpenglow light-quality curve (`-45m .. +45m`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PeakCurvePoint {
+    pub local_hour: f32,
+    pub offset_min: i16,
+    pub sun_el_deg: f32,
+    /// Photographic light quality score (`0..=100`) at this exact 5-minute timestamp.
+    pub score: u8,
+    /// Direct terrain illumination score (`0..=100`) vs post-sunset overhead sky-fire score (`0..=100`).
+    pub terrain_light_pct: u8,
+    pub sky_fire_pct: u8,
+    pub milestone: PeakMomentKind,
+}
+
+/// Evaluates a 5-minute resolution light-quality curve (`-45 min .. +45 min`, 19 points) around
+/// Sunrise or Sunset, coupling real solar elevation, 3D terrain ridge cutoff (`true_cutoff_h` /
+/// `true_first_light_h`), horizon corridor gate transmittance (`0..100%`), overhead high/mid cloud
+/// canvas (`0..100%`), and curved-Earth post-sunset cloud illumination geometry (`R_earth * (sec(dip) - 1)`).
+#[allow(clippy::too_many_arguments)]
+pub fn compute_five_minute_light_curve(
+    phase: LightPhase,
+    official_event_h: f32,
+    true_terrain_event_h: Option<f32>,
+    gate_trans_pct: f32,
+    cloud_low_pct: f32,
+    cloud_mid_pct: f32,
+    cloud_high_pct: f32,
+    precip_mm_hr: f32,
+    aod_550: f32,
+) -> Vec<PeakCurvePoint> {
+    let gate = (gate_trans_pct / 100.0).clamp(0.02, 1.0);
+    let low = (cloud_low_pct / 100.0).clamp(0.0, 1.0);
+    let mid = cloud_mid_pct.clamp(0.0, 100.0);
+    let high = cloud_high_pct.clamp(0.0, 100.0);
+    let high_opt = if (22.0..=78.0).contains(&high) {
+        1.0 - ((high - 48.0).abs() / 36.0).clamp(0.0, 0.72)
+    } else if high > 78.0 {
+        0.55
+    } else {
+        (high / 22.0) * 0.42
+    };
+    let mid_opt = if (15.0..=58.0).contains(&mid) {
+        1.0 - ((mid - 34.0).abs() / 32.0).clamp(0.0, 0.75)
+    } else if mid > 58.0 {
+        (1.0 - (mid - 58.0) / 52.0).clamp(0.08, 0.55)
+    } else {
+        (mid / 15.0) * 0.30
+    };
+    let canvas_high = (high_opt * (1.0 - (low - 0.25).max(0.0) * 0.85)).clamp(0.0, 1.0);
+    let canvas_mid = (mid_opt * (1.0 - (low - 0.25).max(0.0) * 0.75)).clamp(0.0, 1.0);
+    let precip_damp = (1.0 - (precip_mm_hr / 1.8).clamp(0.0, 0.85)).clamp(0.15, 1.0);
+    let smoke_boost = if (0.22..=0.52).contains(&aod_550) {
+        1.08
+    } else if aod_550 >= 0.75 {
+        0.65
+    } else {
+        1.0
+    };
+
+    // Mid-latitude solar elevation rate near horizon (~0.175 deg/min)
+    let deg_per_min = 0.175f32;
+    let terrain_h = true_terrain_event_h.unwrap_or(official_event_h);
+    let mut pts = Vec::with_capacity(19);
+
+    for step in -9i16..=9i16 {
+        let off_min = step * 5;
+        let hr = (official_event_h + off_min as f32 / 60.0).clamp(0.0, 23.95);
+        let sun_el = match phase {
+            LightPhase::Sunrise => off_min as f32 * deg_per_min,
+            LightPhase::Sunset => -off_min as f32 * deg_per_min,
+        };
+
+        // 1. Direct terrain golden-hour light (zero once sun dips below true 3D ridge cutoff!)
+        let above_ridge = match phase {
+            LightPhase::Sunrise => hr >= terrain_h - 0.03,
+            LightPhase::Sunset => hr <= terrain_h + 0.03,
+        };
+        let golden_angle_w = if sun_el > -0.2 && above_ridge {
+            // Peaks cleanly around +1.5..+5.5° solar elevation
+            let peak = (1.0 - ((sun_el - 3.2).abs() / 6.8).clamp(0.0, 1.0)).powf(0.8);
+            (0.22 + 0.78 * peak).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let terrain_light = (golden_angle_w * gate * (1.0 - low * 0.55) * precip_damp * smoke_boost)
+            .clamp(0.0, 1.0);
+
+        // 2. Overhead Sky-Fire & Post-Sunset / Pre-Sunrise Alpenglow (curved-Earth cloud illumination!)
+        // High cirrus (~9.5 km ASL) catches direct solar beam down to ~-3.1° dip (~+10..+16 min post-sunset);
+        // Mid altocumulus (~4.5 km ASL) catches crimson beam around -1.8°..+1.5° dip!
+        let mid_fire_win = (1.0 - ((sun_el - 0.1).abs() / 2.6).clamp(0.0, 1.0)).powf(1.1);
+        let high_fire_win = (1.0 - ((sun_el + 1.55).abs() / 2.6).clamp(0.0, 1.0)).powf(1.1);
+        let sky_fire = ((canvas_mid * mid_fire_win * 0.62 + canvas_high * high_fire_win * 0.92)
+            * gate
+            * precip_damp
+            * smoke_boost)
+            .clamp(0.0, 1.0);
+
+        // Combined photographic quality at this 5-minute step:
+        // Either direct golden terrain light OR vivid post-sunset overhead fire can carry a peak!
+        let base_peak = (terrain_light * 74.0).max(sky_fire * 92.0);
+        let synergy = (terrain_light.min(sky_fire) * 18.0) + (terrain_light * 10.0 * sky_fire);
+        let raw_score = (6.0 + base_peak + synergy).clamp(4.0, 99.0);
+
+        pts.push(PeakCurvePoint {
+            local_hour: hr,
+            offset_min: off_min,
+            sun_el_deg: (sun_el * 10.0).round() / 10.0,
+            score: raw_score.round() as u8,
+            terrain_light_pct: (terrain_light * 100.0).round() as u8,
+            sky_fire_pct: (sky_fire * 100.0).round() as u8,
+            milestone: PeakMomentKind::None,
+        });
+    }
+
+    // Tag key photographic milestones cleanly (prefer distinct non-overlapping points)
+    if let Some((idx, _)) = pts
+        .iter()
+        .enumerate()
+        .min_by(|(_, a), (_, b)| {
+            (a.local_hour - terrain_h)
+                .abs()
+                .total_cmp(&(b.local_hour - terrain_h).abs())
+        })
+    {
+        pts[idx].milestone = match phase {
+            LightPhase::Sunrise => PeakMomentKind::TrueFirstLight,
+            LightPhase::Sunset => PeakMomentKind::TrueRidgeCutoff,
+        };
+    }
+
+    if let Some((idx, _)) = pts
+        .iter()
+        .enumerate()
+        .filter(|(_, p)| p.terrain_light_pct >= 25)
+        .max_by_key(|(_, p)| p.terrain_light_pct)
+    {
+        if pts[idx].milestone == PeakMomentKind::None {
+            pts[idx].milestone = PeakMomentKind::GoldenPeak;
+        }
+    }
+
+    if let Some((idx, _)) = pts
+        .iter()
+        .enumerate()
+        .filter(|(_, p)| p.sky_fire_pct >= 28)
+        .max_by_key(|(_, p)| p.sky_fire_pct)
+    {
+        let is_post_or_pre_alpenglow = pts[idx].sun_el_deg < -0.5;
+        pts[idx].milestone = if is_post_or_pre_alpenglow {
+            PeakMomentKind::AlpenglowPeak
+        } else {
+            PeakMomentKind::SkyFirePeak
+        };
+    }
+
+    pts
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -969,5 +1152,43 @@ mod tests {
             clearing_burner.phenomenon
         );
         assert!(clearing_burner.horizon_gate_open_pct >= 80.0);
+    }
+
+    #[test]
+    fn test_five_minute_peak_curve_identifies_post_sunset_alpenglow_peak() {
+        let curve = compute_five_minute_light_curve(
+            LightPhase::Sunset,
+            18.5,
+            Some(18.25),
+            88.0,
+            10.0,
+            34.0,
+            58.0,
+            0.0,
+            0.09,
+        );
+        assert_eq!(curve.len(), 19, "Expected -45m..+45m at 5-minute steps");
+        let peak = curve
+            .iter()
+            .max_by_key(|p| p.score)
+            .expect("curve non-empty");
+        assert!(
+            peak.offset_min >= -15 && peak.offset_min <= 20,
+            "With open 88% horizon gate and 58% high cirrus, peak fire should occur near/after sunset (-15..+20m), got {}m (score {})",
+            peak.offset_min,
+            peak.score
+        );
+        assert!(
+            peak.score >= 70,
+            "Expected vibrant alpenglow peak >= 70, got {}",
+            peak.score
+        );
+        assert!(
+            curve.iter().any(|p| matches!(
+                p.milestone,
+                PeakMomentKind::SkyFirePeak | PeakMomentKind::AlpenglowPeak | PeakMomentKind::GoldenPeak
+            )),
+            "Expected golden/alpenglow/sky-fire milestone in curve"
+        );
     }
 }
