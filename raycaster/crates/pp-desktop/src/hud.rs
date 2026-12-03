@@ -2998,12 +2998,33 @@ fn draw_interactive_mini_3d_cone(
     // Pre-project all 28×28 terrain grid vertices once (`784` points)
     let proj_grid: Vec<Option<(Pos2, f32)>> = mini.grid_pts.iter().map(|&pt| project(pt)).collect();
 
+    // Helpers to append raw GPU triangles & zero-miter 2-point line quads (100% immune to acute miter spikes!)
+    let push_tri = |mesh: &mut egui::Mesh, a: Pos2, b: Pos2, c: Pos2, color: Color32| {
+        let base = mesh.vertices.len() as u32;
+        let uv = egui::epaint::WHITE_UV;
+        mesh.vertices.push(egui::epaint::Vertex { pos: a, uv, color });
+        mesh.vertices.push(egui::epaint::Vertex { pos: b, uv, color });
+        mesh.vertices.push(egui::epaint::Vertex { pos: c, uv, color });
+        mesh.add_triangle(base, base + 1, base + 2);
+    };
+    let push_seg_quad = |mesh: &mut egui::Mesh, a: Pos2, b: Pos2, half_w: f32, color: Color32| {
+        let d = b - a;
+        let len = d.length();
+        if len < 0.25 {
+            return;
+        }
+        let n = Vec2::new(-d.y / len, d.x / len) * half_w;
+        push_tri(mesh, a - n, b - n, b + n, color);
+        push_tri(mesh, a - n, b + n, a + n, color);
+    };
+
     // 1. Subtle 3D Topographic Base Plinth Skirts on front-facing edges of the diorama cube
     let g = mini.grid_res;
     let base_y = -0.06_f32;
     let plinth_col = Color32::from_rgba_unmultiplied(18, 27, 45, 225);
-    let plinth_edge = Stroke::new(0.6, Color32::from_rgba_unmultiplied(71, 85, 105, 120));
-    let draw_skirt = |p: &egui::Painter, indices: &[usize]| {
+    let plinth_edge_col = Color32::from_rgba_unmultiplied(71, 85, 105, 120);
+    let mut terrain_mesh = egui::Mesh::default();
+    let mut draw_skirt = |indices: &[usize]| {
         for pair in indices.windows(2) {
             let a = mini.grid_pts[pair[0]];
             let b = mini.grid_pts[pair[1]];
@@ -3013,28 +3034,25 @@ fn draw_interactive_mini_3d_cone(
                 project([b[0], base_y, b[2]]),
                 project([a[0], base_y, a[2]]),
             ) {
-                p.add(egui::Shape::convex_polygon(
-                    vec![pa, pb, pc, pd],
-                    plinth_col,
-                    Stroke::NONE,
-                ));
-                p.line_segment([pc, pd], plinth_edge);
+                push_tri(&mut terrain_mesh, pa, pb, pc, plinth_col);
+                push_tri(&mut terrain_mesh, pa, pc, pd, plinth_col);
+                push_seg_quad(&mut terrain_mesh, pc, pd, 0.35, plinth_edge_col);
             }
         }
     };
     if cam_pos[2] > 0.0 {
         let south_edge: Vec<usize> = (0..g).map(|c| (g - 1) * g + c).collect();
-        draw_skirt(&p, &south_edge);
+        draw_skirt(&south_edge);
     } else {
         let north_edge: Vec<usize> = (0..g).collect();
-        draw_skirt(&p, &north_edge);
+        draw_skirt(&north_edge);
     }
     if cam_pos[0] > 0.0 {
         let east_edge: Vec<usize> = (0..g).map(|r| r * g + (g - 1)).collect();
-        draw_skirt(&p, &east_edge);
+        draw_skirt(&east_edge);
     } else {
         let west_edge: Vec<usize> = (0..g).map(|r| r * g).collect();
-        draw_skirt(&p, &west_edge);
+        draw_skirt(&west_edge);
     }
 
     // 2. Painter's-algorithm Z-sorted 3D Terrain Mesh with Visible Light-Cone Ground Paint!
@@ -3054,7 +3072,7 @@ fn draw_interactive_mini_3d_cone(
         .collect();
     order.sort_by(|a, b| b.1.total_cmp(&a.1));
 
-    let wire_stroke = Stroke::new(0.4, Color32::from_rgba_unmultiplied(15, 23, 42, 42));
+    let wire_col = Color32::from_rgba_unmultiplied(15, 23, 42, 54);
     for (ci, _) in order {
         let cell = mini.cells[ci];
         let (Some((p0, _)), Some((p1, _)), Some((p2, _)), Some((p3, _))) = (
@@ -3107,11 +3125,14 @@ fn draw_interactive_mini_3d_cone(
             )
         };
 
-        p.add(egui::Shape::convex_polygon(
-            vec![p0, p1, p2, p3],
-            fill,
-            wire_stroke,
-        ));
+        // Split quad cleanly into 2 raw GPU triangles + Z-occluded zero-miter topographic grid edges
+        push_tri(&mut terrain_mesh, p0, p1, p2, fill);
+        push_tri(&mut terrain_mesh, p0, p2, p3, fill);
+        push_seg_quad(&mut terrain_mesh, p0, p1, 0.28, wire_col);
+        push_seg_quad(&mut terrain_mesh, p0, p3, 0.28, wire_col);
+    }
+    if !terrain_mesh.is_empty() {
+        p.add(egui::Shape::mesh(terrain_mesh));
     }
 
     // 3. Miniature Golden Gate Bridge wireframe (International Orange) when in SF diorama!
@@ -3126,6 +3147,9 @@ fn draw_interactive_mini_3d_cone(
 
     // 4. Translucent Terrain-Clipped 3D Light-Cone Walls, 4 Corner Rays & Ground-Strike Outline!
     if let Some((po, _)) = project(mini.origin_norm) {
+        let mut cone_mesh = egui::Mesh::default();
+        let mut cone_rim_segs: Vec<([Pos2; 2], Stroke)> = Vec::new();
+        let mut cone_corner_segs: Vec<([Pos2; 2], Stroke)> = Vec::new();
         for cone in &mini.cones {
             let rgb = NESTED_CONE_COLORS_RGB[(cone.slot_idx as usize).min(2)];
             let r8 = (rgb[0] * 255.0) as u8;
@@ -3150,7 +3174,7 @@ fn draw_interactive_mini_3d_cone(
             let proj_perim: Vec<Option<(Pos2, f32)>> =
                 cone.perim_pts.iter().map(|&pt| project(pt)).collect();
 
-            // Translucent terrain-clipped frustum wall fans + ground-strike rim
+            // Translucent terrain-clipped frustum wall fans (raw triangles -> zero acute feather spikes!)
             for i in 0..n {
                 let j = (i + 1) % n;
                 let a3 = cone.perim_pts[i];
@@ -3163,13 +3187,9 @@ fn draw_interactive_mini_3d_cone(
                     continue;
                 }
                 if let (Some((pa, _)), Some((pb, _))) = (proj_perim[i], proj_perim[j]) {
-                    p.add(egui::Shape::convex_polygon(
-                        vec![po, pa, pb],
-                        wall_fill,
-                        Stroke::NONE,
-                    ));
+                    push_tri(&mut cone_mesh, po, pa, pb, wall_fill);
                     if cone.perim_hit[i] || cone.perim_hit[j] || cone.is_primary {
-                        p.line_segment([pa, pb], rim_stroke);
+                        cone_rim_segs.push(([pa, pb], rim_stroke));
                     }
                 }
             }
@@ -3177,9 +3197,18 @@ fn draw_interactive_mini_3d_cone(
             // 4 crisp corner rays stopping cleanly on the terrain surface
             for &ci in &cone.corner_idx {
                 if let Some((pc, _)) = proj_perim.get(ci).copied().flatten() {
-                    p.line_segment([po, pc], corner_stroke);
+                    cone_corner_segs.push(([po, pc], corner_stroke));
                 }
             }
+        }
+        if !cone_mesh.is_empty() {
+            p.add(egui::Shape::mesh(cone_mesh));
+        }
+        for (seg, st) in cone_rim_segs {
+            p.line_segment(seg, st);
+        }
+        for (seg, st) in cone_corner_segs {
+            p.line_segment(seg, st);
         }
 
         // 5. Center Sightline (`O -> aim_hit`), Tripod Pin (`O`), and Target Crosshair (`T`)
