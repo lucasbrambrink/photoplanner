@@ -289,27 +289,38 @@ impl TroposphericCorridorSlab {
                     }
                 }
 
-                // Fuse live advected GOES-18 / GOES-19 satellite corridor layers into 3D GPU slab!
+                // Fuse live advected GOES-18 / GOES-19 satellite corridor layers into 3D GPU slab.
+                // Physical law: a top-down IR satellite CANNOT see under an opaque high/mid deck
+                // (`s_high >= 0.50`) or erase an active precipitating surface storm!
+                let active_precip = visual.rain_intensity.max(visual.snow_intensity);
                 if let Some((sw, (s_low, s_mid, s_high))) = sat_layers {
                     let f_low = smoothstep(80.0, 420.0, z_m) * (1.0 - smoothstep(1600.0, 2500.0, z_m));
                     let f_mid = smoothstep(2600.0, 3400.0, z_m) * (1.0 - smoothstep(5500.0, 6600.0, z_m));
                     let f_high = smoothstep(7000.0, 7900.0, z_m) * (1.0 - smoothstep(10_600.0, 11_800.0, z_m));
                     let sat_liq = (s_low * f_low * 0.92).max(s_mid * f_mid * 0.68);
                     let sat_ice = (s_high * f_high * 0.85).max(s_mid * f_mid * 0.35);
-                    let blend = (sw * 0.88).clamp(0.0, 0.78);
-                    liq = liq * (1.0 - blend) + sat_liq * blend;
-                    ice = ice * (1.0 - blend) + sat_ice * blend;
+                    let upper_occludes = smoothstep(0.35, 0.72, s_high.max(s_mid * 0.85));
+                    let precip_guard = smoothstep(0.05, 0.18, active_precip);
+                    let liq_blend = (sw * 0.88 * (1.0 - upper_occludes) * (1.0 - precip_guard)).clamp(0.0, 0.78);
+                    let ice_blend = (sw * 0.88).clamp(0.0, 0.78);
+                    liq = liq * (1.0 - liq_blend) + sat_liq * liq_blend;
+                    ice = ice * (1.0 - ice_blend) + sat_ice * ice_blend;
                 }
 
-                // Ensure active NWS-fused rain/snow at origin is never starved of near-field nimbostratus!
+                // Enforce physically solid continuous nimbostratus ceiling during active rain/snow
+                // or solid overcast (`cloud_low >= 0.82`) so blue skies NEVER appear while snow falls!
                 let (v_liq, v_ice) =
                     visual_state_density_at_alt(visual, target_elev_m, d_km, z_m);
-                let precip_floor_w =
-                    (visual.rain_intensity.max(visual.snow_intensity) * (1.0 - smoothstep(15.0, 65.0, d_km)))
-                        .clamp(0.0, 0.85);
-                if precip_floor_w > 0.05 {
-                    liq = liq.max(v_liq * precip_floor_w);
-                    ice = ice.max(v_ice * precip_floor_w);
+                let overcast_floor = if active_precip > 0.06 {
+                    (0.84 + active_precip * 0.16).clamp(0.84, 1.0)
+                } else if visual.cloud_low >= 0.80 || visual.storm_darkening >= 0.68 {
+                    (0.74 + (visual.cloud_low - 0.80).max(0.0) * 1.2).clamp(0.74, 0.96)
+                } else {
+                    0.0
+                };
+                if overcast_floor > 0.05 {
+                    liq = liq.max(v_liq * overcast_floor);
+                    ice = ice.max(v_ice * overcast_floor);
                 }
 
                 let idx = iy * SLAB_DIST_BINS + ix;

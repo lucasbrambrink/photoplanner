@@ -1240,9 +1240,9 @@ struct LocationLoadTracker {
 impl LocationLoadTracker {
     const HOLD_AT_COMPLETE_S: f32 = 0.28;
     const FADE_DURATION_S: f32 = 0.42;
-    /// Generous offline/stalled-network safety ceiling once terrain is uploaded so full Tier-2
-    /// weather + snowpack + HRRR + 3D clouds finish before rendering and revealing the scene.
-    const NETWORK_SAFETY_TIMEOUT_S: f32 = 45.0;
+    /// Offline/slow-network safety ceiling once terrain is uploaded so the user is never trapped
+    /// waiting endlessly on a slow connection.
+    const NETWORK_SAFETY_TIMEOUT_S: f32 = 15.0;
 
     fn new(now: Instant, is_initial_launch: bool) -> Self {
         Self {
@@ -2484,25 +2484,33 @@ impl PhotoPlannerApp {
             ctx_w.request_repaint();
         });
 
-        // Thread 2: 1m USGS 3DEP LiDAR core + HybridTerrain (streams concurrently with Weather!)
+        // Thread 2: Stream AWS Terrarium 10m + ESRI/USGS imagery IN PARALLEL with SRTM + 3DEP 1m LiDAR
+        // so fast Terrarium/ESRI tiles NEVER wait behind slow 16 MB USGS 3DEP GeoTIFF downloads!
         std::thread::spawn(move || {
-            let srtm_dir = default_srtm_cache_dir();
-            let terrain = Arc::new(open_terrain_for_location(
-                lat,
-                lon,
-                DEFAULT_TERRAIN_SPAN_M,
-                &srtm_dir,
-            ));
-            // Hand terrain to Thread 1 immediately so `pp-raycast` LUT runs in parallel with mesh tessellation!
-            let _ = terr_tx.send(Some(Arc::clone(&terrain)));
-
-            let scene = Arc::new(build_streamed_terrain_scene_data(
-                lat,
-                lon,
-                DEFAULT_TERRAIN_SPAN_M,
-                &tile_cache,
-                Some(&terrain),
-            ));
+            let (terrain, scene) = std::thread::scope(|s| {
+                let h_terr = s.spawn(|| {
+                    let srtm_dir = default_srtm_cache_dir();
+                    let t = Arc::new(open_terrain_for_location(
+                        lat,
+                        lon,
+                        DEFAULT_TERRAIN_SPAN_M,
+                        &srtm_dir,
+                    ));
+                    // Hand terrain to Weather thread immediately so `pp-raycast` LUT runs concurrently!
+                    let _ = terr_tx.send(Some(Arc::clone(&t)));
+                    t
+                });
+                let h_scene = s.spawn(|| {
+                    Arc::new(build_streamed_terrain_scene_data(
+                        lat,
+                        lon,
+                        DEFAULT_TERRAIN_SPAN_M,
+                        &tile_cache,
+                        None,
+                    ))
+                });
+                (h_terr.join().unwrap(), h_scene.join().unwrap())
+            });
             let _ = tx.send(BgMessage::TerrainReady {
                 req_id,
                 terrain,
@@ -5211,11 +5219,11 @@ mod tests {
             "Overlay must disappear completely after fade-out to preserve 0% idle"
         );
 
-        // Safety timeout: keep waiting at 20s so full Tier-2 weather + snowpack + clouds load
-        // before rendering; only unlock safety ceiling if a network call stalls > 45s.
+        // Safety timeout: keep waiting at 10s so full Tier-2 weather + snowpack + clouds load
+        // before rendering; unlock safety ceiling if a network call stalls > 15s.
         let mut lt_slow = LocationLoadTracker::new(t0, false);
         lt_slow.mark_terrain_done(t0 + std::time::Duration::from_secs(1));
-        assert!(!lt_slow.is_pre_render_ready(t0 + std::time::Duration::from_secs(20)));
-        assert!(lt_slow.is_pre_render_ready(t0 + std::time::Duration::from_secs(46)));
+        assert!(!lt_slow.is_pre_render_ready(t0 + std::time::Duration::from_secs(10)));
+        assert!(lt_slow.is_pre_render_ready(t0 + std::time::Duration::from_secs(16)));
     }
 }

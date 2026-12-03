@@ -173,12 +173,14 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     var horizon = mix(vec3<f32>(0.012, 0.020, 0.044), horiz_day_gold, day_fac);
     horizon = mix(horizon, horiz_twi, twilight * 0.65 * (1.0 - overcast * 0.85));
 
-    // Overcast/storm background atmospheric scattering turns dim cool winter slate-grey (exact match to terrain mist!)
+    // Overcast/storm background atmospheric scattering turns true neutral cool winter cloud-deck grey
+    // (zero cobalt Rayleigh blue leaking through snowstorms or 100% overcast ceilings!)
     let winter_dim = clamp(precip_amt * 0.85 + (1.0 - low_sun_dim) * 0.55, 0.0, 1.0);
-    let storm_zenith = mix(vec3<f32>(0.068, 0.084, 0.118), vec3<f32>(0.036, 0.046, 0.068), winter_dim) * (0.18 + 0.82 * day_fac);
-    let storm_horiz = mix(vec3<f32>(0.135, 0.160, 0.205), vec3<f32>(0.082, 0.100, 0.138), winter_dim) * (0.18 + 0.82 * day_fac);
-    zenith = mix(zenith, storm_zenith, overcast * 0.94);
-    horizon = mix(horizon, storm_horiz, overcast * 0.95);
+    let storm_zenith = mix(vec3<f32>(0.118, 0.124, 0.134), vec3<f32>(0.068, 0.072, 0.080), winter_dim) * (0.18 + 0.82 * day_fac);
+    let storm_horiz = mix(vec3<f32>(0.215, 0.222, 0.232), vec3<f32>(0.138, 0.144, 0.154), winter_dim) * (0.18 + 0.82 * day_fac);
+    let overcast_full = smoothstep(0.0, 0.88, overcast);
+    zenith = mix(zenith, storm_zenith, overcast_full);
+    horizon = mix(horizon, storm_horiz, overcast_full);
 
     // Crisp Rayleigh horizon curve
     let h_curve = pow(1.0 - up, 4.4);
