@@ -860,12 +860,16 @@
       "n_unique_events": 139
     },
     "inversion_clearance": {
-      "w0": 0.13849,
-      "w1": 1.05407,
+      "w0": 0.0,
+      "w1": 1.0,
       "sigma_base_ft": 280.0,
       "sigma_lead_ft": 140.0,
       "l2_penalty": 1.2,
-      "n_train": 84
+      "n_train": 84,
+      "n_unique_events": 21,
+      "physics_prior_shrunk": true,
+      "use_physics_fallback": true,
+      "skill_gate_note": "21-event LSO CV logistic fit failed OOS skill gate (LSO Brier 0.1847 vs raw 0.1667, accuracy 72.6% vs 83.3%); serving unbiased Gaussian survival physics prior (w0=0.0, w1=1.0)."
     }
   }
 }

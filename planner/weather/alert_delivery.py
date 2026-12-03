@@ -29,6 +29,7 @@ from .alert_engine import (
     evaluate_watchlist_rule_live,
     list_watchlist_rules,
     mark_watchlist_notified,
+    was_watchlist_notified,
 )
 
 
@@ -95,9 +96,9 @@ def build_alert_message(
             if v.get("name")
         )
         text_lines = [
-            f"LightFinder Calibrated Light Alert ({decision})",
+            f"LightFinder Light Archetype Alert ({decision})",
             f"Spot: {spot_name} ({date_str} · {phase_label})",
-            f"Matched Light Archetype: {matched_arch_name} ({comb_val:.0f}% target odds)",
+            f"Matched Light Archetype: {matched_arch_name} ({comb_val:.0f}% model-derived archetype score)",
         ]
         if viable_summary:
             text_lines.append(f"Viable Scenarios (≥20%): {viable_summary}")
@@ -138,13 +139,13 @@ def build_alert_message(
 <body style="margin:0;padding:24px;background:#0a0f1a;color:#f1f5f9;font-family:system-ui,-apple-system,Segoe UI,Roboto,sans-serif;">
   <div style="max-width:560px;margin:0 auto;background:#111827;border:1px solid #24324a;border-radius:14px;padding:22px;">
     <div style="font-size:11px;font-weight:700;letter-spacing:0.09em;text-transform:uppercase;color:#f59e0b;">
-      LightFinder · Calibrated {html.escape(decision)} Alert
+      LightFinder · Archetype {html.escape(decision)} Alert
     </div>
     <h1 style="margin:6px 0 8px;font-size:20px;color:#f8fafc;">{html.escape(spot_name)} — {html.escape(phase_label)}</h1>
     <p style="margin:0 0 14px;font-size:13px;color:#94a3b8;">{html.escape(date_str)} · {html.escape(matched_arch_name)}</p>
     <div style="background:#162033;border:1px solid #24324a;border-radius:10px;padding:14px;margin-bottom:14px;">
       <div style="font-size:24px;font-weight:800;color:#fde68a;">{comb_val:.0f}% {html.escape(matched_arch_name)}</div>
-      <div style="font-size:12px;color:#94a3b8;margin-top:4px;">Corridor Beam: P50 {p50:.0f}% (P10 {p10:.0f}% – P90 {p90:.0f}%)</div>
+      <div style="font-size:12px;color:#94a3b8;margin-top:4px;">Calibrated Corridor Beam: P50 {p50:.0f}% (P10 {p10:.0f}% – P90 {p90:.0f}%)</div>
       {viable_html}
     </div>{ref_html}
     <p style="margin:0 0 18px;font-size:14px;line-height:1.5;color:#e2e8f0;">{html.escape(reason)}</p>
@@ -364,7 +365,7 @@ def dispatch_due_alerts(
     evaluator_fn: Any = None,
 ) -> dict[str, Any]:
     """
-    Evaluates all enabled watchlists, deduplicates already-notified `(rule_id, date, phase)`
+    Evaluates all enabled watchlists, deduplicates already-notified `(rule_id, spot_id, date, phase)`
     alerts, and delivers `TRIGGER` (and optionally `WATCH`) alerts.
     """
     from . import alert_engine as _ae
@@ -382,14 +383,20 @@ def dispatch_due_alerts(
         evals = eval_fn(rule, date_str=date_str)
         for ev in evals:
             ev_phase = str(ev.get("phase") or rule.get("phase") or "sunset").lower()
+            ev_spot_id = str(ev.get("spot_id") or "")
             decision = str(ev.get("decision") or "SUPPRESS").upper()
             if decision not in allowed_decisions:
                 suppressed.append({"rule_id": rule["id"], "spot_name": ev.get("spot_name"), "decision": decision})
                 continue
             if (
                 not dry_run
-                and rule.get("last_notified_date") == date_str
-                and (rule.get("last_notified_phase") or "").lower() == ev_phase
+                and was_watchlist_notified(
+                    rule["id"],
+                    date_str,
+                    ev_phase,
+                    spot_id=ev_spot_id,
+                    db_path=resolved_db,
+                )
             ):
                 skipped_dedup.append(rule["id"])
                 continue
@@ -397,8 +404,14 @@ def dispatch_due_alerts(
                 rule, ev, date_str=date_str, base_url=base_url, dry_run=dry_run
             )
             if outcome["delivered"] and not dry_run:
-                mark_watchlist_notified(rule["id"], date_str, ev_phase, db_path=resolved_db)
-            sent_item = {"rule_id": rule["id"], "spot_name": ev.get("spot_name"), "decision": decision, **outcome}
+                mark_watchlist_notified(
+                    rule["id"],
+                    date_str,
+                    ev_phase,
+                    spot_id=ev_spot_id,
+                    db_path=resolved_db,
+                )
+            sent_item = {"rule_id": rule["id"], "spot_id": ev_spot_id or None, "spot_name": ev.get("spot_name"), "decision": decision, **outcome}
             if ev.get("matched_archetype_id"):
                 sent_item["matched_archetype_id"] = ev.get("matched_archetype_id")
                 sent_item["matched_archetype_name"] = ev.get("matched_archetype_name")

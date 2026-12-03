@@ -79,7 +79,11 @@ class RustWorkerClient:
             int(
                 max_srtm_tiles
                 if max_srtm_tiles is not None
-                else os.environ.get("PHOTOPLANNER_MAX_SRTM_TILES", "48")
+                else (
+                    os.environ.get("PHOTOPLANNER_MAX_SRTM_TILES")
+                    or os.environ.get("PHOTOPLANNER_SRTM_MAX_TILES")
+                    or "48"
+                )
             ),
         )
         self.max_near_grids = max(

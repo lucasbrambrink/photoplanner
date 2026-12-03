@@ -26,6 +26,7 @@ from concurrent.futures import ThreadPoolExecutor
 import datetime as dt
 import json
 import math
+import os
 from pathlib import Path
 import struct
 import threading
@@ -65,10 +66,34 @@ FREE_TROPO_LAYER_EDGES_M: tuple[float, ...] = (
 
 _MEM_TILE_CACHE: dict[str, tuple[float, dict[str, np.ndarray], dict[str, Any]]] = {}
 _MEM_LOCK = threading.Lock()
-_TILE_LOCK_MAP: dict[str, threading.Lock] = {}
 _CYCLE_LOCK_MAP: dict[str, threading.Lock] = {}
+_CYCLE_LOCK_MAX = 64
 _CYCLE_EXTRA_BOXES: dict[str, list[tuple[int, int, int, int]]] = {}
 _MEM_TTL_SECONDS = 1800.0
+_HRRR_DISK_MAX_TILES = 60
+_DISK_PRUNE_LOCK = threading.Lock()
+
+
+def _prune_hrrr_tile_cache() -> None:
+    if not HRRR_CACHE_DIR.exists():
+        return
+    with _DISK_PRUNE_LOCK:
+        try:
+            npz_files = [
+                p for p in HRRR_CACHE_DIR.glob("tile_v2_*.npz")
+                if p.is_file()
+            ]
+            if len(npz_files) <= _HRRR_DISK_MAX_TILES:
+                return
+            npz_files.sort(key=lambda p: p.stat().st_mtime)
+            for old_npz in npz_files[: len(npz_files) - _HRRR_DISK_MAX_TILES]:
+                try:
+                    old_npz.unlink(missing_ok=True)
+                    old_npz.with_suffix(".json").unlink(missing_ok=True)
+                except Exception:
+                    pass
+        except Exception:
+            pass
 
 
 def register_cycle_crop_boxes(
@@ -227,6 +252,23 @@ def decode_grib2_message(buf: bytes) -> np.ndarray:
             raw = _unpack_bits_u64(s7, 0, npts_pack, nbits).astype(np.float64)
             vals = (ref_f + raw * bin_factor) / dec_factor
     elif drt in (2, 3):
+        orig_type = s5[15] if len(s5) > 15 else 0
+        missing_val_mgmt = s5[17] if len(s5) > 17 else 0
+        prim_missing_sub = float("nan")
+        sec_missing_sub = float("nan")
+        if missing_val_mgmt >= 1 and len(s5) >= 22:
+            prim_missing_sub = (
+                float(struct.unpack(">f", s5[18:22])[0])
+                if orig_type == 0
+                else float(struct.unpack(">i", s5[18:22])[0])
+            )
+        if missing_val_mgmt == 2 and len(s5) >= 26:
+            sec_missing_sub = (
+                float(struct.unpack(">f", s5[22:26])[0])
+                if orig_type == 0
+                else float(struct.unpack(">i", s5[22:26])[0])
+            )
+
         ng = struct.unpack(">I", s5[26:30])[0]
         ref_gw = s5[30]
         wid_bits = s5[31]
@@ -272,9 +314,10 @@ def decode_grib2_message(buf: bytes) -> np.ndarray:
 
             total_pts = int(np.sum(glens))
             out_int = np.empty(total_pts, dtype=np.int64)
+            missing_mask = np.zeros(total_pts, dtype=bool) if missing_val_mgmt != 0 else None
             g_bit_starts = bit_cur + np.concatenate(([0], np.cumsum(glens * gwids)[:-1]))
             g_pt_starts = np.concatenate(([0], np.cumsum(glens)[:-1]))
-            padded = np.zeros(len(s7) + 8, dtype=np.uint8)
+            padded = np.zeros(len(s7) + 16, dtype=np.uint8)
             padded[: len(s7)] = np.frombuffer(s7, dtype=np.uint8)
 
             for w_val in np.unique(gwids):
@@ -291,7 +334,15 @@ def decode_grib2_message(buf: bytes) -> np.ndarray:
                 gref_rep = np.repeat(grefs[idxs_g], gl_w)
                 if w_int == 0:
                     out_int[target_idx] = gref_rep
+                    if missing_mask is not None and nbits > 0:
+                        prim_s = (1 << nbits) - 1
+                        is_m = gref_rep == prim_s
+                        if missing_val_mgmt == 2 and nbits >= 2:
+                            is_m = is_m | (gref_rep == (prim_s - 1))
+                        missing_mask[target_idx] = is_m
                 else:
+                    if w_int > 56:
+                        raise ValueError(f"Unsupported GRIB2 complex-packing group width > 56: {w_int}")
                     bpos = np.repeat(g_bit_starts[idxs_g], gl_w) + intra * w_int
                     b_idx = (bpos >> 3).astype(np.intp)
                     if w_int <= 24:
@@ -304,35 +355,72 @@ def decode_grib2_message(buf: bytes) -> np.ndarray:
                         )
                         sh32 = np.uint32(32 - w_int) - b_off32
                         msk32 = np.uint32((1 << w_int) - 1)
-                        out_int[target_idx] = ((word32 >> sh32) & msk32).astype(np.int64) + gref_rep
+                        raw_u = ((word32 >> sh32) & msk32).astype(np.int64)
                     else:
                         b_off = (bpos & 7).astype(np.uint64)
                         word = (
-                            (padded[b_idx].astype(np.uint64) << np.uint64(24))
-                            | (padded[b_idx + 1].astype(np.uint64) << np.uint64(16))
-                            | (padded[b_idx + 2].astype(np.uint64) << np.uint64(8))
-                            | padded[b_idx + 3].astype(np.uint64)
+                            (padded[b_idx].astype(np.uint64) << np.uint64(56))
+                            | (padded[b_idx + 1].astype(np.uint64) << np.uint64(48))
+                            | (padded[b_idx + 2].astype(np.uint64) << np.uint64(40))
+                            | (padded[b_idx + 3].astype(np.uint64) << np.uint64(32))
+                            | (padded[b_idx + 4].astype(np.uint64) << np.uint64(24))
+                            | (padded[b_idx + 5].astype(np.uint64) << np.uint64(16))
+                            | (padded[b_idx + 6].astype(np.uint64) << np.uint64(8))
+                            | padded[b_idx + 7].astype(np.uint64)
                         )
-                        sh = np.uint64(32) - b_off - np.uint64(w_int)
-                        msk = np.uint64((1 << w_int) - 1)
-                        out_int[target_idx] = ((word >> sh) & msk).astype(np.int64) + gref_rep
+                        sh = np.uint64(64) - b_off - np.uint64(w_int)
+                        msk = (np.uint64(1) << np.uint64(w_int)) - np.uint64(1)
+                        raw_u = ((word >> sh) & msk).astype(np.int64)
+                    out_int[target_idx] = raw_u + gref_rep
+                    if missing_mask is not None:
+                        prim_s = (1 << w_int) - 1
+                        is_m = raw_u == prim_s
+                        if missing_val_mgmt == 2 and w_int >= 2:
+                            is_m = is_m | (raw_u == (prim_s - 1))
+                        missing_mask[target_idx] = is_m
 
             if drt == 3 and order > 0 and len(init_vals) >= order and total_pts >= order:
-                if order == 1:
-                    d = out_int + gmin
-                    d[0] = init_vals[0]
-                    out_int = np.cumsum(d)
-                elif order == 2:
-                    d = out_int + gmin
-                    d[0] = init_vals[0]
-                    if total_pts > 1:
-                        d[1] = init_vals[1] - init_vals[0]
-                        d1 = np.cumsum(d[1:])
-                        restored = np.empty_like(out_int)
-                        restored[0] = init_vals[0]
-                        restored[1:] = init_vals[0] + np.cumsum(d1)
-                        out_int = restored
+                if missing_mask is not None and np.any(missing_mask):
+                    valid_idx = np.nonzero(~missing_mask)[0]
+                    if valid_idx.size >= order:
+                        v_int = out_int[valid_idx]
+                        if order == 1:
+                            d = v_int + gmin
+                            d[0] = init_vals[0]
+                            out_int[valid_idx] = np.cumsum(d)
+                        elif order == 2:
+                            d = v_int + gmin
+                            d[0] = init_vals[0]
+                            if v_int.size > 1:
+                                d[1] = init_vals[1] - init_vals[0]
+                                d1 = np.cumsum(d[1:])
+                                restored = np.empty_like(v_int)
+                                restored[0] = init_vals[0]
+                                restored[1:] = init_vals[0] + np.cumsum(d1)
+                                out_int[valid_idx] = restored
+                else:
+                    if order == 1:
+                        d = out_int + gmin
+                        d[0] = init_vals[0]
+                        out_int = np.cumsum(d)
+                    elif order == 2:
+                        d = out_int + gmin
+                        d[0] = init_vals[0]
+                        if total_pts > 1:
+                            d[1] = init_vals[1] - init_vals[0]
+                            d1 = np.cumsum(d[1:])
+                            restored = np.empty_like(out_int)
+                            restored[0] = init_vals[0]
+                            restored[1:] = init_vals[0] + np.cumsum(d1)
+                            out_int = restored
             vals = (ref_f + out_int.astype(np.float64) * bin_factor) / dec_factor
+            if missing_mask is not None:
+                vals[missing_mask] = np.nan
+            if missing_val_mgmt >= 1:
+                if math.isfinite(prim_missing_sub) and abs(prim_missing_sub) >= 900.0:
+                    vals[np.isclose(vals, prim_missing_sub, rtol=1e-5, atol=1e-5)] = np.nan
+                if missing_val_mgmt == 2 and math.isfinite(sec_missing_sub) and abs(sec_missing_sub) >= 900.0:
+                    vals[np.isclose(vals, sec_missing_sub, rtol=1e-5, atol=1e-5)] = np.nan
     else:
         raise ValueError(f"Unsupported GRIB2 Data Representation Template 5.{drt}")
 
@@ -563,11 +651,11 @@ def tile_box_for_corridor(
     ij_pts: list[tuple[float, float]] = [(fi0, fj0)]
     for _, plat, plon, _, _ in coords_meta:
         ij_pts.append(hrrr_latlon_to_ij(plat, plon))
-    # Guarantee full 360-degree coverage for the +/-380 km far-field 128x128 hybrid grid (~128 HRRR 3 km cells)
-    min_i = max(0, min(int(math.floor(min(p[0] for p in ij_pts))) - 36, int(math.floor(fi0)) - 130))
-    max_i = min(HRRR_NX, max(int(math.ceil(max(p[0] for p in ij_pts))) + 36, int(math.ceil(fi0)) + 130))
-    min_j = max(0, min(int(math.floor(min(p[1] for p in ij_pts))) - 36, int(math.floor(fj0)) - 130))
-    max_j = min(HRRR_NY, max(int(math.ceil(max(p[1] for p in ij_pts))) + 36, int(math.ceil(fj0)) + 130))
+    # Guarantee full 360-degree coverage for the +/-380 km far-field 128x128 hybrid grid under LCC rotation
+    min_i = max(0, min(int(math.floor(min(p[0] for p in ij_pts))) - 36, int(math.floor(fi0)) - 168))
+    max_i = min(HRRR_NX, max(int(math.ceil(max(p[0] for p in ij_pts))) + 36, int(math.ceil(fi0)) + 168))
+    min_j = max(0, min(int(math.floor(min(p[1] for p in ij_pts))) - 36, int(math.floor(fj0)) - 168))
+    max_j = min(HRRR_NY, max(int(math.ceil(max(p[1] for p in ij_pts))) + 36, int(math.ceil(fj0)) + 168))
     return (
         max(0, (min_i // 128) * 128),
         min(HRRR_NX, ((max_i + 127) // 128) * 128),
@@ -601,6 +689,10 @@ def _fetch_and_crop_cycle_tile(
             ts, arrs, meta = _MEM_TILE_CACHE[tile_id]
             if now_mono - ts < _MEM_TTL_SECONDS:
                 return arrs, meta
+        if cycle_key not in _CYCLE_LOCK_MAP and len(_CYCLE_LOCK_MAP) >= _CYCLE_LOCK_MAX:
+            stale_keys = [k for k, lk in _CYCLE_LOCK_MAP.items() if not lk.locked()]
+            for sk in stale_keys[: max(1, len(_CYCLE_LOCK_MAP) - _CYCLE_LOCK_MAX + 1)]:
+                _CYCLE_LOCK_MAP.pop(sk, None)
         c_lock = _CYCLE_LOCK_MAP.setdefault(cycle_key, threading.Lock())
 
     # Fast disk check before acquiring cycle download lock
@@ -614,6 +706,9 @@ def _fetch_and_crop_cycle_tile(
                 arrs = {k: np.array(npz_doc[k], dtype=np.float32) for k in npz_doc.files}
             if "sfc_hgt" in arrs and "z_950" in arrs:
                 with _MEM_LOCK:
+                    if tile_id not in _MEM_TILE_CACHE and len(_MEM_TILE_CACHE) >= 12:
+                        oldest_k = min(_MEM_TILE_CACHE, key=lambda k: _MEM_TILE_CACHE[k][0])
+                        _MEM_TILE_CACHE.pop(oldest_k, None)
                     _MEM_TILE_CACHE[tile_id] = (now_mono, arrs, meta)
                 return arrs, meta
         except Exception:
@@ -634,6 +729,9 @@ def _fetch_and_crop_cycle_tile(
                     arrs = {k: np.array(npz_doc[k], dtype=np.float32) for k in npz_doc.files}
                 if "sfc_hgt" in arrs and "z_950" in arrs:
                     with _MEM_LOCK:
+                        if tile_id not in _MEM_TILE_CACHE and len(_MEM_TILE_CACHE) >= 12:
+                            oldest_k = min(_MEM_TILE_CACHE, key=lambda k: _MEM_TILE_CACHE[k][0])
+                            _MEM_TILE_CACHE.pop(oldest_k, None)
                         _MEM_TILE_CACHE[tile_id] = (now_mono, arrs, meta)
                     return arrs, meta
             except Exception:
@@ -712,6 +810,8 @@ def _fetch_and_crop_cycle_tile(
         elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 1)
 
         req_meta: dict[str, Any] = {}
+        pid_tid = f"{os.getpid()}.{threading.get_ident()}"
+        wrote_disk = False
         for bx in target_boxes:
             bi0, bi1, bj0, bj1 = bx
             bx_id = f"{cycle_key}_i{bi0}_{bi1}_j{bj0}_{bj1}"
@@ -729,15 +829,29 @@ def _fetch_and_crop_cycle_tile(
             }
             if bx == req_box:
                 req_meta = bx_meta
+            final_npz = HRRR_CACHE_DIR / f"tile_v2_{bx_id}.npz"
+            final_json = HRRR_CACHE_DIR / f"tile_v2_{bx_id}.json"
+            tmp_npz = HRRR_CACHE_DIR / f".tile_v2_{bx_id}.{pid_tid}.npz.tmp"
+            tmp_json = HRRR_CACHE_DIR / f".tile_v2_{bx_id}.{pid_tid}.json.tmp"
             try:
-                np.savez(HRRR_CACHE_DIR / f"tile_v2_{bx_id}.npz", **per_box_fields[bx])
-                (HRRR_CACHE_DIR / f"tile_v2_{bx_id}.json").write_text(json.dumps(bx_meta), encoding="utf-8")
+                with open(tmp_npz, "wb") as f_npz:
+                    np.savez(f_npz, **per_box_fields[bx])
+                os.replace(tmp_npz, final_npz)
+                tmp_json.write_text(json.dumps(bx_meta), encoding="utf-8")
+                os.replace(tmp_json, final_json)
+                wrote_disk = True
             except Exception:
-                pass
+                for p_tmp in (tmp_npz, tmp_json):
+                    try:
+                        p_tmp.unlink(missing_ok=True)
+                    except Exception:
+                        pass
+        if wrote_disk:
+            _prune_hrrr_tile_cache()
 
         cropped_fields = per_box_fields[req_box]
         with _MEM_LOCK:
-            if len(_MEM_TILE_CACHE) >= 12:
+            if tile_id not in _MEM_TILE_CACHE and len(_MEM_TILE_CACHE) >= 12:
                 oldest_k = min(_MEM_TILE_CACHE, key=lambda k: _MEM_TILE_CACHE[k][0])
                 _MEM_TILE_CACHE.pop(oldest_k, None)
             _MEM_TILE_CACHE[tile_id] = (now_mono, cropped_fields, req_meta)
@@ -1061,6 +1175,7 @@ def _analyze_hrrr_profile_at_ij(
         "rh_975_pct": round(_p_val(975, "rh", rh2m * 0.92), 1),
         "rh_950_pct": round(_p_val(950, "rh", rh2m * 0.85), 1),
         "rh_925_pct": round(_p_val(925, "rh", 55.0), 1),
+        "rh_850_pct": round(_p_val(850, "rh", 45.0), 1),
         "temp_950_c": round(_p_val(950, "t_c", t2m_c - 2.0), 2),
         "temp_925_c": round(_p_val(925, "t_c", t2m_c - 3.5), 2),
         "temp_850_c": round(_p_val(850, "t_c", t2m_c - 7.5), 2),
@@ -1138,23 +1253,40 @@ def fetch_hrrr_s3_corridor(
         col["azimuth_deg"] = paz_deg
         stations.append(col)
 
-    # For coastal sites, also sample the nearest open-ocean column (`HGT:surface < 20 m`, 6-18 km West)
-    # where `1000/975/950 mb` are all in free air above sea level without coastal-cliff terrain smearing.
+    # For coastal sites, sample the nearest sea-level offshore column (`HGT:surface <= 25 m`, 6-24 km outward)
+    # searching all cardinal & diagonal directions (West, East, Gulf, and South-facing coasts) so
+    # `1000/975/950 mb` are in free air above sea level without coastal-cliff terrain smearing.
     marine_ref: dict[str, Any] | None = None
     if is_coastal:
-        fi0, fj0 = hrrr_latlon_to_ij(lat, lon)
         sfc_grid = arrs.get("sfc_hgt")
-        best_ocean_ij: tuple[float, float] | None = None
-        for step_w in (2.0, 3.0, 4.0, 5.0, 6.0):
-            cand_i = fi0 - tile_i0 - step_w
-            cand_j = fj0 - tile_j0
-            if sfc_grid is not None and 1.0 <= cand_i < sfc_grid.shape[1] - 1.0:
-                h_val = _sample_tile_bilinear(sfc_grid, cand_i, cand_j)
-                if math.isfinite(h_val) and h_val < 18.0:
-                    best_ocean_ij = (cand_i, cand_j)
+        if sfc_grid is not None:
+            m_per_lat_km = 111.13292
+            m_per_lon_km = max(22.0, 111.41284 * math.cos(math.radians(lat)))
+            best_ocean: tuple[float, float, float, float] | None = None
+            search_dirs = (
+                (-1.0, 0.0), (1.0, 0.0), (0.0, -1.0), (0.0, 1.0),
+                (-0.7071, -0.7071), (-0.7071, 0.7071), (0.7071, -0.7071), (0.7071, 0.7071),
+            )
+            for dist_km_o in (6.0, 9.0, 12.0, 15.0, 18.0, 24.0):
+                ring_best: tuple[float, float, float, float] | None = None
+                for dx_u, dy_u in search_dirs:
+                    c_lat = lat + (dist_km_o * dy_u) / m_per_lat_km
+                    c_lon = lon + (dist_km_o * dx_u) / m_per_lon_km
+                    cfi, cfj = hrrr_latlon_to_ij(c_lat, c_lon)
+                    cand_i = cfi - tile_i0
+                    cand_j = cfj - tile_j0
+                    if 1.0 <= cand_i < sfc_grid.shape[1] - 1.0 and 1.0 <= cand_j < sfc_grid.shape[0] - 1.0:
+                        h_val = _sample_tile_bilinear(sfc_grid, cand_i, cand_j)
+                        if math.isfinite(h_val) and h_val <= 25.0:
+                            if ring_best is None or h_val < ring_best[0]:
+                                ring_best = (h_val, cand_i, cand_j, c_lon)
+                if ring_best is not None:
+                    best_ocean = ring_best
                     break
-        if best_ocean_ij is not None:
-            marine_ref = _analyze_hrrr_profile_at_ij(arrs, best_ocean_ij[0], best_ocean_ij[1], lon_deg=lon)
+            if best_ocean is not None:
+                marine_ref = _analyze_hrrr_profile_at_ij(
+                    arrs, best_ocean[1], best_ocean[2], lon_deg=best_ocean[3]
+                )
 
     default_lid_m = (
         float(marine_ref["lid_asl_m"])
@@ -1432,8 +1564,14 @@ def _extract_hrrr_hybrid_grid(
     aod_550 = np.clip(_s("aotk", 0.07), 0.02, 2.0)
 
     t2m_k = _s("t2m_k", 287.0)
-    t925_k = _s("t_925", t2m_k - 3.5)
-    t850_k = _s("t_850", t2m_k - 7.5)
+    z925_m = _s("z_925", 760.0)
+    z850_m = _s("z_850", 1480.0)
+    t925_raw = _s("t_925", float("nan"))
+    t850_raw = _s("t_850", float("nan"))
+    # Only compare pressure levels physically above local terrain (`z_p > sfc_m + 30 m`) so
+    # high mountains never get fake 8-15 K thermal inversions from subterranean extrapolation!
+    t925_k = np.where(np.isfinite(t925_raw) & (z925_m > sfc_m + 30.0), t925_raw, t2m_k)
+    t850_k = np.where(np.isfinite(t850_raw) & (z850_m > sfc_m + 30.0), t850_raw, t2m_k)
     inv_strength_k = np.clip(np.maximum(t925_k, t850_k) - t2m_k, 0.0, 15.0).astype(np.float32)
 
     clmr_975 = np.maximum(0.0, _s("clmr_975", 0.0)) * 1000.0
@@ -1444,9 +1582,14 @@ def _extract_hrrr_hybrid_grid(
     cbase_raw = _s("cbase_asl", float("nan"))
     ctop_raw = _s("ctop_asl", float("nan"))
 
-    # 1. Sharp boundary-layer fog/stratus band (coastal marine lid & valley inversions)
+    # 1. Sharp boundary-layer fog/stratus band (per-cell marine/lowland mask so 760 km far-field
+    # grids never smear coastal physics onto inland mountains 380 km away, while sea-level cells
+    # `< 150 m` inside an inland target's far grid still use marine-stratus physics!)
     low_tot = np.maximum(lcdc, tcdc_bl)
-    is_mar_cell = is_coastal & (sfc_m < 900.0)
+    dist_origin_km = np.hypot(east_grid, north_grid)
+    near_coastal_zone = is_coastal & (dist_origin_km <= 140.0)
+    is_mar_cell = (near_coastal_zone & (sfc_m < 450.0)) | (sfc_m < 150.0)
+
     bl_stratus_w = np.where(
         tcdc_bl >= 0.08,
         np.clip((tcdc_bl + clmr_bl * 1.8) / np.maximum(0.12, lcdc + 0.04), 0.25, 1.0),
@@ -1454,29 +1597,36 @@ def _extract_hrrr_hybrid_grid(
     )
     bl_cf_raw = np.clip(low_tot * bl_stratus_w, 0.0, 1.0)
 
-    bl_top_m = np.where(
+    local_pbl_top_m = np.clip(sfc_m + hpbl * 0.85, 220.0, 2600.0)
+    mar_lid_ref = np.where(near_coastal_zone, default_lid_m, np.clip(sfc_m + hpbl * 0.85, 220.0, 950.0))
+    mar_base_ref = np.where(near_coastal_zone, default_base_m, np.clip(sfc_m + 60.0, 40.0, 320.0))
+
+    bl_top_unclamped = np.where(
         np.isfinite(ctop_raw) & (ctop_raw > 140.0) & (ctop_raw < 2350.0),
-        0.55 * ctop_raw + 0.45 * default_lid_m,
+        np.where(is_mar_cell, 0.55 * ctop_raw + 0.45 * mar_lid_ref, 0.55 * ctop_raw + 0.45 * local_pbl_top_m),
         np.where(
             is_mar_cell,
-            default_lid_m,
-            np.clip(sfc_m + hpbl * 0.85, 220.0, 2600.0),
+            mar_lid_ref,
+            local_pbl_top_m,
         ),
     ).astype(np.float32)
-    bl_top_m = np.clip(bl_top_m, np.maximum(140.0, sfc_m + 60.0), 3400.0)
+    bl_top_m = np.clip(bl_top_unclamped, np.maximum(140.0, sfc_m + 60.0), 3400.0).astype(np.float32)
 
     bl_base_m = np.where(
         np.isfinite(cbase_raw) & (cbase_raw >= 30.0) & (cbase_raw < bl_top_m - 65.0),
-        0.60 * cbase_raw + 0.40 * default_base_m,
+        np.where(is_mar_cell, 0.60 * cbase_raw + 0.40 * mar_base_ref, cbase_raw),
         np.where(
             is_mar_cell,
-            np.clip(default_base_m, 40.0, np.maximum(75.0, bl_top_m - 110.0)),
+            np.clip(mar_base_ref, 40.0, np.maximum(75.0, bl_top_m - 110.0)),
             np.clip(sfc_m + 35.0, 35.0, np.maximum(70.0, bl_top_m - 110.0)),
         ),
     ).astype(np.float32)
 
-    ridge_clear = np.clip((bl_top_m + 55.0 - sfc_m) / 125.0, 0.0, 1.0)
-    bl_cf = np.where(is_coastal, bl_cf_raw * ridge_clear, bl_cf_raw).astype(np.float32)
+    # Apply coastal ridge clearing only to near-coastal hills poking above the marine lid,
+    # never wiping out boundary-layer clouds over distant inland ranges.
+    coastal_ridge_cell = near_coastal_zone & (sfc_m >= 150.0) & (sfc_m < 1200.0)
+    ridge_clear = np.clip((bl_top_unclamped + 55.0 - sfc_m) / 125.0, 0.0, 1.0)
+    bl_cf = np.where(coastal_ridge_cell, bl_cf_raw * ridge_clear, bl_cf_raw).astype(np.float32)
 
     # 2. Sample pressure-level cloud liquid/ice mixing ratios (g/kg) & RH (%) across 850..250 mb
     clmr_850 = np.maximum(0.0, _s("clmr_850", 0.0)) * 1000.0

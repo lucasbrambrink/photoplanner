@@ -38,23 +38,26 @@ def compute_probabilistic_fog_bands(
     hrrr_s3_active: bool = False,
     is_coastal: bool = False,
     calibrated_above_fog_prob_pct: float | None = None,
+    fog_pct: float | None = None,
 ) -> dict[str, Any]:
     """
-    Computes calibrated probabilistic uncertainty bands (`P10 / P50 / P90` ASL) for the
+    Computes probabilistic uncertainty bands (`P10 / P50 / P90` ASL) for the
     marine/valley inversion fog lid and summit breakout odds.
 
-    Physical basis:
-      - Observed RAOB / native 3 km HRRR tighten lid-altitude 1-sigma error to ~180–220 ft.
-      - Longer lead times (+24h..+72h) grow lid-height spread toward ~340–520 ft.
+    Physical & empirical basis:
+      - Observed RAOB / native 3 km HRRR tighten lid-altitude 1-sigma error to ~180–260 ft.
+      - Longer lead times (+24h..+72h) grow lid-height spread toward ~650–1,600 ft, matching
+        empirical RAOB hindcast MAE (`~706 ft` at +24h, `~1,768 ft` at +72h).
       - Strong subsidence inversions (`ΔT >= 6°F`) sharpen the thermodynamic lid boundary.
+      - Dry inversions (`fog_pct < 5%`) return `NO_FOG_DECK` rather than false `IMMERSED_IN_FOG`.
     """
     lead_h = max(0.0, float(lead_hours))
-    base_sigma = 175.0 if raob_assimilated else (225.0 if hrrr_s3_active else 285.0)
-    lead_growth = 70.0 * math.log1p(lead_h / 2.5)
+    base_sigma = 155.0 if raob_assimilated else (215.0 if hrrr_s3_active else 280.0)
+    lead_growth = 110.0 * math.sqrt(lead_h) + 35.0 * math.log1p(lead_h / 2.5)
     # Strong inversion caps the stratus top more crisply than a weak/diffuse inversion
     inv_sharpness = 0.85 if inversion_delta_t_f >= 6.0 else (1.0 if inversion_delta_t_f >= 2.0 else 1.20)
     regime_scale = 0.95 if is_coastal else 1.10
-    sigma_lid_ft = max(130.0, min(680.0, (base_sigma + lead_growth) * inv_sharpness * regime_scale))
+    sigma_lid_ft = max(130.0, min(1850.0, (base_sigma + lead_growth) * inv_sharpness * regime_scale))
 
     z80 = 1.28155
     p50_ft = float(fog_top_ft)
@@ -65,10 +68,35 @@ def compute_probabilistic_fog_bands(
     clr_p10 = float(target_elev_ft) - p90_ft  # conservative clearance (when lid is high)
     clr_p90 = float(target_elev_ft) - p10_ft  # optimistic clearance (when lid is low)
 
+    if fog_pct is not None and float(fog_pct) < 5.0:
+        return {
+            "fog_top_p10_ft": int(round(p10_ft)),
+            "fog_top_p50_ft": int(round(p50_ft)),
+            "fog_top_p90_ft": int(round(p90_ft)),
+            "fog_lid_sigma_ft": int(round(sigma_lid_ft)),
+            "summit_clearance_p10_ft": int(round(clr_p10)),
+            "summit_clearance_p50_ft": int(round(clr_p50)),
+            "summit_clearance_p90_ft": int(round(clr_p90)),
+            "summit_above_fog_prob_pct": 99.0,
+            "breakout_verdict": "NO_FOG_DECK",
+            "summary": (
+                f"No active low fog/stratus deck ({float(fog_pct):.0f}% cover); "
+                f"summit ({target_elev_ft:,.0f} ft) is clear of boundary-layer fog."
+            ),
+        }
+
+    phys_prob_pct = max(1.0, min(99.0, _normal_cdf((clr_p50 - 30.0) / sigma_lid_ft) * 100.0))
     if calibrated_above_fog_prob_pct is not None:
-        above_prob_pct = max(1.0, min(99.0, float(calibrated_above_fog_prob_pct)))
+        cal_p = max(1.0, min(99.0, float(calibrated_above_fog_prob_pct)))
+        # Keep probability coherent with the P10–P90 band boundaries so outputs never self-contradict
+        if clr_p10 > 0.0:
+            above_prob_pct = max(cal_p, 85.0)
+        elif clr_p90 < 0.0:
+            above_prob_pct = min(cal_p, 15.0)
+        else:
+            above_prob_pct = cal_p
     else:
-        above_prob_pct = max(1.0, min(99.0, _normal_cdf((clr_p50 - 30.0) / sigma_lid_ft) * 100.0))
+        above_prob_pct = phys_prob_pct
 
     if above_prob_pct >= 75.0:
         verdict = "ABOVE_CLOUD_SEA"
@@ -110,7 +138,7 @@ def compute_trail_fog_breakout_mileposts(
     """
     Intersects a 3D trail polyline (`[[lon, lat, elev_m], ...]`) with probabilistic
     inversion-lid bands (`fog_top_p10_ft`, `fog_top_p50_ft`, `fog_top_p90_ft`) to locate
-    exact **Trail Breakout Mileposts** where hikers emerge above the cloud sea.
+    exact **Trail Breakout Mileposts** (and any descent re-entry into fog).
     """
     if len(trail_coords_lon_lat_elev_m) < 2:
         return {
@@ -163,9 +191,30 @@ def compute_trail_fog_breakout_mileposts(
                 }
         return None
 
+    def _find_first_descent_into_fog(threshold_ft: float) -> dict[str, Any] | None:
+        for i in range(1, len(elevs_ft)):
+            z0, z1 = elevs_ft[i - 1], elevs_ft[i]
+            if z0 >= threshold_ft > z1:
+                frac = (z0 - threshold_ft) / max(1e-6, z0 - z1)
+                mi = dists_mi[i - 1] + frac * (dists_mi[i] - dists_mi[i - 1])
+                lat = float(trail_coords_lon_lat_elev_m[i - 1][1]) + frac * (
+                    float(trail_coords_lon_lat_elev_m[i][1]) - float(trail_coords_lon_lat_elev_m[i - 1][1])
+                )
+                lon = float(trail_coords_lon_lat_elev_m[i - 1][0]) + frac * (
+                    float(trail_coords_lon_lat_elev_m[i][0]) - float(trail_coords_lon_lat_elev_m[i - 1][0])
+                )
+                return {
+                    "milepost": round(mi, 2),
+                    "elevation_ft": int(round(threshold_ft)),
+                    "lat": round(lat, 5),
+                    "lon": round(lon, 5),
+                }
+        return None
+
     early_mp = _find_first_crossing(p10_ft)
     expected_mp = _find_first_crossing(p50_ft)
     confident_mp = _find_first_crossing(p90_ft)
+    descent_p50_mp = _find_first_descent_into_fog(p50_ft)
 
     above_p50_dist = 0.0
     total_dist = max(1e-6, dists_mi[-1])
@@ -175,6 +224,7 @@ def compute_trail_fog_breakout_mileposts(
             above_p50_dist += seg_mi
 
     above_frac_pct = round(100.0 * above_p50_dist / total_dist, 1)
+    start_elev_ft = int(round(elevs_ft[0]))
     max_elev_ft = int(round(max(elevs_ft)))
     min_elev_ft = int(round(min(elevs_ft)))
 
@@ -188,8 +238,19 @@ def compute_trail_fog_breakout_mileposts(
             )
         )
     elif expected_mp["starts_above"]:
-        guidance = f"Trailhead ({min_elev_ft:,} ft) already starts above the expected {p50_ft:,.0f} ft cloud-sea ceiling."
+        if descent_p50_mp is not None:
+            guidance = (
+                f"Trailhead ({start_elev_ft:,} ft) starts above the expected {p50_ft:,.0f} ft cloud-sea ceiling, "
+                f"then descends into fog around Mile {descent_p50_mp['milepost']:.2f} ({descent_p50_mp['elevation_ft']:,} ft)."
+            )
+        else:
+            guidance = f"Trailhead ({start_elev_ft:,} ft) already starts above the expected {p50_ft:,.0f} ft cloud-sea ceiling."
     else:
+        descent_clause = (
+            f" Note: trail dips back below the {p50_ft:,.0f} ft lid around Mile {descent_p50_mp['milepost']:.2f}."
+            if (descent_p50_mp is not None and descent_p50_mp["milepost"] > expected_mp["milepost"])
+            else ""
+        )
         guidance = (
             f"Break above expected cloud-sea lid around Mile {expected_mp['milepost']:.2f} ({expected_mp['elevation_ft']:,} ft)"
             + (
@@ -197,17 +258,20 @@ def compute_trail_fog_breakout_mileposts(
                 if confident_mp and not confident_mp["starts_above"]
                 else "."
             )
+            + descent_clause
         )
 
     return {
         "available": True,
         "trail_length_miles": round(dists_mi[-1], 2),
+        "trail_start_elev_ft": start_elev_ft,
         "trail_min_elev_ft": min_elev_ft,
         "trail_max_elev_ft": max_elev_ft,
         "above_expected_lid_pct_of_trail": above_frac_pct,
         "early_breakout_p10": early_mp,
         "expected_breakout_p50": expected_mp,
         "confident_breakout_p90": confident_mp,
+        "descent_into_fog_p50": descent_p50_mp,
         "guidance": guidance,
     }
 

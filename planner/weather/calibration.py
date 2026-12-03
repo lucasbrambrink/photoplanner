@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import json
 import math
+import re
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Iterable, Sequence
@@ -192,6 +193,38 @@ def summarize_transmittance_metrics(
 # ---------------------------------------------------------------------------
 
 
+def _normalize_site_name(site: str) -> str:
+    """Normalizes site labels so regional/state suffixes collapse to the canonical landmark."""
+    base = str(site or "unknown").split(",", 1)[0].strip().lower()
+    base = re.sub(r"[^a-z0-9\s]+", " ", base)
+    base = re.sub(r"\s+", " ", base).strip()
+    return base or "unknown"
+
+
+def canonical_site_group(
+    site: str,
+    lat: float | None = None,
+    lon: float | None = None,
+) -> str:
+    """
+    Returns a leak-free spatial site group key for Leave-Site-Out CV:
+      - When finite `lat`/`lon` are provided, clusters by `(round(lat, 1), round(lon, 1))`
+        (~11 km grid) so nearby or differently-named co-located sites never split across folds.
+      - Otherwise normalizes duplicate site labels (e.g. `"Half Dome"` and
+        `"Half Dome, Yosemite CA"`, or `"Mt. Tamalpais East Peak"` and
+        `"Mt. Tamalpais East Peak, CA"` -> identical group).
+    """
+    if lat is not None and lon is not None:
+        try:
+            lat_f = float(lat)
+            lon_f = float(lon)
+            if math.isfinite(lat_f) and math.isfinite(lon_f):
+                return f"geo_{round(lat_f, 1):.1f}_{round(lon_f, 1):.1f}"
+        except (TypeError, ValueError):
+            pass
+    return _normalize_site_name(site)
+
+
 def leave_group_out_splits(
     groups: Sequence[str],
 ) -> list[tuple[np.ndarray, np.ndarray, str]]:
@@ -337,6 +370,7 @@ class TransmittanceCalibrator:
 
     a0: float = 0.0
     a1: float = 1.0
+    delta_tier1b: float = 0.0
     beta_cov: np.ndarray = field(default_factory=lambda: np.zeros(len(TRANSMITTANCE_FEATURE_NAMES)))
     feat_mean: np.ndarray = field(default_factory=lambda: np.zeros(len(TRANSMITTANCE_FEATURE_NAMES)))
     feat_std: np.ndarray = field(default_factory=lambda: np.ones(len(TRANSMITTANCE_FEATURE_NAMES)))
@@ -354,10 +388,14 @@ class TransmittanceCalibrator:
     n_train: int = 0
     n_unique_events: int = 0
 
-    def _standardize(self, X: np.ndarray) -> np.ndarray:
+    @staticmethod
+    def _standardize_with(X: np.ndarray, mean: np.ndarray, std: np.ndarray) -> np.ndarray:
         Xs = X.copy()
-        Xs[:, 1:] = (Xs[:, 1:] - self.feat_mean[1:]) / self.feat_std[1:]
+        Xs[:, 1:] = (Xs[:, 1:] - mean[1:]) / std[1:]
         return Xs
+
+    def _standardize(self, X: np.ndarray) -> np.ndarray:
+        return self._standardize_with(X, self.feat_mean, self.feat_std)
 
     def _scale_vector(
         self, p50_pct: np.ndarray, raw_spread: np.ndarray, lead_hours: np.ndarray
@@ -372,24 +410,15 @@ class TransmittanceCalibrator:
         )
 
     @staticmethod
-    def _fit_huber_logit_core(
-        raw_exp_pct: np.ndarray,
-        y_true_pct: np.ndarray,
+    def _event_tier_weights(
         event_ids: Sequence[str],
-        l2_a0: float,
-        l2_a1: float,
-        huber_delta: float,
         tier_weights: np.ndarray | None = None,
-    ) -> tuple[float, float]:
-        z = _bounded_logit(raw_exp_pct / 100.0)
-        y = np.clip(y_true_pct / 100.0, 0.0, 1.0)
-        X = np.column_stack([np.ones_like(z), z])
-        w = np.array([0.0, 1.0], dtype=np.float64)
-        w_prior = np.array([0.0, 1.0], dtype=np.float64)
-        P = np.diag([float(l2_a0), float(l2_a1)])
-
-        # Event-balanced + tier-reliability sample weights so each unique event counts fairly
-        # and Tier 1A 1-min ground pyrheliometers anchor the calibration over nadir satellite DNI.
+    ) -> np.ndarray:
+        """
+        Event-balanced + tier-reliability sample weights (`tier_weight / ev_counts[eid]`),
+        normalized to sum to the number of unique events so multi-lead rows from the same
+        day never receive extra leverage.
+        """
         uniq_ev = list(dict.fromkeys(event_ids))
         ev_counts: dict[str, int] = {}
         for eid in event_ids:
@@ -398,6 +427,42 @@ class TransmittanceCalibrator:
         if tier_weights is not None and tier_weights.size == sw.size:
             sw = sw * np.maximum(0.05, tier_weights)
         sw *= float(max(1, len(uniq_ev))) / max(1e-9, float(np.sum(sw)))
+        return sw
+
+    @staticmethod
+    def _fit_huber_logit_core(
+        raw_exp_pct: np.ndarray,
+        y_true_pct: np.ndarray,
+        event_ids: Sequence[str],
+        l2_a0: float,
+        l2_a1: float,
+        huber_delta: float,
+        tier_weights: np.ndarray | None = None,
+        is_tier_1b: np.ndarray | None = None,
+    ) -> tuple[float, float, float]:
+        z = _bounded_logit(raw_exp_pct / 100.0)
+        y = np.clip(y_true_pct / 100.0, 0.0, 1.0)
+        t1b = (
+            np.asarray(is_tier_1b, dtype=np.float64)
+            if (is_tier_1b is not None and len(is_tier_1b) == y.size)
+            else np.zeros_like(y)
+        )
+        # Jointly estimate nuisance offset `delta_tier1b` ONLY when both Tier 1A (ground)
+        # and Tier 1B (satellite NSRDB) rows exist in the training fold so flat-horizon
+        # satellite bias is absorbed without corrupting Tier 1A ground-beam calibration.
+        use_tier_nuisance = bool(np.any(t1b < 0.5) and np.any(t1b >= 0.5))
+        if use_tier_nuisance:
+            X = np.column_stack([np.ones_like(z), z, t1b])
+            w = np.array([0.0, 1.0, 0.0], dtype=np.float64)
+            w_prior = np.array([0.0, 1.0, 0.0], dtype=np.float64)
+            P = np.diag([float(l2_a0), float(l2_a1), 0.75])
+        else:
+            X = np.column_stack([np.ones_like(z), z])
+            w = np.array([0.0, 1.0], dtype=np.float64)
+            w_prior = np.array([0.0, 1.0], dtype=np.float64)
+            P = np.diag([float(l2_a0), float(l2_a1)])
+
+        sw = TransmittanceCalibrator._event_tier_weights(event_ids, tier_weights=tier_weights)
 
         for _ in range(30):
             p = _bounded_sigmoid(X @ w)
@@ -417,9 +482,36 @@ class TransmittanceCalibrator:
 
         a0 = float(w[0])
         a1 = float(max(0.45, min(1.85, w[1])))
-        return a0, a1
+        delta_1b = float(w[2]) if use_tier_nuisance else 0.0
+        return a0, a1, delta_1b
+
+    @staticmethod
+    def _fit_beta_cov(
+        Xs: np.ndarray,
+        raw_exp_pct: np.ndarray,
+        y_true_pct: np.ndarray,
+        event_ids: Sequence[str],
+        a0: float,
+        a1: float,
+        delta_tier1b: float = 0.0,
+        tier_weights: np.ndarray | None = None,
+        is_tier_1b: np.ndarray | None = None,
+    ) -> np.ndarray:
+        t1b = (
+            np.asarray(is_tier_1b, dtype=np.float64)
+            if (is_tier_1b is not None and len(is_tier_1b) == y_true_pct.size)
+            else np.zeros(y_true_pct.size, dtype=np.float64)
+        )
+        base_p = _bounded_sigmoid(a0 + a1 * _bounded_logit(raw_exp_pct / 100.0) + delta_tier1b * t1b)
+        logit_resid = _bounded_logit(y_true_pct / 100.0) - _bounded_logit(base_p)
+        w_cov = TransmittanceCalibrator._event_tier_weights(event_ids, tier_weights=tier_weights)
+        reg = np.eye(Xs.shape[1], dtype=np.float64) * 15.0
+        reg[0, 0] = 1e6  # intercept already handled by a0
+        return np.linalg.solve((Xs.T * w_cov) @ Xs + reg, Xs.T @ (w_cov * logit_resid))
 
     def _predict_median(self, X: np.ndarray, raw_exp_pct: np.ndarray) -> np.ndarray:
+        # At inference time, is_tier_1b = 0 so delta_tier1b is NEVER added:
+        # predictions target true ground-level direct-beam transmittance.
         z = _bounded_logit(raw_exp_pct / 100.0)
         eta = self.a0 + self.a1 * z
         if self.use_covariates and self.beta_cov.size == X.shape[1]:
@@ -437,6 +529,7 @@ class TransmittanceCalibrator:
         target_coverage: float = 0.80,
         event_ids: Sequence[str] | None = None,
         tier_weights: Sequence[float] | np.ndarray | None = None,
+        is_tier_1b: Sequence[bool | int | float] | np.ndarray | None = None,
     ) -> "TransmittanceCalibrator":
         X_arr = np.asarray(X, dtype=np.float64)
         raw_arr = np.asarray(raw_exp_pct, dtype=np.float64)
@@ -447,6 +540,11 @@ class TransmittanceCalibrator:
             np.asarray(tier_weights, dtype=np.float64)
             if tier_weights is not None
             else np.ones(y_arr.size, dtype=np.float64)
+        )
+        t1b_arr = (
+            np.asarray(is_tier_1b, dtype=np.float64)
+            if (is_tier_1b is not None and len(is_tier_1b) == y_arr.size)
+            else np.zeros(y_arr.size, dtype=np.float64)
         )
 
         n = int(y_arr.size)
@@ -463,6 +561,7 @@ class TransmittanceCalibrator:
         if n < 3 or self.n_unique_events < 2:
             self.a0 = 0.0
             self.a1 = 1.0
+            self.delta_tier1b = 0.0
             self.beta_cov = np.zeros(X_arr.shape[1], dtype=np.float64)
             self.use_covariates = False
             return self
@@ -473,9 +572,16 @@ class TransmittanceCalibrator:
         self.feat_mean[0] = 0.0
         self.feat_std[0] = 1.0
 
-        # 1. Fit 2-parameter bounded Huber-weighted logit core
-        self.a0, self.a1 = self._fit_huber_logit_core(
-            raw_arr, y_arr, ev_list, self.l2_a0, self.l2_a1, self.huber_delta, tier_weights=tw_arr
+        # 1. Fit bounded Huber-weighted logit core (+ Tier 1B nuisance offset if mixed tiers)
+        self.a0, self.a1, self.delta_tier1b = self._fit_huber_logit_core(
+            raw_arr,
+            y_arr,
+            ev_list,
+            self.l2_a0,
+            self.l2_a1,
+            self.huber_delta,
+            tier_weights=tw_arr,
+            is_tier_1b=t1b_arr,
         )
 
         # 2. Optional covariate logit residual correction only on large archives (N_events >= 80)
@@ -483,15 +589,21 @@ class TransmittanceCalibrator:
         self.use_covariates = self.n_unique_events >= 80
         if self.use_covariates:
             Xs = self._standardize(X_arr)
-            base_p = _bounded_sigmoid(self.a0 + self.a1 * _bounded_logit(raw_arr / 100.0))
-            logit_resid = _bounded_logit(y_arr / 100.0) - _bounded_logit(base_p)
-            w_cov = np.maximum(0.05, tw_arr)
-            w_cov = w_cov * (float(n) / max(1e-9, float(np.sum(w_cov))))
-            reg = np.eye(Xs.shape[1], dtype=np.float64) * 60.0
-            reg[0, 0] = 1e6  # intercept already handled by a0
-            self.beta_cov = np.linalg.solve((Xs.T * w_cov) @ Xs + reg, Xs.T @ (w_cov * logit_resid))
+            self.beta_cov = self._fit_beta_cov(
+                Xs,
+                raw_arr,
+                y_arr,
+                ev_list,
+                self.a0,
+                self.a1,
+                delta_tier1b=self.delta_tier1b,
+                tier_weights=tw_arr,
+                is_tier_1b=t1b_arr,
+            )
 
         # 3. Strictly event-grouped out-of-fold residuals for conformal quantile calibration
+        #    (includes out-of-fold `beta_cov_sub` whenever `use_covariates` is enabled so
+        #    conformal residuals match the exact production predictor!)
         oof_p50 = np.empty(n, dtype=np.float64)
         if self.n_unique_events <= 40:
             # Exact Leave-One-Event-Out inside training fold
@@ -507,17 +619,40 @@ class TransmittanceCalibrator:
             tr_mask = ~val_mask
             if not np.any(tr_mask) or not np.any(val_mask):
                 continue
-            a0_sub, a1_sub = self._fit_huber_logit_core(
+            tr_ev_list = ev_arr[tr_mask].tolist()
+            a0_sub, a1_sub, delta_1b_sub = self._fit_huber_logit_core(
                 raw_arr[tr_mask],
                 y_arr[tr_mask],
-                ev_arr[tr_mask].tolist(),
+                tr_ev_list,
                 self.l2_a0,
                 self.l2_a1,
                 self.huber_delta,
                 tier_weights=tw_arr[tr_mask],
+                is_tier_1b=t1b_arr[tr_mask],
             )
             z_val = _bounded_logit(raw_arr[val_mask] / 100.0)
-            oof_p50[val_mask] = 100.0 * _bounded_sigmoid(a0_sub + a1_sub * z_val)
+            eta_val = a0_sub + a1_sub * z_val + delta_1b_sub * t1b_arr[val_mask]
+            if self.use_covariates:
+                tr_mean = np.mean(X_arr[tr_mask], axis=0)
+                tr_std_raw = np.std(X_arr[tr_mask], axis=0)
+                tr_std = np.where(tr_std_raw > 1e-6, tr_std_raw, 1.0)
+                tr_mean[0] = 0.0
+                tr_std[0] = 1.0
+                Xs_tr = self._standardize_with(X_arr[tr_mask], tr_mean, tr_std)
+                beta_cov_sub = self._fit_beta_cov(
+                    Xs_tr,
+                    raw_arr[tr_mask],
+                    y_arr[tr_mask],
+                    tr_ev_list,
+                    a0_sub,
+                    a1_sub,
+                    delta_tier1b=delta_1b_sub,
+                    tier_weights=tw_arr[tr_mask],
+                    is_tier_1b=t1b_arr[tr_mask],
+                )
+                Xs_val = self._standardize_with(X_arr[val_mask], tr_mean, tr_std)
+                eta_val = eta_val + np.clip(Xs_val @ beta_cov_sub, -1.5, 1.5)
+            oof_p50[val_mask] = 100.0 * _bounded_sigmoid(eta_val)
 
         loo_err = y_arr - oof_p50
         scales = self._scale_vector(oof_p50, sp_arr, ld_arr)
@@ -548,9 +683,9 @@ class TransmittanceCalibrator:
         X_arr = np.asarray(X, dtype=np.float64)
         if X_arr.ndim == 1:
             X_arr = X_arr.reshape(1, -1)
-        raw_arr = np.asarray(raw_exp_pct, dtype=np.float64)
-        sp_arr = np.asarray(raw_spread_pct, dtype=np.float64)
-        ld_arr = np.asarray(lead_hours, dtype=np.float64)
+        raw_arr = np.clip(np.asarray(raw_exp_pct, dtype=np.float64), 0.0, 100.0)
+        sp_arr = np.maximum(0.0, np.asarray(raw_spread_pct, dtype=np.float64))
+        ld_arr = np.maximum(0.0, np.asarray(lead_hours, dtype=np.float64))
 
         p50 = np.clip(self._predict_median(X_arr, raw_arr), 0.0, 100.0)
         scales = self._scale_vector(p50, sp_arr, ld_arr)
@@ -569,23 +704,81 @@ class TransmittanceCalibrator:
         is_coastal: bool,
         lead_hours: float,
     ) -> tuple[float, float, float]:
+        exp_c = max(0.0, min(100.0, float(raw_exp_pct)))
+        lo_c = max(0.0, min(100.0, float(raw_p10_pct)))
+        hi_c = max(lo_c, min(100.0, float(raw_p90_pct)))
+        ld_c = max(0.0, float(lead_hours))
         feat = build_transmittance_feature_vector(
-            raw_exp_pct,
-            raw_p10_pct,
-            raw_p90_pct,
+            exp_c,
+            lo_c,
+            hi_c,
             cloud_low_pct,
             cloud_mid_pct,
             cloud_high_pct,
             is_coastal,
-            lead_hours,
+            ld_c,
         )
         p10, p50, p90 = self.predict(
             feat,
-            np.array([raw_exp_pct], dtype=np.float64),
-            np.array([max(0.0, raw_p90_pct - raw_p10_pct)], dtype=np.float64),
-            np.array([lead_hours], dtype=np.float64),
+            np.array([exp_c], dtype=np.float64),
+            np.array([max(0.0, hi_c - lo_c)], dtype=np.float64),
+            np.array([ld_c], dtype=np.float64),
         )
         return float(p10[0]), float(p50[0]), float(p90[0])
+
+    def predict_hourly_quantiles(
+        self,
+        hourly_rows: Sequence[dict[str, Any]],
+        is_coastal: bool = False,
+        base_lead_hours: float = 0.0,
+    ) -> list[dict[str, float]]:
+        """
+        Calibrates an arbitrary sequence of hourly timeline dicts into monotonic
+        `{"p10_pct", "p50_pct", "p90_pct"}` quantiles in `[0.0, 100.0]`.
+        """
+        if not hourly_rows:
+            return []
+        feats: list[np.ndarray] = []
+        raw_exp: list[float] = []
+        raw_sp: list[float] = []
+        leads: list[float] = []
+        for idx, row in enumerate(hourly_rows):
+            exp_v = max(0.0, min(100.0, float(row.get("expected_transmittance_pct", 0.0))))
+            p10_v = max(0.0, min(100.0, float(row.get("p10_pct", max(0.0, exp_v - 15.0)))))
+            p90_v = max(p10_v, min(100.0, float(row.get("p90_pct", min(100.0, exp_v + 15.0)))))
+            ld_v = max(
+                0.0,
+                float(row.get("lead_hours", max(0.0, float(base_lead_hours)) + float(idx))),
+            )
+            feats.append(
+                build_transmittance_feature_vector(
+                    exp_v,
+                    p10_v,
+                    p90_v,
+                    float(row.get("cloud_low_pct", 0.0)),
+                    float(row.get("cloud_mid_pct", 0.0)),
+                    float(row.get("cloud_high_pct", 0.0)),
+                    bool(row.get("is_coastal", is_coastal)),
+                    ld_v,
+                )
+            )
+            raw_exp.append(exp_v)
+            raw_sp.append(max(0.0, p90_v - p10_v))
+            leads.append(ld_v)
+        p10_arr, p50_arr, p90_arr = self.predict(
+            np.vstack(feats),
+            np.asarray(raw_exp, dtype=np.float64),
+            np.asarray(raw_sp, dtype=np.float64),
+            np.asarray(leads, dtype=np.float64),
+        )
+        return [
+            {
+                "p10_pct": round(float(lo), 1),
+                "p50_pct": round(float(mid), 1),
+                "p90_pct": round(float(hi), 1),
+            }
+            for lo, mid, hi in zip(p10_arr, p50_arr, p90_arr)
+        ]
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -593,6 +786,7 @@ class TransmittanceCalibrator:
             "feature_names": list(TRANSMITTANCE_FEATURE_NAMES),
             "a0": round(float(self.a0), 6),
             "a1": round(float(self.a1), 6),
+            "delta_tier1b": round(float(self.delta_tier1b), 6),
             "beta_cov": [round(float(x), 6) for x in self.beta_cov.tolist()],
             "feat_mean": [round(float(x), 6) for x in self.feat_mean.tolist()],
             "feat_std": [round(float(x), 6) for x in self.feat_std.tolist()],
@@ -616,6 +810,7 @@ class TransmittanceCalibrator:
         return cls(
             a0=float(d.get("a0", 0.0)),
             a1=float(d.get("a1", 1.0)),
+            delta_tier1b=float(d.get("delta_tier1b", 0.0)),
             beta_cov=np.asarray(
                 d.get("beta_cov", np.zeros(len(TRANSMITTANCE_FEATURE_NAMES))),
                 dtype=np.float64,
@@ -654,14 +849,21 @@ def _sigmoid(z: np.ndarray) -> np.ndarray:
     return 1.0 / (1.0 + np.exp(-zc))
 
 
+def _normal_cdf(z: np.ndarray) -> np.ndarray:
+    zc = np.clip(np.asarray(z, dtype=np.float64), -8.0, 8.0)
+    inv_sqrt2 = 1.0 / math.sqrt(2.0)
+    return np.array([0.5 * (1.0 + math.erf(float(v) * inv_sqrt2)) for v in zc], dtype=np.float64)
+
+
 @dataclass
 class InversionClearanceCalibrator:
     """
-    Regularized logistic probability calibrator for `P(summit_above_fog_lid)`:
-        `z = clearance_ft / sigma_lid_ft(lead_h)`
-        `P(above_lid) = sigmoid(w0 + w1 * z)`
-    where `sigma_lid_ft(lead_h) = base_ft + slope_ft * sqrt(lead_h)` accounts for
-    growing marine-layer lid altitude uncertainty with forecast lead time.
+    Event-deduplicated regularized logistic probability calibrator for `P(summit_above_fog_lid)`
+    with an out-of-sample Brier skill guard against a Gaussian survival physics prior:
+        - Fitted logistic mode: `P(above_lid) = sigmoid(w0 + w1 * clearance_ft / sigma_eff)`
+        - Physics-prior fallback / shrunk mode:
+            `P(above_lid) = normal_cdf(w0 + w1 * (clearance_ft - 30.0) / sigma_eff)`
+            with unbiased default `(w0 = 0.0, w1 = 1.0)`.
     """
 
     w0: float = 0.0
@@ -670,48 +872,161 @@ class InversionClearanceCalibrator:
     sigma_lead_ft: float = 140.0
     l2_penalty: float = 1.2
     n_train: int = 0
+    n_unique_events: int = 0
+    physics_prior_shrunk: bool = False
+    use_physics_fallback: bool = False
+    oof_brier_fitted: float | None = None
+    oof_brier_physics_prior: float | None = None
+    skill_gate_note: str | None = None
+
+    def _sigma_eff(self, lead_hours: np.ndarray) -> np.ndarray:
+        return np.maximum(
+            120.0,
+            self.sigma_base_ft + self.sigma_lead_ft * np.sqrt(np.maximum(0.0, lead_hours)),
+        )
 
     def _normalized_margin(
         self, clearance_ft: np.ndarray, lead_hours: np.ndarray
     ) -> np.ndarray:
-        sigma = self.sigma_base_ft + self.sigma_lead_ft * np.sqrt(
-            np.maximum(0.0, lead_hours)
-        )
-        return np.clip(clearance_ft / np.maximum(120.0, sigma), -6.0, 6.0)
+        return np.clip(clearance_ft / self._sigma_eff(lead_hours), -6.0, 6.0)
 
-    def fit(
+    def _physics_prior_proba(
         self,
-        clearance_ft: Sequence[float] | np.ndarray,
-        lead_hours: Sequence[float] | np.ndarray,
-        y_above_lid: Sequence[int | bool] | np.ndarray,
-    ) -> "InversionClearanceCalibrator":
-        clr = np.asarray(clearance_ft, dtype=np.float64)
-        ld = np.asarray(lead_hours, dtype=np.float64)
-        y = np.asarray(y_above_lid, dtype=np.float64)
-        self.n_train = int(y.size)
-        if y.size < 4 or len(set(y.tolist())) < 2:
-            # Keep physical default prior if single-class or tiny sample
-            return self
+        clearance_ft: np.ndarray,
+        lead_hours: np.ndarray,
+        w0: float = 0.0,
+        w1: float = 1.0,
+    ) -> np.ndarray:
+        z_phys = np.clip((clearance_ft - 30.0) / self._sigma_eff(lead_hours), -6.0, 6.0)
+        return _normal_cdf(w0 + w1 * z_phys)
 
-        z = self._normalized_margin(clr, ld)
+    @staticmethod
+    def _event_dedup_weights(event_ids: Sequence[str]) -> np.ndarray:
+        ev_counts: dict[str, int] = {}
+        for eid in event_ids:
+            ev_counts[eid] = ev_counts.get(eid, 0) + 1
+        return np.array([1.0 / max(1, ev_counts[eid]) for eid in event_ids], dtype=np.float64)
+
+    @staticmethod
+    def _fit_logistic_core(
+        z: np.ndarray,
+        y: np.ndarray,
+        sample_weights: np.ndarray,
+        l2_penalty: float,
+    ) -> tuple[float, float]:
         X = np.column_stack([np.ones_like(z), z])
         w = np.array([0.0, 1.5], dtype=np.float64)
-        lam = float(self.l2_penalty)
+        lam = float(l2_penalty)
         # Prior shrink for w1 toward +1.5 (positive physical monotonicity: higher clearance -> higher prob)
         w_prior = np.array([0.0, 1.5], dtype=np.float64)
 
         for _ in range(25):
             p = _sigmoid(X @ w)
-            W = np.maximum(1e-5, p * (1.0 - p))
-            grad = X.T @ (p - y) + lam * (w - w_prior)
+            W = sample_weights * np.maximum(1e-5, p * (1.0 - p))
+            grad = X.T @ (sample_weights * (p - y)) + lam * (w - w_prior)
             hess = (X.T * W) @ X + np.eye(2) * lam
             step = np.linalg.solve(hess, grad)
             w -= step
             if float(np.linalg.norm(step)) < 1e-6:
                 break
 
-        self.w0 = float(w[0])
-        self.w1 = float(max(0.25, w[1]))
+        return float(w[0]), float(max(0.25, w[1]))
+
+    def fit(
+        self,
+        clearance_ft: Sequence[float] | np.ndarray,
+        lead_hours: Sequence[float] | np.ndarray,
+        y_above_lid: Sequence[int | bool] | np.ndarray,
+        event_ids: Sequence[str] | None = None,
+    ) -> "InversionClearanceCalibrator":
+        clr = np.asarray(clearance_ft, dtype=np.float64)
+        ld = np.asarray(lead_hours, dtype=np.float64)
+        y = np.asarray(y_above_lid, dtype=np.float64)
+        n = int(y.size)
+        self.n_train = n
+
+        ev_list = (
+            [str(e) for e in event_ids]
+            if (event_ids is not None and len(event_ids) == n)
+            else [f"row_{i}" for i in range(n)]
+        )
+        uniq_events = list(dict.fromkeys(ev_list))
+        self.n_unique_events = len(uniq_events)
+
+        if n == 0:
+            self.w0 = 0.0
+            self.w1 = 1.0
+            self.physics_prior_shrunk = True
+            self.use_physics_fallback = True
+            self.skill_gate_note = "Empty training sample; using unbiased physics prior."
+            return self
+
+        sw = self._event_dedup_weights(ev_list)
+        p_phys = self._physics_prior_proba(clr, ld, w0=0.0, w1=1.0)
+        bs_phys = float(np.average((p_phys - y) ** 2, weights=sw))
+        self.oof_brier_physics_prior = round(bs_phys, 4)
+
+        if self.n_unique_events < 15 or len(set(y.tolist())) < 2:
+            self.w0 = 0.0
+            self.w1 = 1.0
+            self.physics_prior_shrunk = True
+            self.use_physics_fallback = True
+            self.oof_brier_fitted = None
+            self.skill_gate_note = (
+                f"Shrunk to unbiased Gaussian physics prior (n_unique_events={self.n_unique_events} < 15 "
+                "or single class)."
+            )
+            return self
+
+        z = self._normalized_margin(clr, ld)
+        w0_fit, w1_fit = self._fit_logistic_core(z, y, sw, self.l2_penalty)
+
+        # Internal event-grouped OOF Brier skill gate against Gaussian survival physics prior
+        if self.n_unique_events <= 40:
+            event_folds = [[eid] for eid in uniq_events]
+        else:
+            k_folds = 10
+            event_folds = [uniq_events[i::k_folds] for i in range(k_folds)]
+
+        ev_arr = np.array(ev_list, dtype=object)
+        oof_p = np.full(n, np.nan, dtype=np.float64)
+        for held_events in event_folds:
+            val_mask = np.isin(ev_arr, held_events)
+            tr_mask = ~val_mask
+            if not np.any(tr_mask) or not np.any(val_mask):
+                continue
+            if len(set(y[tr_mask].tolist())) < 2:
+                oof_p[val_mask] = p_phys[val_mask]
+                continue
+            sw_tr = self._event_dedup_weights(ev_arr[tr_mask].tolist())
+            w0_sub, w1_sub = self._fit_logistic_core(z[tr_mask], y[tr_mask], sw_tr, self.l2_penalty)
+            oof_p[val_mask] = _sigmoid(w0_sub + w1_sub * z[val_mask])
+
+        valid = ~np.isnan(oof_p)
+        bs_oof = (
+            float(np.average((oof_p[valid] - y[valid]) ** 2, weights=sw[valid]))
+            if np.any(valid)
+            else bs_phys
+        )
+        bs_step = float(np.average(((clr > 0.0).astype(np.float64) - y) ** 2, weights=sw))
+        self.oof_brier_fitted = round(bs_oof, 4)
+
+        if bs_oof >= bs_phys or bs_oof >= bs_step:
+            self.w0 = 0.0
+            self.w1 = 1.0
+            self.physics_prior_shrunk = True
+            self.use_physics_fallback = True
+            self.skill_gate_note = (
+                f"Fitted logistic OOF Brier ({bs_oof:.4f}) failed to beat physics prior "
+                f"({bs_phys:.4f}) / raw step ({bs_step:.4f}); shrunk to unbiased physics prior (w0=0.0, w1=1.0)."
+            )
+            return self
+
+        self.w0 = w0_fit
+        self.w1 = w1_fit
+        self.physics_prior_shrunk = False
+        self.use_physics_fallback = False
+        self.skill_gate_note = None
         return self
 
     def predict_proba(
@@ -721,6 +1036,8 @@ class InversionClearanceCalibrator:
     ) -> np.ndarray:
         clr = np.asarray(clearance_ft, dtype=np.float64)
         ld = np.asarray(lead_hours, dtype=np.float64)
+        if self.use_physics_fallback or self.physics_prior_shrunk:
+            return self._physics_prior_proba(clr, ld, w0=self.w0, w1=self.w1)
         z = self._normalized_margin(clr, ld)
         return _sigmoid(self.w0 + self.w1 * z)
 
@@ -733,14 +1050,24 @@ class InversionClearanceCalibrator:
         )
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        out: dict[str, Any] = {
             "w0": round(float(self.w0), 5),
             "w1": round(float(self.w1), 5),
             "sigma_base_ft": round(float(self.sigma_base_ft), 1),
             "sigma_lead_ft": round(float(self.sigma_lead_ft), 1),
             "l2_penalty": round(float(self.l2_penalty), 3),
             "n_train": int(self.n_train),
+            "n_unique_events": int(self.n_unique_events),
+            "physics_prior_shrunk": bool(self.physics_prior_shrunk),
+            "use_physics_fallback": bool(self.use_physics_fallback),
         }
+        if self.oof_brier_fitted is not None:
+            out["oof_brier_fitted"] = round(float(self.oof_brier_fitted), 4)
+        if self.oof_brier_physics_prior is not None:
+            out["oof_brier_physics_prior"] = round(float(self.oof_brier_physics_prior), 4)
+        if self.skill_gate_note:
+            out["skill_gate_note"] = str(self.skill_gate_note)
+        return out
 
     @classmethod
     def from_dict(cls, d: dict[str, Any]) -> "InversionClearanceCalibrator":
@@ -751,6 +1078,18 @@ class InversionClearanceCalibrator:
             sigma_lead_ft=float(d.get("sigma_lead_ft", 140.0)),
             l2_penalty=float(d.get("l2_penalty", 1.2)),
             n_train=int(d.get("n_train", 0)),
+            n_unique_events=int(d.get("n_unique_events", 0)),
+            physics_prior_shrunk=bool(d.get("physics_prior_shrunk", False)),
+            use_physics_fallback=bool(d.get("use_physics_fallback", False)),
+            oof_brier_fitted=(
+                float(d["oof_brier_fitted"]) if d.get("oof_brier_fitted") is not None else None
+            ),
+            oof_brier_physics_prior=(
+                float(d["oof_brier_physics_prior"])
+                if d.get("oof_brier_physics_prior") is not None
+                else None
+            ),
+            skill_gate_note=str(d["skill_gate_note"]) if d.get("skill_gate_note") else None,
         )
 
 
@@ -809,8 +1148,38 @@ def extract_independent_records_from_benchmark(
     trans_records: list[dict[str, Any]] = []
     raob_records: list[dict[str, Any]] = []
 
+    # Build a normalized-site-name -> (lat, lon) lookup from events that include coordinates
+    # so mixed archives (where one event has lat/lon and a sibling lacks them) still share
+    # the exact same canonical site_group.
+    norm_coords: dict[str, tuple[float, float]] = {}
+    for ev in events_detail:
+        lat_raw = ev.get("lat")
+        lon_raw = ev.get("lon")
+        if lat_raw is not None and lon_raw is not None:
+            try:
+                lf, lof = float(lat_raw), float(lon_raw)
+                if math.isfinite(lf) and math.isfinite(lof):
+                    norm_coords.setdefault(_normalize_site_name(str(ev.get("site") or "unknown")), (lf, lof))
+            except (TypeError, ValueError):
+                pass
+
     for ev in events_detail:
         site = str(ev.get("site") or "unknown")
+        lat_val: float | None = None
+        lon_val: float | None = None
+        if ev.get("lat") is not None and ev.get("lon") is not None:
+            try:
+                lf, lof = float(ev["lat"]), float(ev["lon"])
+                if math.isfinite(lf) and math.isfinite(lof):
+                    lat_val, lon_val = lf, lof
+            except (TypeError, ValueError):
+                lat_val, lon_val = None, None
+        if lat_val is None or lon_val is None:
+            fallback_ll = norm_coords.get(_normalize_site_name(site))
+            if fallback_ll is not None:
+                lat_val, lon_val = fallback_ll
+        site_group = canonical_site_group(site, lat=lat_val, lon=lon_val)
+
         region = str(ev.get("region") or "coastal")
         is_coastal = region == "coastal"
         date_str = str(ev.get("date") or "")
@@ -849,12 +1218,16 @@ def extract_independent_records_from_benchmark(
                         {
                             "event_id": str(ev.get("id") or ""),
                             "site": site,
+                            "site_group": site_group,
+                            "lat": lat_val,
+                            "lon": lon_val,
                             "region": region,
                             "is_coastal": is_coastal,
                             "date": date_str,
                             "mode": m_name,
                             "lead_hours": lead_h,
                             "truth_tier": truth_tier,
+                            "is_tier_1b": truth_tier != "tier_1a_surfrad",
                             "tier_weight": tier_w,
                             "terrain_horizon_deg": hor_deg,
                             "blocker_label": blk_lbl,
@@ -879,6 +1252,9 @@ def extract_independent_records_from_benchmark(
                     {
                         "event_id": str(ev.get("id") or ""),
                         "site": site,
+                        "site_group": site_group,
+                        "lat": lat_val,
+                        "lon": lon_val,
                         "date": date_str,
                         "mode": m_name,
                         "lead_hours": lead_h,
@@ -922,6 +1298,7 @@ def _run_transmittance_cv(
     y_true = np.array([r["y_nsrdb_pct"] for r in records], dtype=np.float64)
     tier_w = np.array([float(r.get("tier_weight", 1.0)) for r in records], dtype=np.float64)
     tiers = [str(r.get("truth_tier") or "tier_1b_nsrdb_2km") for r in records]
+    is_t1b = np.array([0.0 if t == "tier_1a_surfrad" else 1.0 for t in tiers], dtype=np.float64)
     modes = [r["mode"] for r in records]
     event_ids = [r["event_id"] for r in records]
 
@@ -942,6 +1319,7 @@ def _run_transmittance_cv(
             target_coverage=target_coverage,
             event_ids=tr_ev_ids,
             tier_weights=tier_w[tr_idx],
+            is_tier_1b=is_t1b[tr_idx],
         )
         p10_t, p50_t, p90_t = cal.predict(
             X[te_idx], raw_exp[te_idx], raw_spread[te_idx], lead_h[te_idx]
@@ -1022,13 +1400,17 @@ def _run_inversion_cv(
     clr = np.array([r["summit_clearance_ft"] for r in raob_records], dtype=np.float64)
     ld = np.array([r["lead_hours"] for r in raob_records], dtype=np.float64)
     y = np.array([r["y_above_lid"] for r in raob_records], dtype=np.float64)
+    ev_ids = [str(r.get("event_id") or f"row_{i}") for i, r in enumerate(raob_records)]
 
     # Naive uncalibrated deterministic rule (step function: clearance > 0 -> 1.0 else 0.0)
     naive_p = (clr > 0.0).astype(np.float64)
     oof_p = np.full(len(raob_records), np.nan, dtype=np.float64)
 
     for tr_idx, te_idx, _ in splits:
-        cal = InversionClearanceCalibrator().fit(clr[tr_idx], ld[tr_idx], y[tr_idx])
+        tr_ev_ids = [ev_ids[int(i)] for i in tr_idx]
+        cal = InversionClearanceCalibrator().fit(
+            clr[tr_idx], ld[tr_idx], y[tr_idx], event_ids=tr_ev_ids
+        )
         oof_p[te_idx] = cal.predict_proba(clr[te_idx], ld[te_idx])
 
     valid = ~np.isnan(oof_p)
@@ -1087,11 +1469,21 @@ def evaluate_calibration_out_of_sample(
     )
     n_excluded_shadow = max(0, len(all_trans_records) - len(trans_records))
 
-    site_splits_t = leave_group_out_splits([r["site"] for r in trans_records])
+    site_splits_t = leave_group_out_splits(
+        [
+            r.get("site_group") or canonical_site_group(r["site"], r.get("lat"), r.get("lon"))
+            for r in trans_records
+        ]
+    )
     chrono_splits_t = chronological_blocked_splits([r["date"] for r in trans_records], n_folds=4)
     year_splits_t = cross_year_holdout_splits([r["date"] for r in trans_records])
 
-    site_splits_r = leave_group_out_splits([r["site"] for r in raob_records])
+    site_splits_r = leave_group_out_splits(
+        [
+            r.get("site_group") or canonical_site_group(r["site"], r.get("lat"), r.get("lon"))
+            for r in raob_records
+        ]
+    )
     chrono_splits_r = chronological_blocked_splits([r["date"] for r in raob_records], n_folds=4)
     year_splits_r = cross_year_holdout_splits([r["date"] for r in raob_records])
 
@@ -1122,6 +1514,10 @@ def evaluate_calibration_out_of_sample(
         y_all = np.array([r["y_nsrdb_pct"] for r in trans_records], dtype=np.float64)
         ev_all = [r["event_id"] for r in trans_records]
         tw_all = np.array([float(r.get("tier_weight", 1.0)) for r in trans_records], dtype=np.float64)
+        is_t1b_all = np.array(
+            [0.0 if str(r.get("truth_tier") or "") == "tier_1a_surfrad" else 1.0 for r in trans_records],
+            dtype=np.float64,
+        )
         prod_trans.fit(
             X_all,
             raw_exp_all,
@@ -1131,6 +1527,7 @@ def evaluate_calibration_out_of_sample(
             target_coverage=target_coverage,
             event_ids=ev_all,
             tier_weights=tw_all,
+            is_tier_1b=is_t1b_all,
         )
 
     prod_inv = InversionClearanceCalibrator()
@@ -1139,6 +1536,7 @@ def evaluate_calibration_out_of_sample(
             [r["summit_clearance_ft"] for r in raob_records],
             [r["lead_hours"] for r in raob_records],
             [r["y_above_lid"] for r in raob_records],
+            event_ids=[r["event_id"] for r in raob_records],
         )
 
     return {

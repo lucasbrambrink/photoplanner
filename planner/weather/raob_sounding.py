@@ -20,6 +20,8 @@ from __future__ import annotations
 import datetime as dt
 import json
 import math
+import os
+import threading
 import time
 import urllib.request
 from pathlib import Path
@@ -30,10 +32,41 @@ RAOB_CACHE_DIR = ROOT_DIR / "data" / "weather_cache" / "raob"
 USER_AGENT = "PhotoPlanner/3.1 (raob-sounding-verification; github.com/lucasbrambrink/photoplanner)"
 
 _MEM_CACHE: dict[str, tuple[float, dict[str, Any] | None]] = {}
+_MEM_LOCK = threading.Lock()
+_MEM_CACHE_MAX = 128
 _MEM_TTL_SECONDS = 900.0
 
-# Curated Western & CONUS NWS Upper-Air Radiosonde Stations: (icao, name, lat, lon, elev_m)
+
+def _mem_cache_get(key: str) -> tuple[float, dict[str, Any] | None] | None:
+    with _MEM_LOCK:
+        return _MEM_CACHE.get(key)
+
+
+def _mem_cache_put(key: str, now_mono: float, doc: dict[str, Any] | None) -> None:
+    with _MEM_LOCK:
+        if key not in _MEM_CACHE and len(_MEM_CACHE) >= _MEM_CACHE_MAX:
+            oldest_k = min(_MEM_CACHE, key=lambda k: _MEM_CACHE[k][0])
+            _MEM_CACHE.pop(oldest_k, None)
+        _MEM_CACHE[key] = (now_mono, doc)
+
+
+def _atomic_write_text(dest: Path, text: str) -> None:
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    tmp = dest.parent / f".{dest.name}.{os.getpid()}.{threading.get_ident()}.tmp"
+    try:
+        tmp.write_text(text, encoding="utf-8")
+        os.replace(tmp, dest)
+    except Exception:
+        try:
+            tmp.unlink(missing_ok=True)
+        except Exception:
+            pass
+        raise
+
+
+# Full CONUS + Alaska + Hawaii NWS Upper-Air Radiosonde Network: (icao, name, lat, lon, elev_m)
 RAOB_STATIONS: tuple[tuple[str, str, float, float, float], ...] = (
+    # Pacific Coast & West
     ("KOAK", "Oakland Intl Upper Air", 37.7283, -122.2158, 3.0),
     ("KVBG", "Vandenberg SFB Upper Air", 34.7500, -120.5667, 121.0),
     ("KNKX", "San Diego Miramar Upper Air", 32.8667, -117.1500, 134.0),
@@ -47,10 +80,76 @@ RAOB_STATIONS: tuple[tuple[str, str, float, float, float], ...] = (
     ("KBOI", "Boise Upper Air", 43.5667, -116.2167, 871.0),
     ("KSLC", "Salt Lake City Upper Air", 40.7700, -111.9600, 1288.0),
     ("KFGZ", "Flagstaff Upper Air", 35.2333, -111.8167, 2192.0),
-    ("KTUS", "Tucson Upper Air", 32.1167, -110.9333, 779.0),
+    ("KTWC", "Tucson NWS Upper Air", 32.2300, -110.9600, 751.0),
     ("KGJT", "Grand Junction Upper Air", 39.1167, -108.5333, 1475.0),
     ("KDNR", "Denver Upper Air", 39.7667, -104.8667, 1611.0),
     ("KABQ", "Albuquerque Upper Air", 35.0333, -106.6167, 1619.0),
+    # Northern Rockies & High Plains
+    ("KTFX", "Great Falls Upper Air", 47.4600, -111.3800, 1131.0),
+    ("KGGW", "Glasgow Upper Air", 48.2100, -106.6200, 696.0),
+    ("KRIW", "Riverton Upper Air", 43.0600, -108.4800, 1695.0),
+    ("KRAP", "Rapid City Upper Air", 44.0700, -103.2100, 1030.0),
+    ("KBIS", "Bismarck Upper Air", 46.7700, -100.7500, 505.0),
+    ("KABR", "Aberdeen Upper Air", 45.4500, -98.4100, 397.0),
+    ("KLBF", "North Platte Upper Air", 41.1300, -100.6800, 847.0),
+    ("KOAX", "Omaha Valley Upper Air", 41.3200, -96.3700, 350.0),
+    ("KDDC", "Dodge City Upper Air", 37.7600, -99.9700, 790.0),
+    ("KTOP", "Topeka Upper Air", 39.0700, -95.6200, 268.0),
+    ("KAMA", "Amarillo Upper Air", 35.2300, -101.7000, 1099.0),
+    ("KEPZ", "El Paso Santa Teresa Upper Air", 31.8700, -106.7000, 1252.0),
+    ("KMAF", "Midland Upper Air", 31.9400, -102.1900, 873.0),
+    ("KDRT", "Del Rio Upper Air", 29.3700, -100.9200, 313.0),
+    ("KCRP", "Corpus Christi Upper Air", 27.7700, -97.5000, 14.0),
+    ("KBRO", "Brownsville Upper Air", 25.9100, -97.4200, 7.0),
+    ("KFWD", "Fort Worth Upper Air", 32.8300, -97.3000, 196.0),
+    ("KOUN", "Norman Upper Air", 35.2400, -97.4600, 362.0),
+    # Midwest, Great Lakes & Mississippi Valley
+    ("KINL", "International Falls Upper Air", 48.5700, -93.3800, 360.0),
+    ("KMPX", "Minneapolis Chanhassen Upper Air", 44.8500, -93.5600, 287.0),
+    ("KGRB", "Green Bay Upper Air", 44.4900, -88.1300, 214.0),
+    ("KAPX", "Gaylord Upper Air", 44.9100, -84.7200, 446.0),
+    ("KDTX", "Detroit White Lake Upper Air", 42.7000, -83.4700, 329.0),
+    ("KDVN", "Davenport Upper Air", 41.6100, -90.5800, 229.0),
+    ("KILX", "Lincoln IL Upper Air", 40.1500, -89.3400, 178.0),
+    ("KSGF", "Springfield MO Upper Air", 37.2400, -93.3900, 387.0),
+    ("KLZK", "Little Rock Upper Air", 34.8400, -92.2600, 172.0),
+    ("KSHV", "Shreveport Upper Air", 32.4500, -93.8400, 79.0),
+    ("KLCH", "Lake Charles Upper Air", 30.1200, -93.2200, 5.0),
+    ("KLIX", "Slidell New Orleans Upper Air", 30.3400, -89.8200, 10.0),
+    ("KJAN", "Jackson MS Upper Air", 32.3200, -90.0800, 91.0),
+    ("KBMX", "Birmingham Shelby County Upper Air", 33.1700, -86.7700, 178.0),
+    ("KBNA", "Nashville Upper Air", 36.2500, -86.5600, 180.0),
+    ("KILN", "Wilmington OH Upper Air", 39.4200, -83.8200, 322.0),
+    ("KPIT", "Pittsburgh Upper Air", 40.5300, -80.2200, 360.0),
+    ("KBUF", "Buffalo Upper Air", 42.9400, -78.7400, 218.0),
+    # Northeast, Mid-Atlantic & Southeast
+    ("KCAR", "Caribou Upper Air", 46.8700, -68.0100, 191.0),
+    ("KGYX", "Gray Portland ME Upper Air", 43.8900, -70.2600, 125.0),
+    ("KALY", "Albany Upper Air", 42.6900, -73.8400, 96.0),
+    ("KCHH", "Chatham MA Upper Air", 41.6600, -69.9600, 16.0),
+    ("KOKX", "Upton New York Upper Air", 40.8700, -72.8600, 20.0),
+    ("KIAD", "Sterling Dulles Upper Air", 38.9800, -77.4900, 85.0),
+    ("KWAL", "Wallops Island Upper Air", 37.9400, -75.4700, 13.0),
+    ("KRNK", "Blacksburg Upper Air", 37.2100, -80.4100, 648.0),
+    ("KGSO", "Greensboro Upper Air", 36.0900, -79.9400, 277.0),
+    ("KMHX", "Morehead City Newport Upper Air", 34.7800, -76.8800, 11.0),
+    ("KCHS", "Charleston SC Upper Air", 32.9000, -80.0300, 15.0),
+    ("KFFC", "Peachtree City Atlanta Upper Air", 33.3600, -84.5700, 246.0),
+    ("KTLH", "Tallahassee Upper Air", 30.3900, -84.3500, 21.0),
+    ("KJAX", "Jacksonville Upper Air", 30.4900, -81.7000, 9.0),
+    ("KTBW", "Tampa Bay Ruskin Upper Air", 27.7000, -82.4000, 13.0),
+    ("KMFL", "Miami Upper Air", 25.7500, -80.3800, 4.0),
+    ("KEYW", "Key West Upper Air", 24.5500, -81.7900, 2.0),
+    # Alaska & Hawaii
+    ("PANC", "Anchorage Upper Air", 61.1700, -150.0200, 40.0),
+    ("PAFA", "Fairbanks Upper Air", 64.8200, -147.8600, 135.0),
+    ("PABE", "Bethel Upper Air", 60.7800, -161.8400, 36.0),
+    ("PAYA", "Yakutat Upper Air", 59.5100, -139.6600, 10.0),
+    ("PANT", "Annette Island Upper Air", 55.0400, -131.5700, 37.0),
+    ("PAOM", "Nome Upper Air", 64.5100, -165.4400, 7.0),
+    ("PABR", "Utqiagvik Barrow Upper Air", 71.2900, -156.7900, 12.0),
+    ("PHLI", "Lihue Kauai Upper Air", 21.9800, -159.3500, 36.0),
+    ("PHTO", "Hilo Hawaii Upper Air", 19.7200, -155.0600, 11.0),
 )
 
 
@@ -137,7 +236,7 @@ def _analyze_raob_profile(
     valid_utc: dt.datetime,
     target_utc: dt.datetime,
 ) -> dict[str, Any] | None:
-    levels: list[dict[str, float]] = []
+    levels: list[dict[str, float | None]] = []
     winds_by_pres: list[tuple[float, float, float]] = []
 
     for row in raw_levels:
@@ -151,12 +250,25 @@ def _analyze_raob_profile(
             h_f = float(h)
             tc_f = float(tc)
             pr_f = float(pr)
-            dc_f = float(dc) if (dc is not None and str(dc).strip() not in ("", "M")) else (tc_f - 18.0)
         except (TypeError, ValueError):
             continue
-        if not (math.isfinite(h_f) and math.isfinite(tc_f) and math.isfinite(pr_f) and math.isfinite(dc_f)):
+        if not (math.isfinite(h_f) and math.isfinite(tc_f) and math.isfinite(pr_f)):
             continue
-        rh_w, rh_eff = _rh_liquid_or_ice_pct(tc_f, dc_f)
+
+        dc_f: float | None = None
+        if dc is not None and str(dc).strip() not in ("", "M"):
+            try:
+                dc_cand = float(dc)
+                if math.isfinite(dc_cand):
+                    dc_f = dc_cand
+            except (TypeError, ValueError):
+                dc_f = None
+
+        rh_w: float | None = None
+        rh_eff: float | None = None
+        if dc_f is not None:
+            rh_w, rh_eff = _rh_liquid_or_ice_pct(tc_f, dc_f)
+
         levels.append(
             {
                 "pres_hpa": pr_f,
@@ -174,30 +286,40 @@ def _analyze_raob_profile(
     if len(levels) < 8:
         return None
 
-    levels.sort(key=lambda x: x["hght_m"])
+    levels.sort(key=lambda x: float(x["hght_m"]))  # type: ignore[arg-type]
     sfc = levels[0]
-    sfc_lcl_asl_m = round(
-        sfc["hght_m"] + max(35.0, 125.0 * max(0.0, sfc["tmpc"] - sfc["dwpc"])), 1
+    sfc_h = float(sfc["hght_m"])  # type: ignore[arg-type]
+    sfc_t = float(sfc["tmpc"])  # type: ignore[arg-type]
+    sfc_moist = sfc if sfc["dwpc"] is not None else next(
+        (lv for lv in levels if lv["dwpc"] is not None and float(lv["hght_m"]) - sfc_h <= 250.0),  # type: ignore[arg-type]
+        None,
     )
+    sfc_dew = float(sfc_moist["dwpc"]) if (sfc_moist is not None and sfc_moist["dwpc"] is not None) else None
+    sfc_rh = float(sfc_moist["rh_water_pct"]) if (sfc_moist is not None and sfc_moist["rh_water_pct"] is not None) else None
+    if sfc_dew is not None:
+        sfc_lcl_asl_m = round(sfc_h + max(35.0, 125.0 * max(0.0, sfc_t - sfc_dew)), 1)
+    else:
+        sfc_lcl_asl_m = round(sfc_h + 350.0, 1)
 
     # 1. Detect primary boundary-layer / subsidence temperature inversion (`0 .. 3,400 m` ASL)
     # Merge adjacent warming segments separated by thin isothermal/micro-cooling steps (< 0.35 K over < 160 m)
     best_inv: dict[str, float] | None = None
     n_lv = len(levels)
     for i in range(n_lv - 1):
-        z_base = levels[i]["hght_m"]
-        t_base = levels[i]["tmpc"]
+        z_base = float(levels[i]["hght_m"])  # type: ignore[arg-type]
+        t_base = float(levels[i]["tmpc"])  # type: ignore[arg-type]
         if z_base - st_elev_m > 2800.0 or z_base > 3400.0:
             break
-        if levels[i + 1]["tmpc"] <= t_base:
+        t_next = float(levels[i + 1]["tmpc"])  # type: ignore[arg-type]
+        if t_next <= t_base:
             continue
 
         peak_idx = i + 1
-        peak_t = levels[i + 1]["tmpc"]
+        peak_t = t_next
         j = i + 1
         while j < n_lv:
-            zj = levels[j]["hght_m"]
-            tj = levels[j]["tmpc"]
+            zj = float(levels[j]["hght_m"])  # type: ignore[arg-type]
+            tj = float(levels[j]["tmpc"])  # type: ignore[arg-type]
             if zj - z_base > 1400.0:
                 break
             if tj >= peak_t:
@@ -208,11 +330,13 @@ def _analyze_raob_profile(
             j += 1
 
         strength_k = peak_t - t_base
-        z_top = levels[peak_idx]["hght_m"]
-        # Exclude 0-35 m nocturnal surface skin inversions when a real marine inversion exists aloft,
-        # unless the surface inversion itself is strong (>= 2.2 K)
+        z_top = float(levels[peak_idx]["hght_m"])  # type: ignore[arg-type]
+        # Exclude 0-35 m nocturnal surface skin inversions unless the surface inversion
+        # itself is strong (>= 2.2 K)
         agl_base = max(0.0, z_base - st_elev_m)
         if strength_k < 0.55:
+            continue
+        if agl_base < 35.0 and strength_k < 2.2:
             continue
         score = strength_k * (1.25 if 90.0 <= agl_base <= 1650.0 else 0.72)
         if best_inv is None or score > best_inv["score"]:
@@ -231,15 +355,21 @@ def _analyze_raob_profile(
 
     # 2. Sub-inversion marine stratus / fog saturation analysis
     lid_search_m = (inv_base_m + 95.0) if inv_base_m is not None else (st_elev_m + 1400.0)
-    bl_levels = [lv for lv in levels if lv["hght_m"] <= lid_search_m]
-    sub_inv_max_rh = max((lv["rh_water_pct"] for lv in bl_levels), default=sfc["rh_water_pct"])
+    bl_levels = [lv for lv in levels if float(lv["hght_m"]) <= lid_search_m]  # type: ignore[arg-type]
+    bl_rhs = [float(lv["rh_water_pct"]) for lv in bl_levels if lv["rh_water_pct"] is not None]
+    sub_inv_max_rh = max(bl_rhs, default=(sfc_rh if sfc_rh is not None else 50.0))
 
     sat_bl = [
         lv for lv in bl_levels
-        if lv["rh_water_pct"] >= 89.0 or (lv["tmpc"] - lv["dwpc"]) <= 1.75
+        if lv["rh_water_pct"] is not None
+        and lv["dwpc"] is not None
+        and (
+            float(lv["rh_water_pct"]) >= 89.0
+            or (float(lv["tmpc"]) - float(lv["dwpc"])) <= 1.75  # type: ignore[arg-type]
+        )
     ]
-    stratus_base_m = round(sat_bl[0]["hght_m"], 1) if sat_bl else None
-    stratus_top_m = round(sat_bl[-1]["hght_m"], 1) if sat_bl else None
+    stratus_base_m = round(float(sat_bl[0]["hght_m"]), 1) if sat_bl else None  # type: ignore[arg-type]
+    stratus_top_m = round(float(sat_bl[-1]["hght_m"]), 1) if sat_bl else None  # type: ignore[arg-type]
     if stratus_top_m is not None and inv_base_m is not None:
         # Marine stratus cloud tops physically terminate right at the sharp inversion base jump
         stratus_top_m = round(max(stratus_top_m, min(inv_base_m + 35.0, stratus_top_m + 60.0)), 1)
@@ -251,9 +381,11 @@ def _analyze_raob_profile(
         lo_m = max(st_elev_m, z_min_asl)
         hi_m = max(lo_m + 150.0, z_max_asl)
         band = [
-            lv["rh_eff_pct"]
+            float(lv["rh_eff_pct"])
             for lv in levels
-            if (lv["hght_m"] >= lo_m) and (lv["hght_m"] <= hi_m)
+            if lv["rh_eff_pct"] is not None
+            and (float(lv["hght_m"]) >= lo_m)  # type: ignore[arg-type]
+            and (float(lv["hght_m"]) <= hi_m)  # type: ignore[arg-type]
         ]
         if not band:
             return 0.0
@@ -286,9 +418,9 @@ def _analyze_raob_profile(
         "valid_utc": valid_utc.isoformat(),
         "offset_hours_from_target": age_hr,
         "n_levels": len(levels),
-        "surface_temp_c": round(sfc["tmpc"], 2),
-        "surface_dewpoint_c": round(sfc["dwpc"], 2),
-        "surface_rh_pct": round(sfc["rh_water_pct"], 1),
+        "surface_temp_c": round(sfc_t, 2),
+        "surface_dewpoint_c": round(sfc_dew, 2) if sfc_dew is not None else None,
+        "surface_rh_pct": round(sfc_rh, 1) if sfc_rh is not None else None,
         "lcl_asl_m": sfc_lcl_asl_m,
         "has_inversion": best_inv is not None,
         "inversion_base_asl_m": inv_base_m,
@@ -349,60 +481,88 @@ def fetch_raob_sounding(
     if not synoptic_times:
         return None
 
+    # Build prioritized (station, synoptic_time) search order:
+    # Prefer the closest station's most recent valid synoptic time within 13h before jumping
+    # to a secondary station > 100 km farther away (prevents cross-mountain fallback e.g. KOAK -> KREV).
+    top_stations = ranked_stations[:2]
+    top_times = synoptic_times[:2]
+    nearest_d = top_stations[0][0]
+    ordered_pairs: list[tuple[tuple[float, str, str, float, float, float], dt.datetime]] = []
+    seen_pairs: set[tuple[str, dt.datetime]] = set()
+
+    def _add_pair(st: tuple[float, str, str, float, float, float], sdt: dt.datetime) -> None:
+        k = (st[1], sdt)
+        if k not in seen_pairs:
+            seen_pairs.add(k)
+            ordered_pairs.append((st, sdt))
+
+    # 1. Closest station at primary synoptic time
+    _add_pair(top_stations[0], top_times[0])
+    # 2. Secondary station at primary synoptic time only if within 100 km of closest station
+    if len(top_stations) > 1 and (top_stations[1][0] - nearest_d) <= 100.0:
+        _add_pair(top_stations[1], top_times[0])
+    # 3. Closest station at secondary synoptic time if within 13.5 hours of target
+    if len(top_times) > 1 and abs((t_u - top_times[1]).total_seconds()) <= 13.5 * 3600.0:
+        _add_pair(top_stations[0], top_times[1])
+    # 4. Remaining fallback pairs
+    for syn_dt in top_times:
+        for st in top_stations:
+            _add_pair(st, syn_dt)
+
     RAOB_CACHE_DIR.mkdir(parents=True, exist_ok=True)
     now_mono = time.monotonic()
 
-    for syn_dt in synoptic_times[:2]:
-        for d_km, sid, sname, slat, slon, selev in ranked_stations[:2]:
-            ts_str = syn_dt.strftime("%Y%m%d%H00")
-            cache_key = f"{sid}_{ts_str}"
-            raw_levels: list[dict[str, Any]] | None = None
+    for (d_km, sid, sname, slat, slon, selev), syn_dt in ordered_pairs:
+        ts_str = syn_dt.strftime("%Y%m%d%H00")
+        cache_key = f"{sid}_{ts_str}"
+        raw_levels: list[dict[str, Any]] | None = None
 
-            if cache_key in _MEM_CACHE:
-                ts_m, cached_doc = _MEM_CACHE[cache_key]
-                if cached_doc is not None:
-                    raw_levels = cached_doc.get("profile")
-                elif now_mono - ts_m < _MEM_TTL_SECONDS:
+        cached_entry = _mem_cache_get(cache_key)
+        if cached_entry is not None:
+            ts_m, cached_doc = cached_entry
+            if cached_doc is not None:
+                raw_levels = cached_doc.get("profile")
+            elif now_mono - ts_m < _MEM_TTL_SECONDS:
+                continue
+
+        disk_path = RAOB_CACHE_DIR / f"raob_{cache_key}.json"
+        if raw_levels is None and disk_path.exists():
+            try:
+                saved = json.loads(disk_path.read_text(encoding="utf-8"))
+                raw_levels = saved.get("profile") or []
+                if raw_levels:
+                    _mem_cache_put(cache_key, now_mono, {"profile": raw_levels})
+            except Exception:
+                raw_levels = None
+
+        if raw_levels is None:
+            url = f"https://mesonet.agron.iastate.edu/json/raob.py?ts={ts_str}&station={sid}"
+            try:
+                req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
+                with urllib.request.urlopen(req, timeout=6.5) as resp:
+                    doc = json.loads(resp.read().decode("utf-8"))
+                profs = doc.get("profiles") or []
+                if profs and profs[0].get("profile"):
+                    raw_levels = profs[0]["profile"]
+                    _mem_cache_put(cache_key, now_mono, {"profile": raw_levels})
+                    try:
+                        _atomic_write_text(
+                            disk_path,
+                            json.dumps({"station": sid, "valid_utc": syn_dt.isoformat(), "profile": raw_levels}),
+                        )
+                    except Exception:
+                        pass
+                else:
+                    _mem_cache_put(cache_key, now_mono, None)
                     continue
+            except Exception:
+                continue
 
-            disk_path = RAOB_CACHE_DIR / f"raob_{cache_key}.json"
-            if raw_levels is None and disk_path.exists():
-                try:
-                    saved = json.loads(disk_path.read_text(encoding="utf-8"))
-                    raw_levels = saved.get("profile") or []
-                    if raw_levels:
-                        _MEM_CACHE[cache_key] = (now_mono, {"profile": raw_levels})
-                except Exception:
-                    raw_levels = None
-
-            if raw_levels is None:
-                url = f"https://mesonet.agron.iastate.edu/json/raob.py?ts={ts_str}&station={sid}"
-                try:
-                    req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
-                    with urllib.request.urlopen(req, timeout=6.5) as resp:
-                        doc = json.loads(resp.read().decode("utf-8"))
-                    profs = doc.get("profiles") or []
-                    if profs and profs[0].get("profile"):
-                        raw_levels = profs[0]["profile"]
-                        _MEM_CACHE[cache_key] = (now_mono, {"profile": raw_levels})
-                        try:
-                            disk_path.write_text(
-                                json.dumps({"station": sid, "valid_utc": syn_dt.isoformat(), "profile": raw_levels}),
-                                encoding="utf-8",
-                            )
-                        except Exception:
-                            pass
-                    else:
-                        _MEM_CACHE[cache_key] = (now_mono, None)
-                        continue
-                except Exception:
-                    continue
-
-            if raw_levels:
-                analyzed = _analyze_raob_profile(
-                    raw_levels, sid, sname, slat, slon, selev, d_km, syn_dt, t_u
-                )
-                if analyzed is not None:
-                    return analyzed
+        if raw_levels:
+            analyzed = _analyze_raob_profile(
+                raw_levels, sid, sname, slat, slon, selev, d_km, syn_dt, t_u
+            )
+            if analyzed is not None:
+                return analyzed
 
     return None

@@ -974,10 +974,13 @@ def _attach_v42_nsrdb_and_webcam_truth(ev: dict[str, Any], out_rc: dict[str, Any
             "camera_id": pc["camera_id"],
             "provider_label": pc["provider_label"],
             "distance_km": pc["distance_km"],
+            "is_colocated": pc.get("is_colocated", float(pc["distance_km"]) <= 30.0),
+            "proxy_warning": pc.get("proxy_warning"),
             "camera_lat": pc["lat"],
             "camera_lon": pc["lon"],
             "camera_elev_m": pc["elev_m"],
             "azimuth_deg": pc["azimuth_deg"],
+            "orientation_known": pc.get("orientation_known", pc.get("has_calibrated_azimuth", False)),
             "timestamp_local": pf.get("timestamp_local"),
             "offset_vs_sunset_min": pf.get("offset_vs_sunset_min"),
             "is_airmass_matched": not cross_ridge_fog,
@@ -1110,6 +1113,10 @@ def _evaluate_multisensor_solver_event(ev: dict[str, Any], refresh: bool = False
         m_src_list = mcg.get("spatial_sources") or []
         m_src_joined = " | ".join(str(s) for s in m_src_list)
         m_stats = mcg.get("spatial_stats") or {}
+        prov_raob = (doc.get("data_provenance") or {}).get("raob_station") or {}
+        raob_snd = doc.get("raob_sounding") or {}
+        raob_valid_utc = prov_raob.get("valid_utc") or raob_snd.get("valid_utc")
+        raob_station_id = prov_raob.get("id") or raob_snd.get("station_id")
         return {
             "sunset_exp_pct": float(c_ray["expected_transmittance_pct"]),
             "sunset_p10_pct": float(c_ray["transmittance_p10_pct"]),
@@ -1124,6 +1131,8 @@ def _evaluate_multisensor_solver_event(ev: dict[str, Any], refresh: bool = False
             "fog_top_ft": int(doc["fog_top_ft"]),
             "summit_clearance_ft": int(inv_m["summit_clearance_ft"]),
             "inversion_delta_t_f": float(inv_m["inversion_delta_t_f"]),
+            "raob_station_id": raob_station_id,
+            "raob_valid_utc": raob_valid_utc,
             "cloud_low_pct": int(doc["cloud_low_pct"]),
             "cloud_mid_pct": int(doc["cloud_mid_pct"]),
             "cloud_high_pct": int(doc["cloud_high_pct"]),
@@ -1203,6 +1212,8 @@ def _evaluate_multisensor_solver_event(ev: dict[str, Any], refresh: bool = False
         "region": ev["region"],
         "subregion": ev.get("subregion", ev["region"]),
         "season": ev.get("season", "spring"),
+        "lat": lat,
+        "lon": lon,
         "elev_m": elev_m,
         "date": d_str,
         "regime": ev["regime"],
@@ -1233,13 +1244,13 @@ def _evaluate_multisensor_solver_event(ev: dict[str, Any], refresh: bool = False
 
 def _compute_confidence_calibration(rc_results: list[dict[str, Any]]) -> dict[str, Any]:
     """
-    Track 4: Evaluates 3D cloud hover-card `confidence_pct` reliability across
-    `nowcast_1h`, `nowcast_3h`, `hindcast_24h`, and `hindcast_72h` for all 4 cloud layers
-    (`fog`, `low`, `mid`, `high`).
+    Track 4 (Internal t=0 Consistency Diagnostic): Evaluates 3D cloud hover-card
+    `confidence_pct` consistency against `t=0` multi-sensor solver layers across
+    `nowcast_1h`, `nowcast_3h`, `hindcast_24h`, and `hindcast_72h` (`fog`, `low`, `mid`, `high`).
 
-    Empirical layer skill score on `[0, 1]`:
-      `skill = 1.0 - min(1.0, abs(pred_cov_pct - truth_cov_pct) / 55.0)`
-    Plus binary hit rate (`|pred_cov_pct - truth_cov_pct| <= 20 pp`).
+    Note: Because this compares predicted confidence to a composite heuristic accuracy score
+    against the solver's own `t=0` state rather than independent binary ground truth, it is
+    labeled `internal_t0_consistency_gap` (`is_probabilistic_ece = False`), NOT formal ECE.
     """
     eval_modes = ("nowcast_1h", "nowcast_3h", "hindcast_24h", "hindcast_72h")
     bins_spec = [
@@ -1279,7 +1290,7 @@ def _compute_confidence_calibration(rc_results: list[dict[str, Any]]) -> dict[st
             }
 
     total_n = max(1, len(records))
-    ece = 0.0
+    gap = 0.0
     bin_stats: dict[str, Any] = {}
     for b_name, lo_b, hi_b in bins_spec:
         sub = [rec for rec in records if lo_b <= rec[0] * 100.0 < hi_b]
@@ -1288,7 +1299,7 @@ def _compute_confidence_calibration(rc_results: list[dict[str, Any]]) -> dict[st
         mean_c = float(np.mean([x[0] for x in sub]))
         mean_a = float(np.mean([x[1] for x in sub]))
         mean_h = float(np.mean([x[2] for x in sub]))
-        ece += (len(sub) / total_n) * abs(mean_c - mean_a)
+        gap += (len(sub) / total_n) * abs(mean_c - mean_a)
         bin_stats[b_name] = {
             "n_layer_predictions": len(sub),
             "mean_predicted_confidence_pct": round(mean_c * 100.0, 1),
@@ -1297,12 +1308,108 @@ def _compute_confidence_calibration(rc_results: list[dict[str, Any]]) -> dict[st
             "abs_gap_pct": round(abs(mean_c - mean_a) * 100.0, 2),
         }
 
+    gap_pct = round(gap * 100.0, 2)
     return {
         "n_total_layer_predictions": len(records),
-        "expected_calibration_error_pct": round(ece * 100.0, 2),
+        "metric_type": "internal_t0_consistency_gap",
+        "is_probabilistic_ece": False,
+        "metric_warning": (
+            "Measures internal forecast-to-t=0 layer consistency gap against a heuristic "
+            "accuracy proxy (NOT formal probabilistic ECE against independent observations)."
+        ),
+        "internal_consistency_gap_pct": gap_pct,
+        "expected_calibration_error_pct": gap_pct,
+        "ece_pct": gap_pct,
         "by_lead_mode": mode_conf_vs_skill,
         "reliability_bins": bin_stats,
     }
+
+
+def _compute_vertical_inversion_verification(rc_results: list[dict[str, Any]]) -> dict[str, Any]:
+    """
+    Track 1: Vertical Altitude & Inversion Accuracy vs 00Z RAOB Balloons & ASOS Ceilometers.
+    Explicitly flags modes (such as `nowcast_1h` / `truth`) with `raob_self_assimilation_warning`
+    whenever the mode's assimilated `raob_valid_utc` matches the verification `truth_raob_utc`.
+    """
+    coastal_raob_events = [
+        r for r in rc_results
+        if r["region"] == "coastal"
+        and r["raob_ref"] is not None
+        and r["raob_ref"]["lid_asl_ft"] is not None
+        and r["raob_ref"]["lid_asl_ft"] <= 5500
+    ]
+    summit_raob_events = [
+        r for r in coastal_raob_events
+        if r["subregion"] == "coastal_summit"
+        and r["raob_ref"]["summit_truly_above_lid"] is not None
+    ]
+    ceilometer_events = [
+        r for r in rc_results
+        if r["asos_ref"] is not None
+        and r["asos_ref"]["ceilometer_base_ft"] is not None
+        and r["asos_ref"]["low_cloud_pct"] >= 25.0
+    ]
+
+    vertical_by_mode: dict[str, Any] = {}
+    for m_key in ("nwp_only", "hindcast_72h", "hindcast_24h", "nowcast_3h", "nowcast_1h", "ablation_single_layer", "truth"):
+        lid_errs_ft: list[float] = []
+        inv_str_errs_f: list[float] = []
+        summit_hits: list[float] = []
+        ceil_base_errs_ft: list[float] = []
+        n_raob_self_assimilated = 0
+
+        for r in coastal_raob_events:
+            mode_rec = (r.get("modes") or {}).get(m_key)
+            if not isinstance(mode_rec, dict):
+                continue
+            ref_ft = float(r["raob_ref"]["lid_asl_ft"])
+            pred_ft = float(mode_rec["fog_top_ft"])
+            lid_errs_ft.append(pred_ft - ref_ft)
+            ref_df = float(r["raob_ref"]["inversion_strength_f"])
+            pred_df = float(mode_rec["inversion_delta_t_f"])
+            inv_str_errs_f.append(pred_df - ref_df)
+            truth_raob_utc = r["raob_ref"].get("valid_utc")
+            mode_raob_utc = mode_rec.get("raob_valid_utc")
+            if (
+                truth_raob_utc is not None
+                and mode_raob_utc is not None
+                and str(mode_raob_utc) == str(truth_raob_utc)
+            ):
+                n_raob_self_assimilated += 1
+
+        for r in summit_raob_events:
+            mode_rec = (r.get("modes") or {}).get(m_key)
+            if not isinstance(mode_rec, dict):
+                continue
+            truth_above = bool(r["raob_ref"]["summit_truly_above_lid"])
+            pred_above = int(mode_rec["summit_clearance_ft"]) > 65
+            summit_hits.append(1.0 if pred_above == truth_above else 0.0)
+
+        for r in ceilometer_events:
+            mode_rec = (r.get("modes") or {}).get(m_key)
+            if not isinstance(mode_rec, dict):
+                continue
+            ref_base_ft = float(r["asos_ref"]["ceilometer_base_ft"])
+            pred_base_ft = float(mode_rec["fog_base_ft"])
+            ceil_base_errs_ft.append(pred_base_ft - ref_base_ft)
+
+        mode_entry: dict[str, Any] = {
+            "n_coastal_raob_events": len(lid_errs_ft),
+            "n_raob_self_assimilated_events": n_raob_self_assimilated,
+            "fog_lid_mae_ft": round(float(np.mean(np.abs(lid_errs_ft))), 0) if lid_errs_ft else None,
+            "fog_lid_mae_m": round(float(np.mean(np.abs(lid_errs_ft))) / 3.28084, 0) if lid_errs_ft else None,
+            "fog_lid_bias_ft": round(float(np.mean(lid_errs_ft)), 0) if lid_errs_ft else None,
+            "inversion_strength_mae_f": round(float(np.mean(np.abs(inv_str_errs_f))), 2) if inv_str_errs_f else None,
+            "summit_above_fog_accuracy_pct": round(float(np.mean(summit_hits)) * 100.0, 1) if summit_hits else None,
+            "asos_ceilometer_base_mae_ft": round(float(np.mean(np.abs(ceil_base_errs_ft))), 0) if ceil_base_errs_ft else None,
+        }
+        if n_raob_self_assimilated > 0:
+            mode_entry["raob_self_assimilation_warning"] = (
+                f"Circular 00Z RAOB assimilation detected on {n_raob_self_assimilated}/{len(lid_errs_ft)} "
+                f"coastal events (raob_valid_utc == truth_raob_utc); metrics are NOT strictly independent of the verification balloon."
+            )
+        vertical_by_mode[m_key] = mode_entry
+    return vertical_by_mode
 
 
 def run_full_backtest_suite(
@@ -1335,59 +1442,7 @@ def run_full_backtest_suite(
         rc_results = [f.result() for f in rc_futures]
 
     # --- Track 1: Vertical Altitude & Inversion Accuracy vs 00Z RAOB Balloons & ASOS Ceilometers ---
-    coastal_raob_events = [
-        r for r in rc_results
-        if r["region"] == "coastal"
-        and r["raob_ref"] is not None
-        and r["raob_ref"]["lid_asl_ft"] is not None
-        and r["raob_ref"]["lid_asl_ft"] <= 5500
-    ]
-    summit_raob_events = [
-        r for r in coastal_raob_events
-        if r["subregion"] == "coastal_summit"
-        and r["raob_ref"]["summit_truly_above_lid"] is not None
-    ]
-    ceilometer_events = [
-        r for r in rc_results
-        if r["asos_ref"] is not None
-        and r["asos_ref"]["ceilometer_base_ft"] is not None
-        and r["asos_ref"]["low_cloud_pct"] >= 25.0
-    ]
-
-    vertical_by_mode: dict[str, Any] = {}
-    for m_key in ("nwp_only", "hindcast_72h", "hindcast_24h", "nowcast_3h", "nowcast_1h", "ablation_single_layer", "truth"):
-        lid_errs_ft: list[float] = []
-        inv_str_errs_f: list[float] = []
-        summit_hits: list[float] = []
-        ceil_base_errs_ft: list[float] = []
-
-        for r in coastal_raob_events:
-            ref_ft = float(r["raob_ref"]["lid_asl_ft"])
-            pred_ft = float(r["modes"][m_key]["fog_top_ft"])
-            lid_errs_ft.append(pred_ft - ref_ft)
-            ref_df = float(r["raob_ref"]["inversion_strength_f"])
-            pred_df = float(r["modes"][m_key]["inversion_delta_t_f"])
-            inv_str_errs_f.append(pred_df - ref_df)
-
-        for r in summit_raob_events:
-            truth_above = bool(r["raob_ref"]["summit_truly_above_lid"])
-            pred_above = int(r["modes"][m_key]["summit_clearance_ft"]) > 65
-            summit_hits.append(1.0 if pred_above == truth_above else 0.0)
-
-        for r in ceilometer_events:
-            ref_base_ft = float(r["asos_ref"]["ceilometer_base_ft"])
-            pred_base_ft = float(r["modes"][m_key]["fog_base_ft"])
-            ceil_base_errs_ft.append(pred_base_ft - ref_base_ft)
-
-        vertical_by_mode[m_key] = {
-            "n_coastal_raob_events": len(lid_errs_ft),
-            "fog_lid_mae_ft": round(float(np.mean(np.abs(lid_errs_ft))), 0) if lid_errs_ft else None,
-            "fog_lid_mae_m": round(float(np.mean(np.abs(lid_errs_ft))) / 3.28084, 0) if lid_errs_ft else None,
-            "fog_lid_bias_ft": round(float(np.mean(lid_errs_ft)), 0) if lid_errs_ft else None,
-            "inversion_strength_mae_f": round(float(np.mean(np.abs(inv_str_errs_f))), 2) if inv_str_errs_f else None,
-            "summit_above_fog_accuracy_pct": round(float(np.mean(summit_hits)) * 100.0, 1) if summit_hits else None,
-            "asos_ceilometer_base_mae_ft": round(float(np.mean(np.abs(ceil_base_errs_ft))), 0) if ceil_base_errs_ft else None,
-        }
+    vertical_by_mode = _compute_vertical_inversion_verification(rc_results)
 
     # --- Track 2A: Multi-Layer Under-Cirrus & Twilight Fog Capture (`CCLC + BTD + ASOS` vs Single-Layer `ACTPC`) ---
     overlap_sat_events = [
@@ -1789,9 +1844,9 @@ if __name__ == "__main__":
     print("\n=== TRACK 3: Lead-Time Forecast Skill Curve (+1h -> +72h Leak-Free Hindcasts, 2km NSRDB v4.0.0) ===")
     for mk, mv in res["lead_time_hindcast_skill"].items():
         print(f"  {mk:14s} | Low MAE: {mv['cloud_low_mae_pp']:5.2f} pp | High MAE: {mv['cloud_high_mae_pp']:5.2f} pp | Ray MAE (internal): {mv['sunset_ray_transmittance_mae_pp']:5.2f} pp | 2km DNI MAE (indep): {mv['golden_hour_dni_mae_pp']:5.2f} pp (r={mv['golden_hour_dni_pearson_r']:.3f} vs ERA5 r={mv['era5_31km_dni_pearson_r']:.3f}) | Alpenglow MAE: {mv['alpenglow_score_mae_pts']:5.2f}")
-    print("\n=== TRACK 4 (Internal Lead Consistency): 3D Hover-Card Confidence Calibration ===")
+    print("\n=== TRACK 4 (Internal t=0 Consistency Diagnostic, NOT Probabilistic ECE): 3D Hover-Card Confidence ===")
     cc = res["confidence_calibration_verification"]
-    print(f"  ECE = {cc['expected_calibration_error_pct']}% across {cc['n_total_layer_predictions']} layer predictions")
+    print(f"  Internal t=0 Consistency Gap = {cc['internal_consistency_gap_pct']}% across {cc['n_total_layer_predictions']} layer predictions")
     for b_k, b_v in cc["reliability_bins"].items():
         print(f"    {b_k:16s} (n={b_v['n_layer_predictions']:3d}): Pred Conf={b_v['mean_predicted_confidence_pct']:5.1f}% vs Empirical={b_v['mean_empirical_accuracy_pct']:5.1f}% (<=20pp hit={b_v['within_20pp_hit_rate_pct']:5.1f}%)")
     print("\n=== TRACK 5 (Independent): Mountain Webcam Sky Chromaticity & 2km NSRDB Irradiance Verification ===")

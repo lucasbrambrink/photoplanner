@@ -95,6 +95,18 @@ def _init_db(db_path: Path | None = None) -> sqlite3.Connection:
     ):
         if col_name not in existing_cols:
             conn.execute(f"ALTER TABLE watchlists ADD COLUMN {col_name} {col_type}")
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS watchlist_notifications (
+            rule_id TEXT NOT NULL,
+            spot_id TEXT NOT NULL DEFAULT '',
+            date_str TEXT NOT NULL,
+            phase TEXT NOT NULL,
+            notified_at_utc TEXT NOT NULL,
+            PRIMARY KEY (rule_id, spot_id, date_str, phase)
+        )
+        """
+    )
     conn.commit()
     return conn
 
@@ -243,15 +255,57 @@ def mark_watchlist_notified(
     rule_id: str,
     date_str: str,
     phase: str,
+    spot_id: str | None = None,
     db_path: Path | None = None,
 ) -> None:
-    """Marks a watchlist rule as delivered for `(date_str, phase)` to prevent duplicate alerts."""
+    """Marks a watchlist rule/spot as delivered for `(rule_id, spot_id, date_str, phase)` to prevent duplicate alerts."""
+    ph_norm = phase.strip().lower()
+    sp_norm = (spot_id or "").strip()
+    now_iso = dt.datetime.now(dt.timezone.utc).isoformat()
     with _init_db(db_path) as conn:
         conn.execute(
+            """
+            INSERT OR REPLACE INTO watchlist_notifications (rule_id, spot_id, date_str, phase, notified_at_utc)
+            VALUES (?, ?, ?, ?, ?)
+            """,
+            (rule_id, sp_norm, date_str, ph_norm, now_iso),
+        )
+        conn.execute(
             "UPDATE watchlists SET last_notified_date = ?, last_notified_phase = ? WHERE id = ?",
-            (date_str, phase.strip().lower(), rule_id),
+            (date_str, ph_norm, rule_id),
         )
         conn.commit()
+
+
+def was_watchlist_notified(
+    rule_id: str,
+    date_str: str,
+    phase: str,
+    spot_id: str | None = None,
+    db_path: Path | None = None,
+) -> bool:
+    """Returns True if `(rule_id, spot_id, date_str, phase)` (or rule-wide `(rule_id, '', date_str, phase)`) was already delivered."""
+    ph_norm = phase.strip().lower()
+    sp_norm = (spot_id or "").strip()
+    with _init_db(db_path) as conn:
+        row = conn.execute(
+            """
+            SELECT 1 FROM watchlist_notifications
+            WHERE rule_id = ? AND date_str = ? AND phase = ? AND spot_id IN (?, '')
+            LIMIT 1
+            """,
+            (rule_id, date_str, ph_norm, sp_norm),
+        ).fetchone()
+        if row is not None:
+            return True
+        # Legacy fallback for pre-migration rows that only wrote watchlists.last_notified_*
+        if not sp_norm:
+            leg = conn.execute(
+                "SELECT 1 FROM watchlists WHERE id = ? AND last_notified_date = ? AND LOWER(COALESCE(last_notified_phase, '')) = ? LIMIT 1",
+                (rule_id, date_str, ph_norm),
+            ).fetchone()
+            return leg is not None
+        return False
 
 
 def _format_minutes_hhmm(minutes_local: int | float | None) -> str | None:
@@ -481,6 +535,11 @@ def evaluate_alert_gate(rule: dict[str, Any], scored_spot: dict[str, Any]) -> di
         lever = (arch_match or {}).get("tactical_lever") or ""
         watch_floor = max(float(VIABLE_THRESHOLD_PCT), min_arch - 15.0)
 
+        mirror_ok_for_watch = (min_mir <= 0.0) or (mirror_idx is not None and float(mirror_idx) >= max(0.0, min_mir - 15.0))
+        phen_ok_for_watch = (not req_phen) or (
+            any(rp in {t.lower() for t in phen_tags} or any(rp in lt for lt in {t.lower() for t in phen_tags}) for rp in req_phen)
+        )
+
         if not failed_checks:
             decision = "TRIGGER"
             headline = (
@@ -488,11 +547,16 @@ def evaluate_alert_gate(rule: dict[str, Any], scored_spot: dict[str, Any]) -> di
                 + (f" · Lever: {lever}" if lever else "")
             )
             reason = (
-                f"{target_label} hits {combined_prob:.0f}% probability{time_clause} "
+                f"{target_label} hits {combined_prob:.0f}% model-derived archetype score{time_clause} "
                 f"(clears ≥{min_arch:.0f}% alert threshold). "
                 + (f"Tactical lever: {lever}." if lever else str(scored_spot.get("causal_attribution") or ""))
             )
-        elif combined_prob >= watch_floor and (min_fog <= 0.0 or above_fog >= min_fog - 20.0):
+        elif (
+            combined_prob >= watch_floor
+            and (min_fog <= 0.0 or above_fog >= min_fog - 20.0)
+            and mirror_ok_for_watch
+            and phen_ok_for_watch
+        ):
             decision = "WATCH"
             headline = (
                 f"WATCH — {scored_spot['name']}: {target_label} viable at {combined_prob:.0f}%{time_clause} "
@@ -521,10 +585,16 @@ def evaluate_alert_gate(rule: dict[str, Any], scored_spot: dict[str, Any]) -> di
             failed_checks.append(f"Mirror Index {mv:.0f} < {min_mir:.0f} threshold")
         if opp_score < min_opp:
             failed_checks.append(f"opportunity score {opp_score:.0f} < {min_opp:.0f} threshold")
+        phen_matched = True
         if req_phen:
             lower_tags = {t.lower() for t in phen_tags}
-            if not any(rp in lower_tags or any(rp in lt for lt in lower_tags) for rp in req_phen):
+            phen_matched = any(rp in lower_tags or any(rp in lt for lt in lower_tags) for rp in req_phen)
+            if not phen_matched:
                 failed_checks.append(f"requested phenomenon {rule.get('target_phenomena')} not active")
+
+        mirror_ok_for_watch = (min_mir <= 0.0) or (mirror_idx is not None and float(mirror_idx) >= max(0.0, min_mir - 15.0))
+        # Require reasonable median beam floor for WATCH so wide +24h/+72h P90 uncertainty doesn't spam users
+        watch_p50_floor = max(25.0, min_p50 - 20.0)
 
         if not failed_checks:
             decision = "TRIGGER"
@@ -533,7 +603,14 @@ def evaluate_alert_gate(rule: dict[str, Any], scored_spot: dict[str, Any]) -> di
                 f"(Score {opp_score:.0f}/100, Calibrated Beam {cal_p50:.0f}%, P10–P90: {cal_p10:.0f}–{cal_p90:.0f}%)"
             )
             reason = str(scored_spot.get("causal_attribution") or headline)
-        elif cal_p90 >= min_p50 and opp_score >= (min_opp - 15.0) and (min_fog <= 0.0 or above_fog >= min_fog - 20.0):
+        elif (
+            cal_p90 >= min_p50
+            and cal_p50 >= watch_p50_floor
+            and opp_score >= (min_opp - 15.0)
+            and (min_fog <= 0.0 or above_fog >= min_fog - 20.0)
+            and mirror_ok_for_watch
+            and phen_matched
+        ):
             decision = "WATCH"
             headline = (
                 f"WATCH — {scored_spot['name']}: Upside potential (P90 {cal_p90:.0f}%) but median still uncertain "
@@ -562,6 +639,8 @@ def evaluate_alert_gate(rule: dict[str, Any], scored_spot: dict[str, Any]) -> di
         "calibrated_p10_p50_p90": [cal_p10, cal_p50, cal_p90],
         "causal_attribution": scored_spot.get("causal_attribution"),
         "target_archetypes": target_archetypes,
+        "transmittance_calibration_status": "oos_calibrated",
+        "archetype_calibration_status": "heuristic_model_derived",
     }
     if arch_match is not None:
         result.update(
@@ -585,32 +664,52 @@ def evaluate_alert_gate(rule: dict[str, Any], scored_spot: dict[str, Any]) -> di
     return result
 
 
+_LEAD_WINDOW_MAX_HOURS: dict[str, float] = {
+    "3h": 4.5,
+    "24h": 30.0,
+    "72h": 84.0,
+}
+
+
 def evaluate_watchlist_rule_live(
     rule: dict[str, Any],
     date_str: str | None = None,
     replay_mode: str = "auto",
+    *,
+    enforce_lead_window: bool = True,
+    now_utc: dt.datetime | None = None,
 ) -> list[dict[str, Any]]:
     """
     Runs live/historical 3D corridor verification for all spots covered by `rule`
-    and returns calibrated `TRIGGER` / `WATCH` / `SUPPRESS` alert evaluations.
+    and returns `TRIGGER` / `WATCH` / `SUPPRESS` alert evaluations, honoring `lead_window`.
     """
+    from .corridor_solver import _is_coastal_california
+
     spots: list[dict[str, Any]] = []
     if rule.get("spot_id"):
         match = next((s for s in REGIONAL_SPOT_CATALOG if s["id"] == rule["spot_id"]), None)
         if match is not None:
             spots.append(match)
     if not spots and rule.get("lat") is not None and rule.get("lon") is not None:
+        r_lat = float(rule["lat"])
+        r_lon = float(rule["lon"])
+        is_lake_rule = float(rule.get("min_mirror_index", 0.0)) > 0
+        default_arch = (
+            "alpine_lake"
+            if is_lake_rule
+            else ("coastal_ridge" if _is_coastal_california(r_lat, r_lon) else "mountain_overlook")
+        )
         spots.append(
             {
                 "id": rule.get("spot_id") or rule["id"],
                 "name": rule["name"],
                 "region": rule.get("region") or "custom",
                 "state": "US",
-                "lat": float(rule["lat"]),
-                "lon": float(rule["lon"]),
+                "lat": r_lat,
+                "lon": r_lon,
                 "elev_m": float(rule.get("elev_m") or 500.0),
-                "archetype": "alpine_lake" if float(rule.get("min_mirror_index", 0.0)) > 0 else "coastal_ridge",
-                "is_lake": float(rule.get("min_mirror_index", 0.0)) > 0,
+                "archetype": default_arch,
+                "is_lake": is_lake_rule,
                 "upwind_shelter_deg": 4.0,
             }
         )
@@ -625,11 +724,15 @@ def evaluate_watchlist_rule_live(
         phases = ("any",)
     else:
         phases = (rule_phase if rule_phase in ("sunrise", "sunset") else "sunset",)
+
+    lead_window_key = str(rule.get("lead_window") or "24h").strip().lower()
+    max_lead_hr = _LEAD_WINDOW_MAX_HOURS.get(lead_window_key, 30.0)
+    ref_now_utc = now_utc or dt.datetime.now(dt.timezone.utc)
     results: list[dict[str, Any]] = []
 
     for sp in spots:
         tz_obj, _ = local_tz_for_lon(float(sp["lon"]))
-        d_use = date_str or dt.datetime.now(tz_obj).date().isoformat()
+        d_use = date_str or ref_now_utc.astimezone(tz_obj).date().isoformat()
         req_d = dt.date.fromisoformat(d_use)
         noon_loc = dt.datetime(req_d.year, req_d.month, req_d.day, 12, 0, tzinfo=tz_obj)
         tz_off = (noon_loc.utcoffset() or dt.timedelta(0)).total_seconds() / 3600.0
@@ -638,6 +741,39 @@ def evaluate_watchlist_rule_live(
         for ph in phases:
             solver_phase = "sunrise" if ph == "sunrise" else "sunset"
             phase_mins, az, el = sr if solver_phase == "sunrise" else ss
+            target_utc = dt.datetime(
+                req_d.year, req_d.month, req_d.day, phase_mins // 60, phase_mins % 60, tzinfo=tz_obj
+            ).astimezone(dt.timezone.utc)
+            lead_hr = (target_utc - ref_now_utc).total_seconds() / 3600.0
+
+            if enforce_lead_window and replay_mode == "auto" and lead_hr > max_lead_hr:
+                reason = (
+                    f"Outside rule lead_window (`{lead_window_key}`, max +{max_lead_hr:.1f}h): "
+                    f"target {ph} is +{lead_hr:.1f}h away."
+                )
+                results.append(
+                    {
+                        "rule_id": rule.get("id"),
+                        "rule_name": rule.get("name"),
+                        "spot_id": sp.get("id"),
+                        "spot_name": sp.get("name"),
+                        "decision": "SUPPRESS",
+                        "headline": f"SUPPRESSED — {sp.get('name')}: {reason}",
+                        "reason": reason,
+                        "failed_checks": [reason],
+                        "opportunity_score": 0.0,
+                        "primary_phenomenon": "Outside Lead Window",
+                        "calibrated_p10_p50_p90": [0.0, 0.0, 0.0],
+                        "causal_attribution": reason,
+                        "target_archetypes": rule.get("target_archetypes") or [],
+                        "date": d_use,
+                        "phase": ph,
+                        "lead_hours": round(lead_hr, 2),
+                        "lead_window": lead_window_key,
+                    }
+                )
+                continue
+
             raw = solve_weather_and_corridor(
                 float(sp["lat"]),
                 float(sp["lon"]),
@@ -651,7 +787,7 @@ def evaluate_watchlist_rule_live(
                 include_lut=bool(sp.get("is_lake", False)),
             )
             doc = json.loads(raw)
-            scored = classify_spot_phenomena_and_attribution(sp, doc)
+            scored = classify_spot_phenomena_and_attribution(sp, doc, eval_phase=solver_phase)
             scored["light_archetypes"] = doc.get("light_archetypes")
             scored["light_chapters"] = doc.get("light_chapters") or []
             scored["hourly_timeline"] = doc.get("hourly_timeline") or []
@@ -660,6 +796,8 @@ def evaluate_watchlist_rule_live(
             ev = evaluate_alert_gate(rule, scored)
             ev["date"] = d_use
             ev["phase"] = ph
+            ev["lead_hours"] = round(lead_hr, 2)
+            ev["lead_window"] = lead_window_key
             results.append(ev)
 
     return results

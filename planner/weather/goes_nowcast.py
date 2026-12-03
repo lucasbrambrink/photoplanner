@@ -30,6 +30,8 @@ from __future__ import annotations
 import datetime as dt
 import io
 import math
+import os
+import threading
 import time
 import urllib.request
 import xml.etree.ElementTree as ET
@@ -60,8 +62,68 @@ GOES_CACHE_DIR = ROOT_DIR / "data" / "weather_cache" / "goes"
 USER_AGENT = "PhotoPlanner/3.0 (landscape-optics-corridor; github.com/lucasbrambrink/photoplanner)"
 
 _MEM_CACHE: dict[str, tuple[float, dict[str, Any]]] = {}
+_MEM_LOCK = threading.Lock()
+_MEM_CACHE_MAX = 64
 _MEM_TTL_SECONDS = 300.0  # 5 minutes (matches GOES CONUS 5-minute rapid-scan cadence)
+_S3_RAW_MAX_FILES = 80
+_S3_PRUNE_LOCK = threading.Lock()
 _S3_NS = {"s3": "http://s3.amazonaws.com/doc/2006-03-01/"}
+
+
+def _mem_cache_get(key: str, now_mono: float, is_live_mode: bool) -> dict[str, Any] | None:
+    with _MEM_LOCK:
+        entry = _MEM_CACHE.get(key)
+        if entry is None:
+            return None
+        ts, cached = entry
+        if (not is_live_mode) or (now_mono - ts < _MEM_TTL_SECONDS):
+            return cached
+        _MEM_CACHE.pop(key, None)
+        return None
+
+
+def _mem_cache_put(key: str, now_mono: float, val: dict[str, Any]) -> None:
+    with _MEM_LOCK:
+        if key not in _MEM_CACHE and len(_MEM_CACHE) >= _MEM_CACHE_MAX:
+            oldest_k = min(_MEM_CACHE, key=lambda k: _MEM_CACHE[k][0])
+            _MEM_CACHE.pop(oldest_k, None)
+        _MEM_CACHE[key] = (now_mono, val)
+
+
+def _atomic_write_bytes(dest: Path, data: bytes) -> None:
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    tmp = dest.parent / f".{dest.name}.{os.getpid()}.{threading.get_ident()}.tmp"
+    try:
+        tmp.write_bytes(data)
+        os.replace(tmp, dest)
+    except Exception:
+        try:
+            tmp.unlink(missing_ok=True)
+        except Exception:
+            pass
+        raise
+
+
+def _prune_s3_raw_cache() -> None:
+    raw_root = GOES_CACHE_DIR / "s3_raw"
+    if not raw_root.exists():
+        return
+    with _S3_PRUNE_LOCK:
+        try:
+            files = [
+                p for p in raw_root.rglob("*")
+                if p.is_file() and not p.name.endswith(".tmp")
+            ]
+            if len(files) <= _S3_RAW_MAX_FILES:
+                return
+            files.sort(key=lambda p: p.stat().st_mtime)
+            for old_f in files[: len(files) - _S3_RAW_MAX_FILES]:
+                try:
+                    old_f.unlink(missing_ok=True)
+                except Exception:
+                    pass
+        except Exception:
+            pass
 
 
 def _solar_elevation_utc(lat: float, lon: float, when_utc: dt.datetime) -> float:
@@ -222,11 +284,11 @@ def _download_s3_bytes(bucket: str, key: str, timeout: float = 12.0) -> bytes:
     with urllib.request.urlopen(req, timeout=timeout) as resp:
         data = resp.read()
 
-    # Persist compact L2 files (< 8 MB) on disk so repeat backtests & reloads are instant
+    # Persist compact L2 files (< 8 MB) on disk atomically with bounded cache eviction
     if len(data) < 8_500_000:
         try:
-            raw_cache.parent.mkdir(parents=True, exist_ok=True)
-            raw_cache.write_bytes(data)
+            _atomic_write_bytes(raw_cache, data)
+            _prune_s3_raw_cache()
         except Exception:
             pass
     return data
@@ -466,16 +528,69 @@ def _decode_goes_l2_frame(
                 )
                 cod_sf = float(f_c["COD"].attrs["scale_factor"][0])
                 cod_ao = float(f_c["COD"].attrs["add_offset"][0])
+                cod_ok = cod_raw != cod_fv
+                if "DQF" in f_c:
+                    cod_dqf, _ = _read_cf_unsigned_array(
+                        f_c["DQF"], f_c["DQF"][r2_min:r2_max, c2_min:c2_max]
+                    )
+                    cod_ok = cod_ok & (cod_dqf == 0)
                 cod_full = np.where(
-                    cod_raw != cod_fv,
+                    cod_ok,
                     np.clip(cod_raw.astype(np.float32) * cod_sf + cod_ao, 0.0, 65.0),
                     np.nan,
                 )
         except Exception:
             cod_full = None
 
-    # High-cordillera snowpack/high-terrain mask (Sierra Nevada crest > ~2.4 km ASL)
-    alpine_snow_zone = (lat_grid >= 36.0) & (lat_grid <= 41.5) & (lon_grid >= -120.25) & (lon_grid <= -118.1)
+    # Decode CMIPC C13 (10.3 um) and C07 (3.9 um) early when available so cold-surface snow detection
+    # and twilight BTD fog retrieval share a single HDF5 decode pass.
+    tb13_grid: np.ndarray | None = None
+    tb07_px: np.ndarray | None = None
+    tb13_px: np.ndarray | None = None
+    val_b_btd: np.ndarray | None = None
+    if enable_multilayer_fusion and cmip_c13_bytes is not None:
+        try:
+            xl_b, yl_b = _latlonh_to_goes_xy(
+                lat_grid, lon_grid, 550.0 if enable_parallax else 0.0, proj_meta
+            )
+            rf_b, cf_b, val_b_btd = _xy_to_fractional_indices(xl_b, yl_b, x_2km, y_2km)
+            ri_b = np.rint(rf_b).astype(np.int32)
+            ci_b = np.rint(cf_b).astype(np.int32)
+
+            with h5py.File(io.BytesIO(cmip_c13_bytes), "r") as f13:
+                r13, fv13 = _read_cf_unsigned_array(f13["CMI"], f13["CMI"][r2_min:r2_max, c2_min:c2_max])
+                sf13 = float(f13["CMI"].attrs["scale_factor"][0])
+                ao13 = float(f13["CMI"].attrs["add_offset"][0])
+                tb13_2km = np.where(r13 != fv13, r13.astype(np.float32) * sf13 + ao13, np.nan)
+            tb13_px = tb13_2km[ri_b, ci_b]
+            tb13_grid = np.where(np.isfinite(tb13_px), tb13_px, np.nan).astype(np.float32)
+
+            if cmip_c07_bytes is not None:
+                with h5py.File(io.BytesIO(cmip_c07_bytes), "r") as f7:
+                    r7, fv7 = _read_cf_unsigned_array(f7["CMI"], f7["CMI"][r2_min:r2_max, c2_min:c2_max])
+                    sf7 = float(f7["CMI"].attrs["scale_factor"][0])
+                    ao7 = float(f7["CMI"].attrs["add_offset"][0])
+                    tb07_2km = np.where(r7 != fv7, r7.astype(np.float32) * sf7 + ao7, np.nan)
+                tb07_px = tb07_2km[ri_b, ci_b]
+        except Exception:
+            tb13_grid = None
+            tb07_px = None
+            tb13_px = None
+            val_b_btd = None
+
+    # High-cordillera cold-surface / snowpack mask (Sierra Nevada & Rockies high terrain):
+    # Gate by cold C13 brightness temperature (< 276 K) when available, or winter/spring snow season
+    # when C13 is absent, so warm-season Owens Valley / Mono Lake fog is never erased.
+    alpine_cordillera_box = (
+        ((lat_grid >= 36.0) & (lat_grid <= 41.5) & (lon_grid >= -120.25) & (lon_grid <= -118.1))
+        | ((lat_grid >= 37.0) & (lat_grid <= 48.5) & (lon_grid >= -114.5) & (lon_grid <= -105.0))
+    )
+    is_snow_season = (scan_utc.month in (11, 12, 1, 2, 3, 4, 5)) if scan_utc is not None else True
+    if tb13_grid is not None and np.any(np.isfinite(tb13_grid)):
+        cold_snow_px = np.where(np.isfinite(tb13_grid), tb13_grid < 276.0, is_snow_season)
+        alpine_snow_zone = alpine_cordillera_box & cold_snow_px
+    else:
+        alpine_snow_zone = alpine_cordillera_box & is_snow_season
 
     def _sample_layer_3x3(
         h_layer_m: np.ndarray | float,
@@ -604,7 +719,7 @@ def _decode_goes_l2_frame(
                 cf4_18_24kft = _proj_cclc_band("CF4", 6300.0)  # 5,486 - 7,315 m ASL (upper-mid / low cirrus)
                 cf5_gt24kft = _proj_cclc_band("CF5", 9800.0)   # > 7,315 m ASL (high ice cirrus)
 
-                # Mask CF1 (< 1,524 m ASL) and CF2 (< 3,048 m ASL) over high Sierra granite/snow
+                # Mask CF1 (< 1,524 m ASL) and CF2 (< 3,048 m ASL) over cold alpine snowpack
                 cf1_eff = np.where(alpine_snow_zone, 0.0, cf1_0_5kft)
                 cf2_eff = np.where(alpine_snow_zone, 0.0, cf2_5_10kft)
                 cclc_low = np.clip(np.maximum(cf1_eff, 0.88 * cf2_eff), 0.0, 1.0)
@@ -639,69 +754,50 @@ def _decode_goes_l2_frame(
             has_cclc = False
 
     # --- Multi-Layer Upgrade 2: Twilight/Night `10.3 um - 3.9 um` (`C13 - C07`) Fog/Stratus BTD ---
-    # Solves sunset/sunrise terminator blindness (`sun_el <= 8.5 deg`) when visible `CODC` drops out
+    # Solves sunset/sunrise terminator blindness (`sun_el <= 9.0 deg`) when visible `CODC` drops out
     # and `ACTPC` surface-restoral (`DQF == 5`) erases shallow 200-600 m coastal stratus!
-    tb13_grid: np.ndarray | None = None
+    # Smooth linear solar-elevation ramps avoid discontinuous fog jumps across 30-min scan triplets.
     if (
         enable_multilayer_fusion
-        and cmip_c07_bytes is not None
-        and cmip_c13_bytes is not None
+        and tb07_px is not None
+        and tb13_px is not None
+        and val_b_btd is not None
         and scan_utc is not None
     ):
         try:
-            with h5py.File(io.BytesIO(cmip_c07_bytes), "r") as f7, h5py.File(
-                io.BytesIO(cmip_c13_bytes), "r"
-            ) as f13:
-                r7, fv7 = _read_cf_unsigned_array(f7["CMI"], f7["CMI"][r2_min:r2_max, c2_min:c2_max])
-                sf7 = float(f7["CMI"].attrs["scale_factor"][0])
-                ao7 = float(f7["CMI"].attrs["add_offset"][0])
-                tb07_2km = np.where(r7 != fv7, r7.astype(np.float32) * sf7 + ao7, np.nan)
+            sun_el_px = _solar_elevation_grid_utc(lat_grid, lon_grid, scan_utc)
+            # Warm boundary-layer top (`270 K .. 290.5 K`), excluding cold mid/high ice clouds (`< 266 K`)
+            warm_bl_top = (tb13_px >= 270.0) & (tb13_px <= 290.5) & (~alpine_snow_zone) & val_b_btd
 
-                r13, fv13 = _read_cf_unsigned_array(f13["CMI"], f13["CMI"][r2_min:r2_max, c2_min:c2_max])
-                sf13 = float(f13["CMI"].attrs["scale_factor"][0])
-                ao13 = float(f13["CMI"].attrs["add_offset"][0])
-                tb13_2km = np.where(r13 != fv13, r13.astype(np.float32) * sf13 + ao13, np.nan)
+            # 1) Dark/civil-twilight emissive droplet regime:
+            # Smoothly tapers from 1.0 at `sun_el <= -0.5 deg` down to 0.0 at `sun_el >= 2.5 deg`.
+            btd_emissive = tb13_px - tb07_px
+            btd_thresh = 1.55 if is_coastal else 3.30
+            btd_span = 2.55 if is_coastal else 2.80
+            w_night = np.clip((2.5 - sun_el_px) / 3.0, 0.0, 1.0)
+            night_fog = np.where(
+                warm_bl_top,
+                np.clip((btd_emissive - btd_thresh) / btd_span, 0.0, 1.0) * w_night,
+                0.0,
+            )
 
-                xl_b, yl_b = _latlonh_to_goes_xy(
-                    lat_grid, lon_grid, 550.0 if enable_parallax else 0.0, proj_meta
-                )
-                rf_b, cf_b, val_b = _xy_to_fractional_indices(xl_b, yl_b, x_2km, y_2km)
-                ri_b = np.rint(rf_b).astype(np.int32)
-                ci_b = np.rint(cf_b).astype(np.int32)
+            # 2) Grazing low-sun twilight regime (smoothly active over `0.5..9.0 deg` sun elevation):
+            # Small liquid stratus droplets strongly scatter 3.9 um (`tb07 - tb13 >= +6.5 K`) while
+            # `tb13` stays cool-marine (`<= 285.5 K`, ruling out sun-heated inland soil across all US coasts).
+            ocean_or_coast = (~alpine_snow_zone) if is_coastal else np.zeros_like(warm_bl_top, dtype=bool)
+            w_graz_lo = np.clip((sun_el_px - 0.5) / 2.0, 0.0, 1.0)
+            w_graz_hi = np.clip((9.0 - sun_el_px) / 3.0, 0.0, 1.0)
+            w_graz = w_graz_lo * w_graz_hi
+            grazing_fog = np.where(
+                warm_bl_top & ocean_or_coast & (tb13_px <= 285.5),
+                np.clip(((tb07_px - tb13_px) - 6.5) / 9.5, 0.0, 0.92) * w_graz,
+                0.0,
+            )
 
-                tb07_px = tb07_2km[ri_b, ci_b]
-                tb13_px = tb13_2km[ri_b, ci_b]
-                tb13_grid = np.where(np.isfinite(tb13_px), tb13_px, np.nan).astype(np.float32)
-
-                sun_el_px = _solar_elevation_grid_utc(lat_grid, lon_grid, scan_utc)
-                # Warm boundary-layer top (`270 K .. 290 K`), excluding cold mid/high ice clouds (`< 266 K`)
-                warm_bl_top = (tb13_px >= 270.0) & (tb13_px <= 290.5) & (~alpine_snow_zone) & val_b
-
-                # 1) Dark/civil-twilight emissive droplet regime (`sun_el <= 1.2 deg`):
-                # Liquid stratus has lower 3.9 um emissivity than 10.3 um -> `tb13 - tb07 >= +1.6 K` over ocean/coast.
-                # Over inland continental soil/prairie, clear silicate land has natural `+1.5..+3.0 K` BTD
-                # at night, so NOAA operational FLS requires `>= +3.3 K` inland to prevent clear-sky false fog.
-                btd_emissive = tb13_px - tb07_px
-                btd_thresh = 1.55 if is_coastal else 3.30
-                btd_span = 2.55 if is_coastal else 2.80
-                night_fog = np.where(
-                    warm_bl_top & (sun_el_px <= 1.2),
-                    np.clip((btd_emissive - btd_thresh) / btd_span, 0.0, 1.0),
-                    0.0,
-                )
-                # 2) Grazing low-sun twilight regime (`1.2 < sun_el <= 7.5 deg` over cool marine sector):
-                # Small liquid stratus droplets strongly scatter 3.9 um (`tb07 - tb13 >= +6.5 K`) while
-                # `tb13` stays cool-marine (`271..285.5 K`, ruling out sun-heated inland soil)
-                ocean_or_coast = lon_grid <= -121.65 if is_coastal else np.zeros_like(warm_bl_top)
-                grazing_fog = np.where(
-                    warm_bl_top & ocean_or_coast & (tb13_px <= 285.5) & (sun_el_px > 1.2) & (sun_el_px <= 7.5),
-                    np.clip(((tb07_px - tb13_px) - 6.5) / 9.5, 0.0, 0.92),
-                    0.0,
-                )
-                btd_fog = _box3x3_smooth(np.maximum(night_fog, grazing_fog)).astype(np.float32)
-                low_cf = np.clip(np.maximum(low_cf, btd_fog), 0.0, 1.0).astype(np.float32)
-                fog_cf = np.clip(np.maximum(fog_cf, btd_fog * 0.95), 0.0, 1.0).astype(np.float32)
-                has_btd_fog = True
+            btd_fog = _box3x3_smooth(np.maximum(night_fog, grazing_fog)).astype(np.float32)
+            low_cf = np.clip(np.maximum(low_cf, btd_fog), 0.0, 1.0).astype(np.float32)
+            fog_cf = np.clip(np.maximum(fog_cf, btd_fog * 0.95), 0.0, 1.0).astype(np.float32)
+            has_btd_fog = True
         except Exception:
             has_btd_fog = False
 
@@ -1026,7 +1122,9 @@ def _fetch_iem_wms_fallback(
         "low_m30_grid": low_cf,
         "mid_m30_grid": mid_cf,
         "high_m30_grid": high_cf,
+        "euler_fog_grid": zeros,
         "euler_low_grid": zeros,
+        "euler_mid_grid": zeros,
         "euler_high_grid": zeros,
         "tau_low_grid": (low_cf * 7.4).astype(np.float32),
         "tau_mid_grid": (mid_cf * 5.6).astype(np.float32),
@@ -1120,10 +1218,9 @@ def fetch_goes_corridor_nowcast(
         f"p{int(enable_parallax)}_m{int(enable_multiscale_flow)}_ml{int(enable_multilayer_fusion)}"
     )
     now_mono = time.monotonic()
-    if cache_key in _MEM_CACHE:
-        ts, cached = _MEM_CACHE[cache_key]
-        if (not is_live_mode) or (now_mono - ts < _MEM_TTL_SECONDS):
-            return cached
+    mem_hit = _mem_cache_get(cache_key, now_mono, is_live_mode)
+    if mem_hit is not None:
+        return mem_hit
 
     npz_cache_file = GOES_CACHE_DIR / "decoded_v7" / f"{cache_key}.npz"
     meta_cache_file = GOES_CACHE_DIR / "decoded_v7" / f"{cache_key}.json"
@@ -1138,7 +1235,7 @@ def fetch_goes_corridor_nowcast(
                 with np.load(npz_cache_file) as zf:
                     for k_arr in zf.files:
                         meta_d[k_arr] = zf[k_arr]
-                _MEM_CACHE[cache_key] = (now_mono, meta_d)
+                _mem_cache_put(cache_key, now_mono, meta_d)
                 return meta_d
             except Exception:
                 pass
@@ -1154,7 +1251,7 @@ def fetch_goes_corridor_nowcast(
     bbox = (lon - dlon, lat - dlat, lon + dlon, lat + dlat)
 
     sun_el_ref = _solar_elevation_utc(lat, lon, ref_utc)
-    need_twilight_btd = enable_multilayer_fusion and (sun_el_ref <= 8.5)
+    need_twilight_btd = enable_multilayer_fusion and (sun_el_ref <= 9.5)
 
     if HAS_H5PY:
         try:
@@ -1173,10 +1270,22 @@ def fetch_goes_corridor_nowcast(
                     else None
                 )
                 ctp_entries = f_ctp_keys.result()
-                ach_entries = f_ach_keys.result()
-                cod_entries = f_cod_keys.result()
-                ccl_entries = f_ccl_keys.result() if f_ccl_keys is not None else []
-                c07_entries, c13_entries = f_btd_keys.result() if f_btd_keys is not None else ([], [])
+                try:
+                    ach_entries = f_ach_keys.result()
+                except Exception:
+                    ach_entries = []
+                try:
+                    cod_entries = f_cod_keys.result()
+                except Exception:
+                    cod_entries = []
+                try:
+                    ccl_entries = f_ccl_keys.result() if f_ccl_keys is not None else []
+                except Exception:
+                    ccl_entries = []
+                try:
+                    c07_entries, c13_entries = f_btd_keys.result() if f_btd_keys is not None else ([], [])
+                except Exception:
+                    c07_entries, c13_entries = [], []
 
             pick_0 = _pick_closest_causal_key(ctp_entries, ref_utc, ref_utc, max_slop_minutes=22.0)
             if pick_0 is not None:
@@ -1221,187 +1330,213 @@ def fetch_goes_corridor_nowcast(
                     if opt_p is not None:
                         needed_keys.add(opt_p[1])
 
+                # Catch per-future S3 download exceptions individually so a single optional product
+                # (CCLC, CMIPC C07/C13, or older t-15/t-30 frames) never aborts the core L2 decode.
                 downloaded: dict[str, bytes] = {}
                 with ThreadPoolExecutor(max_workers=min(8, len(needed_keys))) as dl_pool:
                     fut_map = {k: dl_pool.submit(_download_s3_bytes, bucket, k) for k in needed_keys}
                     for k, fut in fut_map.items():
-                        downloaded[k] = fut.result()
+                        try:
+                            downloaded[k] = fut.result()
+                        except Exception:
+                            pass
 
-                lats_1d = np.linspace(bbox[3], bbox[1], grid_px, dtype=np.float64)
-                lons_1d = np.linspace(bbox[0], bbox[2], grid_px, dtype=np.float64)
-                lat_grid, lon_grid = np.meshgrid(lats_1d, lons_1d, indexing="ij")
+                if ctp_key_0 in downloaded:
+                    lats_1d = np.linspace(bbox[3], bbox[1], grid_px, dtype=np.float64)
+                    lons_1d = np.linspace(bbox[0], bbox[2], grid_px, dtype=np.float64)
+                    lat_grid, lon_grid = np.meshgrid(lats_1d, lons_1d, indexing="ij")
 
-                dec_0 = _decode_goes_l2_frame(
-                    downloaded[ctp_key_0],
-                    downloaded.get(ach_0[1]) if ach_0 else None,
-                    downloaded.get(cod_0[1]) if cod_0 else None,
-                    lat_grid,
-                    lon_grid,
-                    is_coastal,
-                    enable_parallax=enable_parallax,
-                    cclc_bytes=downloaded.get(ccl_0[1]) if ccl_0 else None,
-                    cmip_c07_bytes=downloaded.get(c07_0[1]) if c07_0 else None,
-                    cmip_c13_bytes=downloaded.get(c13_0[1]) if c13_0 else None,
-                    scan_utc=t_0_dt,
-                    enable_multilayer_fusion=enable_multilayer_fusion,
-                )
-                dec_15 = (
-                    dec_0
-                    if ctp_key_15 == ctp_key_0
-                    else _decode_goes_l2_frame(
-                        downloaded[ctp_key_15],
-                        downloaded.get(ach_15[1]) if ach_15 else None,
-                        None,
+                    dec_0 = _decode_goes_l2_frame(
+                        downloaded[ctp_key_0],
+                        downloaded.get(ach_0[1]) if ach_0 else None,
+                        downloaded.get(cod_0[1]) if cod_0 else None,
                         lat_grid,
                         lon_grid,
                         is_coastal,
                         enable_parallax=enable_parallax,
-                        cclc_bytes=downloaded.get(ccl_15[1]) if ccl_15 else None,
-                        cmip_c07_bytes=downloaded.get(c07_15[1]) if c07_15 else None,
-                        cmip_c13_bytes=downloaded.get(c13_15[1]) if c13_15 else None,
-                        scan_utc=t_15_dt,
+                        cclc_bytes=downloaded.get(ccl_0[1]) if ccl_0 else None,
+                        cmip_c07_bytes=downloaded.get(c07_0[1]) if c07_0 else None,
+                        cmip_c13_bytes=downloaded.get(c13_0[1]) if c13_0 else None,
+                        scan_utc=t_0_dt,
                         enable_multilayer_fusion=enable_multilayer_fusion,
                     )
-                )
-                dec_30 = (
-                    dec_15
-                    if ctp_key_30 == ctp_key_15
-                    else _decode_goes_l2_frame(
-                        downloaded[ctp_key_30],
-                        downloaded.get(ach_30[1]) if ach_30 else None,
-                        None,
-                        lat_grid,
-                        lon_grid,
-                        is_coastal,
-                        enable_parallax=enable_parallax,
-                        cclc_bytes=downloaded.get(ccl_30[1]) if ccl_30 else None,
-                        cmip_c07_bytes=downloaded.get(c07_30[1]) if c07_30 else None,
-                        cmip_c13_bytes=downloaded.get(c13_30[1]) if c13_30 else None,
-                        scan_utc=t_30_dt,
-                        enable_multilayer_fusion=enable_multilayer_fusion,
+                    if ctp_key_15 == ctp_key_0 or ctp_key_15 not in downloaded:
+                        dec_15 = dec_0
+                        t_15_dt = t_0_dt
+                        ctp_key_15 = ctp_key_0
+                    else:
+                        dec_15 = _decode_goes_l2_frame(
+                            downloaded[ctp_key_15],
+                            downloaded.get(ach_15[1]) if ach_15 else None,
+                            None,
+                            lat_grid,
+                            lon_grid,
+                            is_coastal,
+                            enable_parallax=enable_parallax,
+                            cclc_bytes=downloaded.get(ccl_15[1]) if ccl_15 else None,
+                            cmip_c07_bytes=downloaded.get(c07_15[1]) if c07_15 else None,
+                            cmip_c13_bytes=downloaded.get(c13_15[1]) if c13_15 else None,
+                            scan_utc=t_15_dt,
+                            enable_multilayer_fusion=enable_multilayer_fusion,
+                        )
+
+                    if ctp_key_30 == ctp_key_15 or ctp_key_30 not in downloaded:
+                        dec_30 = dec_15
+                        t_30_dt = t_15_dt
+                    else:
+                        dec_30 = _decode_goes_l2_frame(
+                            downloaded[ctp_key_30],
+                            downloaded.get(ach_30[1]) if ach_30 else None,
+                            None,
+                            lat_grid,
+                            lon_grid,
+                            is_coastal,
+                            enable_parallax=enable_parallax,
+                            cclc_bytes=downloaded.get(ccl_30[1]) if ccl_30 else None,
+                            cmip_c07_bytes=downloaded.get(c07_30[1]) if c07_30 else None,
+                            cmip_c13_bytes=downloaded.get(c13_30[1]) if c13_30 else None,
+                            scan_utc=t_30_dt,
+                            enable_multilayer_fusion=enable_multilayer_fusion,
+                        )
+
+                    dx_m = (2.0 * half_km * 1000.0) / grid_px
+                    dy_m = dx_m
+                    dt_30_0_s = max(0.0, (t_0_dt - t_30_dt).total_seconds())
+                    dt_30_15_s = max(0.0, (t_15_dt - t_30_dt).total_seconds())
+                    dt_15_0_s = max(0.0, (t_0_dt - t_15_dt).total_seconds())
+
+                    u_low_g, v_low_g, c_low_g, u_low_c, v_low_c, c_low_c = _compute_regional_flow_field(
+                        dec_30["low_cf"],
+                        dec_15["low_cf"],
+                        dec_0["low_cf"],
+                        dx_m,
+                        dy_m,
+                        dt_30_0_s,
+                        dt_30_15_s,
+                        dt_15_0_s,
+                        enable_multiscale=enable_multiscale_flow,
                     )
-                )
 
-                dx_m = (2.0 * half_km * 1000.0) / grid_px
-                dy_m = dx_m
-                dt_30_0_s = max(0.0, (t_0_dt - t_30_dt).total_seconds())
-                dt_30_15_s = max(0.0, (t_15_dt - t_30_dt).total_seconds())
-                dt_15_0_s = max(0.0, (t_0_dt - t_15_dt).total_seconds())
+                    up_30 = np.clip(dec_30["mid_cf"] + dec_30["high_cf"], 0.0, 1.0)
+                    up_15 = np.clip(dec_15["mid_cf"] + dec_15["high_cf"], 0.0, 1.0)
+                    up_0 = np.clip(dec_0["mid_cf"] + dec_0["high_cf"], 0.0, 1.0)
+                    u_hi_g, v_hi_g, c_hi_g, u_hi_c, v_hi_c, c_hi_c = _compute_regional_flow_field(
+                        up_30,
+                        up_15,
+                        up_0,
+                        dx_m,
+                        dy_m,
+                        dt_30_0_s,
+                        dt_30_15_s,
+                        dt_15_0_s,
+                        enable_multiscale=enable_multiscale_flow,
+                    )
 
-                u_low_g, v_low_g, c_low_g, u_low_c, v_low_c, c_low_c = _compute_regional_flow_field(
-                    dec_30["low_cf"],
-                    dec_15["low_cf"],
-                    dec_0["low_cf"],
-                    dx_m,
-                    dy_m,
-                    dt_30_0_s,
-                    dt_30_15_s,
-                    dt_15_0_s,
-                    enable_multiscale=enable_multiscale_flow,
-                )
+                    # Layer-matched 30-minute Eulerian stationarity residuals (`|c(t0) - c(t-30)|`)
+                    # matching each layer's Lagrangian hindcast residual apples-to-apples.
+                    euler_fog = np.abs(dec_0["fog_cf"] - dec_30["fog_cf"]).astype(np.float32)
+                    euler_low = np.abs(dec_0["low_cf"] - dec_30["low_cf"]).astype(np.float32)
+                    euler_mid = np.abs(dec_0["mid_cf"] - dec_30["mid_cf"]).astype(np.float32)
+                    euler_high = np.abs(dec_0["high_cf"] - dec_30["high_cf"]).astype(np.float32)
 
-                up_30 = np.clip(dec_30["mid_cf"] + dec_30["high_cf"], 0.0, 1.0)
-                up_15 = np.clip(dec_15["mid_cf"] + dec_15["high_cf"], 0.0, 1.0)
-                up_0 = np.clip(dec_0["mid_cf"] + dec_0["high_cf"], 0.0, 1.0)
-                u_hi_g, v_hi_g, c_hi_g, u_hi_c, v_hi_c, c_hi_c = _compute_regional_flow_field(
-                    up_30,
-                    up_15,
-                    up_0,
-                    dx_m,
-                    dy_m,
-                    dt_30_0_s,
-                    dt_30_15_s,
-                    dt_15_0_s,
-                    enable_multiscale=enable_multiscale_flow,
-                )
+                    # Dominant motion summary for UI telemetry
+                    if c_low_c >= c_hi_c:
+                        dom_u, dom_v, dom_c = u_low_c, v_low_c, max(c_low_c, c_hi_c)
+                    else:
+                        dom_u, dom_v, dom_c = u_hi_c, v_hi_c, max(c_low_c, c_hi_c)
 
-                # Apples-to-apples 30-minute Eulerian stationarity residual (`|c(t0) - c(t-30)|`)
-                # matching the 30-minute Lagrangian hindcast window so moving fronts aren't falsely pinned.
-                euler_low = np.abs(dec_0["low_cf"] - dec_30["low_cf"]).astype(np.float32)
-                euler_high = np.abs(up_0 - up_30).astype(np.float32)
+                    sun_el_now = _solar_elevation_utc(lat, lon, t_0_dt)
+                    age_min = max(0.0, (ref_utc - t_0_dt).total_seconds() / 60.0)
+                    prod_tags = ["ACTP"]
+                    if ach_0 and ach_0[1] in downloaded:
+                        prod_tags.append("ACHA")
+                    if cod_0 and cod_0[1] in downloaded:
+                        prod_tags.append("COD")
+                    if dec_0.get("has_cclc"):
+                        prod_tags.append("CCLC-5Layer")
+                    if dec_0.get("has_btd_fog"):
+                        prod_tags.append("C13-C07-BTD")
 
-                # Dominant motion summary for UI telemetry
-                if c_low_c >= c_hi_c:
-                    dom_u, dom_v, dom_c = u_low_c, v_low_c, max(c_low_c, c_hi_c)
-                else:
-                    dom_u, dom_v, dom_c = u_hi_c, v_hi_c, max(c_low_c, c_hi_c)
-
-                sun_el_now = _solar_elevation_utc(lat, lon, t_0_dt)
-                age_min = max(0.0, (ref_utc - t_0_dt).total_seconds() / 60.0)
-                prod_tags = ["ACTP", "ACHA", "COD"]
-                if dec_0.get("has_cclc"):
-                    prod_tags.append("CCLC-5Layer")
-                if dec_0.get("has_btd_fog"):
-                    prod_tags.append("C13-C07-BTD")
-
-                result: dict[str, Any] = {
-                    "satellite": f"NOAA {sat_short} ABI L2 ({'+'.join(prod_tags)})",
-                    "is_west": is_west,
-                    "is_calibrated_l2": True,
-                    "has_cclc": bool(dec_0.get("has_cclc")),
-                    "has_cclc_multilayer": bool(dec_0.get("has_cclc")),
-                    "has_btd_fog": bool(dec_0.get("has_btd_fog")),
-                    "has_twilight_btd_fog": bool(dec_0.get("has_btd_fog")),
-                    "parallax_corrected": enable_parallax,
-                    "multiscale_flow": enable_multiscale_flow,
-                    "scan_timestamp_utc": t_0_dt.isoformat(),
-                    "scan_age_minutes": round(age_min, 1),
-                    "history_span_minutes": round(dt_30_0_s / 60.0, 1),
-                    "sun_el_at_scan_deg": round(sun_el_now, 2),
-                    "has_daylight_visible": sun_el_now > 3.0,
-                    "bbox": bbox,
-                    "grid_px": grid_px,
-                    "motion_u_ms": dom_u,
-                    "motion_v_ms": dom_v,
-                    "motion_confidence": dom_c,
-                    "low_motion_uv_ms": [u_low_c, v_low_c],
-                    "high_motion_uv_ms": [u_hi_c, v_hi_c],
-                    "low_motion_confidence": c_low_c,
-                    "high_motion_confidence": c_hi_c,
-                    "u_low_grid": u_low_g,
-                    "v_low_grid": v_low_g,
-                    "conf_low_grid": c_low_g,
-                    "u_high_grid": u_hi_g,
-                    "v_high_grid": v_hi_g,
-                    "conf_high_grid": c_hi_g,
-                    "fog_cf_grid": dec_0["fog_cf"],
-                    "low_cf_grid": dec_0["low_cf"],
-                    "mid_cf_grid": dec_0["mid_cf"],
-                    "high_cf_grid": dec_0["high_cf"],
-                    "actp_low_cf_grid": dec_0["actp_low_cf"],
-                    "actp_mid_cf_grid": dec_0["actp_mid_cf"],
-                    "actp_high_cf_grid": dec_0["actp_high_cf"],
-                    "fog_m30_grid": dec_30["fog_cf"],
-                    "low_m30_grid": dec_30["low_cf"],
-                    "mid_m30_grid": dec_30["mid_cf"],
-                    "high_m30_grid": dec_30["high_cf"],
-                    "euler_low_grid": euler_low,
-                    "euler_high_grid": euler_high,
-                    "tau_low_grid": dec_0["tau_low"],
-                    "tau_mid_grid": dec_0["tau_mid"],
-                    "tau_high_grid": dec_0["tau_high"],
-                    "tau_grid": dec_0["tau_total"],
-                    "low_top_m_grid": dec_0["low_top_m"],
-                    "mid_top_m_grid": dec_0["mid_top_m"],
-                    "high_top_m_grid": dec_0["high_top_m"],
-                    "tb_k_grid": dec_0["tb_k"],
-                }
-                _MEM_CACHE[cache_key] = (now_mono, result)
-                try:
-                    import json as _json
-
-                    npz_cache_file.parent.mkdir(parents=True, exist_ok=True)
-                    arr_dict = {k: v for k, v in result.items() if isinstance(v, np.ndarray)}
-                    scalar_dict = {
-                        k: (list(v) if isinstance(v, tuple) else v)
-                        for k, v in result.items()
-                        if not isinstance(v, np.ndarray)
+                    result: dict[str, Any] = {
+                        "satellite": f"NOAA {sat_short} ABI L2 ({'+'.join(prod_tags)})",
+                        "is_west": is_west,
+                        "is_calibrated_l2": True,
+                        "has_cclc": bool(dec_0.get("has_cclc")),
+                        "has_cclc_multilayer": bool(dec_0.get("has_cclc")),
+                        "has_btd_fog": bool(dec_0.get("has_btd_fog")),
+                        "has_twilight_btd_fog": bool(dec_0.get("has_btd_fog")),
+                        "parallax_corrected": enable_parallax,
+                        "multiscale_flow": enable_multiscale_flow,
+                        "scan_timestamp_utc": t_0_dt.isoformat(),
+                        "scan_age_minutes": round(age_min, 1),
+                        "history_span_minutes": round(dt_30_0_s / 60.0, 1),
+                        "sun_el_at_scan_deg": round(sun_el_now, 2),
+                        "has_daylight_visible": sun_el_now > 3.0,
+                        "bbox": bbox,
+                        "grid_px": grid_px,
+                        "motion_u_ms": dom_u,
+                        "motion_v_ms": dom_v,
+                        "motion_confidence": dom_c,
+                        "low_motion_uv_ms": [u_low_c, v_low_c],
+                        "high_motion_uv_ms": [u_hi_c, v_hi_c],
+                        "low_motion_confidence": c_low_c,
+                        "high_motion_confidence": c_hi_c,
+                        "u_low_grid": u_low_g,
+                        "v_low_grid": v_low_g,
+                        "conf_low_grid": c_low_g,
+                        "u_high_grid": u_hi_g,
+                        "v_high_grid": v_hi_g,
+                        "conf_high_grid": c_hi_g,
+                        "fog_cf_grid": dec_0["fog_cf"],
+                        "low_cf_grid": dec_0["low_cf"],
+                        "mid_cf_grid": dec_0["mid_cf"],
+                        "high_cf_grid": dec_0["high_cf"],
+                        "actp_low_cf_grid": dec_0["actp_low_cf"],
+                        "actp_mid_cf_grid": dec_0["actp_mid_cf"],
+                        "actp_high_cf_grid": dec_0["actp_high_cf"],
+                        "fog_m30_grid": dec_30["fog_cf"],
+                        "low_m30_grid": dec_30["low_cf"],
+                        "mid_m30_grid": dec_30["mid_cf"],
+                        "high_m30_grid": dec_30["high_cf"],
+                        "euler_fog_grid": euler_fog,
+                        "euler_low_grid": euler_low,
+                        "euler_mid_grid": euler_mid,
+                        "euler_high_grid": euler_high,
+                        "tau_low_grid": dec_0["tau_low"],
+                        "tau_mid_grid": dec_0["tau_mid"],
+                        "tau_high_grid": dec_0["tau_high"],
+                        "tau_grid": dec_0["tau_total"],
+                        "low_top_m_grid": dec_0["low_top_m"],
+                        "mid_top_m_grid": dec_0["mid_top_m"],
+                        "high_top_m_grid": dec_0["high_top_m"],
+                        "tb_k_grid": dec_0["tb_k"],
                     }
-                    np.savez_compressed(npz_cache_file, **arr_dict)
-                    meta_cache_file.write_text(_json.dumps(scalar_dict), encoding="utf-8")
-                except Exception:
-                    pass
-                return result
+                    _mem_cache_put(cache_key, now_mono, result)
+                    try:
+                        import json as _json
+
+                        npz_cache_file.parent.mkdir(parents=True, exist_ok=True)
+                        arr_dict = {k: v for k, v in result.items() if isinstance(v, np.ndarray)}
+                        scalar_dict = {
+                            k: (list(v) if isinstance(v, tuple) else v)
+                            for k, v in result.items()
+                            if not isinstance(v, np.ndarray)
+                        }
+                        tmp_npz = npz_cache_file.parent / f".{npz_cache_file.name}.{os.getpid()}.{threading.get_ident()}.tmp"
+                        try:
+                            with open(tmp_npz, "wb") as f_npz:
+                                np.savez_compressed(f_npz, **arr_dict)
+                            os.replace(tmp_npz, npz_cache_file)
+                        except Exception:
+                            try:
+                                tmp_npz.unlink(missing_ok=True)
+                            except Exception:
+                                pass
+                            raise
+                        _atomic_write_bytes(meta_cache_file, _json.dumps(scalar_dict).encode("utf-8"))
+                    except Exception:
+                        pass
+                    return result
         except Exception:
             pass
 
@@ -1411,7 +1546,7 @@ def fetch_goes_corridor_nowcast(
                 lat, lon, bbox, 112, surface_temp_c, is_coastal, is_west, ref_utc
             )
             if fallback is not None:
-                _MEM_CACHE[cache_key] = (now_mono, fallback)
+                _mem_cache_put(cache_key, now_mono, fallback)
                 return fallback
         except Exception:
             return None
@@ -1485,7 +1620,6 @@ def sample_advected_goes_state(
             and dt_sec > 60.0
             and hist_sec >= 720.0
             and cfm30_grid is not None
-            and euler_grid is not None
             and math.hypot(u_raw, v_raw) >= 1.1
         ):
             c_now_here = _sample_grid_bilinear(cf0_grid, bbox, q_lat, q_lon)
@@ -1493,7 +1627,10 @@ def sample_advected_goes_state(
             hind_lon = q_lon - (u_raw * hist_sec) / m_per_lon
             c_adv_hind = _sample_grid_bilinear(cfm30_grid, bbox, hind_lat, hind_lon)
             e_adv = abs(c_now_here - c_adv_hind)
-            e_stat = _sample_grid_bilinear(euler_grid, bbox, q_lat, q_lon)
+            if euler_grid is not None:
+                e_stat = _sample_grid_bilinear(euler_grid, bbox, q_lat, q_lon)
+            else:
+                e_stat = abs(c_now_here - _sample_grid_bilinear(cfm30_grid, bbox, q_lat, q_lon))
             if e_adv > e_stat + 0.025:
                 pin_raw = min(0.92, (e_adv - e_stat - 0.025) / 0.18)
                 w_pin = pin_raw * _pinning_lead_decay(lead_clamped)
@@ -1541,7 +1678,7 @@ def sample_advected_goes_state(
         fog_cf, _, _, _ = _advect_layer(
             fog_grid,
             goes_data.get("fog_m30_grid"),
-            goes_data.get("euler_low_grid"),
+            goes_data.get("euler_fog_grid"),
             goes_data.get("u_low_grid"),
             goes_data.get("v_low_grid"),
             goes_data.get("conf_low_grid"),
@@ -1554,7 +1691,7 @@ def sample_advected_goes_state(
     mid_cf, lat_mi, lon_mi, _ = _advect_layer(
         goes_data["mid_cf_grid"],
         goes_data.get("mid_m30_grid"),
-        goes_data.get("euler_high_grid"),
+        goes_data.get("euler_mid_grid"),
         goes_data.get("u_high_grid"),
         goes_data.get("v_high_grid"),
         goes_data.get("conf_high_grid"),
@@ -1695,7 +1832,7 @@ def sample_advected_goes_grid_64x64(
         c_sat_grid: np.ndarray | None,
         w_nwp_uv: tuple[float, float],
         sat_max_weight: float,
-    ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
         if u_sat_grid is not None and v_sat_grid is not None and c_sat_grid is not None:
             u_sat = _sample_grid_bilinear_array(u_sat_grid, bbox, lat_grid, lon_grid)
             v_sat = _sample_grid_bilinear_array(v_sat_grid, bbox, lat_grid, lon_grid)
@@ -1713,14 +1850,16 @@ def sample_advected_goes_grid_64x64(
             dt_sec > 60.0
             and hist_sec >= 720.0
             and cfm30_grid is not None
-            and euler_grid is not None
         ):
             c_now = _sample_grid_bilinear_array(cf0_grid, bbox, lat_grid, lon_grid)
             hind_lat = lat_grid - (v_raw * hist_sec) / m_per_lat_m
             hind_lon = lon_grid - (u_raw * hist_sec) / m_per_lon_m
             c_hind = _sample_grid_bilinear_array(cfm30_grid, bbox, hind_lat, hind_lon)
             e_adv = np.abs(c_now - c_hind)
-            e_stat = _sample_grid_bilinear_array(euler_grid, bbox, lat_grid, lon_grid)
+            if euler_grid is not None:
+                e_stat = _sample_grid_bilinear_array(euler_grid, bbox, lat_grid, lon_grid)
+            else:
+                e_stat = np.abs(c_now - _sample_grid_bilinear_array(cfm30_grid, bbox, lat_grid, lon_grid))
             spd_m = np.hypot(u_raw, v_raw)
             pin_raw = np.where(
                 (spd_m >= 1.1) & (e_adv > e_stat + 0.025),
@@ -1765,7 +1904,7 @@ def sample_advected_goes_grid_64x64(
         fog_cf, _, _, _ = _advect_layer_vec(
             fog_grid,
             goes_data.get("fog_m30_grid"),
-            goes_data.get("euler_low_grid"),
+            goes_data.get("euler_fog_grid"),
             goes_data.get("u_low_grid"),
             goes_data.get("v_low_grid"),
             goes_data.get("conf_low_grid"),
@@ -1778,7 +1917,7 @@ def sample_advected_goes_grid_64x64(
     mid_cf, lat_mi, lon_mi, _ = _advect_layer_vec(
         goes_data["mid_cf_grid"],
         goes_data.get("mid_m30_grid"),
-        goes_data.get("euler_high_grid"),
+        goes_data.get("euler_mid_grid"),
         goes_data.get("u_high_grid"),
         goes_data.get("v_high_grid"),
         goes_data.get("conf_high_grid"),
@@ -1811,10 +1950,30 @@ def sample_advected_goes_grid_64x64(
     else:
         high_top_m = np.full_like(high_cf, 9600.0)
 
-    if "tau_grid" in goes_data:
-        tau_tot = np.clip(_sample_grid_bilinear_array(goes_data["tau_grid"], bbox, lat_lo, lon_lo), 0.0, 32.0)
-    else:
-        tau_tot = np.clip(low_cf * 7.4 + mid_cf * 5.6 + high_cf * 1.85, 0.0, 32.0)
+    def _scaled_tau_vec(
+        tau_key: str,
+        src_cf_grid: np.ndarray,
+        new_cf: np.ndarray,
+        slat: np.ndarray,
+        slon: np.ndarray,
+        default_mult: float,
+    ) -> np.ndarray:
+        t_grid = goes_data.get(tau_key)
+        if t_grid is None:
+            return np.clip(new_cf * default_mult, 0.0, 48.0).astype(np.float32)
+        raw_tau = _sample_grid_bilinear_array(t_grid, bbox, slat, slon)
+        raw_cf = _sample_grid_bilinear_array(src_cf_grid, bbox, slat, slon)
+        scaled = np.where(
+            raw_cf > 0.06,
+            raw_tau * (new_cf / np.maximum(0.06, raw_cf)),
+            new_cf * default_mult,
+        )
+        return np.clip(scaled, 0.0, 48.0).astype(np.float32)
+
+    tau_low = _scaled_tau_vec("tau_low_grid", goes_data["low_cf_grid"], low_cf, lat_lo, lon_lo, 7.4)
+    tau_mid = _scaled_tau_vec("tau_mid_grid", goes_data["mid_cf_grid"], mid_cf, lat_mi, lon_mi, 5.6)
+    tau_high = _scaled_tau_vec("tau_high_grid", goes_data["high_cf_grid"], high_cf, lat_hi, lon_hi, 1.85)
+    tau_tot = np.clip(tau_low + tau_mid + tau_high, 0.0, 52.0).astype(np.float32)
 
     return {
         "fog_cf": fog_cf,
@@ -1824,6 +1983,9 @@ def sample_advected_goes_grid_64x64(
         "low_top_m": low_top_m,
         "mid_top_m": mid_top_m,
         "high_top_m": high_top_m,
+        "tau_low": tau_low,
+        "tau_mid": tau_mid,
+        "tau_high": tau_high,
         "tau_total": tau_tot,
         "pin_weight_low": pin_lo,
         "pin_weight_high": pin_hi,
