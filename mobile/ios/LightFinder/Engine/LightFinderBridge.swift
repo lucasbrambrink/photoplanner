@@ -273,7 +273,16 @@ final class LightFinderBridge {
                 }
             }
         }
+        if handle == nil {
+            NSLog("[LightFinder] Engine attach failed: %@", lastError())
+        }
         return handle != nil
+    }
+
+    func lastError() -> String {
+        guard let ptr = lf_engine_last_error() else { return "" }
+        defer { lf_string_free(ptr) }
+        return String(cString: ptr)
     }
 
     func destroy() {
@@ -339,6 +348,11 @@ final class LightFinderBridge {
     func pinchZoom(scaleDelta: Float) {
         guard let h = handle else { return }
         lf_engine_pinch_zoom(h, scaleDelta)
+    }
+
+    func pinchZoomAt(scaleDelta: Float, uvX: Float, uvY: Float) {
+        guard let h = handle else { return }
+        lf_engine_pinch_zoom_at(h, scaleDelta, uvX, uvY)
     }
 
     func twoFingerOrbit(dxPx: Float, dyPx: Float, rotationDeltaDeg: Float) {

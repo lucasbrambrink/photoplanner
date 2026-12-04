@@ -62,6 +62,7 @@ LfEngineHandle *lf_engine_create_headless(
 
 void lf_engine_destroy(LfEngineHandle *handle);
 void lf_string_free(char *ptr);
+char *lf_engine_last_error(void);
 
 /* Viewport & Render Loop */
 void lf_engine_resize(LfEngineHandle *handle, uint32_t width, uint32_t height);
@@ -77,6 +78,7 @@ void lf_engine_pan_begin(LfEngineHandle *handle, float uv_x, float uv_y);
 void lf_engine_pan_move(LfEngineHandle *handle, float uv_x, float uv_y, float dx_px, float dy_px);
 void lf_engine_pan_end(LfEngineHandle *handle);
 void lf_engine_pinch_zoom(LfEngineHandle *handle, float scale_delta);
+void lf_engine_pinch_zoom_at(LfEngineHandle *handle, float scale_delta, float uv_x, float uv_y);
 void lf_engine_two_finger_orbit(LfEngineHandle *handle, float dx_px, float dy_px, float rotation_delta_deg);
 bool lf_engine_tap(LfEngineHandle *handle, float uv_x, float uv_y, bool enter_viewfinder);
 void lf_engine_double_tap(LfEngineHandle *handle, float uv_x, float uv_y);

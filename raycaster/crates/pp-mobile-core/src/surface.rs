@@ -217,15 +217,16 @@ impl SwapchainPresenter {
         })
     }
 
-    pub fn resize(&mut self, device: &wgpu::Device, width: u32, height: u32) {
+    pub fn resize(&mut self, device: &wgpu::Device, width: u32, height: u32) -> bool {
         let w = width.max(64);
         let h = height.max(64);
         if self.config.width == w && self.config.height == h {
-            return;
+            return false;
         }
         self.config.width = w;
         self.config.height = h;
         self.surface.configure(device, &self.config);
+        true
     }
 
     pub fn present(
@@ -233,7 +234,7 @@ impl SwapchainPresenter {
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         src_color_view: &wgpu::TextureView,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         let frame = match self.surface.get_current_texture() {
             wgpu::CurrentSurfaceTexture::Success(tex) => tex,
             wgpu::CurrentSurfaceTexture::Suboptimal(tex) => {
@@ -241,11 +242,11 @@ impl SwapchainPresenter {
                 tex
             }
             wgpu::CurrentSurfaceTexture::Timeout | wgpu::CurrentSurfaceTexture::Occluded => {
-                return Ok(());
+                return Ok(false);
             }
             wgpu::CurrentSurfaceTexture::Outdated | wgpu::CurrentSurfaceTexture::Lost => {
                 self.surface.configure(device, &self.config);
-                return Ok(());
+                return Ok(false);
             }
             wgpu::CurrentSurfaceTexture::Validation => {
                 return Err(anyhow!("wgpu surface validation error"));
@@ -298,7 +299,7 @@ impl SwapchainPresenter {
 
         queue.submit(std::iter::once(encoder.finish()));
         queue.present(frame);
-        Ok(())
+        Ok(true)
     }
 }
 
@@ -416,17 +417,18 @@ impl MobileGpuContext {
         }
     }
 
-    pub fn resize_surface(&mut self, width: u32, height: u32) {
+    pub fn resize_surface(&mut self, width: u32, height: u32) -> bool {
         if let Some(ref mut p) = self.presenter {
-            p.resize(&self.device, width, height);
+            return p.resize(&self.device, width, height);
         }
+        false
     }
 
-    pub fn present(&mut self, src_color_view: &wgpu::TextureView) -> Result<()> {
+    pub fn present(&mut self, src_color_view: &wgpu::TextureView) -> Result<bool> {
         if let Some(ref mut p) = self.presenter {
-            p.present(&self.device, &self.queue, src_color_view)?;
+            return p.present(&self.device, &self.queue, src_color_view);
         }
-        Ok(())
+        Ok(true)
     }
 }
 

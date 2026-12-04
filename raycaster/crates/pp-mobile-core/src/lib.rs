@@ -76,10 +76,11 @@ mod tests {
             assert!(ffi::lf_engine_render_if_needed(handle));
             assert!(!ffi::lf_engine_render_if_needed(handle));
 
-            // Pinch zoom & two-finger orbit mark scene dirty
+            // Pinch zoom at off-center cursor & two-finger orbit mark scene dirty
             let prev_dist = snap.camera_distance_m;
-            ffi::lf_engine_pinch_zoom(handle, 1.4);
-            ffi::lf_engine_two_finger_orbit(handle, 18.0, -12.0, 8.0);
+            let prev_heading = snap.compass_heading_deg;
+            ffi::lf_engine_pinch_zoom_at(handle, 1.4, 0.72, 0.35);
+            ffi::lf_engine_two_finger_orbit(handle, 0.0, -12.0, 15.0);
             assert!(ffi::lf_engine_render_if_needed(handle));
 
             let snap2_ptr = ffi::lf_engine_snapshot_json(handle);
@@ -87,6 +88,21 @@ mod tests {
                 serde_json::from_str(CStr::from_ptr(snap2_ptr).to_str().unwrap()).unwrap();
             ffi::lf_string_free(snap2_ptr);
             assert!(snap2.camera_distance_m < prev_dist);
+            // Clockwise 2-finger twist (+15 deg) decreases yaw_deg, which increases compass_heading_deg by +15 deg
+            let expected_heading = (prev_heading + 15.0).rem_euclid(360.0);
+            assert!(
+                (snap2.compass_heading_deg - expected_heading).abs() < 0.25,
+                "Expected heading ~{}, got {}",
+                expected_heading,
+                snap2.compass_heading_deg
+            );
+
+            // Last error should be empty after clean initialization
+            let err_ptr = ffi::lf_engine_last_error();
+            assert!(!err_ptr.is_null());
+            let err_str = CStr::from_ptr(err_ptr).to_str().unwrap().to_string();
+            ffi::lf_string_free(err_ptr);
+            assert!(err_str.is_empty(), "Unexpected FFI error: {}", err_str);
 
             // Switch to Lens Viewfinder & verify focal length + FOV calculation
             ffi::lf_engine_set_camera_mode(handle, MobileCameraMode::LensViewfinder as u32);

@@ -21,6 +21,21 @@ struct ContentView: View {
                 TopControlBar(viewModel: viewModel)
                     .padding(.top, 4)
 
+                if let err = viewModel.engineError {
+                    HStack(spacing: 8) {
+                        Image(systemName: "exclamationmark.triangle.fill")
+                            .foregroundStyle(.yellow)
+                        Text(err)
+                            .font(.caption2)
+                            .foregroundStyle(.white)
+                            .multilineTextAlignment(.leading)
+                    }
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 8)
+                    .background(Color.red.opacity(0.75), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                    .padding(.horizontal, 12)
+                }
+
                 // Floating tapped-spot inspection card with one-tap "Drop Tripod"
                 if let pick = snap?.picked_spot {
                     SpotInspectionPill(

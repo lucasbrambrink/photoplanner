@@ -24,6 +24,7 @@ enum ViewfinderAspectRatio: String, CaseIterable, Identifiable {
 @MainActor
 final class LightFinderViewModel: NSObject, ObservableObject {
     @Published private(set) var snapshot: MobileStateSnapshot?
+    @Published private(set) var engineError: String?
     @Published var showLocationPicker: Bool = false
     @Published var showBriefSheet: Bool = false
     @Published var liveCompassEnabled: Bool = false {
@@ -64,8 +65,13 @@ final class LightFinderViewModel: NSObject, ObservableObject {
             return
         }
         if bridge.attach(metalLayer: layer, width: pixelWidth, height: pixelHeight, initialSlug: "half-dome") {
+            engineError = nil
             refreshSnapshot()
+            bridge.renderIfNeeded()
             startDisplayLink()
+        } else {
+            let err = bridge.lastError()
+            engineError = err.isEmpty ? "Metal renderer failed to initialize." : err
         }
     }
 

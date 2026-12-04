@@ -158,6 +158,9 @@ impl MobileEngine {
 
         let cache_dir = resolve_cache_dir(&config.cache_dir);
         let _ = std::fs::create_dir_all(&cache_dir);
+        // Ensure all shared desktop crates (3DEP, SRTM, tiles, trails, weather) write inside
+        // the writable iOS/Android app sandbox cache instead of relative paths.
+        std::env::set_var("PHOTOPLANNER_CACHE_DIR", &cache_dir);
 
         let mut tile_cfg = TileSourceConfig::default();
         tile_cfg.cache_dir = cache_dir.join("tiles");
@@ -184,7 +187,9 @@ impl MobileEngine {
         )
         .0;
 
-        let camera = preset.default_camera(preset.elev_m as f32);
+        let aspect = width as f32 / height.max(1) as f32;
+        let mut camera = preset.default_camera(preset.elev_m as f32);
+        camera.distance_m = (camera.distance_m * portrait_distance_scale(aspect)).clamp(1200.0, 26_000.0);
         let initial_hour = if preset.slug == "grand-teton" {
             sr_h
         } else {
@@ -257,9 +262,9 @@ impl MobileEngine {
     pub fn resize(&mut self, width: u32, height: u32) {
         let w = width.max(64);
         let h = height.max(64);
-        let changed = self.renderer.resize(&self.gpu.device, w, h);
-        self.gpu.resize_surface(w, h);
-        if changed {
+        let r_changed = self.renderer.resize(&self.gpu.device, w, h);
+        let s_changed = self.gpu.resize_surface(w, h);
+        if r_changed || s_changed {
             self.dirty = true;
         }
     }
@@ -339,8 +344,11 @@ impl MobileEngine {
         )
         .0;
 
+        let aspect = self.viewport_aspect();
+        let p_scale = portrait_distance_scale(aspect);
         if let Some(p) = preset {
             self.camera = p.default_camera(self.center_elev_m);
+            self.camera.distance_m = (self.camera.distance_m * p_scale).clamp(1200.0, 26_000.0);
             self.local_hour = if p.slug == "grand-teton" { sr_h } else { ss_h };
         } else {
             self.camera = SceneCamera::default();
@@ -348,7 +356,7 @@ impl MobileEngine {
             self.camera.target = Vec3::new(0.0, self.center_elev_m - 80.0, 0.0);
             self.camera.yaw_deg = 210.0;
             self.camera.pitch_deg = 18.0;
-            self.camera.distance_m = 5200.0;
+            self.camera.distance_m = (5200.0 * p_scale).clamp(1200.0, 26_000.0);
             self.camera.eye_pos = Vec3::new(-2400.0, self.center_elev_m + 60.0, 2000.0);
             self.local_hour = ss_h;
         }
@@ -448,16 +456,31 @@ impl MobileEngine {
         self.grab_anchor = None;
     }
 
-    /// Multiplicative pinch zoom (`scale_delta > 1.0` zooms in, `< 1.0` zooms out).
+    /// Multiplicative pinch zoom centered at screen center `(0.5, 0.5)`.
     pub fn apply_pinch_zoom(&mut self, scale_delta: f32) {
+        self.apply_pinch_zoom_at(scale_delta, 0.5, 0.5);
+    }
+
+    /// Cursor / pinch-center anchored multiplicative zoom (`scale_delta > 1.0` zooms in, `< 1.0` zooms out).
+    /// Locks the 3D terrain point under `(uv_x, uv_y)` directly beneath the cursor/fingers while zooming.
+    pub fn apply_pinch_zoom_at(&mut self, scale_delta: f32, uv_x: f32, uv_y: f32) {
         if !scale_delta.is_finite() || scale_delta <= 0.05 {
             return;
         }
+        let u = uv_x.clamp(0.0, 1.0);
+        let v = uv_y.clamp(0.0, 1.0);
         match self.camera.mode {
             CameraMode::Orbit | CameraMode::Map2D => {
-                let next = (self.camera.distance_m / scale_delta).clamp(600.0, 48_000.0);
-                if (next - self.camera.distance_m).abs() > 0.5 {
+                let aspect = self.viewport_aspect();
+                let anchor = self.raycast_or_plane_anchor(u, v, aspect);
+                let clamped_scale = scale_delta.clamp(0.35, 2.8);
+                let next = (self.camera.distance_m / clamped_scale).clamp(450.0, 58_000.0);
+                if (next - self.camera.distance_m).abs() > 0.25 {
                     self.camera.distance_m = next;
+                    if let Some(pt) = anchor {
+                        let _ = self.camera.grab_pan_to_ray(pt, u, v, aspect);
+                    }
+                    self.clamp_camera_above_terrain();
                     self.dirty = true;
                 }
             }
@@ -471,28 +494,52 @@ impl MobileEngine {
         }
     }
 
-    /// Two-finger gesture: twist rotates compass yaw, vertical drag tilts 3D pitch, horizontal orbits.
+    fn raycast_or_plane_anchor(&self, uv_x: f32, uv_y: f32, aspect: f32) -> Option<Vec3> {
+        let (orig, dir) = self.camera.screen_ray(uv_x, uv_y, aspect);
+        if let Some(ref scene) = self.terrain_scene {
+            if let Some(hit) = scene.raycast_world(orig, dir) {
+                return Some(Vec3::new(hit.east_m, hit.elev_m, -hit.north_m));
+            }
+        }
+        SceneCamera::intersect_horizontal_plane(orig, dir, self.camera.target.y)
+    }
+
+    fn clamp_camera_above_terrain(&mut self) {
+        if let Some(ref scene) = self.terrain_scene {
+            let eye = self.camera.eye_position();
+            let ground = scene.sample_elev_m(eye.x as f64, -eye.z as f64);
+            self.camera.clamp_above_terrain(ground);
+        }
+    }
+
+    /// Two-finger gesture: clockwise twist rotates scene clockwise (`yaw -= rotation_delta_deg`),
+    /// vertical drag tilts 3D pitch, horizontal drag orbits azimuth smoothly.
     pub fn apply_two_finger_orbit(&mut self, dx_px: f32, dy_px: f32, rotation_delta_deg: f32) {
         match self.camera.mode {
             CameraMode::Orbit => {
                 if rotation_delta_deg.abs() > 0.001 {
                     self.camera.yaw_deg =
-                        (self.camera.yaw_deg + rotation_delta_deg).rem_euclid(360.0);
+                        (self.camera.yaw_deg - rotation_delta_deg).rem_euclid(360.0);
                 }
                 if dx_px.abs() > 0.01 {
                     self.camera.yaw_deg =
-                        (self.camera.yaw_deg - dx_px * 0.28).rem_euclid(360.0);
+                        (self.camera.yaw_deg - dx_px * 0.35).rem_euclid(360.0);
                 }
                 if dy_px.abs() > 0.01 {
                     self.camera.pitch_deg =
-                        (self.camera.pitch_deg + dy_px * 0.28).clamp(-22.0, 84.0);
+                        (self.camera.pitch_deg + dy_px * 0.30).clamp(-22.0, 84.0);
                 }
+                self.clamp_camera_above_terrain();
                 self.dirty = true;
             }
             CameraMode::Map2D => {
                 if rotation_delta_deg.abs() > 0.001 {
                     self.camera.yaw_deg =
-                        (self.camera.yaw_deg + rotation_delta_deg).rem_euclid(360.0);
+                        (self.camera.yaw_deg - rotation_delta_deg).rem_euclid(360.0);
+                    self.dirty = true;
+                } else if dx_px.abs() > 0.01 {
+                    self.camera.yaw_deg =
+                        (self.camera.yaw_deg - dx_px * 0.32).rem_euclid(360.0);
                     self.dirty = true;
                 }
             }
@@ -769,7 +816,7 @@ impl MobileEngine {
     }
 
     /// Renders and presents to the native Metal/Vulkan surface ONLY when scene state is dirty.
-    /// Returns `true` if a GPU frame was rendered.
+    /// Returns `true` if a GPU frame was rendered and presented.
     pub fn render_if_needed(&mut self) -> Result<bool> {
         if !self.dirty {
             return Ok(false);
@@ -777,9 +824,11 @@ impl MobileEngine {
         let params = self.build_frame_params();
         self.renderer
             .render_frame(&self.gpu.device, &self.gpu.queue, &self.camera, &params);
-        self.gpu.present(&self.renderer.color_view)?;
-        self.dirty = false;
-        Ok(true)
+        let presented = self.gpu.present(&self.renderer.color_view)?;
+        if presented {
+            self.dirty = false;
+        }
+        Ok(presented)
     }
 
     /// Forces a single offscreen frame render and saves PNG to `out_path` (used by automated QA).
@@ -812,6 +861,7 @@ impl MobileEngine {
                         self.renderer.upload_landmarks(&self.gpu.device, &landmarks);
                     }
                     self.terrain_scene = Some(scene.clone());
+                    self.clamp_camera_above_terrain();
                     self.pipeline.terrain_ready = true;
                     self.refresh_pipeline_status();
                     self.spawn_cloud_rebuild();
@@ -933,19 +983,26 @@ impl MobileEngine {
         let srtm_dir = self.cache_dir.join("srtm");
         let tx = self.tx.clone();
 
+        // Fast Stage-1 XYZ Tile Pyramid stream (~400-1200ms) without blocking on SRTM/1m 3DEP!
         std::thread::spawn(move || {
             let _ = tx.send(BackgroundMsg::LoadStatus {
                 gen,
-                label: "Streaming elevation & satellite tiles…".into(),
+                label: "Streaming 3D elevation & satellite tiles…".into(),
             });
-            let terrain = open_terrain_for_location(lat, lon, span_m, &srtm_dir);
-            let scene = Arc::new(build_streamed_terrain_scene_data(
-                lat,
-                lon,
-                span_m,
-                &tile_cache,
-                Some(&terrain),
-            ));
+            let mut scene =
+                build_streamed_terrain_scene_data(lat, lon, span_m, &tile_cache, None);
+            // If Terrarium tiles returned flat/offline, fall back to HybridTerrain (SRTM + 3DEP)
+            if (scene.max_elev_m - scene.min_elev_m).abs() < 1.0 {
+                let terrain = open_terrain_for_location(lat, lon, span_m, &srtm_dir);
+                scene = build_streamed_terrain_scene_data(
+                    lat,
+                    lon,
+                    span_m,
+                    &tile_cache,
+                    Some(&terrain),
+                );
+            }
+            let scene = Arc::new(scene);
             let buildings = if (lat - 37.78).abs() < 0.25 && (lon + 122.45).abs() < 0.25 {
                 fetch_osm_buildings_cached(lat, lon, 7_500.0)
             } else {
@@ -992,14 +1049,13 @@ impl MobileEngine {
             }
 
             let engine = WeatherEngine::new(cache_dir);
-            let terrain = open_terrain_for_location(lat, lon, span_m, &srtm_dir);
-            if let Ok(rep1) =
-                engine.fetch_tier1_fast(lat, lon, elev, &date_str, hour, Some(&terrain))
-            {
+            // Fetch fast Tier-1 forecast immediately (~250ms) before opening SRTM for Tier-2 HRRR
+            if let Ok(rep1) = engine.fetch_tier1_fast(lat, lon, elev, &date_str, hour, None) {
                 let _ = tx.send(BackgroundMsg::WeatherTier1 {
                     gen,
                     report: rep1.clone(),
                 });
+                let terrain = open_terrain_for_location(lat, lon, span_m, &srtm_dir);
                 let rep2 = engine.upgrade_to_tier2_hrrr(rep1, &terrain);
                 let _ = tx.send(BackgroundMsg::WeatherTier2 { gen, report: rep2 });
             }
@@ -1438,3 +1494,14 @@ fn compute_solar_golden_hours(
         .clamp(14.0, 22.0);
     (sr_golden, ss_golden)
 }
+
+/// Compensates for narrow vertical phone aspect ratios (`~9:19.5`) so landmark presets
+/// frame the full mountain silhouette instead of cropping tight like a telephoto lens.
+fn portrait_distance_scale(aspect: f32) -> f32 {
+    if aspect < 1.0 {
+        (1.0 / aspect.max(0.38)).sqrt().clamp(1.0, 1.85)
+    } else {
+        1.0
+    }
+}
+

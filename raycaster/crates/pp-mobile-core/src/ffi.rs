@@ -10,6 +10,17 @@ use crate::state::{
 };
 use std::ffi::{c_char, c_void, CStr, CString};
 use std::panic::{catch_unwind, AssertUnwindSafe};
+use std::sync::Mutex;
+
+static LAST_ERROR: Mutex<String> = Mutex::new(String::new());
+
+fn set_last_error(msg: impl Into<String>) {
+    let s = msg.into();
+    eprintln!("[pp-mobile-core] {}", s);
+    if let Ok(mut guard) = LAST_ERROR.lock() {
+        *guard = s;
+    }
+}
 
 pub struct LfEngineHandle {
     inner: MobileEngine,
@@ -54,8 +65,19 @@ fn build_config(
     cfg
 }
 
+/// Returns the last error message from `lf_engine_*` creation/render calls (empty if none).
+/// Caller must free with `lf_string_free`.
+#[no_mangle]
+pub unsafe extern "C" fn lf_engine_last_error() -> *mut c_char {
+    let msg = LAST_ERROR
+        .lock()
+        .map(|g| g.clone())
+        .unwrap_or_default();
+    string_to_c_ptr(msg)
+}
+
 /// Creates a LightFinder engine attached to an iOS/macOS `CAMetalLayer *`.
-/// Returns null on error.
+/// Returns null on error (inspect `lf_engine_last_error()`).
 #[no_mangle]
 pub unsafe extern "C" fn lf_engine_create_metal(
     metal_layer_ptr: *mut c_void,
@@ -71,12 +93,19 @@ pub unsafe extern "C" fn lf_engine_create_metal(
     }));
     match res {
         Ok(Ok(engine)) => Box::into_raw(Box::new(LfEngineHandle { inner: engine })),
-        _ => std::ptr::null_mut(),
+        Ok(Err(e)) => {
+            set_last_error(format!("lf_engine_create_metal failed: {:#}", e));
+            std::ptr::null_mut()
+        }
+        Err(_) => {
+            set_last_error("lf_engine_create_metal panicked inside Rust");
+            std::ptr::null_mut()
+        }
     }
 }
 
 /// Creates a LightFinder engine attached to an Android `ANativeWindow *` (Vulkan).
-/// Returns null on error.
+/// Returns null on error (inspect `lf_engine_last_error()`).
 #[no_mangle]
 pub unsafe extern "C" fn lf_engine_create_android_window(
     android_window_ptr: *mut c_void,
@@ -92,7 +121,14 @@ pub unsafe extern "C" fn lf_engine_create_android_window(
     }));
     match res {
         Ok(Ok(engine)) => Box::into_raw(Box::new(LfEngineHandle { inner: engine })),
-        _ => std::ptr::null_mut(),
+        Ok(Err(e)) => {
+            set_last_error(format!("lf_engine_create_android_window failed: {:#}", e));
+            std::ptr::null_mut()
+        }
+        Err(_) => {
+            set_last_error("lf_engine_create_android_window panicked inside Rust");
+            std::ptr::null_mut()
+        }
     }
 }
 
@@ -118,7 +154,14 @@ pub unsafe extern "C" fn lf_engine_create_headless(
     }));
     match res {
         Ok(Ok(engine)) => Box::into_raw(Box::new(LfEngineHandle { inner: engine })),
-        _ => std::ptr::null_mut(),
+        Ok(Err(e)) => {
+            set_last_error(format!("lf_engine_create_headless failed: {:#}", e));
+            std::ptr::null_mut()
+        }
+        Err(_) => {
+            set_last_error("lf_engine_create_headless panicked inside Rust");
+            std::ptr::null_mut()
+        }
     }
 }
 
@@ -240,6 +283,19 @@ pub unsafe extern "C" fn lf_engine_pan_end(handle: *mut LfEngineHandle) {
 pub unsafe extern "C" fn lf_engine_pinch_zoom(handle: *mut LfEngineHandle, scale_delta: f32) {
     let Some(h) = handle.as_mut() else { return };
     let _ = catch_unwind(AssertUnwindSafe(|| h.inner.apply_pinch_zoom(scale_delta)));
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn lf_engine_pinch_zoom_at(
+    handle: *mut LfEngineHandle,
+    scale_delta: f32,
+    uv_x: f32,
+    uv_y: f32,
+) {
+    let Some(h) = handle.as_mut() else { return };
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        h.inner.apply_pinch_zoom_at(scale_delta, uv_x, uv_y);
+    }));
 }
 
 #[no_mangle]
