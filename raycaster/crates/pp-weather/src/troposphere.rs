@@ -100,14 +100,11 @@ fn station_density_at_alt(station: &CorridorStationProfile, z_m: f32) -> (f32, f
     (liq, ice)
 }
 
-/// Evaluates `(liquid_density, ice_density)` at `z_m` from real 8-level isobaric sounding (`925..250 hPa`).
-fn sounding_density_at_alt(levels: &[TroposphericLevel], z_m: f32) -> Option<(f32, f32)> {
-    if levels.len() < 2 {
+/// Evaluates `(liquid_density, ice_density)` at `z_m` from a pre-sorted isobaric sounding (`925..250 hPa`).
+fn sounding_density_at_alt_sorted(sorted: &[TroposphericLevel], z_m: f32) -> Option<(f32, f32)> {
+    if sorted.len() < 2 {
         return None;
     }
-    // Levels are ordered from 925 hPa (low alt) -> 250 hPa (high alt)
-    let mut sorted = levels.to_vec();
-    sorted.sort_by(|a, b| a.altitude_asl_m.total_cmp(&b.altitude_asl_m));
 
     if z_m < sorted[0].altitude_asl_m - 600.0 || z_m > sorted[sorted.len() - 1].altitude_asl_m + 1800.0
     {
@@ -153,7 +150,7 @@ fn sounding_density_at_alt(levels: &[TroposphericLevel], z_m: f32) -> Option<(f3
 fn visual_state_density_at_alt(
     visual: &WeatherVisualState,
     target_elev_m: f32,
-    dist_km: f32,
+    _dist_km: f32,
     z_m: f32,
 ) -> (f32, f32) {
     let precip = visual.rain_intensity.max(visual.snow_intensity);
@@ -180,13 +177,7 @@ fn visual_state_density_at_alt(
         };
         let f_in = smoothstep(base - 150.0, base + 140.0, z_m);
         let f_out = 1.0 - smoothstep(top - 260.0, top + 320.0, z_m);
-        // For GoldenClear preset, open a clear horizon light gate beyond ~55 km so sunset fire streams underneath!
-        let horizon_clear = if precip < 0.05 && visual.storm_darkening < 0.15 && visual.sky_fire_intensity > 0.45 {
-            1.0 - 0.72 * smoothstep(38.0, 92.0, dist_km)
-        } else {
-            1.0
-        };
-        let d = (low_eff * (0.78 + 0.22 * precip) * f_in * f_out * horizon_clear).clamp(0.0, 1.0);
+        let d = (low_eff * (0.78 + 0.22 * precip) * f_in * f_out).clamp(0.0, 1.0);
         let cold_ice = if is_snow {
             smoothstep(visual.snow_line_m - 150.0, visual.snow_line_m + 1400.0, z_m) * 0.65
         } else {
@@ -203,12 +194,7 @@ fn visual_state_density_at_alt(
         let top = (base + 2200.0 + precip * 800.0).min(7200.0);
         let f_in = smoothstep(base - 220.0, base + 220.0, z_m);
         let f_out = 1.0 - smoothstep(top - 320.0, top + 360.0, z_m);
-        let horizon_clear = if precip < 0.05 && visual.storm_darkening < 0.15 && visual.sky_fire_intensity > 0.45 {
-            1.0 - 0.68 * smoothstep(45.0, 100.0, dist_km)
-        } else {
-            1.0
-        };
-        let d = (mid_eff * 0.88 * f_in * f_out * horizon_clear).clamp(0.0, 1.0);
+        let d = (mid_eff * 0.88 * f_in * f_out).clamp(0.0, 1.0);
         let ice_f = if is_snow { 0.62 } else { 0.38 };
         liq = liq.max(d * (1.0 - ice_f * 0.60));
         ice = ice.max(d * ice_f);
@@ -258,7 +244,17 @@ impl TroposphericCorridorSlab {
     ) -> Self {
         let mut sorted_stations = stations.to_vec();
         sorted_stations.sort_by(|a, b| a.distance_km.total_cmp(&b.distance_km));
+        // Pre-sort isobaric sounding ONCE outside the 64x32 slab loop (saves 2,048 clones/sorts)
+        let mut sorted_sounding = tropospheric_levels.to_vec();
+        sorted_sounding.sort_by(|a, b| a.altitude_asl_m.total_cmp(&b.altitude_asl_m));
         let active_goes = goes.filter(|g| g.fusion_weight > 0.02);
+
+        // Anchor GOES low/mid altitude windows relative to terrain so mountain peaks never place low stratus underground
+        let terrain_floor = target_elev_m.clamp(0.0, 2600.0);
+        let goes_low_lo = (terrain_floor * 0.65 + 120.0).min(2000.0);
+        let goes_low_hi = (goes_low_lo + 1850.0).min(3800.0);
+        let goes_mid_lo = (goes_low_hi + 250.0).max(2900.0);
+        let goes_mid_hi = (goes_mid_lo + 3100.0).min(7000.0);
 
         let mut liq_grid = vec![0.0_f32; SLAB_DIST_BINS * SLAB_ALT_BINS];
         let mut ice_grid = vec![0.0_f32; SLAB_DIST_BINS * SLAB_ALT_BINS];
@@ -266,7 +262,7 @@ impl TroposphericCorridorSlab {
         for ix in 0..SLAB_DIST_BINS {
             let d_km = slab_bin_to_dist_km(ix, SLAB_DIST_BINS, SLAB_MAX_DIST_KM);
             // Weight real origin 8-level pressure sounding strongest near origin (0..18 km)
-            let sounding_w = if tropospheric_levels.len() >= 2 {
+            let sounding_w = if sorted_sounding.len() >= 2 {
                 (1.0 - smoothstep(4.0, 26.0, d_km)) * 0.72
             } else {
                 0.0
@@ -282,7 +278,7 @@ impl TroposphericCorridorSlab {
                 };
 
                 if sounding_w > 0.01 {
-                    if let Some((s_liq, s_ice)) = sounding_density_at_alt(tropospheric_levels, z_m)
+                    if let Some((s_liq, s_ice)) = sounding_density_at_alt_sorted(&sorted_sounding, z_m)
                     {
                         liq = liq * (1.0 - sounding_w) + s_liq * sounding_w;
                         ice = ice * (1.0 - sounding_w) + s_ice * sounding_w;
@@ -294,14 +290,18 @@ impl TroposphericCorridorSlab {
                 // (`s_high >= 0.50`) or erase an active precipitating surface storm!
                 let active_precip = visual.rain_intensity.max(visual.snow_intensity);
                 if let Some((sw, (s_low, s_mid, s_high))) = sat_layers {
-                    let f_low = smoothstep(80.0, 420.0, z_m) * (1.0 - smoothstep(1600.0, 2500.0, z_m));
-                    let f_mid = smoothstep(2600.0, 3400.0, z_m) * (1.0 - smoothstep(5500.0, 6600.0, z_m));
-                    let f_high = smoothstep(7000.0, 7900.0, z_m) * (1.0 - smoothstep(10_600.0, 11_800.0, z_m));
+                    let f_low = smoothstep(goes_low_lo, goes_low_lo + 320.0, z_m)
+                        * (1.0 - smoothstep(goes_low_hi - 350.0, goes_low_hi + 450.0, z_m));
+                    let f_mid = smoothstep(goes_mid_lo, goes_mid_lo + 550.0, z_m)
+                        * (1.0 - smoothstep(goes_mid_hi - 550.0, goes_mid_hi + 650.0, z_m));
+                    let f_high = smoothstep(7000.0, 7900.0, z_m)
+                        * (1.0 - smoothstep(10_600.0, 11_800.0, z_m));
                     let sat_liq = (s_low * f_low * 0.92).max(s_mid * f_mid * 0.68);
                     let sat_ice = (s_high * f_high * 0.85).max(s_mid * f_mid * 0.35);
                     let upper_occludes = smoothstep(0.35, 0.72, s_high.max(s_mid * 0.85));
                     let precip_guard = smoothstep(0.05, 0.18, active_precip);
-                    let liq_blend = (sw * 0.88 * (1.0 - upper_occludes) * (1.0 - precip_guard)).clamp(0.0, 0.78);
+                    let liq_blend =
+                        (sw * 0.88 * (1.0 - upper_occludes) * (1.0 - precip_guard)).clamp(0.0, 0.78);
                     let ice_blend = (sw * 0.88).clamp(0.0, 0.78);
                     liq = liq * (1.0 - liq_blend) + sat_liq * liq_blend;
                     ice = ice * (1.0 - ice_blend) + sat_ice * ice_blend;
@@ -371,7 +371,8 @@ impl TroposphericCorridorSlab {
         sun_el_deg: f32,
         stations: &[CorridorStationProfile],
     ) -> Self {
-        let eval_el_rad = sun_el_deg.clamp(-1.8, 75.0).to_radians();
+        // Allow post-sunset / pre-sunrise alpenglow rays down to -4.2° (cirrus at 10-12 km ASL)
+        let eval_el_rad = sun_el_deg.clamp(-4.2, 75.0).to_radians();
         let tan_el = eval_el_rad.tan();
         let aod = visual.aod_550.clamp(0.04, 0.9);
 
@@ -397,12 +398,13 @@ impl TroposphericCorridorSlab {
         };
 
         // For every (dist_bin, alt_bin), trace curved-Earth solar ray OUTWARD toward sun (`d_km -> 140 km`)
-        // to compute exact direct solar beam survival & Rayleigh/Chappuis reddening!
+        // including the `s * d0 / R_eff` Earth-curvature cross term!
         let mut rgba8 = vec![0u8; SLAB_DIST_BINS * SLAB_ALT_BINS * 4];
         for iy in 0..SLAB_ALT_BINS {
             let z0 = slab_bin_to_alt_m(iy, SLAB_ALT_BINS, SLAB_MAX_ALT_M);
             for ix in 0..SLAB_DIST_BINS {
                 let d0_km = slab_bin_to_dist_km(ix, SLAB_DIST_BINS, SLAB_MAX_DIST_KM);
+                let d0_m = d0_km * 1000.0;
                 let mut cloud_od = 0.0_f32;
                 let mut air_path_km = 0.0_f32;
 
@@ -414,8 +416,11 @@ impl TroposphericCorridorSlab {
                     let s_km = (st as f32 + 0.5) * ds_km;
                     let d_cur = d0_km + s_km;
                     let s_m = s_km * 1000.0;
-                    // Refracted curved-Earth ray height
-                    let z_cur = z0 + s_m * tan_el + (s_m * s_m) / (2.0 * EFFECTIVE_EARTH_RADIUS_M);
+                    // Exact refracted curved-Earth ray height including cross term `s_m * d0_m / R_eff`
+                    let z_cur = z0
+                        + s_m * tan_el
+                        + (s_m * s_m) / (2.0 * EFFECTIVE_EARTH_RADIUS_M)
+                        + (s_m * d0_m) / EFFECTIVE_EARTH_RADIUS_M;
                     if z_cur > SLAB_MAX_ALT_M {
                         break;
                     }
@@ -426,8 +431,6 @@ impl TroposphericCorridorSlab {
                     }
                     let l_d = sample_grid(&liq_grid, d_cur, z_cur);
                     let i_d = sample_grid(&ice_grid, d_cur, z_cur);
-                    // Nonlinear broken-cloud gap extinction: scattered clouds (0.15-0.25) let direct
-                    // golden beams pass between turrets, while overcast storm decks (0.75-0.95) block!
                     let ext_per_km =
                         l_d * l_d * 0.28 + l_d * 0.032 + i_d * i_d * 0.075 + i_d * 0.012;
                     cloud_od += ext_per_km * ds_km;
@@ -438,7 +441,6 @@ impl TroposphericCorridorSlab {
                 // Beer-Lambert survival through all upwind gates + Rayleigh/aerosol attenuation
                 let rayleigh_od = air_path_km * (0.0055 + aod * 0.012);
                 let survival = (-cloud_od - rayleigh_od * 0.45).exp().clamp(0.0, 1.0);
-                // Spectral reddening / golden alpenglow increases with long clean low-altitude air path!
                 let warmth = (1.0 - (-air_path_km / 48.0).exp()).clamp(0.0, 1.0);
 
                 let idx = iy * SLAB_DIST_BINS + ix;
@@ -456,24 +458,19 @@ impl TroposphericCorridorSlab {
         let mut gate_ods: Vec<f32> = Vec::with_capacity(CANONICAL_LIGHT_GATES_KM.len());
         let mut gate_ray_z: Vec<f32> = Vec::with_capacity(CANONICAL_LIGHT_GATES_KM.len());
 
-        for &g_km in &CANONICAL_LIGHT_GATES_KM {
-            let s_m = g_km * 1000.0;
-            let z_ray = (target_elev_m
-                + s_m * tan_el
-                + (s_m * s_m) / (2.0 * EFFECTIVE_EARTH_RADIUS_M))
-                .clamp(0.0, 28_000.0);
-            gate_ray_z.push(z_ray);
-
-            // Integrate local OD strictly within `(prev_d_km .. g_km]`
-            let sub = 8usize;
-            let ds = ((g_km - prev_d_km) / sub as f32).max(0.05);
+        let integrate_seg = |d_start: f32, d_end: f32, sub: usize| -> f32 {
+            let ds = ((d_end - d_start) / sub as f32).max(0.05);
             let mut seg_od = 0.0_f32;
             for k in 0..sub {
-                let d_cur = prev_d_km + (k as f32 + 0.5) * ds;
+                let d_cur = d_start + (k as f32 + 0.5) * ds;
                 let dm = d_cur * 1000.0;
                 let z_cur =
                     target_elev_m + dm * tan_el + (dm * dm) / (2.0 * EFFECTIVE_EARTH_RADIUS_M);
-                if (0.0..=SLAB_MAX_ALT_M).contains(&z_cur) {
+                if z_cur < 0.0 {
+                    seg_od += 10.0;
+                    break;
+                }
+                if z_cur <= SLAB_MAX_ALT_M {
                     let l_d = sample_grid(&liq_grid, d_cur, z_cur);
                     let i_d = sample_grid(&ice_grid, d_cur, z_cur);
                     let ext_per_km =
@@ -481,13 +478,24 @@ impl TroposphericCorridorSlab {
                     seg_od += ext_per_km * ds;
                 }
             }
-            gate_ods.push(seg_od);
+            seg_od
+        };
+
+        for &g_km in &CANONICAL_LIGHT_GATES_KM {
+            let s_m = g_km * 1000.0;
+            let z_ray = (target_elev_m
+                + s_m * tan_el
+                + (s_m * s_m) / (2.0 * EFFECTIVE_EARTH_RADIUS_M))
+                .clamp(0.0, 28_000.0);
+            gate_ray_z.push(z_ray);
+            gate_ods.push(integrate_seg(prev_d_km, g_km, 8));
             prev_d_km = g_km;
         }
 
-        // Accumulate survival from outer horizon (`100 km`) inward to `1 km`!
+        // Reconcile outer horizon (`100 -> 140 km`) with `rgba8` slab before accumulating inward!
+        let outer_tail_od = integrate_seg(prev_d_km, SLAB_MAX_DIST_KM, 8);
         let mut cum_from_horizon = vec![1.0_f32; CANONICAL_LIGHT_GATES_KM.len()];
-        let mut running = 1.0_f32;
+        let mut running = (-outer_tail_od).exp();
         for i in (0..CANONICAL_LIGHT_GATES_KM.len()).rev() {
             running *= (-gate_ods[i]).exp();
             cum_from_horizon[i] = running.clamp(0.02, 1.0);
@@ -797,13 +805,23 @@ pub fn score_day_light_window(
     };
 
     let causal_reason = if heavy_precip || active_precip {
-        format!(
-            "{:.0}% precip risk ({:.1} mm/hr) · {:.0}% low/mid storm deck blocking {} horizon gate",
-            pop,
-            p_mm.max(s_cm),
-            low.max(mid),
-            az_hint
-        )
+        if s_cm >= 0.15 {
+            format!(
+                "{:.0}% precip risk ({:.1} cm/hr snow) · {:.0}% low/mid storm deck blocking {} horizon gate",
+                pop,
+                s_cm,
+                low.max(mid),
+                az_hint
+            )
+        } else {
+            format!(
+                "{:.0}% precip risk ({:.1} mm/hr) · {:.0}% low/mid storm deck blocking {} horizon gate",
+                pop,
+                p_mm,
+                low.max(mid),
+                az_hint
+            )
+        }
     } else if clearing_storm {
         format!(
             "Post-storm break: {:.0}% open 70km {} gate under {:.0}% mid/{:.0}% high cloud canvas",
@@ -891,11 +909,10 @@ pub struct PeakCurvePoint {
 }
 
 /// Evaluates a 5-minute resolution light-quality curve (`-45 min .. +45 min`, 19 points) around
-/// Sunrise or Sunset, coupling real solar elevation, 3D terrain ridge cutoff (`true_cutoff_h` /
-/// `true_first_light_h`), horizon corridor gate transmittance (`0..100%`), overhead high/mid cloud
-/// canvas (`0..100%`), and curved-Earth post-sunset cloud illumination geometry (`R_earth * (sec(dip) - 1)`).
+/// Sunrise or Sunset using true location-specific `pp_solar::solar_position` when coordinates,
+/// date, and UTC offset are supplied (falls back cleanly to mid-latitude rate otherwise).
 #[allow(clippy::too_many_arguments)]
-pub fn compute_five_minute_light_curve(
+pub fn compute_five_minute_light_curve_for_location(
     phase: LightPhase,
     official_event_h: f32,
     true_terrain_event_h: Option<f32>,
@@ -905,6 +922,7 @@ pub fn compute_five_minute_light_curve(
     cloud_high_pct: f32,
     precip_mm_hr: f32,
     aod_550: f32,
+    location: Option<(f64, f64, &str, i32)>,
 ) -> Vec<PeakCurvePoint> {
     let gate = (gate_trans_pct / 100.0).clamp(0.02, 1.0);
     let low = (cloud_low_pct / 100.0).clamp(0.0, 1.0);
@@ -935,7 +953,14 @@ pub fn compute_five_minute_light_curve(
         1.0
     };
 
-    // Mid-latitude solar elevation rate near horizon (~0.175 deg/min)
+    let base_midnight_utc = location.and_then(|(_, _, date_str, utc_off)| {
+        let d = chrono::NaiveDate::parse_from_str(date_str, "%Y-%m-%d").ok()?;
+        let ndt = d.and_hms_opt(0, 0, 0)?;
+        Some(chrono::TimeZone::from_utc_datetime(&chrono::Utc, &ndt)
+            - chrono::Duration::seconds(utc_off as i64))
+    });
+
+    // Mid-latitude fallback rate when coordinates/date aren't provided (~0.175 deg/min)
     let deg_per_min = 0.175f32;
     let terrain_h = true_terrain_event_h.unwrap_or(official_event_h);
     let mut pts = Vec::with_capacity(19);
@@ -943,9 +968,14 @@ pub fn compute_five_minute_light_curve(
     for step in -9i16..=9i16 {
         let off_min = step * 5;
         let hr = (official_event_h + off_min as f32 / 60.0).clamp(0.0, 23.95);
-        let sun_el = match phase {
-            LightPhase::Sunrise => off_min as f32 * deg_per_min,
-            LightPhase::Sunset => -off_min as f32 * deg_per_min,
+        let sun_el = if let (Some((lat, lon, _, _)), Some(mid_utc)) = (location, base_midnight_utc) {
+            let dt = mid_utc + chrono::Duration::seconds((hr as f64 * 3600.0).round() as i64);
+            pp_solar::solar_position(lat, lon, dt).apparent_elevation_deg as f32
+        } else {
+            match phase {
+                LightPhase::Sunrise => off_min as f32 * deg_per_min,
+                LightPhase::Sunset => -off_min as f32 * deg_per_min,
+            }
         };
 
         // 1. Direct terrain golden-hour light (zero once sun dips below true 3D ridge cutoff!)
@@ -954,7 +984,6 @@ pub fn compute_five_minute_light_curve(
             LightPhase::Sunset => hr <= terrain_h + 0.03,
         };
         let golden_angle_w = if sun_el > -0.2 && above_ridge {
-            // Peaks cleanly around +1.5..+5.5° solar elevation
             let peak = (1.0 - ((sun_el - 3.2).abs() / 6.8).clamp(0.0, 1.0)).powf(0.8);
             (0.22 + 0.78 * peak).clamp(0.0, 1.0)
         } else {
@@ -964,8 +993,6 @@ pub fn compute_five_minute_light_curve(
             .clamp(0.0, 1.0);
 
         // 2. Overhead Sky-Fire & Post-Sunset / Pre-Sunrise Alpenglow (curved-Earth cloud illumination!)
-        // High cirrus (~9.5 km ASL) catches direct solar beam down to ~-3.1° dip (~+10..+16 min post-sunset);
-        // Mid altocumulus (~4.5 km ASL) catches crimson beam around -1.8°..+1.5° dip!
         let mid_fire_win = (1.0 - ((sun_el - 0.1).abs() / 2.6).clamp(0.0, 1.0)).powf(1.1);
         let high_fire_win = (1.0 - ((sun_el + 1.55).abs() / 2.6).clamp(0.0, 1.0)).powf(1.1);
         let sky_fire = ((canvas_mid * mid_fire_win * 0.62 + canvas_high * high_fire_win * 0.92)
@@ -974,8 +1001,6 @@ pub fn compute_five_minute_light_curve(
             * smoke_boost)
             .clamp(0.0, 1.0);
 
-        // Combined photographic quality at this 5-minute step:
-        // Either direct golden terrain light OR vivid post-sunset overhead fire can carry a peak!
         let base_peak = (terrain_light * 74.0).max(sky_fire * 92.0);
         let synergy = (terrain_light.min(sky_fire) * 18.0) + (terrain_light * 10.0 * sky_fire);
         let raw_score = (6.0 + base_peak + synergy).clamp(4.0, 99.0);
@@ -991,8 +1016,8 @@ pub fn compute_five_minute_light_curve(
         });
     }
 
-    // Tag key photographic milestones cleanly (prefer distinct non-overlapping points)
-    if let Some((idx, _)) = pts
+    // Tag terrain cutoff / first-light ONLY if it actually lies within the ±45m window (avoids false edge tags!)
+    if let Some((idx, pt)) = pts
         .iter()
         .enumerate()
         .min_by(|(_, a), (_, b)| {
@@ -1001,29 +1026,37 @@ pub fn compute_five_minute_light_curve(
                 .total_cmp(&(b.local_hour - terrain_h).abs())
         })
     {
-        pts[idx].milestone = match phase {
-            LightPhase::Sunrise => PeakMomentKind::TrueFirstLight,
-            LightPhase::Sunset => PeakMomentKind::TrueRidgeCutoff,
-        };
-    }
-
-    if let Some((idx, _)) = pts
-        .iter()
-        .enumerate()
-        .filter(|(_, p)| p.terrain_light_pct >= 25)
-        .max_by_key(|(_, p)| p.terrain_light_pct)
-    {
-        if pts[idx].milestone == PeakMomentKind::None {
-            pts[idx].milestone = PeakMomentKind::GoldenPeak;
+        if (pt.local_hour - terrain_h).abs() <= 0.12 {
+            pts[idx].milestone = match phase {
+                LightPhase::Sunrise => PeakMomentKind::TrueFirstLight,
+                LightPhase::Sunset => PeakMomentKind::TrueRidgeCutoff,
+            };
         }
     }
 
     if let Some((idx, _)) = pts
         .iter()
         .enumerate()
-        .filter(|(_, p)| p.sky_fire_pct >= 28)
-        .max_by_key(|(_, p)| p.sky_fire_pct)
+        .filter(|(_, p)| p.terrain_light_pct >= 25 && p.milestone == PeakMomentKind::None)
+        .max_by_key(|(_, p)| p.terrain_light_pct)
     {
+        pts[idx].milestone = PeakMomentKind::GoldenPeak;
+    }
+
+    // Prefer an untagged peak bin for SkyFire/Alpenglow so TrueRidgeCutoff/GoldenPeak isn't clobbered
+    let fire_idx = pts
+        .iter()
+        .enumerate()
+        .filter(|(_, p)| p.sky_fire_pct >= 28 && p.milestone == PeakMomentKind::None)
+        .max_by_key(|(_, p)| p.sky_fire_pct)
+        .or_else(|| {
+            pts.iter()
+                .enumerate()
+                .filter(|(_, p)| p.sky_fire_pct >= 28)
+                .max_by_key(|(_, p)| p.sky_fire_pct)
+        })
+        .map(|(i, _)| i);
+    if let Some(idx) = fire_idx {
         let is_post_or_pre_alpenglow = pts[idx].sun_el_deg < -0.5;
         pts[idx].milestone = if is_post_or_pre_alpenglow {
             PeakMomentKind::AlpenglowPeak
@@ -1033,6 +1066,33 @@ pub fn compute_five_minute_light_curve(
     }
 
     pts
+}
+
+/// Backward-compatible wrapper evaluating the 5-minute light-quality curve without explicit coordinates.
+#[allow(clippy::too_many_arguments)]
+pub fn compute_five_minute_light_curve(
+    phase: LightPhase,
+    official_event_h: f32,
+    true_terrain_event_h: Option<f32>,
+    gate_trans_pct: f32,
+    cloud_low_pct: f32,
+    cloud_mid_pct: f32,
+    cloud_high_pct: f32,
+    precip_mm_hr: f32,
+    aod_550: f32,
+) -> Vec<PeakCurvePoint> {
+    compute_five_minute_light_curve_for_location(
+        phase,
+        official_event_h,
+        true_terrain_event_h,
+        gate_trans_pct,
+        cloud_low_pct,
+        cloud_mid_pct,
+        cloud_high_pct,
+        precip_mm_hr,
+        aod_550,
+        None,
+    )
 }
 
 #[cfg(test)]

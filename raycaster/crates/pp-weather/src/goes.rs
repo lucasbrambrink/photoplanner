@@ -17,7 +17,6 @@ use crate::open_meteo::TroposphericLevel;
 use crate::troposphere::CANONICAL_LIGHT_GATES_KM;
 use chrono::{DateTime, Utc};
 use image::RgbaImage;
-use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::fs;
@@ -235,9 +234,14 @@ pub fn decode_iem_ch13_temp_c(rgb: [u8; 3]) -> f32 {
     let chroma = max_c - min_c;
 
     if chroma <= 16 {
-        // Grayscale portion: +40°C (0) down to -30°C (255)
         let luma = (0.299 * r as f32 + 0.587 * g as f32 + 0.114 * b as f32).clamp(0.0, 255.0);
-        40.0 - (luma / 255.0) * 70.0
+        // Pure white [250..255] in AWIPS/IEM IR LUTs represents coldest overshooting cirrus/anvil tops (-76°C),
+        // not warm -30°C mid-clouds.
+        if luma >= 250.0 {
+            -76.0
+        } else {
+            40.0 - (luma / 255.0) * 70.0
+        }
     } else if b >= r && b >= g {
         // Blue -> Cyan (-31°C .. -48°C): higher green = colder cyan
         let frac = (g as f32 / 255.0).clamp(0.0, 1.0);
@@ -263,7 +267,8 @@ pub fn decode_iem_ch07_temp_c(rgb: [u8; 3]) -> f32 {
 }
 
 /// Estimates cloud-top altitude (m ASL) from `T_10.3` (°C) using the real 8-level NWP sounding
-/// (`925..250 hPa`), falling back to standard atmospheric lapse rate (`6.5°C / km`) when unavailable.
+/// (`925..250 hPa`), handling marine thermal inversions cleanly and falling back to standard
+/// atmospheric lapse rate (`6.5°C / km`) when unavailable.
 pub fn temp_to_altitude_m(
     temp_c: f32,
     surface_temp_c: f32,
@@ -280,9 +285,11 @@ pub fn temp_to_altitude_m(
         for pair in sorted.windows(2) {
             let a = pair[0];
             let b = pair[1];
-            if temp_c <= a.temp_c && temp_c >= b.temp_c {
-                let dt = (a.temp_c - b.temp_c).max(0.5);
-                let frac = ((a.temp_c - temp_c) / dt).clamp(0.0, 1.0);
+            let hi_t = a.temp_c.max(b.temp_c);
+            let lo_t = a.temp_c.min(b.temp_c);
+            if temp_c <= hi_t && temp_c >= lo_t {
+                let dt = (hi_t - lo_t).max(0.5);
+                let frac = ((a.temp_c - temp_c).abs() / dt).clamp(0.0, 1.0);
                 return a.altitude_asl_m + frac * (b.altitude_asl_m - a.altitude_asl_m);
             }
         }
@@ -317,17 +324,19 @@ pub fn classify_goes_pixel(
     let alt_m = temp_to_altitude_m(t13, surface_temp_c, surface_elev_m, sounding);
 
     // 1. IR thermal contrast against expected clear-sky surface temperature
-    // Note: over coastal ocean/land clear skin temp is typically within ±4°C of surface_temp_c
     let cooling_c = (surface_temp_c - t13).max(0.0);
     let ir_cloud = smoothstep(4.5, 16.5, cooling_c);
 
-    // 2. Band-7 vs Band-13 Fog / Marine Stratus Brightness Temperature Difference (24/7 fog detector!)
-    // At night/twilight (`sun_el < 6°`), liquid water fog emits less at 3.9µm than 10.3µm -> `t13 - t07 > 2°C`.
-    let fog_btd_cloud = if sun_el_deg < 8.0 {
+    // 2. Band-7 vs Band-13 Fog / Marine Stratus BTD with SMOOTH twilight solar-contamination ramp:
+    // 3.9 µm solar reflection begins contaminating BTD once sun_el > 0°, so taper smoothly over -2°..+4.5°.
+    let btd_night_w = 1.0 - smoothstep(-2.0, 4.5, sun_el_deg);
+    let fog_btd_cloud = if btd_night_w > 0.02 {
         if let Some(rgb7) = ch07_rgb {
             let t07 = decode_iem_ch07_temp_c(rgb7);
             let btd = t13 - t07;
-            smoothstep(1.8, 6.2, btd) * (1.0 - smoothstep(2600.0, 4200.0, alt_m))
+            smoothstep(1.8, 6.2, btd)
+                * (1.0 - smoothstep(2600.0, 4200.0, alt_m))
+                * btd_night_w
         } else {
             0.0
         }
@@ -335,14 +344,18 @@ pub fn classify_goes_pixel(
         0.0
     };
 
-    // 3. Daytime Band-2 Visible Red Albedo (`0.64 µm`) — razor-sharp coastal marine stratus & cumulus detector!
-    let vis_cloud = if sun_el_deg > 5.0 {
+    // 3. Daytime Band-2 Visible Red Albedo (`0.64 µm`) with SMOOTH dawn/dusk ramp (+3°..+10°)
+    // and snowpack/glacier masking: cold high-alpine terrain (`elev > 1500m && T_sfc < 3.5°C`)
+    // has snow albedo 0.50–0.88 that must NOT be misclassified as marine stratus when IR shows clear ground!
+    let vis_day_w = smoothstep(3.0, 10.0, sun_el_deg);
+    let likely_snowpack_surface = surface_elev_m > 1500.0 && surface_temp_c < 3.5;
+    let vis_cloud = if vis_day_w > 0.02 && !(likely_snowpack_surface && ir_cloud < 0.18) {
         if let Some(rgb2) = ch02_rgb {
             let luma = (0.299 * rgb2[0] as f32 + 0.587 * rgb2[1] as f32 + 0.114 * rgb2[2] as f32) / 255.0;
             let mu0 = sun_el_deg.to_radians().sin().clamp(0.16, 1.0);
             let norm_albedo = (luma / mu0.powf(0.45)).clamp(0.0, 1.0);
-            // Clear Pacific ocean is ~0.08–0.18, forested land ~0.18–0.28, stratus/fog ~0.42–0.88
-            smoothstep(0.32, 0.66, norm_albedo)
+            let snow_guard = if likely_snowpack_surface { 0.48 } else { 0.32 };
+            smoothstep(snow_guard, 0.68, norm_albedo) * vis_day_w
         } else {
             0.0
         }
@@ -539,20 +552,19 @@ fn fetch_or_load_goes_tile(
         tx,
         ty
     );
-    let agent = ureq::AgentBuilder::new()
-        .timeout_connect(Duration::from_secs(4))
-        .timeout_read(Duration::from_secs(5))
-        .user_agent("PhotoPlanner-Desktop/1.0 (NOAA-GOES-Nowcast)")
-        .build();
-    let resp = agent.get(&url).call().ok()?;
+    let resp = crate::cache::http_client().get(&url).call().ok()?;
     if resp.status() != 200 {
         return None;
     }
-    let mut bytes = Vec::with_capacity(64 * 1024);
-    use std::io::Read;
-    resp.into_reader().take(2 * 1024 * 1024).read_to_end(&mut bytes).ok()?;
+    let bytes = crate::cache::read_bounded(resp.into_reader(), 2 * 1024 * 1024).ok()?;
     let img = image::load_from_memory(&bytes).ok()?.to_rgba8();
-    let _ = fs::write(&path, &bytes);
+    // Atomic write so concurrent tile fetches never read torn PNG files
+    let tmp = path.with_extension(format!("tmp.{}", std::process::id()));
+    if fs::write(&tmp, &bytes).is_ok() {
+        if fs::rename(&tmp, &path).is_err() {
+            let _ = fs::remove_file(&tmp);
+        }
+    }
     Some(img)
 }
 
@@ -612,24 +624,42 @@ fn prune_stale_goes_tiles(cache_dir: &Path, sat: GoesSatellite) {
     }
 }
 
-/// Computes steering wind vector `(east_ms, north_ms)` from 8-level NWP sounding or surface wind.
-fn steering_wind_ms(
+/// Computes steering wind vector `(east_ms, north_ms)` directly from the real 8-level NWP sounding
+/// (weighted 850/700/500 hPa cloud-steering layer), falling back to scaled 10m surface wind when
+/// upper-air levels are unavailable.
+pub(crate) fn steering_wind_ms(
     surface_wind_kmh: f64,
     surface_wind_dir_deg: f64,
     sounding: &[TroposphericLevel],
 ) -> (f32, f32) {
-    // Cloud steering layer (~850–500 hPa) typically moves ~1.35x faster than surface 10m wind
-    let base_ms = ((surface_wind_kmh / 3.6) * 1.35).clamp(1.5, 24.0);
-    // Meteorological wind dir is FROM -> motion vector goes TO (dir + 180°)
-    let to_rad = (surface_wind_dir_deg + 180.0).to_radians();
-    let mut east = (base_ms * to_rad.sin()) as f32;
-    let north = (base_ms * to_rad.cos()) as f32;
-
-    // Slight thermal-wind westerly steering bias in mid-latitudes when surface wind is near calm
-    if base_ms < 2.5 && !sounding.is_empty() {
-        east += 2.2;
+    if !sounding.is_empty() {
+        let mut u_sum = 0.0_f32;
+        let mut v_sum = 0.0_f32;
+        let mut w_sum = 0.0_f32;
+        for lvl in sounding {
+            let w = match lvl.pressure_hpa {
+                850 => 0.30,
+                700 => 0.45,
+                600 => 0.15,
+                500 => 0.25,
+                _ => 0.0,
+            };
+            if w > 0.0 && lvl.wind_east_ms.is_finite() && lvl.wind_north_ms.is_finite() {
+                u_sum += lvl.wind_east_ms * w;
+                v_sum += lvl.wind_north_ms * w;
+                w_sum += w;
+            }
+        }
+        if w_sum > 0.05 {
+            let e = (u_sum / w_sum).clamp(-35.0, 35.0);
+            let n = (v_sum / w_sum).clamp(-35.0, 35.0);
+            return (e, n);
+        }
     }
-    (east, north)
+    // Fallback: cloud steering layer (~850–500 hPa) moves ~1.35x faster than surface 10m wind
+    let base_ms = ((surface_wind_kmh / 3.6) * 1.35).clamp(1.5, 24.0);
+    let to_rad = (surface_wind_dir_deg + 180.0).to_radians();
+    ((base_ms * to_rad.sin()) as f32, (base_ms * to_rad.cos()) as f32)
 }
 
 struct ProjectedCorridor {
@@ -735,19 +765,22 @@ fn project_corridor_and_edge(
     }
     let gate_trans_pct = ((-tau_total).exp() * 100.0).clamp(2.0, 99.0);
 
-    // Detect sharpest offshore cloud or clearing edge along `0..160 km` solar azimuth at T_now
+    // Detect sharpest offshore cloud or clearing edge along `0..160 km` solar azimuth at advected `lead_hours`
+    let shift_e_edge = -(motion.east_ms * lead_hours * 3.6);
+    let shift_n_edge = -(motion.north_ms * lead_hours * 3.6);
     let mut edge_dist_km: Option<f32> = None;
     let mut clearing_app: Option<bool> = None;
     let mut best_grad = 0.28_f32;
-    let mut prev_op = field.sample_en(0.0, 0.0).3;
+    let mut prev_op = field.sample_en(shift_e_edge, shift_n_edge).3;
     for step in 1..=32 {
         let d_km = step as f32 * 5.0;
-        let op = field.sample_en(dir_e * d_km, dir_n * d_km).3;
+        let op = field
+            .sample_en(dir_e * d_km + shift_e_edge, dir_n * d_km + shift_n_edge)
+            .3;
         let diff = op - prev_op;
         if diff.abs() > best_grad {
             best_grad = diff.abs();
             edge_dist_km = Some(d_km);
-            // If opacity drops going outward along solar azimuth (cloudy here, clear offshore) -> clearing line!
             clearing_app = Some(diff < 0.0);
         }
         prev_op = op;
@@ -957,6 +990,76 @@ impl GoesNowcastReport {
         copy
     }
 
+    /// Refines a GOES snapshot fetched concurrently with Tier-1 using the REAL NWP/RAOB sounding
+    /// winds and surface temperature (`< 0.1 ms`, zero network!) — eliminating the previous dummy
+    /// wind and empty-sounding steering error.
+    #[allow(clippy::too_many_arguments)]
+    pub fn refine_with_real_meteorology(
+        &self,
+        valid_utc: DateTime<Utc>,
+        target_elev_m: f32,
+        solar_azimuth_deg: f64,
+        solar_elevation_deg: f64,
+        surface_temp_c: f32,
+        surface_wind_kmh: f64,
+        surface_wind_dir_deg: f64,
+        sounding: &[TroposphericLevel],
+    ) -> Self {
+        let mut copy = self.clone();
+        let (real_e, real_n) = steering_wind_ms(surface_wind_kmh, surface_wind_dir_deg, sounding);
+        let (east_ms, north_ms) = if copy.motion.used_optical_flow {
+            (
+                copy.motion.east_ms * 0.65 + real_e * 0.35,
+                copy.motion.north_ms * 0.65 + real_n * 0.35,
+            )
+        } else {
+            (real_e, real_n)
+        };
+        let spd_ms = east_ms.hypot(north_ms);
+        let to_deg = east_ms.atan2(north_ms).to_degrees().rem_euclid(360.0);
+        copy.motion = GoesMotionVector {
+            east_ms,
+            north_ms,
+            speed_mph: spd_ms * 2.23694,
+            direction_from_deg: (to_deg + 180.0).rem_euclid(360.0),
+            used_optical_flow: copy.motion.used_optical_flow,
+        };
+
+        if let Some(ref mut field) = copy.decoded_field {
+            let n = field.temp_c.len();
+            let base_elev = target_elev_m.clamp(0.0, 3500.0);
+            for i in 0..n {
+                let t13 = field.temp_c[i];
+                let alt_m = temp_to_altitude_m(t13, surface_temp_c, target_elev_m, sounding);
+                let cooling_c = (surface_temp_c - t13).max(0.0);
+                let ir_cloud = smoothstep(4.5, 16.5, cooling_c);
+                let op = if field.opacity[i] > 0.04 {
+                    ir_cloud.max(field.opacity[i] * 0.55).clamp(0.0, 1.0)
+                } else {
+                    ir_cloud
+                };
+                field.alt_m[i] = alt_m;
+                field.opacity[i] = op;
+                if op < 0.04 {
+                    field.low[i] = 0.0;
+                    field.mid[i] = 0.0;
+                    field.high[i] = 0.0;
+                } else {
+                    let agl_m = (alt_m - base_elev).max(0.0);
+                    let w_low = 1.0 - smoothstep(1800.0, 3100.0, agl_m);
+                    let w_high = smoothstep(5400.0, 7600.0, alt_m);
+                    let w_mid = (1.0 - w_low - w_high).max(0.0);
+                    field.low[i] = (op * w_low).clamp(0.0, 1.0);
+                    field.mid[i] = (op * w_mid).clamp(0.0, 1.0);
+                    field.high[i] = (op * w_high).clamp(0.0, 1.0);
+                }
+            }
+            copy.radar_rgba = build_radar_rgba(field);
+        }
+
+        copy.re_advect_for_time(valid_utc, target_elev_m, solar_azimuth_deg, solar_elevation_deg)
+    }
+
     /// Interpolates `(low, mid, high)` cloud fractions (`0..1`) from `corridor_advected` at `dist_km`.
     pub fn sample_advected_corridor(&self, dist_km: f32) -> (f32, f32, f32) {
         if self.corridor_advected.is_empty() {
@@ -1009,6 +1112,15 @@ pub fn fetch_goes_nowcast(
     sounding: &[TroposphericLevel],
     cache_dir: &Path,
 ) -> Option<GoesNowcastReport> {
+    // In strict commercial mode, disable un-SLA'd academic IEM tiles unless explicitly opted in.
+    if crate::cache::is_commercial_mode()
+        && !std::env::var("PHOTOPLANNER_ALLOW_IEM_GOES")
+            .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true"))
+            .unwrap_or(false)
+    {
+        return None;
+    }
+
     let sat = GoesSatellite::for_location(lat, lon)?;
     let now_utc = Utc::now();
     let lead_hours = (valid_utc.timestamp() - now_utc.timestamp()) as f32 / 3600.0;
@@ -1040,9 +1152,9 @@ pub fn fetch_goes_nowcast(
 
     // Current real-time sun elevation at scan time determines whether daytime Band-2 visible is lit
     let sp_now = pp_solar::solar_position(lat, lon, now_utc);
-    let use_vis = sp_now.apparent_elevation_deg > 5.0;
+    let use_vis = sp_now.apparent_elevation_deg > 3.0;
 
-    // Fetch ch13, ch07, and daytime ch02 in parallel via rayon (1–4 small ~30 KB PNGs)
+    // Fetch ch13, ch07, and daytime ch02 concurrently on scoped OS threads (never starves Rayon CPU pool)
     let mut jobs: Vec<(&'static str, u32, u32)> = Vec::with_capacity(tiles_needed.len() * 3);
     for &(tx, ty) in &tiles_needed {
         jobs.push(("ch13", tx, ty));
@@ -1053,13 +1165,19 @@ pub fn fetch_goes_nowcast(
     }
 
     let cache_path = PathBuf::from(cache_dir);
-    let fetched: Vec<(&'static str, u32, u32, Option<RgbaImage>)> = jobs
-        .par_iter()
-        .map(|&(ch, tx, ty)| {
-            let img = fetch_or_load_goes_tile(sat, ch, tx, ty, bucket_5m, &cache_path);
-            (ch, tx, ty, img)
-        })
-        .collect();
+    let fetched: Vec<(&'static str, u32, u32, Option<RgbaImage>)> = std::thread::scope(|s| {
+        let handles: Vec<_> = jobs
+            .into_iter()
+            .map(|(ch, tx, ty)| {
+                let cp = cache_path.clone();
+                s.spawn(move || {
+                    let img = fetch_or_load_goes_tile(sat, ch, tx, ty, bucket_5m, &cp);
+                    (ch, tx, ty, img)
+                })
+            })
+            .collect();
+        handles.into_iter().filter_map(|h| h.join().ok()).collect()
+    });
 
     let mut ch13_map: HashMap<(u32, u32), RgbaImage> = HashMap::new();
     let mut ch07_map: HashMap<(u32, u32), RgbaImage> = HashMap::new();
@@ -1094,7 +1212,7 @@ pub fn fetch_goes_nowcast(
         Some([p[0], p[1], p[2]])
     };
 
-    // Decode 128×128 local multi-channel cloud field (±180 km)
+    // Decode 128×128 local multi-channel cloud field (±180 km) + matched ch13-only IR field for optical flow
     let dim = GOES_GRID_DIM;
     let mut field = GoesDecodedField {
         dim,
@@ -1106,6 +1224,7 @@ pub fn fetch_goes_nowcast(
         temp_c: vec![surface_temp_c; dim * dim],
         alt_m: vec![0.0; dim * dim],
     };
+    let mut curr_ir_op = vec![0.0_f32; dim * dim];
 
     let sun_now_el = sp_now.apparent_elevation_deg as f32;
     for row in 0..dim {
@@ -1138,11 +1257,12 @@ pub fn fetch_goes_nowcast(
                 field.opacity[idx] = op;
                 field.temp_c[idx] = tc;
                 field.alt_m[idx] = am;
+                curr_ir_op[idx] = smoothstep(4.5, 16.5, (surface_temp_c - tc).max(0.0));
             }
         }
     }
 
-    // Estimate cloud motion: blend NWP steering winds with 2-frame satellite optical flow when cached!
+    // Estimate cloud motion using MATCHED ch13-only IR fields AND guarding against frozen tiles
     let (mut east_ms, mut north_ms) =
         steering_wind_ms(surface_wind_kmh, surface_wind_dir_deg, sounding);
     let mut used_optical_flow = false;
@@ -1150,7 +1270,8 @@ pub fn fetch_goes_nowcast(
         load_previous_ch13_tiles(sat, &tiles_needed, bucket_5m, &cache_path)
     {
         if dt_secs >= 600 {
-            let mut prev_op = vec![0.0_f32; dim * dim];
+            let mut prev_ir_op = vec![0.0_f32; dim * dim];
+            let mut diff_sum = 0.0_f32;
             for row in 0..dim {
                 let north_km =
                     GOES_HALF_SPAN_KM as f64 * (1.0 - 2.0 * (row as f64 / (dim - 1) as f64));
@@ -1158,32 +1279,30 @@ pub fn fetch_goes_nowcast(
                     let east_km =
                         GOES_HALF_SPAN_KM as f64 * (-1.0 + 2.0 * (col as f64 / (dim - 1) as f64));
                     let (gla, glo) = offset_km_to_latlon(lat, lon, east_km, north_km);
+                    let idx = row * dim + col;
                     if let Some(rgb13) = sample_tile(&prev_ch13, gla, glo) {
-                        let (_, _, _, op, _, _) = classify_goes_pixel(
-                            rgb13,
-                            None,
-                            None,
-                            0.0,
-                            surface_temp_c,
-                            target_elev_m,
-                            sounding,
-                        );
-                        prev_op[row * dim + col] = op;
+                        let t13 = decode_iem_ch13_temp_c(rgb13);
+                        let op = smoothstep(4.5, 16.5, (surface_temp_c - t13).max(0.0));
+                        prev_ir_op[idx] = op;
+                        diff_sum += (op - curr_ir_op[idx]).abs();
                     }
                 }
             }
-            if let Some((dx_cells, dy_cells, ncc)) =
-                estimate_optical_flow_shift(&prev_op, &field.opacity, dim, 10)
-            {
-                let km_per_cell = (2.0 * GOES_HALF_SPAN_KM) / (dim - 1) as f32;
-                let sat_e_ms = (dx_cells * km_per_cell * 1000.0) / dt_secs as f32;
-                let sat_n_ms = (dy_cells * km_per_cell * 1000.0) / dt_secs as f32;
-                let sat_spd = sat_e_ms.hypot(sat_n_ms);
-                if sat_spd <= 38.0 {
-                    let w_flow = ((ncc - 0.50) * 1.8).clamp(0.35, 0.80);
-                    east_ms = east_ms * (1.0 - w_flow) + sat_e_ms * w_flow;
-                    north_ms = north_ms * (1.0 - w_flow) + sat_n_ms * w_flow;
-                    used_optical_flow = true;
+            let mean_abs_diff = diff_sum / (dim * dim) as f32;
+            if mean_abs_diff > 5e-4 {
+                if let Some((dx_cells, dy_cells, ncc)) =
+                    estimate_optical_flow_shift(&prev_ir_op, &curr_ir_op, dim, 10)
+                {
+                    let km_per_cell = (2.0 * GOES_HALF_SPAN_KM) / (dim - 1) as f32;
+                    let sat_e_ms = (dx_cells * km_per_cell * 1000.0) / dt_secs as f32;
+                    let sat_n_ms = (dy_cells * km_per_cell * 1000.0) / dt_secs as f32;
+                    let sat_spd = sat_e_ms.hypot(sat_n_ms);
+                    if sat_spd <= 38.0 {
+                        let w_flow = ((ncc - 0.50) * 1.8).clamp(0.35, 0.80);
+                        east_ms = east_ms * (1.0 - w_flow) + sat_e_ms * w_flow;
+                        north_ms = north_ms * (1.0 - w_flow) + sat_n_ms * w_flow;
+                        used_optical_flow = true;
+                    }
                 }
             }
         }

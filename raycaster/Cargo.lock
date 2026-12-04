@@ -3214,6 +3214,7 @@ dependencies = [
  "chrono",
  "clap",
  "pp-render",
+ "pp-solar",
  "pp-terrain",
  "pp-trails",
  "pp-weather",
@@ -3359,6 +3360,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "chrono",
+ "flate2",
  "image",
  "pp-raycast",
  "pp-solar",
@@ -4185,6 +4187,7 @@ dependencies = [
  "libc",
  "mio",
  "pin-project-lite",
+ "signal-hook-registry",
  "socket2",
  "tokio-macros",
  "windows-sys 0.61.2",

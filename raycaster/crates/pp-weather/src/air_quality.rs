@@ -1,17 +1,27 @@
-//! Live Open-Meteo Air Quality, Wildfire Smoke & Aerosol Optical Depth (`air_quality.rs`).
+//! Commercial-Safe Air Quality, Wildfire Smoke & Aerosol Optical Depth (`air_quality.rs`).
 //!
-//! Fetches hourly 550 nm Aerosol Optical Depth (`aerosol_optical_depth`), surface `pm2_5`,
-//! mineral `dust`, and `us_aqi` from `https://air-quality-api.open-meteo.com/v1/air-quality`
-//! (free, zero API key) to accurately model BOTH light-smoke crimson sunset boosts and
-//! heavy-smoke mountain visibility washouts.
+//! Sources (in commercial priority order):
+//! 1. **Open-Meteo Commercial Air Quality API** (`customer-air-quality-api.open-meteo.com`, CC-BY-4.0)
+//!    when `OPEN_METEO_API_KEY` is configured (or free endpoint in non-commercial dev mode).
+//! 2. **NOAA GEFS-Aerosols** (`noaa-gefs-pds` `chem/` GOCART 550 nm AOD, US Public Domain) —
+//!    automatic zero-API-key commercial fallback when `PHOTOPLANNER_COMMERCIAL_MODE=1` and no
+//!    `OPEN_METEO_API_KEY` is set.
+//!
+//! Uses a **smooth continuous** crimson-boost / smoke-washout curve (zero cliff at AOD=0.52),
+//! distinguishes coarse mineral dust from fine wildfire smoke, preserves hourly timestamps for
+//! exact alignment, and refuses to fabricate clean defaults past CAMS's 5-day horizon.
 
 use crate::cache;
+use crate::providers::fetch_gefs_aerosol_aod;
+use chrono::{TimeZone, Utc};
 use serde::{Deserialize, Serialize};
 use std::path::Path;
-use std::time::Duration;
 
-#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct HourlyAirQuality {
+    /// Local ISO-8601 timestamp (e.g. `"2026-12-03T17:00"`) for exact timestamp alignment.
+    #[serde(default)]
+    pub time_iso: String,
     /// Column 550 nm Aerosol Optical Depth (`0.04` crystal alpine -> `0.35` light smoke -> `1.2+` thick smoke)
     pub aod_550: f32,
     /// Surface fine particulate matter (`µg/m³`)
@@ -25,6 +35,27 @@ pub struct HourlyAirQuality {
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct AirQualityBundle {
     pub hourly: Vec<HourlyAirQuality>,
+    #[serde(default)]
+    pub source: String,
+}
+
+impl AirQualityBundle {
+    /// Finds the matching `HourlyAirQuality` by ISO hour prefix (e.g. `"2026-12-03T17"`)
+    /// with fallback to `hour_idx` only when timestamps are absent.
+    pub fn for_time_or_index(&self, iso_hour_prefix: Option<&str>, hour_idx: usize) -> Option<&HourlyAirQuality> {
+        if let Some(prefix) = iso_hour_prefix {
+            if prefix.len() >= 13 {
+                if let Some(found) = self
+                    .hourly
+                    .iter()
+                    .find(|h| h.time_iso.len() >= 13 && &h.time_iso[..13] == &prefix[..13])
+                {
+                    return Some(found);
+                }
+            }
+        }
+        self.hourly.get(hour_idx)
+    }
 }
 
 /// Physical photographic smoke / aerosol optical depth regime.
@@ -40,6 +71,11 @@ pub enum SmokeRegime {
     HeavySmoke,
 }
 
+fn smoothstep(e0: f32, e1: f32, x: f32) -> f32 {
+    let t = ((x - e0) / (e1 - e0).max(1e-6)).clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
+}
+
 impl SmokeRegime {
     pub fn classify(aod_550: f32, pm2_5_ugm3: f32) -> Self {
         if aod_550 >= 0.75 || pm2_5_ugm3 >= 55.0 {
@@ -53,37 +89,38 @@ impl SmokeRegime {
         }
     }
 
-    /// Photographic Burn-Index score delta (`+` for light crimson-boosting aerosols, `-` for peak-washing smoke).
+    /// Smooth, continuous photographic Burn-Index score delta (`+` for light fine-mode aerosols,
+    /// `-` for peak-washing smoke) — eliminates the previous 16-point discontinuity cliff at AOD=0.52.
     pub fn burn_score_delta(self, aod_550: f32, pm2_5_ugm3: f32) -> i16 {
-        match self {
-            Self::Clean => 0,
-            Self::LightCrimsonBoost => {
-                let t = ((aod_550 - 0.20) / 0.28)
-                    .max((pm2_5_ugm3 - 10.0) / 24.0)
-                    .clamp(0.0, 1.0);
-                (3.0 + t * 5.0).round() as i16
-            }
-            Self::ModerateHaze => {
-                let t = ((aod_550 - 0.50) / 0.25)
-                    .max((pm2_5_ugm3 - 34.0) / 22.0)
-                    .clamp(0.0, 1.0);
-                -((7.0 + t * 9.0).round() as i16)
-            }
-            Self::HeavySmoke => {
-                let t = ((aod_550 - 0.75) / 0.75)
-                    .max((pm2_5_ugm3 - 55.0) / 80.0)
-                    .clamp(0.0, 1.0);
-                -((18.0 + t * 20.0).round() as i16)
-            }
-        }
+        Self::burn_score_delta_with_dust(aod_550, pm2_5_ugm3, 0.0)
+    }
+
+    /// Dust-aware continuous burn delta: coarse desert dust (`dust_ugm3 > 35`) scatters broadband
+    /// grey-tan light rather than deep fine-mode Rayleigh/Mie crimson, dampening the crimson boost.
+    pub fn burn_score_delta_with_dust(aod_550: f32, pm2_5_ugm3: f32, dust_ugm3: f32) -> i16 {
+        // Effective optical loading combining column AOD and surface PM2.5 smoothly
+        let eff_aod = aod_550.max(pm2_5_ugm3 / 72.0).clamp(0.0, 2.5);
+        // Smooth bell for light crimson boost peaking around AOD ~0.34, tapering smoothly to 0 by 0.54
+        let rise = smoothstep(0.16, 0.32, eff_aod);
+        let fall = 1.0 - smoothstep(0.38, 0.56, eff_aod);
+        let dust_damp = 1.0 - 0.65 * smoothstep(25.0, 95.0, dust_ugm3);
+        let boost = 7.5 * rise * fall * dust_damp;
+
+        // Smooth washout penalty starting gently at AOD 0.48, accelerating through moderate/heavy smoke
+        let mod_pen = 16.0 * smoothstep(0.48, 0.78, eff_aod);
+        let heavy_pen = 22.0 * smoothstep(0.75, 1.45, eff_aod);
+        let pm_pen = 8.0 * smoothstep(50.0, 120.0, pm2_5_ugm3);
+
+        (boost - mod_pen - heavy_pen - pm_pen).round() as i16
     }
 
     /// Clarity percentage (`0..100%`) for the "Why This Score?" 3-factor diagnostic bar.
+    /// Scales horizontal visibility up to 60 km (realistic Western alpine air) rather than capping at 24 km.
     pub fn clarity_pct(aod_550: f32, pm2_5_ugm3: f32, visibility_m: f64) -> u8 {
-        let aod_clear = (1.0 - ((aod_550 - 0.06) / 0.90).clamp(0.0, 1.0)) * 100.0;
+        let aod_clear = (1.0 - ((aod_550 - 0.05) / 0.95).clamp(0.0, 1.0)) * 100.0;
         let pm_clear = (1.0 - ((pm2_5_ugm3 - 4.0) / 90.0).clamp(0.0, 1.0)) * 100.0;
-        let vis_clear = ((visibility_m / 24_000.0).clamp(0.05, 1.0) * 100.0) as f32;
-        (aod_clear * 0.45 + pm_clear * 0.25 + vis_clear * 0.30)
+        let vis_clear = ((visibility_m / 60_000.0).clamp(0.05, 1.0).powf(0.65) * 100.0) as f32;
+        (aod_clear * 0.50 + pm_clear * 0.25 + vis_clear * 0.25)
             .clamp(5.0, 100.0)
             .round() as u8
     }
@@ -99,21 +136,28 @@ impl SmokeRegime {
                 "Moderate Haze · AOD {:.2} · AQI {}",
                 aod_550, us_aqi
             )),
-            Self::HeavySmoke => Some(format!(
-                "Heavy Smoke · PM2.5 {:.0} · AQI {}",
-                pm2_5_ugm3, us_aqi
-            )),
+            Self::HeavySmoke => {
+                // Distinguish aloft smoke plume (high column AOD, clean surface air) from surface smoke
+                if aod_550 >= 0.75 && pm2_5_ugm3 < 20.0 {
+                    Some(format!("Aloft Smoke Plume · AOD {:.2}", aod_550))
+                } else {
+                    Some(format!(
+                        "Heavy Smoke · PM2.5 {:.0} · AQI {}",
+                        pm2_5_ugm3, us_aqi
+                    ))
+                }
+            }
         }
     }
 }
 
-fn arr_f32(obj: &serde_json::Value, key: &str, idx: usize, def: f32) -> f32 {
-    obj.get(key)
-        .and_then(|v| v.as_array())
-        .and_then(|a| a.get(idx))
-        .and_then(|v| v.as_f64())
+fn arr_f32_opt(obj: &serde_json::Value, key: &str, idx: usize) -> Option<f32> {
+    obj.get(key)?
+        .as_array()?
+        .get(idx)?
+        .as_f64()
+        .filter(|v| v.is_finite())
         .map(|v| v as f32)
-        .unwrap_or(def)
 }
 
 pub fn parse_air_quality_json(json: &serde_json::Value) -> Option<AirQualityBundle> {
@@ -124,53 +168,109 @@ pub fn parse_air_quality_json(json: &serde_json::Value) -> Option<AirQualityBund
         return None;
     }
     let mut out = Vec::with_capacity(n);
+    let mut valid_count = 0usize;
     for i in 0..n {
-        let aod = arr_f32(hourly, "aerosol_optical_depth", i, 0.09).clamp(0.02, 2.5);
-        let pm25 = arr_f32(hourly, "pm2_5", i, 5.0).clamp(0.0, 600.0);
-        let dust = arr_f32(hourly, "dust", i, 0.0).clamp(0.0, 600.0);
-        let aqi = arr_f32(hourly, "us_aqi", i, 20.0).clamp(0.0, 500.0).round() as u16;
+        let time_iso = times[i].as_str().unwrap_or("").to_string();
+        let aod_opt = arr_f32_opt(hourly, "aerosol_optical_depth", i);
+        let pm_opt = arr_f32_opt(hourly, "pm2_5", i);
+        if aod_opt.is_some() || pm_opt.is_some() {
+            valid_count += 1;
+        }
+        let aod = aod_opt.unwrap_or(0.09).clamp(0.02, 2.5);
+        let pm25 = pm_opt.unwrap_or(5.0).clamp(0.0, 600.0);
+        let dust = arr_f32_opt(hourly, "dust", i).unwrap_or(0.0).clamp(0.0, 600.0);
+        let aqi = arr_f32_opt(hourly, "us_aqi", i)
+            .unwrap_or(20.0)
+            .clamp(0.0, 500.0)
+            .round() as u16;
         out.push(HourlyAirQuality {
+            time_iso,
             aod_550: aod,
             pm2_5_ugm3: pm25,
             dust_ugm3: dust,
             us_aqi: aqi,
         });
     }
-    Some(AirQualityBundle { hourly: out })
+    // Reject all-null arrays (beyond CAMS's ~5-day forecast horizon) instead of caching fake clean air!
+    if valid_count == 0 {
+        return None;
+    }
+    Some(AirQualityBundle {
+        hourly: out,
+        source: "Copernicus CAMS / Open-Meteo".to_string(),
+    })
 }
 
-/// Fetches 24-hour Open-Meteo Air Quality (`aerosol_optical_depth`, `pm2_5`, `dust`, `us_aqi`)
-/// for `(lat, lon, date_str)` with a 30-min disk cache and strict 4s timeout.
+fn air_quality_endpoint() -> Option<(String, String)> {
+    let api_key = std::env::var("OPEN_METEO_API_KEY").ok().unwrap_or_default();
+    let trimmed = api_key.trim();
+    if !trimmed.is_empty() {
+        return Some((
+            "https://customer-air-quality-api.open-meteo.com/v1/air-quality".to_string(),
+            format!("&apikey={}", trimmed),
+        ));
+    }
+    if cache::is_commercial_mode() {
+        // Strict commercial compliance: never hit free CC-BY-NC Open-Meteo endpoint without a paid key.
+        return None;
+    }
+    Some((
+        "https://air-quality-api.open-meteo.com/v1/air-quality".to_string(),
+        String::new(),
+    ))
+}
+
+/// Fetches 24-hour Air Quality (`aerosol_optical_depth`, `pm2_5`, `dust`, `us_aqi`) for
+/// `(lat, lon, date_str)` with commercial-license routing and automatic NOAA GEFS-Aerosols fallback.
 pub fn fetch_air_quality(
     lat: f64,
     lon: f64,
     date_str: &str,
     cache_dir: &Path,
 ) -> Option<AirQualityBundle> {
-    let key = format!("aq_v1_{:.2}_{:.2}_{}", lat, lon, date_str);
+    let date = cache::validate_iso_date(date_str)?;
+    let key = format!("aq_v2_{:.2}_{:.2}_{}", lat, lon, date_str);
     if let Some(cached) = cache::get_json::<AirQualityBundle>(cache_dir, &key, 1800) {
         return Some(cached);
     }
 
-    let url = format!(
-        "https://air-quality-api.open-meteo.com/v1/air-quality?latitude={:.4}&longitude={:.4}&hourly=aerosol_optical_depth,pm2_5,dust,us_aqi&start_date={}&end_date={}&timezone=auto",
-        lat, lon, date_str, date_str
-    );
+    if let Some((base_url, key_qs)) = air_quality_endpoint() {
+        let url = format!(
+            "{}?latitude={:.4}&longitude={:.4}&hourly=aerosol_optical_depth,pm2_5,dust,us_aqi&start_date={}&end_date={}&timezone=auto{}",
+            base_url, lat, lon, date_str, date_str, key_qs
+        );
+        if let Ok(resp) = cache::http_client().get(&url).call() {
+            if let Ok(bytes) = cache::read_bounded(resp.into_reader(), 512 * 1024) {
+                if let Ok(json) = serde_json::from_slice::<serde_json::Value>(&bytes) {
+                    if let Some(bundle) = parse_air_quality_json(&json) {
+                        cache::put_json(cache_dir, &key, &bundle);
+                        return Some(bundle);
+                    }
+                }
+            }
+        }
+    }
 
-    let agent = ureq::AgentBuilder::new()
-        .timeout_connect(Duration::from_secs(3))
-        .timeout_read(Duration::from_secs(4))
-        .build();
-
-    let json = agent
-        .get(&url)
-        .call()
-        .ok()?
-        .into_json::<serde_json::Value>()
-        .ok()?;
-    let bundle = parse_air_quality_json(&json)?;
-    cache::put_json(cache_dir, &key, &bundle);
-    Some(bundle)
+    // Commercial-safe public-domain fallback: NOAA GEFS-Aerosols (GOCART 550 nm AOD)
+    let midday_utc = Utc.from_utc_datetime(&date.and_hms_opt(18, 0, 0)?);
+    if let Some(aod) = fetch_gefs_aerosol_aod(lat, lon, midday_utc, cache_dir) {
+        let hourly = (0..24)
+            .map(|h| HourlyAirQuality {
+                time_iso: format!("{}T{:02}:00", date_str, h),
+                aod_550: aod.clamp(0.02, 2.5),
+                pm2_5_ugm3: (aod * 22.0).clamp(2.0, 180.0),
+                dust_ugm3: 0.0,
+                us_aqi: ((aod * 70.0).clamp(10.0, 260.0)).round() as u16,
+            })
+            .collect();
+        let bundle = AirQualityBundle {
+            hourly,
+            source: "NOAA GEFS-Aerosols GOCART (Public Domain)".to_string(),
+        };
+        cache::put_json(cache_dir, &key, &bundle);
+        return Some(bundle);
+    }
+    None
 }
 
 #[cfg(test)]
@@ -182,15 +282,43 @@ mod tests {
         assert_eq!(SmokeRegime::classify(0.08, 4.5), SmokeRegime::Clean);
         assert_eq!(SmokeRegime::Clean.burn_score_delta(0.08, 4.5), 0);
 
-        let crimson = SmokeRegime::classify(0.36, 22.0);
+        let crimson = SmokeRegime::classify(0.34, 18.0);
         assert_eq!(crimson, SmokeRegime::LightCrimsonBoost);
-        let boost = crimson.burn_score_delta(0.36, 22.0);
+        let boost = crimson.burn_score_delta(0.34, 18.0);
         assert!(boost >= 4 && boost <= 9, "expected crimson boost +4..+9, got {boost}");
+
+        // Smoothness check across the old 0.520 cliff (previously jumped +8 -> -8 = 16 pts!)
+        let d_before = SmokeRegime::burn_score_delta_with_dust(0.519, 15.0, 0.0);
+        let d_after = SmokeRegime::burn_score_delta_with_dust(0.521, 15.0, 0.0);
+        assert!(
+            (d_before - d_after).abs() <= 2,
+            "burn_score_delta must be continuous across AOD=0.520 (got {} vs {})",
+            d_before,
+            d_after
+        );
 
         let heavy = SmokeRegime::classify(1.10, 88.0);
         assert_eq!(heavy, SmokeRegime::HeavySmoke);
         let pen = heavy.burn_score_delta(1.10, 88.0);
         assert!(pen <= -20, "expected strong heavy smoke penalty, got {pen}");
         assert!(heavy.short_badge(1.10, 88.0, 168).unwrap().contains("Heavy Smoke"));
+
+        // Aloft smoke plume badge shouldn't contradict clean surface PM2.5
+        let aloft_badge = SmokeRegime::HeavySmoke.short_badge(0.95, 6.0, 22).unwrap();
+        assert!(aloft_badge.contains("Aloft Smoke Plume"), "got: {aloft_badge}");
+    }
+
+    #[test]
+    fn test_all_null_past_cams_horizon_returns_none() {
+        let j = serde_json::json!({
+            "hourly": {
+                "time": ["2026-12-15T00:00", "2026-12-15T01:00"],
+                "aerosol_optical_depth": [null, null],
+                "pm2_5": [null, null],
+                "dust": [null, null],
+                "us_aqi": [null, null]
+            }
+        });
+        assert!(parse_air_quality_json(&j).is_none());
     }
 }

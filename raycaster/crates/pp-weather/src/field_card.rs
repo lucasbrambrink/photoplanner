@@ -244,8 +244,11 @@ fn open_reports_db(cache_dir: &Path) -> Result<Connection> {
     let _ = fs::create_dir_all(cache_dir);
     let db_path = cache_dir.join("field_reports.sqlite3");
     let conn = Connection::open(db_path)?;
+    conn.busy_timeout(std::time::Duration::from_millis(5000))?;
     conn.execute_batch(
-        "CREATE TABLE IF NOT EXISTS field_reports (
+        "PRAGMA journal_mode = WAL;
+         PRAGMA synchronous = NORMAL;
+         CREATE TABLE IF NOT EXISTS field_reports (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
             spot_name TEXT NOT NULL,
             lat REAL NOT NULL,
@@ -254,7 +257,8 @@ fn open_reports_db(cache_dir: &Path) -> Result<Connection> {
             outcome TEXT NOT NULL,
             crowd TEXT NOT NULL,
             created_utc TEXT NOT NULL
-        );",
+        );
+        CREATE INDEX IF NOT EXISTS idx_field_reports_spot ON field_reports(spot_name);",
     )?;
     Ok(conn)
 }
@@ -268,21 +272,40 @@ pub fn submit_local_field_report(
     outcome: &str,
     crowd: &str,
 ) -> Result<FieldReportSummary> {
+    let spot = spot_name.trim();
+    if spot.is_empty() || spot.len() > 160 {
+        anyhow::bail!("Invalid spot_name length (must be 1..=160 chars)");
+    }
+    if !lat.is_finite() || !lon.is_finite() || !(-90.0..=90.0).contains(&lat) || !(-180.0..=180.0).contains(&lon) {
+        anyhow::bail!("Invalid coordinates ({}, {})", lat, lon);
+    }
+    if crate::cache::validate_iso_date(date_str).is_none() {
+        anyhow::bail!("Invalid ISO date '{}'", date_str);
+    }
+    let out_norm = outcome.trim().to_lowercase();
+    if !matches!(out_norm.as_str(), "epic" | "partial" | "bust") {
+        anyhow::bail!("Invalid outcome '{}' (expected epic|partial|bust)", outcome);
+    }
+    let crowd_norm = crowd.trim().to_lowercase();
+    if !matches!(crowd_norm.as_str(), "empty" | "moderate" | "packed") {
+        anyhow::bail!("Invalid crowd '{}' (expected empty|moderate|packed)", crowd);
+    }
+
     let conn = open_reports_db(cache_dir)?;
     conn.execute(
         "INSERT INTO field_reports (spot_name, lat, lon, date_str, outcome, crowd, created_utc)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
         params![
-            spot_name,
+            spot,
             lat,
             lon,
             date_str,
-            outcome,
-            crowd,
+            out_norm,
+            crowd_norm,
             Utc::now().to_rfc3339()
         ],
     )?;
-    summarize_local_field_reports(cache_dir, spot_name)
+    summarize_local_field_reports(cache_dir, spot)
 }
 
 pub fn summarize_local_field_reports(cache_dir: &Path, spot_name: &str) -> Result<FieldReportSummary> {

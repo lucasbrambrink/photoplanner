@@ -2448,13 +2448,30 @@ impl PhotoPlannerApp {
                 if let Ok(rep) =
                     fetch_forecast_from_api(base, lat, lon, approx_elev, &date_w, local_hour)
                 {
+                    let got_t2 = rep.tier >= 2;
                     let _ = tx_w.send(BgMessage::WeatherReady {
                         req_id: w_req_id,
                         report: Box::new(rep),
-                        is_final: true,
+                        is_final: got_t2,
                     });
                     ctx_w.request_repaint();
-                    return;
+                    if got_t2 {
+                        return;
+                    }
+                    // API served instant Tier-1 on cold miss while upgrading Tier-2 HRRR in background;
+                    // poll once after 3s to receive the Tier-2 Corridor LUT + HRRR upgrade cleanly.
+                    std::thread::sleep(std::time::Duration::from_secs(3));
+                    if let Ok(rep2) =
+                        fetch_forecast_from_api(base, lat, lon, approx_elev, &date_w, local_hour)
+                    {
+                        let _ = tx_w.send(BgMessage::WeatherReady {
+                            req_id: w_req_id,
+                            report: Box::new(rep2),
+                            is_final: true,
+                        });
+                        ctx_w.request_repaint();
+                        return;
+                    }
                 }
             }
             let engine = WeatherEngine::default();
@@ -2570,13 +2587,30 @@ impl PhotoPlannerApp {
             if let Some(ref base) = api_url {
                 if let Ok(rep) = fetch_forecast_from_api(base, lat, lon, elev, &date_str, local_hour)
                 {
+                    let got_t2 = rep.tier >= 2;
                     let _ = tx.send(BgMessage::WeatherReady {
                         req_id: w_req_id,
                         report: Box::new(rep),
-                        is_final: true,
+                        is_final: got_t2,
                     });
                     ctx_w.request_repaint();
-                    return;
+                    if got_t2 {
+                        return;
+                    }
+                    // API served instant Tier-1 on cold miss while upgrading Tier-2 HRRR in background;
+                    // poll once after 3s to receive the Tier-2 Corridor LUT + HRRR upgrade cleanly.
+                    std::thread::sleep(std::time::Duration::from_secs(3));
+                    if let Ok(rep2) =
+                        fetch_forecast_from_api(base, lat, lon, elev, &date_str, local_hour)
+                    {
+                        let _ = tx.send(BgMessage::WeatherReady {
+                            req_id: w_req_id,
+                            report: Box::new(rep2),
+                            is_final: true,
+                        });
+                        ctx_w.request_repaint();
+                        return;
+                    }
                 }
             }
             let engine = WeatherEngine::default();

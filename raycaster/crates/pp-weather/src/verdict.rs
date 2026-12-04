@@ -255,6 +255,12 @@ pub struct SynthesisExtras<'a> {
     pub corridor_blocker_km: Option<f32>,
     /// Optional HRRR 3 km `SNOD` ground snow depth (meters)
     pub hrrr_snow_depth_m: Option<f64>,
+    /// Optional sounding/HRRR/RAOB marine or valley inversion top ASL (meters)
+    pub inversion_top_m: Option<f64>,
+    /// Whether target sits in a coastal marine-stratus zone (for OOS calibration)
+    pub is_coastal: bool,
+    /// Optional Phase-2 multi-source consensus diagnostics
+    pub consensus_diag: Option<&'a crate::consensus::ConsensusDiagnostics>,
 }
 
 /// True continuous multi-model `p10 / p50 / p90` joint probabilistic forecast distribution.
@@ -446,43 +452,82 @@ pub fn synthesize_verdict_full(
     hrrr_aod: Option<f64>,
     extras: &SynthesisExtras<'_>,
 ) -> ActionableVerdict {
-    let temp_f = surface.temp_c * 1.8 + 32.0;
-    let wind_mph = surface.wind_speed_kmh * 0.621371;
+    // Active METAR fusion weight (0..0.65)
+    let active_metar_w = extras
+        .metar
+        .map(|m| metar_fusion_weight(extras.metar_lead_hours, m.obs_age_minutes, m.fusion_eligible))
+        .unwrap_or(0.0);
+
+    // Build working surface meteorology fused with live METAR T/Td/gusts/active precip when eligible
+    let mut eff_surface = surface.clone();
+    if active_metar_w > 0.05 {
+        if let Some(m) = extras.metar {
+            let mw = active_metar_w as f64;
+            if let Some(mt) = m.temp_c {
+                // Adjust station temp for elevation difference using standard -6.5 C/km lapse
+                let lapse_adj = -(target_elev_m - m.station_elev_m as f64) * 0.0065;
+                let obs_t = mt as f64 + lapse_adj;
+                eff_surface.temp_c = eff_surface.temp_c * (1.0 - mw * 0.65) + obs_t * (mw * 0.65);
+            }
+            if let Some(mtd) = m.dewpoint_c {
+                let lapse_adj = -(target_elev_m - m.station_elev_m as f64) * 0.0020;
+                let obs_td = (mtd as f64 + lapse_adj).min(eff_surface.temp_c);
+                eff_surface.dewpoint_c =
+                    eff_surface.dewpoint_c * (1.0 - mw * 0.65) + obs_td * (mw * 0.65);
+            }
+            if let Some(mg_kt) = m.wind_gust_kt {
+                let mg_kmh = mg_kt as f64 * 1.852;
+                eff_surface.wind_gust_kmh =
+                    eff_surface.wind_gust_kmh * (1.0 - mw * 0.55) + mg_kmh * (mw * 0.55);
+            }
+            if m.is_active_precip && eff_surface.precip_mm_hr < 0.35 {
+                eff_surface.precip_mm_hr = eff_surface.precip_mm_hr.max(0.45 * mw);
+                eff_surface.precip_prob_pct = eff_surface.precip_prob_pct.max(70.0 * mw);
+            }
+        }
+    }
+
+    let temp_f = eff_surface.temp_c * 1.8 + 32.0;
+    let wind_mph = eff_surface.wind_speed_kmh * 0.621371;
     let gust_kmh = hrrr_gust_kmh
-        .map(|g| g.max(surface.wind_gust_kmh))
-        .unwrap_or(surface.wind_gust_kmh);
+        .map(|g| g.max(eff_surface.wind_gust_kmh))
+        .unwrap_or(eff_surface.wind_gust_kmh);
     let gust_mph = gust_kmh * 0.621371;
-    let wind_dir = compass_dir(surface.wind_dir_deg);
+    let wind_dir = compass_dir(eff_surface.wind_dir_deg);
 
     let precip_mm = hrrr_precip_mm_hr
-        .map(|p| 0.55 * p + 0.45 * surface.precip_mm_hr)
-        .unwrap_or(surface.precip_mm_hr);
+        .map(|p| 0.55 * p + 0.45 * eff_surface.precip_mm_hr)
+        .unwrap_or(eff_surface.precip_mm_hr);
     let precip_in = precip_mm / 25.4;
-    let snow_cm = surface.snowfall_cm_hr;
-    let ground_snow_m = surface
+    let snow_cm = eff_surface.snowfall_cm_hr;
+    let ground_snow_m = eff_surface
         .snow_depth_m
         .max(extras.hrrr_snow_depth_m.unwrap_or(0.0))
         .clamp(0.0, 12.0) as f32;
-    let snow_line_m = surface.freezing_level_m.max(0.0);
+    let snow_line_m = eff_surface.freezing_level_m.max(0.0);
     let snow_line_ft = snow_line_m * 3.28084;
     let is_snow_here = hrrr_is_snow.unwrap_or(false)
         || snow_cm >= 0.08
-        || ((precip_mm >= 0.15 || surface.precip_prob_pct >= 55.0)
-            && (surface.temp_c <= 1.0 || target_elev_m >= snow_line_m - 120.0));
+        || ((precip_mm >= 0.15 || eff_surface.precip_prob_pct >= 55.0)
+            && (eff_surface.temp_c <= 1.0 || target_elev_m >= snow_line_m - 120.0));
 
-    let (wmo_icon, _wmo_name, mut precip_kind) = wmo_weather_label(surface.weather_code);
-    if precip_kind == PrecipKind::None && (precip_mm >= 0.15 || surface.precip_prob_pct >= 55.0) {
+    let (wmo_icon, _wmo_name, mut precip_kind) = wmo_weather_label(eff_surface.weather_code);
+    if precip_kind == PrecipKind::None
+        && (precip_mm >= 0.15
+            || eff_surface.precip_prob_pct >= 55.0
+            || (active_metar_w > 0.15 && extras.metar.is_some_and(|m| m.is_active_precip)))
+    {
         precip_kind = if is_snow_here {
             if snow_cm >= 1.5 || precip_mm >= 3.0 {
                 PrecipKind::HeavySnow
-            } else if surface.temp_c > 0.3 {
+            } else if eff_surface.temp_c > 0.3 {
                 PrecipKind::MixedSnowRain
             } else {
                 PrecipKind::Snow
             }
         } else if precip_mm >= 4.0 {
             PrecipKind::HeavyRain
-        } else if precip_mm >= 0.5 || surface.precip_prob_pct >= 60.0 {
+        } else if precip_mm >= 0.5 || eff_surface.precip_prob_pct >= 60.0 {
             PrecipKind::Rain
         } else {
             PrecipKind::Drizzle
@@ -493,7 +538,7 @@ pub fn synthesize_verdict_full(
             PrecipKind::Rain | PrecipKind::HeavyRain | PrecipKind::Drizzle
         )
     {
-        precip_kind = if surface.temp_c > 0.3 {
+        precip_kind = if eff_surface.temp_c > 0.3 {
             PrecipKind::MixedSnowRain
         } else {
             PrecipKind::Snow
@@ -509,16 +554,16 @@ pub fn synthesize_verdict_full(
             cr.expected_beam_rgb,
         )
     } else {
-        let layer_cloud = surface.cloud_low_pct * 0.78
-            + surface.cloud_mid_pct * 0.42
-            + surface.cloud_high_pct * 0.12;
-        let has_layers = surface.cloud_low_pct > 1.0
-            || surface.cloud_mid_pct > 1.0
-            || surface.cloud_high_pct > 1.0;
+        let layer_cloud = eff_surface.cloud_low_pct * 0.78
+            + eff_surface.cloud_mid_pct * 0.42
+            + eff_surface.cloud_high_pct * 0.12;
+        let has_layers = eff_surface.cloud_low_pct > 1.0
+            || eff_surface.cloud_mid_pct > 1.0
+            || eff_surface.cloud_high_pct > 1.0;
         let eff_cloud = if has_layers {
             layer_cloud.clamp(0.0, 100.0)
         } else {
-            (surface.cloud_total_pct * 0.85).clamp(0.0, 100.0)
+            (eff_surface.cloud_total_pct * 0.85).clamp(0.0, 100.0)
         };
         let local_exp = (100.0 - eff_cloud * 0.90).clamp(4.0, 96.0);
         let exp = if let Some(hg) = extras.hourly_gate_trans_pct {
@@ -535,49 +580,51 @@ pub fn synthesize_verdict_full(
         )
     };
     // Guard against optimistic direct-light scores during solid overcast + active precip risk
-    if surface.cloud_total_pct >= 88.0
-        && (precip_kind != PrecipKind::None || surface.precip_prob_pct >= 45.0)
+    if eff_surface.cloud_total_pct >= 88.0
+        && (precip_kind != PrecipKind::None || eff_surface.precip_prob_pct >= 45.0)
     {
         p50 = p50.min(24.0);
         p10 = p10.min(p50);
         p90 = p90.min(48.0);
     }
-    let spread = (p90 - p10).max(0.0);
 
-    // Real Aerosol Optical Depth (HRRR AOTK + Open-Meteo Air Quality + METAR smoke observation)
+    // Real Aerosol Optical Depth (HRRR AOTK + Air Quality + METAR smoke observation).
+    // Do NOT hard-floor AOD=0.42 on generic humid coastal `HZ` — distinguish explicit `FU` smoke or low vis.
     let mut aod_val = match hrrr_aod {
-        Some(h) if surface.pm2_5_ugm3 > 12.0 => (h as f32).max(surface.aod_550),
+        Some(h) if eff_surface.pm2_5_ugm3 > 12.0 => (h as f32).max(eff_surface.aod_550),
         Some(h) => h as f32,
-        None => surface.aod_550,
+        None => eff_surface.aod_550,
     };
-    let active_metar_w = extras
-        .metar
-        .map(|m| metar_fusion_weight(extras.metar_lead_hours, m.obs_age_minutes, m.fusion_eligible))
-        .unwrap_or(0.0);
     if active_metar_w > 0.05 {
         if let Some(m) = extras.metar {
             if m.is_smoke_or_haze {
-                aod_val = aod_val.max(0.42);
+                let explicit_smoke = m.wx_string.contains("FU") || m.raw_metar.contains(" FU");
+                let low_vis = m.visibility_mi.is_some_and(|v| v < 5.0);
+                if explicit_smoke || low_vis {
+                    aod_val = aod_val.max(0.42);
+                } else if eff_surface.rh_pct < 75.0 {
+                    aod_val = aod_val.max(0.24);
+                }
             }
         }
     }
     aod_val = aod_val.clamp(0.04, 2.5);
-    let smoke_regime = SmokeRegime::classify(aod_val, surface.pm2_5_ugm3);
+    let smoke_regime = SmokeRegime::classify(aod_val, eff_surface.pm2_5_ugm3);
 
     // Build inclement weather & safety hazard badges
     let mut hazards = Vec::new();
-    if matches!(precip_kind, PrecipKind::Thunderstorm) || surface.cape_jkg >= 700.0 {
+    if matches!(precip_kind, PrecipKind::Thunderstorm) || eff_surface.cape_jkg >= 700.0 {
         hazards.push(HazardBadge {
             icon: "⚡".into(),
             short_label: "Storm Risk".into(),
             detail: format!(
                 "Convective lightning/squalls (CAPE {:.0} J/kg)",
-                surface.cape_jkg
+                eff_surface.cape_jkg
             ),
             severity: HazardSeverity::Warning,
         });
     }
-    if is_snow_here || (surface.precip_prob_pct >= 30.0 && target_elev_m >= snow_line_m - 200.0) {
+    if is_snow_here || (eff_surface.precip_prob_pct >= 30.0 && target_elev_m >= snow_line_m - 200.0) {
         let rate_str = if snow_cm >= 0.1 {
             format!(" · {:.1}\"/hr", snow_cm / 2.54)
         } else {
@@ -587,7 +634,7 @@ pub fn synthesize_verdict_full(
             icon: "❄".into(),
             short_label: format!(
                 "Snow {:.0}%{}",
-                surface
+                eff_surface
                     .precip_prob_pct
                     .max(if is_snow_here { 70.0 } else { 0.0 }),
                 rate_str
@@ -602,7 +649,7 @@ pub fn synthesize_verdict_full(
                 HazardSeverity::Advisory
             },
         });
-    } else if precip_mm >= 0.15 || surface.precip_prob_pct >= 35.0 {
+    } else if precip_mm >= 0.15 || eff_surface.precip_prob_pct >= 35.0 {
         let rate_str = if precip_in >= 0.01 {
             format!(" · {:.2}\"/hr", precip_in)
         } else {
@@ -612,7 +659,7 @@ pub fn synthesize_verdict_full(
             icon: "🌧".into(),
             short_label: format!(
                 "Rain {:.0}%{}",
-                surface
+                eff_surface
                     .precip_prob_pct
                     .max(if precip_mm >= 0.25 { 75.0 } else { 0.0 }),
                 rate_str
@@ -631,20 +678,22 @@ pub fn synthesize_verdict_full(
     if smoke_regime == SmokeRegime::HeavySmoke {
         hazards.push(HazardBadge {
             icon: "🔥".into(),
-            short_label: format!("Heavy Smoke · AQI {}", surface.us_aqi.max(150)),
+            short_label: format!("Heavy Smoke · AQI {}", eff_surface.us_aqi.max(150)),
             detail: format!(
                 "Dense wildfire smoke (PM2.5 {:.0} µg/m³, AOD {:.2}) — washes out distant ridges & air quality hazard",
-                surface.pm2_5_ugm3, aod_val
+                eff_surface.pm2_5_ugm3, aod_val
             ),
             severity: HazardSeverity::Warning,
         });
-    } else if smoke_regime == SmokeRegime::ModerateHaze && (surface.pm2_5_ugm3 >= 30.0 || aod_val >= 0.45) {
+    } else if smoke_regime == SmokeRegime::ModerateHaze
+        && (eff_surface.pm2_5_ugm3 >= 30.0 || aod_val >= 0.45)
+    {
         hazards.push(HazardBadge {
             icon: "🌫".into(),
-            short_label: format!("Smoke Haze · AQI {}", surface.us_aqi.max(85)),
+            short_label: format!("Smoke Haze · AQI {}", eff_surface.us_aqi.max(85)),
             detail: format!(
                 "Noticeable aerosol haze (PM2.5 {:.0} µg/m³, AOD {:.2}) — expect softer horizon contrast",
-                surface.pm2_5_ugm3, aod_val
+                eff_surface.pm2_5_ugm3, aod_val
             ),
             severity: HazardSeverity::Advisory,
         });
@@ -661,10 +710,10 @@ pub fn synthesize_verdict_full(
             },
         });
     }
-    if surface.visibility_m < 2500.0 {
+    if eff_surface.visibility_m < 2500.0 {
         hazards.push(HazardBadge {
             icon: "🌫".into(),
-            short_label: format!("Fog {:.1} mi vis", surface.visibility_m / 1609.34),
+            short_label: format!("Fog {:.1} mi vis", eff_surface.visibility_m / 1609.34),
             detail: "Dense fog/low stratus — check if your summit clears the inversion lid".into(),
             severity: HazardSeverity::Advisory,
         });
@@ -700,131 +749,26 @@ pub fn synthesize_verdict_full(
         })
         .unwrap_or((None, 0.0));
 
-    // Decisive NWS-style headline
-    let (icon, headline, brief_line) = if matches!(precip_kind, PrecipKind::Thunderstorm) {
-        (
-            "⚡",
-            "Active Storm Risk",
-            "Thunderstorms and lightning risk in area — prioritize safety; watch clearing edges after passage.",
-        )
-    } else if matches!(precip_kind, PrecipKind::HeavySnow | PrecipKind::Snow) {
-        (
-            "❄",
-            if matches!(precip_kind, PrecipKind::HeavySnow) {
-                "Alpine Snowstorm"
-            } else {
-                "Snow Showers"
-            },
-            "Falling snow and muted contrast — great for intimate forested/granite winter textures; low direct sun odds.",
-        )
-    } else if matches!(precip_kind, PrecipKind::MixedSnowRain) {
-        (
-            "🌨",
-            "Rain & Snow Mix",
-            "Wet wintry mix near snow line — weather-seal gear; watch higher ridges for fresh snow dusting and storm mist.",
-        )
-    } else if matches!(
-        precip_kind,
-        PrecipKind::HeavyRain | PrecipKind::Rain | PrecipKind::Drizzle
-    ) {
-        (
-            "🌧",
-            if matches!(precip_kind, PrecipKind::HeavyRain) {
-                "Heavy Rain"
-            } else if matches!(precip_kind, PrecipKind::Drizzle) {
-                "Light Rain & Mist"
-            } else {
-                "Inclement Rain"
-            },
-            "Wet rock and saturated greens — pack weather sealing; watch for brief clearing-storm shafts if gaps open.",
-        )
-    } else if smoke_regime == SmokeRegime::HeavySmoke {
-        (
-            "🔥",
-            "Heavy Wildfire Smoke",
-            "Thick smoke plume dimming distant ridges — expect deep red sun disc but poor visibility and health hazard.",
-        )
-    } else if surface.visibility_m < 1800.0 && p50 < 25.0 {
-        (
-            "🌫",
-            "Dense Fog Deck",
-            "Low visibility in boundary-layer stratus — climb above the fog lid for sunlit ridges above a cloud sea.",
-        )
-    } else if best_fire_score >= 42.0 && p50 >= 25.0 {
-        (
-            "🔥",
-            "High Sky-Fire Odds",
-            "Open distant horizon feeding warm beam into mid/high clouds — stay 15 min past sunset for peak alpenglow.",
-        )
-    } else if spread >= 32.0 && p90 >= 55.0 {
-        (
-            "🌤",
-            "Clearing Storm Drama",
-            "Broken deck with raking spotlight potential — expose for sunlit cliff faces and let valley shadows drop deep.",
-        )
-    } else if p50 >= 62.0 && (surface.cloud_high_pct + surface.cloud_mid_pct) >= 20.0 {
-        (
-            "🌅",
-            "Golden Alpenglow",
-            "Clean incoming solar corridor with textured upper clouds — prime warm raking light on granite walls.",
-        )
-    } else if p50 >= 72.0 {
-        (
-            "☀",
-            "Crisp Clear Light",
-            "Clear corridor with sharp, high-contrast directional shadows — lean into side-lit ridges and deep umbra.",
-        )
-    } else if p50 >= 32.0 {
-        (
-            "⛅",
-            "Filtered Golden Light",
-            "Partly veiled corridor softening highlights — balanced dynamic range for rock texture and foliage.",
-        )
-    } else {
-        (
-            "☁",
-            "Soft Overcast Scrim",
-            "Direct beam mostly blocked — ideal shadowless wrap-around light for waterfalls, canyons, and forest details.",
-        )
-    };
-
-    let cond_icon = if precip_kind != PrecipKind::None {
-        if matches!(precip_kind, PrecipKind::MixedSnowRain) {
-            "🌨"
-        } else if matches!(precip_kind, PrecipKind::Snow | PrecipKind::HeavySnow) {
-            "❄"
-        } else if matches!(precip_kind, PrecipKind::Thunderstorm) {
-            "⚡"
-        } else {
-            wmo_icon
-        }
-    } else if surface.cloud_total_pct < 18.0 {
-        "☀"
-    } else if surface.cloud_total_pct < 55.0 {
-        "⛅"
-    } else {
-        "☁"
-    };
-    let conditions_pill = if precip_kind != PrecipKind::None || surface.precip_prob_pct >= 45.0 {
-        format!(
-            "{} {:.0}% precip · {:.0}°F · {:.0} mph {}",
-            cond_icon,
-            surface
-                .precip_prob_pct
-                .max(if precip_mm >= 0.3 { 70.0 } else { 0.0 }),
-            temp_f,
-            wind_mph,
-            wind_dir
-        )
-    } else {
-        format!(
-            "{} {:.0}% · {:.0}°F · {:.0} mph {}",
-            cond_icon, surface.cloud_total_pct, temp_f, wind_mph, wind_dir
-        )
-    };
-
+    // Match NWS narrative excerpt to target forecast date & daytime/nighttime instead of periods[0]
+    let target_date_prefix = eff_surface.time_iso.get(0..10).unwrap_or("");
+    let target_hour: u32 = eff_surface
+        .time_iso
+        .get(11..13)
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(17);
+    let target_is_daytime = (6..19).contains(&target_hour);
     let nws_excerpt = nws.and_then(|n| {
-        n.periods.first().map(|p| {
+        let matched = n
+            .periods
+            .iter()
+            .find(|p| p.start_time_iso.starts_with(target_date_prefix) && p.is_daytime == target_is_daytime)
+            .or_else(|| {
+                n.periods
+                    .iter()
+                    .find(|p| p.start_time_iso.starts_with(target_date_prefix))
+            })
+            .or_else(|| n.periods.first());
+        matched.map(|p| {
             format!(
                 "NWS {}: {} — {}",
                 p.name, p.short_forecast, p.detailed_forecast
@@ -832,29 +776,44 @@ pub fn synthesize_verdict_full(
         })
     });
 
-    let wind_ms = surface.wind_speed_kmh / 3.6;
+    let wind_ms = eff_surface.wind_speed_kmh / 3.6;
     // Meteorological wind direction is FROM deg -> velocity vector goes TO (deg + 180)
-    let to_rad = (surface.wind_dir_deg + 180.0).to_radians();
+    let to_rad = (eff_surface.wind_dir_deg + 180.0).to_radians();
     let wind_east_ms = (wind_ms * to_rad.sin()) as f32;
     let wind_north_ms = (wind_ms * to_rad.cos()) as f32;
 
-    let fog_density = if surface.visibility_m < 4500.0 {
-        ((4500.0 - surface.visibility_m) / 4000.0).clamp(0.15, 0.92) as f32
-    } else if surface.cloud_low_pct >= 40.0
+    // Inversion-aware summit fog clearance: a ridge well above the inversion lid sits in crisp sun above a cloud sea!
+    let above_inversion = extras
+        .inversion_top_m
+        .map(|inv| {
+            crate::calibration::calibrate_inversion_clearance_pct(
+                target_elev_m,
+                inv,
+                3.0,
+                true,
+            )
+            .0 >= 72.0
+        })
+        .unwrap_or(false);
+    let fog_density = if above_inversion {
+        0.0
+    } else if eff_surface.visibility_m < 4500.0 {
+        ((4500.0 - eff_surface.visibility_m) / 4000.0).clamp(0.15, 0.92) as f32
+    } else if eff_surface.cloud_low_pct >= 40.0
         && target_elev_m < 1400.0
-        && (surface.temp_c - surface.dewpoint_c) < 3.5
+        && (eff_surface.temp_c - eff_surface.dewpoint_c) < 3.5
     {
-        (surface.cloud_low_pct / 130.0).clamp(0.15, 0.72) as f32
+        (eff_surface.cloud_low_pct / 130.0).clamp(0.15, 0.72) as f32
     } else {
         0.0
     };
 
-    let low_frac = (surface.cloud_low_pct / 100.0).clamp(0.0, 1.0) as f32;
-    let mid_frac = (surface.cloud_mid_pct / 100.0).clamp(0.0, 1.0) as f32;
+    let low_frac = (eff_surface.cloud_low_pct / 100.0).clamp(0.0, 1.0) as f32;
+    let mid_frac = (eff_surface.cloud_mid_pct / 100.0).clamp(0.0, 1.0) as f32;
     let precip_active = precip_mm > 0.15 || snow_cm > 0.08 || precip_kind != PrecipKind::None;
-    let effective_p50 = if precip_active && surface.cloud_total_pct >= 80.0 {
+    let effective_p50 = if precip_active && eff_surface.cloud_total_pct >= 80.0 {
         p50.min(12.0)
-    } else if surface.cloud_total_pct >= 92.0 && (low_frac + mid_frac * 0.8) >= 1.15 {
+    } else if eff_surface.cloud_total_pct >= 92.0 && (low_frac + mid_frac * 0.8) >= 1.15 {
         p50.min(18.0)
     } else {
         p50
@@ -862,7 +821,7 @@ pub fn synthesize_verdict_full(
 
     // Synthesize continuous multi-model `p10 / p50 / p90` joint physical distribution!
     let probabilistic = build_probabilistic_forecast(
-        surface,
+        &eff_surface,
         target_elev_m,
         consensus,
         precip_kind,
@@ -882,13 +841,15 @@ pub fn synthesize_verdict_full(
         extras.goes,
         extras.metar,
         active_metar_w,
+        extras.inversion_top_m,
+        extras.is_coastal,
     );
 
     // Default 3D scene visual state = `p50` continuous Best Estimate across the full distribution!
     let visual_state = probabilistic.visual_p50;
 
     // Continuous Best-Estimate (`p50`) Sunset / Sunrise Quality Grade & causal summary
-    let mut s_fused = surface.clone();
+    let mut s_fused = eff_surface.clone();
     s_fused.cloud_low_pct = probabilistic.cloud_low_p10_50_90[1] as f64;
     s_fused.cloud_mid_pct = probabilistic.cloud_mid_p10_50_90[1] as f64;
     s_fused.cloud_high_pct = probabilistic.cloud_high_p10_50_90[1] as f64;
@@ -896,10 +857,11 @@ pub fn synthesize_verdict_full(
         .cloud_low_pct
         .max(s_fused.cloud_mid_pct)
         .max(s_fused.cloud_high_pct);
+    let fused_precip_kind = visual_state.precip_kind;
     let (raw_light_score, _, light_quality_summary) = evaluate_sunset_quality(
         &s_fused,
         target_elev_m,
-        precip_kind,
+        fused_precip_kind,
         visual_state.direct_transmittance,
         (visual_state.sky_fire_intensity * 100.0).max(best_fire_score as f32),
         visual_state.fog_density,
@@ -911,11 +873,155 @@ pub fn synthesize_verdict_full(
         .max(raw_light_score.min(probabilistic.quality_p90));
     let light_quality_grade = SunsetQualityGrade::from_score(light_quality_score);
 
+    // Coherent physical transmittance quantiles on the SAME physical quantity (`direct_transmittance * 100`)
+    // ensuring strict `light_p10_pct <= light_p50_pct <= light_p90_pct`!
+    let light_p50_pct = (visual_state.direct_transmittance * 100.0).clamp(0.0, 100.0) as f64;
+    let light_p10_pct = (probabilistic.visual_p10.direct_transmittance * 100.0)
+        .clamp(0.0, 100.0)
+        .min(light_p50_pct as f32) as f64;
+    let light_p90_pct = (probabilistic.visual_p90.direct_transmittance * 100.0)
+        .clamp(0.0, 100.0)
+        .max(light_p50_pct as f32) as f64;
+    let fused_spread = (light_p90_pct - light_p10_pct).max(0.0);
+
+    // Post-fusion decisive NWS-style headline & conditions pill (reflects GOES + METAR flips!)
+    let (icon, headline, brief_line) = if matches!(fused_precip_kind, PrecipKind::Thunderstorm) {
+        (
+            "⚡",
+            "Active Storm Risk",
+            "Thunderstorms and lightning risk in area — prioritize safety; watch clearing edges after passage.",
+        )
+    } else if matches!(fused_precip_kind, PrecipKind::HeavySnow | PrecipKind::Snow) {
+        (
+            "❄",
+            if matches!(fused_precip_kind, PrecipKind::HeavySnow) {
+                "Alpine Snowstorm"
+            } else {
+                "Snow Showers"
+            },
+            "Falling snow and muted contrast — great for intimate forested/granite winter textures; low direct sun odds.",
+        )
+    } else if matches!(fused_precip_kind, PrecipKind::MixedSnowRain) {
+        (
+            "🌨",
+            "Rain & Snow Mix",
+            "Wet wintry mix near snow line — weather-seal gear; watch higher ridges for fresh snow dusting and storm mist.",
+        )
+    } else if matches!(
+        fused_precip_kind,
+        PrecipKind::HeavyRain | PrecipKind::Rain | PrecipKind::Drizzle
+    ) {
+        (
+            "🌧",
+            if matches!(fused_precip_kind, PrecipKind::HeavyRain) {
+                "Heavy Rain"
+            } else if matches!(fused_precip_kind, PrecipKind::Drizzle) {
+                "Light Rain & Mist"
+            } else {
+                "Inclement Rain"
+            },
+            "Wet rock and saturated greens — pack weather sealing; watch for brief clearing-storm shafts if gaps open.",
+        )
+    } else if smoke_regime == SmokeRegime::HeavySmoke {
+        (
+            "🔥",
+            "Heavy Wildfire Smoke",
+            "Thick smoke plume dimming distant ridges — expect deep red sun disc but poor visibility and health hazard.",
+        )
+    } else if (visual_state.fog_density >= 0.55 || eff_surface.visibility_m < 1800.0)
+        && light_p50_pct < 28.0
+    {
+        (
+            "🌫",
+            "Dense Fog Deck",
+            "Low visibility in boundary-layer stratus — climb above the fog lid for sunlit ridges above a cloud sea.",
+        )
+    } else if above_inversion && s_fused.cloud_low_pct >= 45.0 && light_p50_pct >= 55.0 {
+        (
+            "🌅",
+            "Cloud-Sea Breakout",
+            "Summit clears the marine/valley inversion lid — prime sunlit ridges rising above a glowing cloud sea.",
+        )
+    } else if ((visual_state.sky_fire_intensity * 100.0) >= 42.0 || best_fire_score >= 42.0)
+        && light_p50_pct >= 30.0
+    {
+        (
+            "🔥",
+            "High Sky-Fire Odds",
+            "Open distant horizon feeding warm beam into mid/high clouds — stay 15 min past sunset for peak alpenglow.",
+        )
+    } else if fused_spread >= 32.0 && light_p90_pct >= 55.0 {
+        (
+            "🌤",
+            "Clearing Storm Drama",
+            "Broken deck with raking spotlight potential — expose for sunlit cliff faces and let valley shadows drop deep.",
+        )
+    } else if light_p50_pct >= 60.0 && (s_fused.cloud_high_pct + s_fused.cloud_mid_pct) >= 20.0 {
+        (
+            "🌅",
+            "Golden Alpenglow",
+            "Clean incoming solar corridor with textured upper clouds — prime warm raking light on granite walls.",
+        )
+    } else if light_p50_pct >= 70.0 {
+        (
+            "☀",
+            "Crisp Clear Light",
+            "Clear corridor with sharp, high-contrast directional shadows — lean into side-lit ridges and deep umbra.",
+        )
+    } else if light_p50_pct >= 32.0 {
+        (
+            "⛅",
+            "Filtered Golden Light",
+            "Partly veiled corridor softening highlights — balanced dynamic range for rock texture and foliage.",
+        )
+    } else {
+        (
+            "☁",
+            "Soft Overcast Scrim",
+            "Direct beam mostly blocked — ideal shadowless wrap-around light for waterfalls, canyons, and forest details.",
+        )
+    };
+
+    let cond_icon = if fused_precip_kind != PrecipKind::None {
+        if matches!(fused_precip_kind, PrecipKind::MixedSnowRain) {
+            "🌨"
+        } else if matches!(fused_precip_kind, PrecipKind::Snow | PrecipKind::HeavySnow) {
+            "❄"
+        } else if matches!(fused_precip_kind, PrecipKind::Thunderstorm) {
+            "⚡"
+        } else {
+            wmo_icon
+        }
+    } else if s_fused.cloud_total_pct < 18.0 {
+        "☀"
+    } else if s_fused.cloud_total_pct < 55.0 {
+        "⛅"
+    } else {
+        "☁"
+    };
+    let conditions_pill = if fused_precip_kind != PrecipKind::None || s_fused.precip_prob_pct >= 45.0 {
+        format!(
+            "{} {:.0}% precip · {:.0}°F · {:.0} mph {}",
+            cond_icon,
+            s_fused
+                .precip_prob_pct
+                .max(if precip_mm >= 0.3 { 70.0 } else { 0.0 }),
+            temp_f,
+            wind_mph,
+            wind_dir
+        )
+    } else {
+        format!(
+            "{} {:.0}% · {:.0}°F · {:.0} mph {}",
+            cond_icon, s_fused.cloud_total_pct, temp_f, wind_mph, wind_dir
+        )
+    };
+
     // Post-fusion Confidence & Boom-or-Bust check from actual fused p10..p90 spread & consensus!
     // Unanimous 100% snow/rain storms (`p10/p50/p90 = 9/9/9`) are HIGH confidence with ZERO boom-or-bust!
     let q_spread = probabilistic.quality_p90.saturating_sub(probabilistic.quality_p10);
-    let unanimous_storm = precip_kind != PrecipKind::None
-        && surface.precip_prob_pct >= 70.0
+    let unanimous_storm = fused_precip_kind != PrecipKind::None
+        && s_fused.precip_prob_pct >= 70.0
         && probabilistic.quality_p90 <= 28;
     let confidence = if unanimous_storm
         || (q_spread <= 18 && probabilistic.model_agreement_pct >= 70.0)
@@ -939,7 +1045,7 @@ pub fn synthesize_verdict_full(
     let why_score = build_why_this_score(
         &s_fused,
         target_elev_m,
-        precip_kind,
+        fused_precip_kind,
         &visual_state,
         consensus,
         aod_val,
@@ -956,9 +1062,9 @@ pub fn synthesize_verdict_full(
         confidence,
         swing_warning,
         hazards,
-        light_p10_pct: probabilistic.gate_trans_p10_50_90[0] as f64,
-        light_p50_pct: (visual_state.direct_transmittance * 100.0) as f64,
-        light_p90_pct: probabilistic.gate_trans_p10_50_90[2] as f64,
+        light_p10_pct,
+        light_p50_pct,
+        light_p90_pct,
         light_quality_score,
         light_quality_grade,
         light_quality_summary,
@@ -977,14 +1083,15 @@ pub fn synthesize_verdict_full(
 }
 
 impl SunsetQualityGrade {
+    /// Unified thresholds matching `evaluate_sunset_quality` (`86 / 74 / 58 / 35`).
     pub fn from_score(score: u8) -> Self {
-        if score >= 87 {
+        if score >= 86 {
             Self::Spectacular
-        } else if score >= 76 {
+        } else if score >= 74 {
             Self::Great
         } else if score >= 58 {
             Self::Good
-        } else if score >= 36 {
+        } else if score >= 35 {
             Self::Fair
         } else {
             Self::Dud
@@ -1040,6 +1147,7 @@ fn synthesize_continuous_visual_state(
     beam_rgb: [f32; 3],
     base_fog_density: f32,
     metar_ceiling_asl_m: Option<f32>,
+    inversion_top_m: Option<f64>,
     is_thunder: bool,
 ) -> (WeatherVisualState, PrecipKind) {
     let low_frac = (cloud_low_pct / 100.0).clamp(0.0, 1.0);
@@ -1053,7 +1161,7 @@ fn synthesize_continuous_visual_state(
     let elev_snow_w =
         ((target_elev_m as f32 - (snow_line_m as f32 - 220.0)) / 420.0).clamp(0.0, 1.0);
     let snow_phase = if snow_cm_hr >= 0.12 && precip_mm_hr < 0.8 {
-        0.92
+        0.96
     } else {
         (0.55 * temp_snow_w + 0.45 * elev_snow_w).clamp(0.0, 1.0)
     };
@@ -1072,7 +1180,8 @@ fn synthesize_continuous_visual_state(
         0.0
     };
     let snow_intensity = (total_precip_int * snow_phase).clamp(0.0, 0.96);
-    let rain_intensity = (total_precip_int * (1.0 - snow_phase * 0.85)).clamp(0.0, 0.96);
+    // Pure snow (`snow_phase == 1.0`) produces zero liquid rain (`1.0 - snow_phase`, not `1.0 - 0.85 * snow_phase`)
+    let rain_intensity = (total_precip_int * (1.0 - snow_phase)).clamp(0.0, 0.96);
 
     let precip_kind = if is_thunder {
         PrecipKind::Thunderstorm
@@ -1137,7 +1246,7 @@ fn synthesize_continuous_visual_state(
     };
     let storm_darkening = (1.0 - (-tau_dark).exp()).max(precip_dark_floor).clamp(0.0, 0.95);
 
-    // Continuous LCL cloud base & thickness (refined with real METAR ceiling ASL when available)
+    // Continuous LCL cloud base & thickness (refined with real METAR ceiling ASL and inversion top)
     let spread_c = (surface.temp_c - surface.dewpoint_c).max(0.35) as f32;
     let raw_lcl_m = target_elev_m as f32 + 125.0 * spread_c;
     let precip_low_w = (total_precip_int * 2.2).clamp(0.0, 1.0);
@@ -1148,24 +1257,38 @@ fn synthesize_continuous_visual_state(
     };
     let storm_base =
         (target_elev_m as f32 + 190.0 + (60.0 * spread_c).min(240.0)).clamp(750.0, 4000.0);
-    let fog_density = (base_fog_density
-        + (low_frac - 0.55).max(0.0)
-            * if target_elev_m < 1100.0 && spread_c < 3.5 {
-                0.65
-            } else {
-                0.0
-            })
-    .clamp(0.0, 0.92);
+    let above_inversion = inversion_top_m
+        .map(|inv| target_elev_m > inv + 120.0)
+        .unwrap_or(false);
+    let fog_density = if above_inversion {
+        0.0
+    } else {
+        (base_fog_density
+            + (low_frac - 0.55).max(0.0)
+                * if target_elev_m < 1100.0 && spread_c < 3.5 {
+                    0.65
+                } else {
+                    0.0
+                })
+        .clamp(0.0, 0.92)
+    };
     let mut cloud_base_m = if fog_density > 0.35 && precip_low_w < 0.25 {
         (target_elev_m as f32 - 520.0).max(35.0)
     } else {
         dry_base * (1.0 - precip_low_w) + storm_base * precip_low_w
     };
-    let mut fog_top_m = target_elev_m.min(950.0) as f32 + 220.0;
+    // Use physical sounding/RAOB inversion top when available instead of hardcoding `target_elev + 220 m`
+    let mut fog_top_m = if let Some(inv_m) = inversion_top_m {
+        (inv_m as f32).clamp(120.0, 3200.0)
+    } else if target_elev_m > 1100.0 {
+        (surface.pbl_height_m as f32).clamp(350.0, 1600.0)
+    } else {
+        (target_elev_m as f32 + 180.0).min(1150.0)
+    };
     if let Some(m_ceil) = metar_ceiling_asl_m {
         if m_ceil > 50.0 && m_ceil < 6500.0 {
             cloud_base_m = cloud_base_m * 0.45 + m_ceil * 0.55;
-            if m_ceil < 1500.0 {
+            if m_ceil < 1500.0 && inversion_top_m.is_none() {
                 fog_top_m = fog_top_m * 0.40 + (m_ceil + 90.0) * 0.60;
             }
         }
@@ -1191,16 +1314,18 @@ fn synthesize_continuous_visual_state(
         beam_rgb[2] * (1.0 - cool_blend) + 0.77 * cool_blend,
     ];
 
-    // Real ground snowpack (`snow_depth_m` from Open-Meteo / HRRR SNOD) + active snowfall.
-    // Avoids phantom summer snow on cold dry mornings while rendering real winter snowpack immediately!
-    let snow_cover_factor = if ground_snow_m >= 0.015 {
-        let depth_factor = (0.30 + (ground_snow_m / 0.45).min(1.0) * 0.66).clamp(0.0, 0.96);
-        depth_factor.max((0.24 + snow_intensity * 0.72).clamp(0.0, 0.96))
-    } else if snow_intensity >= 0.04 {
+    // Smooth continuous ground snowpack curve (eliminates 0.0 -> 0.30 cliff at 1.5 cm depth)
+    let depth_factor = if ground_snow_m > 0.002 {
+        (1.0 - (-ground_snow_m / 0.14).exp()).clamp(0.0, 0.96)
+    } else {
+        0.0
+    };
+    let active_snow_factor = if snow_intensity >= 0.04 {
         (0.14 + snow_intensity * 0.72 + temp_snow_w * 0.14).clamp(0.0, 0.95)
     } else {
         0.0
     };
+    let snow_cover_factor = depth_factor.max(active_snow_factor);
 
     let vis = WeatherVisualState {
         precip_kind,
@@ -1230,8 +1355,13 @@ fn synthesize_continuous_visual_state(
     (vis, precip_kind)
 }
 
-/// Shifts a `[p10, p50, p90]` quantile triple toward a live observation `obs` with
-/// weight `w` (`0..=0.80`) while narrowing the spread proportionally to observational precision.
+/// Innovation-aware robust Kalman update for a `[p10, p50, p90]` quantile triple.
+///
+/// - When models are split (`sigma_prior` wide) and the observation resolves the split (`|z| <= 2.2`),
+///   posterior spread narrows cleanly via `(1 - w) * prior_var`.
+/// - When models are tightly unanimous (`sigma_prior` small) yet the observation violently contradicts
+///   them (`|z| > 2.2`), excess innovation variance widens the posterior interval instead of
+///   overconfidently shrinking it.
 fn fuse_quantile_with_sat(
     q: [f32; 3],
     obs: f32,
@@ -1241,10 +1371,27 @@ fn fuse_quantile_with_sat(
     hi: f32,
 ) -> [f32; 3] {
     let w = w.clamp(0.0, 0.85);
-    let shrink = 1.0 - 0.52 * w;
+    if w <= 1e-4 {
+        return q;
+    }
+    let prior_half_lo = (q[1] - q[0]).max(min_half_spread);
+    let prior_half_hi = (q[2] - q[1]).max(min_half_spread);
+    let prior_half = 0.5 * (prior_half_lo + prior_half_hi);
+    let sigma_prior = (prior_half / 1.28155).max(1.5);
+
     let p50 = (q[1] * (1.0 - w) + obs * w).clamp(lo, hi);
-    let half_lo = ((q[1] - q[0]).max(0.0) * shrink).max(min_half_spread);
-    let half_hi = ((q[2] - q[1]).max(0.0) * shrink).max(min_half_spread);
+    let innov = (obs - q[1]).abs();
+    let z = innov / sigma_prior;
+
+    // Standard Kalman variance contraction plus excess-innovation inflation for genuine regime conflict
+    let base_var = (1.0 - 0.72 * w) * sigma_prior * sigma_prior;
+    let excess_innov = ((z - 2.2).max(0.0)) * sigma_prior;
+    let conflict_var = 0.45 * w * (1.0 - w) * excess_innov * excess_innov;
+    let sigma_post = (base_var + conflict_var).sqrt();
+
+    let scale = (sigma_post / sigma_prior).clamp(0.38, 2.8);
+    let half_lo = (prior_half_lo * scale).max(min_half_spread);
+    let half_hi = (prior_half_hi * scale).max(min_half_spread);
     let p10 = (p50 - half_lo).clamp(lo, p50);
     let p90 = (p50 + half_hi).clamp(p50, hi);
     [p10, p50, p90]
@@ -1272,6 +1419,8 @@ fn build_probabilistic_forecast(
     goes: Option<&GoesNowcastReport>,
     metar: Option<&MetarObservation>,
     metar_w: f32,
+    inversion_top_m: Option<f64>,
+    is_coastal: bool,
 ) -> ProbabilisticForecast {
     let raw_low_q = ensemble_quantiles(
         &consensus.cloud_low_pcts,
@@ -1318,7 +1467,7 @@ fn build_probabilistic_forecast(
             .0
         };
 
-    // Baseline raw 4-model NWP p50 score (before GOES / METAR fusion so we can report exact Δ!)
+    // Baseline raw NWP p50 score (before GOES / METAR fusion so we can report exact Δ!)
     let (raw_vis_p50, raw_pk50) = synthesize_continuous_visual_state(
         surface,
         target_elev_m,
@@ -1338,6 +1487,7 @@ fn build_probabilistic_forecast(
         beam_rgb,
         base_fog_density,
         None,
+        inversion_top_m,
         is_thunder,
     );
     let raw_model_p50_score = eval_with(
@@ -1349,10 +1499,10 @@ fn build_probabilistic_forecast(
         surface.precip_prob_pct as f32,
     );
 
-    // 1. Apply time-decaying Bayesian GOES-18 / GOES-19 satellite fusion when within 0..4.5 hr!
+    // 1. Apply time-decaying innovation-aware GOES-18 / GOES-19 satellite fusion when within 0..4.5 hr!
     // Physical Satellite Occlusion Law: a top-down IR satellite CANNOT see beneath an opaque
     // cold storm top (`overhead_high_pct >= 65%`) or erase low/mid nimbostratus during active
-    // surface precipitation (e.g. a Sierra snowstorm whose cold anvil reads as `L=0 M=0 H=100%`)!
+    // surface precipitation!
     let active_goes = goes.filter(|g| g.fusion_weight > 0.02);
     let precip_lock = precip_mm >= 0.25
         || snow_cm >= 0.10
@@ -1383,7 +1533,10 @@ fn build_probabilistic_forecast(
             let hq = fuse_quantile_with_sat(raw_high_q, g.overhead_high_pct, w, 6.0, 0.0, 100.0);
             let gq =
                 fuse_quantile_with_sat(raw_gate_q, g.gate_transmittance_pct, w_gate, 5.0, 2.0, 99.0);
-            let sat_fog = if target_elev_m < 1400.0 && g.overhead_low_pct >= 42.0 {
+            let sat_fog = if target_elev_m < 1400.0
+                && g.overhead_low_pct >= 42.0
+                && inversion_top_m.is_none_or(|inv| target_elev_m <= inv + 120.0)
+            {
                 ((g.overhead_low_pct - 25.0) / 100.0).clamp(0.12, 0.78)
             } else {
                 0.0
@@ -1422,6 +1575,7 @@ fn build_probabilistic_forecast(
         beam_rgb,
         fused_fog_density,
         None,
+        inversion_top_m,
         is_thunder,
     );
     let pre_metar_score = eval_with(
@@ -1433,12 +1587,15 @@ fn build_probabilistic_forecast(
         surface.precip_prob_pct as f32,
     );
 
-    // 2. Apply live NOAA METAR/ASOS surface sensor fusion (0..3 hr lead window when station is eligible)
+    // 2. Apply live NOAA METAR/ASOS surface sensor fusion (domain-isolated!).
+    //    - METAR ceilometer informs LOCAL low clouds (`<= 6500 ft`) and surface fog/ceiling.
+    //    - Automated ASOS `CLR` (`ceilometer_max_agl_ft == Some(12_000)`) CANNOT rule out >12k ft cirrus.
+    //    - Local airport clear sky MUST NOT overwrite a 100 km offshore cloud wall in `gate_q`;
+    //      METAR only tightens `gate_q` when local dense fog / low ceiling / active precip blocks the sky.
     let active_metar = metar.filter(|_| metar_w > 0.02);
     let mut metar_ceiling_asl_m: Option<f32> = None;
     if let Some(m) = active_metar {
         let mw = metar_w.clamp(0.0, 0.65);
-        // Low cloud cover measured directly by airport ceilometer (<= 6500 ft AGL -> low layer)
         let obs_low_pct = if m.ceiling_agl_ft.is_some_and(|ft| ft <= 6500) {
             m.sky_cover_pct.max(70.0)
         } else if m.sky_cover_pct <= 15.0 {
@@ -1448,17 +1605,14 @@ fn build_probabilistic_forecast(
         };
         low_q = fuse_quantile_with_sat(low_q, obs_low_pct, mw * 0.85, 5.0, 0.0, 100.0);
 
-        // If airport reports low ceiling or dense fog/mist, gate transmittance tightens; if clear & 10+ mi, opens!
-        let obs_gate_hint = if m.is_fog_or_mist || m.visibility_mi.is_some_and(|v| v < 2.0) {
-            14.0
+        // Domain-isolated gate hint: only tighten gate on local fog/low-ceiling/precip (never erase distant offshore wall)
+        if m.is_fog_or_mist || m.visibility_mi.is_some_and(|v| v < 2.0) {
+            gate_q = fuse_quantile_with_sat(gate_q, 14.0, mw * 0.55, 5.0, 2.0, 99.0);
         } else if m.ceiling_agl_ft.is_some_and(|ft| ft <= 3500) {
-            24.0
-        } else if m.sky_cover_pct <= 20.0 && m.visibility_mi.is_none_or(|v| v >= 8.0) {
-            86.0
-        } else {
-            gate_q[1]
-        };
-        gate_q = fuse_quantile_with_sat(gate_q, obs_gate_hint, mw * 0.55, 5.0, 2.0, 99.0);
+            gate_q = fuse_quantile_with_sat(gate_q, 24.0, mw * 0.45, 5.0, 2.0, 99.0);
+        } else if m.is_active_precip {
+            gate_q = fuse_quantile_with_sat(gate_q, 20.0, mw * 0.40, 5.0, 2.0, 99.0);
+        }
 
         // Fuse airport visibility / fog codes into scene fog density
         let metar_fog = if m.is_fog_or_mist {
@@ -1484,26 +1638,54 @@ fn build_probabilistic_forecast(
         metar_ceiling_asl_m = m.ceiling_asl_m;
     }
 
+    // Apply embedded OOS Huber-logit conformal calibration to the horizon gate distribution
+    // when non-storm and no live satellite is already dominating the short-term nowcast.
+    if !precip_lock && sat_w < 0.35 {
+        let cal = crate::calibration::calibrate_transmittance(
+            gate_q[0] as f64,
+            gate_q[1] as f64,
+            gate_q[2] as f64,
+            low_q[1] as f64,
+            mid_q[1] as f64,
+            high_q[1] as f64,
+            is_coastal,
+            3.0,
+            1.0,
+        );
+        // Gentle blend toward OOS calibrated gate so physical raycast/GOES signal stays primary
+        let cal_w = (1.0 - sat_w / 0.35) * 0.40;
+        let p50_c = gate_q[1] * (1.0 - cal_w) + cal.p50_pct * cal_w;
+        let p10_c = (gate_q[0] * (1.0 - cal_w) + cal.p10_pct * cal_w).min(p50_c);
+        let p90_c = (gate_q[2] * (1.0 - cal_w) + cal.p90_pct * cal_w).max(p50_c);
+        gate_q = [p10_c.clamp(1.0, 99.0), p50_c.clamp(1.0, 99.0), p90_c.clamp(1.0, 99.0)];
+    }
+
+    // Soften comonotonic worst-tail stacking on P10 (prevents multiplying five simultaneous 10%-tail penalties)
+    let p10_mid = mid_q[1] + (mid_q[2] - mid_q[1]) * 0.78;
+    let p10_high = high_q[1] + (high_q[2] - high_q[1]) * 0.72;
+    let p10_prec = prec_q[1] + (prec_q[2] - prec_q[1]) * 0.82;
+
     // P10 (Pessimistic 10th percentile for photography light)
     let (visual_p10, pk10) = synthesize_continuous_visual_state(
         surface,
         target_elev_m,
         low_q[2],
-        mid_q[2],
-        high_q[2],
-        prec_q[2],
-        (snow_cm as f32) * 1.25,
+        p10_mid,
+        p10_high,
+        p10_prec,
+        (snow_cm as f32) * 1.15,
         ground_snow_m,
-        (surface.precip_prob_pct as f32 + 12.0 * (1.0 - sat_w * 0.4)).clamp(0.0, 100.0),
+        (surface.precip_prob_pct as f32 + 10.0 * (1.0 - sat_w * 0.4)).clamp(0.0, 100.0),
         gate_q[0],
         snow_line_m,
         wind_east_ms,
         wind_north_ms,
-        (aod_550 * 1.25).min(1.8),
-        sky_fire_score * 0.45,
+        (aod_550 * 1.15).min(1.8),
+        sky_fire_score * 0.55,
         beam_rgb,
-        (fused_fog_density * 1.25).min(0.92),
+        (fused_fog_density * 1.15).min(0.92),
         metar_ceiling_asl_m,
+        inversion_top_m,
         is_thunder,
     );
 
@@ -1527,29 +1709,40 @@ fn build_probabilistic_forecast(
         beam_rgb,
         fused_fog_density,
         metar_ceiling_asl_m,
+        inversion_top_m,
         is_thunder,
     );
 
-    // P90 (Optimistic 90th percentile for photography light)
+    // P90 (Optimistic 90th percentile for photography light).
+    // For high cirrus canvas, optimal fire sits around ~50-65%: pick whichever of `[high_q[0], high_q[2]]`
+    // moves closer to optimal cirrus canvas (fixes the dead `high_q[1].max(high_q[0])` bug!).
+    let p90_high = if high_q[1] < 52.0 {
+        high_q[2].min(64.0).max(high_q[1])
+    } else if high_q[1] > 72.0 {
+        high_q[0].max(48.0).min(high_q[1])
+    } else {
+        high_q[1]
+    };
     let (visual_p90, pk90) = synthesize_continuous_visual_state(
         surface,
         target_elev_m,
         low_q[0],
         mid_q[0],
-        high_q[1].max(high_q[0]),
+        p90_high,
         prec_q[0],
         (snow_cm as f32) * 0.45,
         ground_snow_m,
-        (surface.precip_prob_pct as f32 - 18.0 * (1.0 - sat_w * 0.4)).clamp(0.0, 100.0),
+        (surface.precip_prob_pct as f32 - 15.0 * (1.0 - sat_w * 0.4)).clamp(0.0, 100.0),
         gate_q[2],
         snow_line_m,
         wind_east_ms,
         wind_north_ms,
-        (aod_550 * 0.85).max(0.04),
+        (aod_550 * 0.90).max(0.04),
         (sky_fire_score * 1.15).min(100.0),
         beam_rgb,
         (fused_fog_density * 0.65).clamp(0.0, 0.90),
         metar_ceiling_asl_m,
+        inversion_top_m,
         false,
     );
 
@@ -1557,9 +1750,9 @@ fn build_probabilistic_forecast(
         &visual_p10,
         pk10,
         low_q[2],
-        mid_q[2],
-        high_q[2],
-        (surface.precip_prob_pct as f32 + 12.0).min(100.0),
+        p10_mid,
+        p10_high,
+        (surface.precip_prob_pct as f32 + 10.0).min(100.0),
     );
     let raw_q50 = eval_with(
         &visual_p50,
@@ -1574,8 +1767,8 @@ fn build_probabilistic_forecast(
         pk90,
         low_q[0],
         mid_q[0],
-        high_q[1].max(high_q[0]),
-        (surface.precip_prob_pct as f32 - 18.0).max(0.0),
+        p90_high,
+        (surface.precip_prob_pct as f32 - 15.0).max(0.0),
     );
 
     let quality_p50 = raw_q50;
@@ -1752,15 +1945,25 @@ fn build_why_this_score(
     let clarity_pct = SmokeRegime::clarity_pct(aod_550, surface.pm2_5_ugm3, surface.visibility_m);
     let smoke_badge = smoke_regime.short_badge(aod_550, surface.pm2_5_ugm3, surface.us_aqi);
 
-    // Individual NWP model sunset/sunrise quality votes (HRRR / ECMWF / GFS / ICON)
+    // Individual NWP model sunset/sunrise quality votes
     let mut model_votes = Vec::with_capacity(consensus.model_names.len());
     for (idx, name) in consensus.model_names.iter().enumerate() {
         let short_name = if name.contains("HRRR") || name.contains("Best") {
             "HRRR"
+        } else if name.contains("NBM") {
+            "NBM"
+        } else if name.contains("NAM") {
+            "NAM"
+        } else if name.contains("AIFS") {
+            "AIFS"
         } else if name.contains("ECMWF") || name.contains("IFS") {
             "ECMWF"
         } else if name.contains("GFS") {
             "GFS"
+        } else if name.contains("HRDPS") || name.contains("GEM") {
+            "HRDPS"
+        } else if name.contains("MET") {
+            "MET"
         } else if name.contains("ICON") {
             "ICON"
         } else {
@@ -1957,10 +2160,7 @@ fn evaluate_sunset_quality(
     score += (high_canvas * 24.0 + mid_canvas * 18.0) * (0.20 + 0.80 * direct_trans);
     score += (sky_fire_score / 100.0).clamp(0.0, 1.0) * 8.0 * direct_trans;
 
-    // Aerosol / Wildfire Smoke physics:
-    // - Clean post-frontal air (AOD <= 0.14, RH < 78%) -> vivid crisp color (+7)
-    // - Light smoke (AOD 0.22..0.52) with open horizon gate -> crimson Mie scatter boost (+3..+8)
-    // - Moderate/Heavy smoke -> progressive mountain visibility washout (-7..-38)
+    // Smooth dust-aware aerosol / wildfire smoke physics (no cliff at AOD=0.52):
     let smoke_regime = SmokeRegime::classify(aod_550, surface.pm2_5_ugm3);
     match smoke_regime {
         SmokeRegime::Clean => {
@@ -1969,11 +2169,19 @@ fn evaluate_sunset_quality(
             }
         }
         SmokeRegime::LightCrimsonBoost => {
-            let delta = smoke_regime.burn_score_delta(aod_550, surface.pm2_5_ugm3) as f32;
+            let delta = SmokeRegime::burn_score_delta_with_dust(
+                aod_550,
+                surface.pm2_5_ugm3,
+                surface.dust_ugm3,
+            ) as f32;
             score += delta * (0.35 + 0.65 * direct_trans);
         }
         SmokeRegime::ModerateHaze | SmokeRegime::HeavySmoke => {
-            score += smoke_regime.burn_score_delta(aod_550, surface.pm2_5_ugm3) as f32;
+            score += SmokeRegime::burn_score_delta_with_dust(
+                aod_550,
+                surface.pm2_5_ugm3,
+                surface.dust_ugm3,
+            ) as f32;
         }
     }
 
@@ -1993,13 +2201,7 @@ fn evaluate_sunset_quality(
     }
 
     let final_sc = score.clamp(6.0, 98.0).round() as u8;
-    let grade = match final_sc {
-        86..=100 => SunsetQualityGrade::Spectacular,
-        74..=85 => SunsetQualityGrade::Great,
-        58..=73 => SunsetQualityGrade::Good,
-        35..=57 => SunsetQualityGrade::Fair,
-        _ => SunsetQualityGrade::Dud,
-    };
+    let grade = SunsetQualityGrade::from_score(final_sc);
 
     let summary = match grade {
         SunsetQualityGrade::Spectacular => format!(
@@ -2447,6 +2649,7 @@ mod tests {
             }],
             ceiling_agl_ft: Some(600),
             ceiling_asl_m: Some(187.0),
+            ceilometer_max_agl_ft: None,
             sky_cover_pct: 98.0,
             visibility_mi: Some(1.0),
             temp_c: Some(12.0),
@@ -2599,6 +2802,47 @@ mod tests {
             v.swing_warning.is_none(),
             "Unanimous 100% snowstorm must NEVER emit Boom-or-bust warning, got {:?}",
             v.swing_warning
+        );
+    }
+
+    #[test]
+    fn test_kalman_conflict_widening_pure_snow_and_quantile_order() {
+        // 1. Tight unanimous prior conflicting violently with observation MUST widen spread
+        let tight_prior = [84.0_f32, 90.0, 96.0];
+        let fused = fuse_quantile_with_sat(tight_prior, 12.0, 0.55, 5.0, 0.0, 100.0);
+        let prior_span = tight_prior[2] - tight_prior[0];
+        let post_span = fused[2] - fused[0];
+        assert!(
+            post_span > prior_span * 1.5,
+            "Violent model-vs-obs conflict must widen spread ({:.1} -> {:.1})",
+            prior_span,
+            post_span
+        );
+
+        // 2. Pure sub-freezing alpine snow must have zero liquid rain and strict p10 <= p50 <= p90
+        let cons = ModelConsensus {
+            model_names: vec!["HRRR".into(), "IFS".into()],
+            cloud_total_pcts: vec![95.0, 90.0],
+            cloud_low_pcts: vec![90.0, 85.0],
+            cloud_mid_pcts: vec![90.0, 85.0],
+            cloud_high_pcts: vec![60.0, 65.0],
+            precip_mm_vals: vec![2.5, 2.0],
+            spread_cloud_pct: 5.0,
+            ..Default::default()
+        };
+        let cold_snow = sample_point(73, 2.4, -6.0);
+        let v = synthesize_verdict(&cold_snow, 3100.0, None, None, &cons, None, None, Some(true), None, None);
+        assert!(
+            v.visual_state.rain_intensity < 1e-4,
+            "Pure -6°C alpine snow must not render liquid rain, got {}",
+            v.visual_state.rain_intensity
+        );
+        assert!(
+            v.light_p10_pct <= v.light_p50_pct && v.light_p50_pct <= v.light_p90_pct,
+            "Light quantiles must be strictly ordered: {:.1}/{:.1}/{:.1}",
+            v.light_p10_pct,
+            v.light_p50_pct,
+            v.light_p90_pct
         );
     }
 }

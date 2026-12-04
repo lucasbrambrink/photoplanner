@@ -14,8 +14,9 @@ clap.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 axum = "0.7"
-tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "time"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "time", "sync", "signal"] }
 tower-http = { version = "0.5", features = ["cors", "compression-gzip"] }
+pp-solar = { path = "../pp-solar" }
 pp-terrain = { path = "../pp-terrain" }
 pp-trails = { path = "../pp-trails" }
 pp-weather = { path = "../pp-weather" }

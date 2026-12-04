@@ -11,7 +11,6 @@ use chrono::{NaiveDate, TimeZone, Utc};
 use pp_solar::solar_position;
 use serde::{Deserialize, Serialize};
 use std::path::Path;
-use std::time::Duration;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum HuntPhase {
@@ -153,8 +152,8 @@ fn haversine_miles(lat1: f64, lon1: f64, lat2: f64, lon2: f64) -> f64 {
     let p2 = lat2.to_radians();
     let dp = (lat2 - lat1).to_radians();
     let dl = (lon2 - lon1).to_radians();
-    let a = (dp * 0.5).sin().powi(2) + p1.cos() * p2.cos() * (dl * 0.5).sin().powi(2);
-    2.0 * r_mi * a.sqrt().min(1.0).asin()
+    let a = ((dp * 0.5).sin().powi(2) + p1.cos() * p2.cos() * (dl * 0.5).sin().powi(2)).clamp(0.0, 1.0);
+    2.0 * r_mi * a.sqrt().asin()
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -168,50 +167,124 @@ fn score_spot_conditions(
     precip_mm: f64,
     snow_cm: f64,
     wind_kmh: f64,
-    pbl_m: f64,
+    pbl_top_asl_m: f64,
 ) -> (f64, String, String) {
     let total_c = (cloud_low.max(cloud_mid).max(cloud_high)).clamp(0.0, 100.0);
-    // 1. Coastal Cloud-Sea Breakout (ridge rises above marine stratus lid!)
-    if archetype == "coastal_ridge" && cloud_low >= 45.0 && elev_m > pbl_m * 0.85 && cloud_mid < 55.0 {
-        let mut s = 78.0 + (cloud_high * 0.16).min(14.0) - (precip_mm * 8.0);
-        if cloud_mid > 35.0 {
-            s -= 12.0;
-        }
-        return (
-            s.clamp(15.0, 96.0),
-            "Cloud-Sea Breakout".to_string(),
-            format!(
-                "Ridge ({:.0} ft) clears the marine stratus top (~{:.0} ft) with clean golden-hour light.",
-                elev_m * 3.28084,
-                pbl_m * 3.28084
-            ),
-        );
-    }
 
-    // 2. Active Storm / Inclement Weather
+    // 1. Check Active Storm / Inclement Weather FIRST so a coastal rainstorm is never called Cloud-Sea Breakout!
     if snow_cm >= 0.4 || precip_mm >= 1.5 || precip_prob >= 72.0 {
         let storm_break = cloud_low < 78.0 && cloud_mid < 80.0;
         if storm_break {
             return (
-                62.0,
+                (62.0 - (precip_mm * 3.5).min(14.0)).clamp(42.0, 64.0),
                 "Moody Storm-Break Shafts".to_string(),
-                "Passing showers/squalls with partial gaps — dramatic crepuscular shafts possible.".to_string(),
+                "Passing showers/squalls with partial gaps — dramatic crepuscular shafts possible."
+                    .to_string(),
             );
         }
-        let kind = if snow_cm >= 0.4 { "heavy alpine snow" } else { "steady rain & solid cloud deck" };
+        let kind = if snow_cm >= 0.4 {
+            "heavy alpine snow"
+        } else {
+            "steady rain & solid cloud deck"
+        };
         return (
             (28.0 - precip_mm * 3.0).clamp(8.0, 34.0),
             "Stormed Out".to_string(),
-            format!("Bust cause: {} ({:.0}% precip) blocks direct horizon beam.", kind, precip_prob),
+            format!(
+                "Bust cause: {} ({:.0}% precip) blocks direct horizon beam.",
+                kind, precip_prob
+            ),
         );
     }
 
-    // 3. Open-Horizon Cirrus Burner (high cirrus canvas + open low/mid horizon!)
-    if (25.0..=82.0).contains(&cloud_high) && cloud_low < 38.0 && cloud_mid < 42.0 {
-        let s = (80.0 + (1.0 - (cloud_high - 52.0).abs() / 45.0) * 14.0 - cloud_low * 0.25)
-            .clamp(58.0, 95.0);
+    // 2. Coastal Cloud-Sea Breakout (ridge rises above marine stratus top ASL with clean upper sky!)
+    let (clearance_pct_f32, _) = crate::calibration::calibrate_inversion_clearance_pct(
+        elev_m,
+        pbl_top_asl_m,
+        6.0,
+        false,
+    );
+    let clearance_pct = clearance_pct_f32 as f64;
+    if archetype == "coastal_ridge"
+        && cloud_low >= 45.0
+        && clearance_pct >= 58.0
+        && cloud_mid < 58.0
+    {
+        let clearance_bonus = ((clearance_pct - 55.0) / 45.0).clamp(0.0, 1.0) * 14.0;
+        let mid_pen = ((cloud_mid - 25.0).max(0.0) * 0.42).min(18.0);
+        let s = (70.0 + clearance_bonus + (cloud_high * 0.14).min(12.0) - mid_pen - precip_mm * 10.0)
+            .clamp(28.0, 96.0);
         return (
             s,
+            "Cloud-Sea Breakout".to_string(),
+            format!(
+                "Ridge ({:.0} ft) clears the marine stratus top (~{:.0} ft ASL, {:.0}% breakout odds).",
+                elev_m * 3.28084,
+                pbl_top_asl_m * 3.28084,
+                clearance_pct
+            ),
+        );
+    }
+
+    // 3. Smooth continuous scoring across cirrus fire, broken golden clouds, bluebird, and overcast
+    let high_canvas = if (20.0..=82.0).contains(&cloud_high) {
+        1.0 - ((cloud_high - 52.0).abs() / 42.0).clamp(0.0, 0.72)
+    } else if cloud_high > 82.0 {
+        0.48
+    } else {
+        (cloud_high / 20.0) * 0.42
+    };
+    let mid_canvas = if (15.0..=58.0).contains(&cloud_mid) {
+        1.0 - ((cloud_mid - 34.0).abs() / 34.0).clamp(0.0, 0.75)
+    } else if cloud_mid > 58.0 {
+        (1.0 - (cloud_mid - 58.0) / 45.0).clamp(0.05, 0.55)
+    } else {
+        (cloud_mid / 15.0) * 0.30
+    };
+    // Smooth low/mid blanket attenuation (eliminates the old 34-pt step cliff at cloud_low=74%)
+    let low_pen = ((cloud_low - 18.0).max(0.0) / 82.0).powf(1.25) * 44.0;
+    let mid_pen = ((cloud_mid - 50.0).max(0.0) / 50.0).powf(1.25) * 28.0;
+    let precip_pen = (precip_prob - 25.0).max(0.0) * 0.45 + precip_mm * 10.0;
+    let wind_pen = ((wind_kmh - 35.0).max(0.0) * 0.25).min(8.0);
+
+    let mut score = 60.0 + high_canvas * 24.0 + mid_canvas * 12.0 - low_pen - mid_pen - precip_pen - wind_pen;
+
+    // Bluebird clear sky: reliable crisp alpenglow (66-76) without step cliff
+    if total_c < 22.0 {
+        let phenom = if archetype == "desert_canyon" {
+            "Clean Sandstone Glow"
+        } else {
+            "Crisp Alpine Alpenglow"
+        };
+        let clear_s = (74.0 - wind_pen).clamp(54.0, 78.0);
+        return (
+            clear_s,
+            phenom.to_string(),
+            "Clear bluebird sky — razor-sharp direct alpenglow on rock faces, minimal sky color."
+                .to_string(),
+        );
+    }
+
+    if cloud_low >= 74.0 || cloud_mid >= 78.0 {
+        let cause = if archetype.starts_with("coastal") && elev_m < pbl_top_asl_m {
+            format!(
+                "Bust cause: immersed beneath marine fog deck ({:.0}% low cloud, top ~{:.0} ft ASL).",
+                cloud_low,
+                pbl_top_asl_m * 3.28084
+            )
+        } else {
+            format!(
+                "Bust cause: thick low/mid overcast ({:.0}%/{:.0}%) extinguishes direct sun.",
+                cloud_low, cloud_mid
+            )
+        };
+        score = score.clamp(12.0, 44.0);
+        return (score, "Flat Overcast".to_string(), cause);
+    }
+
+    if (25.0..=82.0).contains(&cloud_high) && cloud_low < 38.0 && cloud_mid < 42.0 {
+        return (
+            score.clamp(62.0, 95.0),
             "Cirrus Sky Burner".to_string(),
             format!(
                 "Ideal high cirrus canvas ({:.0}%) with clean low/mid horizon ({:.0}%/{:.0}%).",
@@ -220,39 +293,8 @@ fn score_spot_conditions(
         );
     }
 
-    // 4. Solid Low/Mid Overcast Bust
-    if cloud_low >= 74.0 || cloud_mid >= 78.0 {
-        let cause = if archetype.starts_with("coastal") && elev_m < pbl_m {
-            format!("Bust cause: immersed beneath marine fog deck ({:.0}% low cloud).", cloud_low)
-        } else {
-            format!("Bust cause: thick low/mid overcast ({:.0}%/{:.0}%) extinguishes direct sun.", cloud_low, cloud_mid)
-        };
-        return (
-            (38.0 - (total_c - 70.0) * 0.55).clamp(12.0, 42.0),
-            "Flat Overcast".to_string(),
-            cause,
-        );
-    }
-
-    // 5. Crisp Alpine Alpenglow / Sandstone Glow
-    if total_c < 22.0 {
-        let phenom = if archetype == "desert_canyon" {
-            "Clean Sandstone Glow"
-        } else {
-            "Crisp Alpine Alpenglow"
-        };
-        let wind_pen = if wind_kmh > 40.0 { 6.0_f64 } else { 0.0_f64 };
-        return (
-            (74.0_f64 - wind_pen).clamp(52.0, 78.0),
-            phenom.to_string(),
-            "Clear bluebird sky — razor-sharp direct alpenglow on rock faces, minimal sky color.".to_string(),
-        );
-    }
-
-    // 6. Mixed Sculpted Clouds (Partly Cloudy Golden Hour)
-    let score = (72.0 - cloud_low * 0.22 - cloud_mid * 0.16 + cloud_high * 0.14).clamp(44.0, 86.0);
     (
-        score,
+        score.clamp(38.0, 86.0),
         "Sculpted Golden Clouds".to_string(),
         format!(
             "Broken cloud layers ({:.0}% low / {:.0}% mid / {:.0}% high) offer patchy warm spotlights.",
@@ -270,6 +312,9 @@ pub fn run_regional_light_hunt(
     phase: HuntPhase,
     cache_dir: &Path,
 ) -> Result<RegionalHuntReport> {
+    if cache::validate_iso_date(date_str).is_none() {
+        return Err(anyhow!("Invalid ISO date '{}'", date_str));
+    }
     let t0 = std::time::Instant::now();
     let (scope_label, mut candidates): (String, Vec<(&CatalogSpot, f64)>) = match scope {
         HuntScope::Region(reg) => {
@@ -287,27 +332,31 @@ pub fn run_regional_light_hunt(
                 .filter(|(_, d)| *d <= rad as f64)
                 .collect();
             if list.is_empty() {
-                // Always return nearest 6 spots nationwide if user is far from catalog hubs
                 let mut all: Vec<(&CatalogSpot, f64)> = REGIONAL_CATALOG
                     .iter()
                     .map(|s| (s, haversine_miles(origin_lat, origin_lon, s.lat, s.lon)))
                     .collect();
-                all.sort_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal));
+                all.sort_by(|a, b| a.1.total_cmp(&b.1));
                 all.truncate(6);
                 list = all;
             }
             (format!("Within {} mi", rad), list)
         }
     };
-    candidates.sort_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal));
+    candidates.sort_by(|a, b| a.1.total_cmp(&b.1));
     candidates.truncate(12);
 
     let scope_key = match scope {
         HuntScope::Region(r) => format!("reg_{}", r.code()),
         HuntScope::RadiusMiles(m) => format!("rad_{}_{:.1}_{:.1}", m, origin_lat, origin_lon),
     };
-    let cache_key = format!("hunt_v2_{}_{}_{}", scope_key, date_str, phase.label());
-    if let Some(cached) = cache::get_json::<RegionalHuntReport>(cache_dir, &cache_key, 1200) {
+    let cache_key = format!("hunt_v3_{}_{}_{}", scope_key, date_str, phase.label());
+    if let Some(mut cached) = cache::get_json::<RegionalHuntReport>(cache_dir, &cache_key, 1200) {
+        // Recompute caller-specific `distance_miles` on shared Region cache hits!
+        for sp in &mut cached.spots {
+            let d = haversine_miles(origin_lat, origin_lon, sp.lat, sp.lon);
+            sp.distance_miles = (d * 10.0).round() / 10.0;
+        }
         return Ok(cached);
     }
 
@@ -322,31 +371,18 @@ pub fn run_regional_light_hunt(
         .collect::<Vec<_>>()
         .join(",");
 
-    let base = if let Ok(k) = std::env::var("OPEN_METEO_API_KEY") {
-        let kt = k.trim();
-        if !kt.is_empty() {
-            format!("https://customer-api.open-meteo.com/v1/forecast?apikey={}&", kt)
-        } else {
-            "https://api.open-meteo.com/v1/forecast?".to_string()
-        }
-    } else {
-        "https://api.open-meteo.com/v1/forecast?".to_string()
-    };
-
+    let (base_url, api_key_q) = crate::open_meteo::open_meteo_base_url()?;
     let url = format!(
-        "{}latitude={}&longitude={}&hourly=temperature_2m,cloud_cover,cloud_cover_low,cloud_cover_mid,cloud_cover_high,precipitation_probability,precipitation,snowfall,weather_code,wind_speed_10m,boundary_layer_height&start_date={}&end_date={}&timezone=auto",
-        base, lats_csv, lons_csv, date_str, date_str
+        "{}?latitude={}&longitude={}&hourly=temperature_2m,cloud_cover,cloud_cover_low,cloud_cover_mid,cloud_cover_high,precipitation_probability,precipitation,snowfall,weather_code,wind_speed_10m,boundary_layer_height&start_date={}&end_date={}&timezone=auto{}",
+        base_url, lats_csv, lons_csv, date_str, date_str, api_key_q
     );
 
-    let agent = ureq::AgentBuilder::new()
-        .timeout_connect(Duration::from_secs(5))
-        .timeout_read(Duration::from_secs(10))
-        .build();
-    let json: serde_json::Value = agent
+    let resp = cache::http_client()
         .get(&url)
         .call()
-        .map_err(|e| anyhow!("Regional hunt fetch failed: {}", e))?
-        .into_json()
+        .map_err(|e| anyhow!("Regional hunt fetch failed: {}", cache::redact_secrets(&e.to_string())))?;
+    let bytes = cache::read_bounded(resp.into_reader(), 4 * 1024 * 1024)?;
+    let json: serde_json::Value = serde_json::from_slice(&bytes)
         .map_err(|e| anyhow!("Regional hunt JSON error: {}", e))?;
 
     let items: Vec<&serde_json::Value> = if let Some(arr) = json.as_array() {
@@ -383,22 +419,33 @@ pub fn run_regional_light_hunt(
             .get("utc_offset_seconds")
             .and_then(|v| v.as_i64())
             .unwrap_or(-28_800);
+        // Open-Meteo `boundary_layer_height` is AGL above model surface elevation (`elevation`)
+        let model_sfc_elev_m = item
+            .get("elevation")
+            .and_then(|v| v.as_f64())
+            .unwrap_or(0.0)
+            .max(0.0);
 
-        // Find exact local Sunrise or Sunset hour for this spot on `date_str`
-        let search_range = match phase {
-            HuntPhase::Sunrise => 5..=9,
-            HuntPhase::Sunset => 16..=21,
-        };
+        // Full 0..24h solar scan distinguishing rising (Sunrise) vs setting (Sunset) across all latitudes!
         let mut best_hr = match phase {
             HuntPhase::Sunrise => 7usize,
             HuntPhase::Sunset => 17usize,
         };
         let mut best_el_err = f64::INFINITY;
-        for h in search_range {
+        for h in 0usize..24usize {
             let utc_dt = Utc.from_utc_datetime(&naive.and_hms_opt(0, 0, 0).unwrap())
                 + chrono::Duration::seconds((h as i64) * 3600 + 1800 - utc_off);
-            let sp = solar_position(spec.lat, spec.lon, utc_dt);
-            let err = (sp.apparent_elevation_deg - 2.5).abs();
+            let sp0 = solar_position(spec.lat, spec.lon, utc_dt);
+            let sp1 = solar_position(spec.lat, spec.lon, utc_dt + chrono::Duration::minutes(15));
+            let rising = sp1.apparent_elevation_deg >= sp0.apparent_elevation_deg;
+            let phase_ok = match phase {
+                HuntPhase::Sunrise => rising,
+                HuntPhase::Sunset => !rising,
+            };
+            if !phase_ok {
+                continue;
+            }
+            let err = (sp0.apparent_elevation_deg - 2.5).abs();
             if err < best_el_err {
                 best_el_err = err;
                 best_hr = h;
@@ -414,7 +461,16 @@ pub fn run_regional_light_hunt(
         let pmm = arr_f(h_obj, "precipitation", best_hr, 0.0);
         let snow = arr_f(h_obj, "snowfall", best_hr, 0.0);
         let wind_kmh = arr_f(h_obj, "wind_speed_10m", best_hr, 10.0);
-        let pbl_m = arr_f(h_obj, "boundary_layer_height", best_hr, 900.0);
+        let pbl_agl_m = arr_f(h_obj, "boundary_layer_height", best_hr, 550.0);
+        // Convert model PBL AGL -> physical marine/valley inversion top ASL!
+        // For coastal ridges, marine stratus sits over the adjacent sea surface (`0..250 m` base),
+        // not perched atop the mountain grid elevation.
+        let pbl_base_asl = if spec.archetype.starts_with("coastal") {
+            model_sfc_elev_m.min(200.0)
+        } else {
+            model_sfc_elev_m
+        };
+        let pbl_top_asl_m = (pbl_base_asl + pbl_agl_m).clamp(120.0, 4500.0);
         let wmo = arr_i(h_obj, "weather_code", best_hr, 0);
         let (icon, _, _) = wmo_weather_label(wmo);
 
@@ -428,7 +484,7 @@ pub fn run_regional_light_hunt(
             pmm,
             snow,
             wind_kmh,
-            pbl_m,
+            pbl_top_asl_m,
         );
 
         spots.push(RegionalHuntSpot {
@@ -454,11 +510,7 @@ pub fn run_regional_light_hunt(
         });
     }
 
-    spots.sort_by(|a, b| {
-        b.score
-            .partial_cmp(&a.score)
-            .unwrap_or(std::cmp::Ordering::Equal)
-    });
+    spots.sort_by(|a, b| b.score.total_cmp(&a.score));
 
     let report = RegionalHuntReport {
         date_str: date_str.to_string(),
@@ -482,5 +534,9 @@ mod tests {
 
         let (s2, p2, cause) = score_spot_conditions("alpine_peak", 2600.0, 95.0, 92.0, 85.0, 90.0, 4.5, 3.0, 25.0, 1200.0);
         assert!(s2 < 35.0 && p2 == "Stormed Out" && cause.contains("Bust cause"));
+
+        // Active coastal rainstorm MUST be Stormed Out, NEVER Cloud-Sea Breakout!
+        let (s3, p3, _) = score_spot_conditions("coastal_ridge", 784.0, 92.0, 88.0, 80.0, 90.0, 4.0, 0.0, 35.0, 420.0);
+        assert!(s3 < 35.0 && p3 == "Stormed Out", "Got {} ({})", s3, p3);
     }
 }

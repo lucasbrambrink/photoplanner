@@ -18,7 +18,6 @@ use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::Path;
-use std::time::Duration;
 
 pub const HRRR_NX: usize = 1799;
 pub const HRRR_NY: usize = 1059;
@@ -85,260 +84,10 @@ pub fn sundqvist_rh_cf(rh_pct: f64, rh_crit: f64) -> f64 {
     (1.0 - frac.sqrt()).clamp(0.0, 1.0)
 }
 
-#[inline]
-fn read_be_u16(b: &[u8], off: usize) -> u16 {
-    u16::from_be_bytes([b[off], b[off + 1]])
-}
-
-#[inline]
-fn read_be_u32(b: &[u8], off: usize) -> u32 {
-    u32::from_be_bytes([b[off], b[off + 1], b[off + 2], b[off + 3]])
-}
-
-#[inline]
-fn read_be_f32(b: &[u8], off: usize) -> f32 {
-    f32::from_be_bytes([b[off], b[off + 1], b[off + 2], b[off + 3]])
-}
-
-#[inline]
-fn read_sign_mag_i16(b: &[u8], off: usize) -> i32 {
-    let raw = read_be_u16(b, off);
-    if (raw & 0x8000) != 0 {
-        -((raw & 0x7FFF) as i32)
-    } else {
-        raw as i32
-    }
-}
-
-#[inline]
-fn unpack_bits_u64(data: &[u8], bit_offset: usize, width: usize) -> u64 {
-    if width == 0 {
-        return 0;
-    }
-    let byte_idx = bit_offset >> 3;
-    let bit_in_byte = bit_offset & 7;
-    let mut word: u64 = 0;
-    for k in 0..8 {
-        let byte = data.get(byte_idx + k).copied().unwrap_or(0) as u64;
-        word = (word << 8) | byte;
-    }
-    let shift = 64 - bit_in_byte - width;
-    let mask = if width >= 64 { u64::MAX } else { (1u64 << width) - 1 };
-    (word >> shift) & mask
-}
-
-/// Decodes a single GRIB2 message (`DRT=5.0`, `5.2`, `5.3` + Section 6 bitmap) into `(nx, ny, values)`.
+/// Decodes a single GRIB2 message (`DRT=5.0`, `5.2`, `5.3`, `5.4`, `5.41`, `5.42` + Section 6 bitmap)
+/// into `(nx, ny, values)` via the unified pure-Rust decoder in `grib2_common`.
 pub fn decode_grib2_message(buf: &[u8]) -> Result<(usize, usize, Vec<f32>)> {
-    if buf.len() < 32 || &buf[0..4] != b"GRIB" {
-        return Err(anyhow!("Invalid GRIB2 header"));
-    }
-
-    let mut pos = 16usize;
-    let mut nx = HRRR_NX;
-    let mut ny = HRRR_NY;
-    let mut drt = 0u16;
-    let mut s5: &[u8] = &[];
-    let mut s6: &[u8] = &[];
-    let mut s7: &[u8] = &[];
-
-    while pos + 4 <= buf.len() {
-        if &buf[pos..pos + 4] == b"7777" {
-            break;
-        }
-        let slen = read_be_u32(buf, pos) as usize;
-        if slen < 5 || pos + slen > buf.len() {
-            break;
-        }
-        let sec = buf[pos + 4];
-        let body = &buf[pos + 5..pos + slen];
-        match sec {
-            3 if body.len() >= 33 => {
-                nx = read_be_u32(body, 25) as usize;
-                ny = read_be_u32(body, 29) as usize;
-            }
-            5 if body.len() >= 15 => {
-                drt = read_be_u16(body, 4);
-                s5 = body;
-            }
-            6 => s6 = body,
-            7 => s7 = body,
-            _ => {}
-        }
-        pos += slen;
-    }
-
-    if s5.len() < 15 {
-        return Err(anyhow!("Missing GRIB2 Section 5"));
-    }
-
-    let npts_pack = read_be_u32(s5, 0) as usize;
-    let ref_f = read_be_f32(s5, 6) as f64;
-    let bscale = read_sign_mag_i16(s5, 10);
-    let dscale = read_sign_mag_i16(s5, 12);
-    let nbits = s5[14] as usize;
-    let dec_factor = 10.0_f64.powi(dscale);
-    let bin_factor = 2.0_f64.powi(bscale);
-
-    let vals: Vec<f32> = if drt == 0 {
-        if nbits == 0 || s7.is_empty() {
-            vec![(ref_f / dec_factor) as f32; npts_pack]
-        } else {
-            let mut out = Vec::with_capacity(npts_pack);
-            for i in 0..npts_pack {
-                let raw = unpack_bits_u64(s7, i * nbits, nbits) as f64;
-                out.push(((ref_f + raw * bin_factor) / dec_factor) as f32);
-            }
-            out
-        }
-    } else if (drt == 2 || drt == 3) && s5.len() >= 42 {
-        let ng = read_be_u32(s5, 26) as usize;
-        let ref_gw = s5[30] as usize;
-        let wid_bits = s5[31] as usize;
-        let ref_gl = read_be_u32(s5, 32) as usize;
-        let len_inc = s5[36] as usize;
-        let true_last_len = read_be_u32(s5, 37) as usize;
-        let len_bits = s5[41] as usize;
-        let order = if drt == 3 && s5.len() > 43 { s5[42] as usize } else { 0 };
-        let extra_oct = if drt == 3 && s5.len() > 43 { s5[43] as usize } else { 0 };
-
-        let mut pos_b = 0usize;
-        let mut init_vals = Vec::with_capacity(order);
-        let mut gmin: i64 = 0;
-
-        if drt == 3 && extra_oct > 0 && extra_oct <= 8 && s7.len() >= (order + 1) * extra_oct {
-            let sign_bit = 1u64 << (8 * extra_oct - 1);
-            let mag_mask = sign_bit - 1;
-            let read_sm = |chunk: &[u8]| -> i64 {
-                let mut v = 0u64;
-                for &byte in chunk {
-                    v = (v << 8) | (byte as u64);
-                }
-                if (v & sign_bit) != 0 {
-                    -((v & mag_mask) as i64)
-                } else {
-                    v as i64
-                }
-            };
-            for _ in 0..order {
-                init_vals.push(read_sm(&s7[pos_b..pos_b + extra_oct]));
-                pos_b += extra_oct;
-            }
-            gmin = read_sm(&s7[pos_b..pos_b + extra_oct]);
-            pos_b += extra_oct;
-        }
-
-        if ng == 0 || s7.len() <= pos_b {
-            vec![(ref_f / dec_factor) as f32; npts_pack]
-        } else {
-            let mut bit_cur = pos_b * 8;
-            let mut grefs = Vec::with_capacity(ng);
-            for i in 0..ng {
-                grefs.push(if nbits > 0 {
-                    unpack_bits_u64(s7, bit_cur + i * nbits, nbits) as i64
-                } else {
-                    0
-                });
-            }
-            bit_cur = (bit_cur + ng * nbits).div_ceil(8) * 8;
-
-            let mut gwids = Vec::with_capacity(ng);
-            for i in 0..ng {
-                let w = if wid_bits > 0 {
-                    unpack_bits_u64(s7, bit_cur + i * wid_bits, wid_bits) as usize
-                } else {
-                    0
-                };
-                gwids.push(ref_gw + w);
-            }
-            bit_cur = (bit_cur + ng * wid_bits).div_ceil(8) * 8;
-
-            let mut glens = Vec::with_capacity(ng);
-            let mut total_pts = 0usize;
-            for i in 0..ng {
-                let l = if i + 1 == ng {
-                    true_last_len
-                } else {
-                    ref_gl
-                        + len_inc
-                            * if len_bits > 0 {
-                                unpack_bits_u64(s7, bit_cur + i * len_bits, len_bits) as usize
-                            } else {
-                                0
-                            }
-                };
-                total_pts += l;
-                glens.push(l);
-            }
-            bit_cur = (bit_cur + ng * len_bits).div_ceil(8) * 8;
-
-            let mut out_int = Vec::with_capacity(total_pts);
-            for g in 0..ng {
-                let gref = grefs[g];
-                let w = gwids[g];
-                let l = glens[g];
-                if w == 0 {
-                    for _ in 0..l {
-                        out_int.push(gref);
-                    }
-                } else {
-                    for _ in 0..l {
-                        let dv = unpack_bits_u64(s7, bit_cur, w) as i64;
-                        bit_cur += w;
-                        out_int.push(gref + dv);
-                    }
-                }
-            }
-
-            if drt == 3 && order == 1 && !init_vals.is_empty() && !out_int.is_empty() {
-                let mut acc = init_vals[0];
-                out_int[0] = acc;
-                for v in out_int.iter_mut().skip(1) {
-                    acc += *v + gmin;
-                    *v = acc;
-                }
-            } else if drt == 3 && order == 2 && init_vals.len() >= 2 && out_int.len() >= 2 {
-                let mut prev2 = init_vals[0];
-                let mut prev1 = init_vals[1];
-                out_int[0] = prev2;
-                out_int[1] = prev1;
-                for v in out_int.iter_mut().skip(2) {
-                    let next = (*v + gmin) + 2 * prev1 - prev2;
-                    *v = next;
-                    prev2 = prev1;
-                    prev1 = next;
-                }
-            }
-
-            out_int
-                .into_iter()
-                .map(|iv| ((ref_f + (iv as f64) * bin_factor) / dec_factor) as f32)
-                .collect()
-        }
-    } else {
-        return Err(anyhow!("Unsupported GRIB2 DRT {}", drt));
-    };
-
-    let total_grid = nx * ny;
-    if !s6.is_empty() && s6[0] == 0 && s6.len() > 1 {
-        let bmp = &s6[1..];
-        let mut full = vec![f32::NAN; total_grid];
-        let mut vi = 0usize;
-        for (idx, slot) in full.iter_mut().enumerate().take(total_grid) {
-            let byte = bmp.get(idx >> 3).copied().unwrap_or(0);
-            let mask = 0x80u8 >> (idx & 7);
-            if (byte & mask) != 0 && vi < vals.len() {
-                *slot = vals[vi];
-                vi += 1;
-            }
-        }
-        Ok((nx, ny, full))
-    } else if vals.len() >= total_grid {
-        Ok((nx, ny, vals[..total_grid].to_vec()))
-    } else {
-        let mut full = vec![f32::NAN; total_grid];
-        full[..vals.len()].copy_from_slice(&vals);
-        Ok((nx, ny, full))
-    }
+    crate::grib2_common::decode_grib2_message(buf)
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -380,48 +129,6 @@ pub struct HrrrBracketResult {
     pub center: HrrrCorridorResult,
     pub prev: Option<HrrrCorridorResult>,
     pub next: Option<HrrrCorridorResult>,
-}
-
-fn http_agent() -> ureq::Agent {
-    static AGENT: std::sync::OnceLock<ureq::Agent> = std::sync::OnceLock::new();
-    AGENT
-        .get_or_init(|| {
-            ureq::AgentBuilder::new()
-                .timeout_connect(Duration::from_secs(3))
-                .timeout_read(Duration::from_secs(6))
-                .build()
-        })
-        .clone()
-}
-
-struct IdxEntry {
-    start: u64,
-    end: Option<u64>,
-    var: String,
-    level: String,
-}
-
-fn parse_idx(text: &str) -> Vec<IdxEntry> {
-    let mut raw: Vec<(u64, String, String)> = Vec::new();
-    for line in text.lines() {
-        let parts: Vec<&str> = line.split(':').collect();
-        if parts.len() >= 5 {
-            if let Ok(off) = parts[1].trim().parse::<u64>() {
-                raw.push((off, parts[3].trim().to_string(), parts[4].trim().to_string()));
-            }
-        }
-    }
-    let mut out = Vec::with_capacity(raw.len());
-    for i in 0..raw.len() {
-        let end = raw.get(i + 1).map(|(next_off, _, _)| next_off.saturating_sub(1));
-        out.push(IdxEntry {
-            start: raw[i].0,
-            end,
-            var: raw[i].1.clone(),
-            level: raw[i].2.clone(),
-        });
-    }
-    out
 }
 
 fn encode_base64(bytes: &[u8]) -> String {
@@ -506,7 +213,6 @@ fn build_hybrid_grid_2d(
     };
 
     let has_prs = !prs_fields.is_empty();
-    let m_per_lon = meters_per_deg_lon(origin_lat).max(100.0);
 
     // Pre-build pressure level key strings once outside the spatial loop
     let prs_keys: Vec<(u32, String, String, String, String, String)> = PRS_LEVELS_MB
@@ -536,6 +242,8 @@ fn build_hybrid_grid_2d(
             let frac_y = (row as f64 + 0.5) / grid_size as f64;
             let north_m = -half + frac_y * span_m;
             let lat = origin_lat + north_m / METERS_PER_DEG_LAT;
+            // Compute meters/deg longitude per row (eliminates ~23 km E-W distortion on 760 km far grid!)
+            let m_per_lon = meters_per_deg_lon(lat).max(100.0);
 
             for col in 0..grid_size {
                 let frac_x = (col as f64 + 0.5) / grid_size as f64;
@@ -574,15 +282,22 @@ fn build_hybrid_grid_2d(
                 };
                 let bl_tau = (bl_cf * (4.5 + tcolw * 14.0)).clamp(0.0, 30.0);
 
-                let mut inv_k: f64 = if sfc_h < 900.0 && bl_cf > 0.25 && (tmp2 - dpt2) < 4.0 { 4.8 } else { 1.0 };
+                // Only use heuristic coastal inversion fallback when wrfprs sounding is absent!
+                let mut inv_k: f64 = if !has_prs && sfc_h < 900.0 && bl_cf > 0.25 && (tmp2 - dpt2) < 4.0 {
+                    4.2
+                } else {
+                    0.0
+                };
                 let mut slab_cf = [0.0_f64; FREE_TROPO_LAYERS];
                 let mut slab_tau = [0.0_f64; FREE_TROPO_LAYERS];
+                let mut slab_hit = [false; FREE_TROPO_LAYERS];
 
                 if has_prs {
                     let mut max_warm_aloft = tmp2;
                     for (mb, kh, kt, krh, kclmr, kci) in &prs_keys {
                         let h_m = sample_map(prs_fields, kh, fi, fj, f64::NAN);
-                        if !h_m.is_finite() || h_m < sfc_h + 30.0 {
+                        // Mask subterranean pressure levels (h_m < sfc_h + 40m)
+                        if !h_m.is_finite() || h_m < sfc_h + 40.0 {
                             continue;
                         }
                         let t_k = sample_map(prs_fields, kt, fi, fj, tmp2 - 0.0065 * (h_m - sfc_h).max(0.0));
@@ -597,18 +312,31 @@ fn build_hybrid_grid_2d(
                         let cf_rh = sundqvist_rh_cf(rh, rh_crit);
                         let cf_hydro = ((clmr * 6500.0) + (cimixr * 16000.0)).clamp(0.0, 1.0);
                         let cf_lvl = cf_rh.max(cf_hydro);
-                        let tau_lvl = (clmr * 26000.0 + cimixr * 9500.0 + cf_rh * if *mb >= 600 { 2.2 } else { 0.85 }).clamp(0.0, 24.0);
+                        let rho_ratio = (*mb as f64 / 1000.0).clamp(0.22, 1.0);
 
                         for l in 0..FREE_TROPO_LAYERS {
                             let z0 = FREE_TROPO_LAYER_EDGES_M[l];
                             let z1 = FREE_TROPO_LAYER_EDGES_M[l + 1];
-                            if h_m >= z0 - 250.0 && h_m <= z1 + 250.0 {
+                            if h_m >= z0 - 300.0 && h_m <= z1 + 300.0 {
+                                let dz_km = ((z1 - z0) / 1000.0).max(0.5);
+                                let tau_lvl = ((clmr * 28_000.0 + cimixr * 11_000.0) * rho_ratio * dz_km
+                                    + cf_rh * if *mb >= 600 { 2.0 } else { 0.85 })
+                                    .clamp(0.0, 24.0);
                                 slab_cf[l] = slab_cf[l].max(cf_lvl);
                                 slab_tau[l] = slab_tau[l].max(tau_lvl);
+                                slab_hit[l] = true;
                             }
                         }
                     }
-                    inv_k = inv_k.max((max_warm_aloft - tmp2).clamp(0.0, 14.0));
+                    inv_k = (max_warm_aloft - tmp2).clamp(0.0, 14.0);
+
+                    for l in 1..(FREE_TROPO_LAYERS - 1) {
+                        if !slab_hit[l] && slab_hit[l - 1] && slab_hit[l + 1] {
+                            slab_cf[l] = 0.5 * (slab_cf[l - 1] + slab_cf[l + 1]);
+                            slab_tau[l] = 0.5 * (slab_tau[l - 1] + slab_tau[l + 1]);
+                            slab_hit[l] = true;
+                        }
+                    }
                 }
 
                 for l in 0..FREE_TROPO_LAYERS {
@@ -620,12 +348,12 @@ fn build_hybrid_grid_2d(
                     } else {
                         (hcdc, hcdc * (0.9 + tcoli * 4.5))
                     };
-                    let final_cf = if has_prs {
+                    let final_cf = if has_prs && slab_hit[l] {
                         (0.72 * slab_cf[l] + 0.28 * col_cf).max(slab_cf[l] * 0.90)
                     } else {
                         col_cf
                     };
-                    let final_tau = if has_prs {
+                    let final_tau = if has_prs && slab_hit[l] {
                         slab_tau[l].max(col_tau * 0.45)
                     } else {
                         col_tau
@@ -673,95 +401,41 @@ fn build_hybrid_grid_2d(
     }
 }
 
-/// Coalesces adjacent/nearby GRIB2 byte ranges (within `384 KB` gap, capped at `8 MB` per chunk)
-/// and fetches them concurrently through a shared HTTP keep-alive `ureq::Agent` pool!
+/// Fetches coalesced byte ranges via `grib2_common::fetch_grib2_ranges_parallel` (strict HTTP 206,
+/// shared-offset sub-messages, and prefix matching for HRRR `"entire atmosphere (considered as a single layer)"`).
 fn fetch_byte_ranges_parallel(
     grib_url: &str,
-    entries: &[IdxEntry],
+    entries: &[crate::grib2_common::IdxEntry],
     wanted: &[(String, String)],
 ) -> HashMap<String, (usize, usize, Vec<f32>)> {
-    let mut targets: Vec<(String, u64, Option<u64>)> = Vec::new();
+    let mut specs = Vec::new();
     for (w_var, w_lvl) in wanted {
-        if let Some(e) = entries.iter().find(|e| e.var == *w_var && e.level == *w_lvl) {
-            targets.push((format!("{}:{}", w_var, w_lvl), e.start, e.end));
-        }
-    }
-    if targets.is_empty() {
-        return HashMap::new();
-    }
-    targets.sort_by_key(|(_, start, _)| *start);
-
-    // Group nearby ranges into coalesced HTTP Range chunks (dramatically cuts TLS/RTT overhead!)
-    const MAX_GAP_BYTES: u64 = 384 * 1024;
-    const MAX_CHUNK_BYTES: u64 = 8 * 1024 * 1024;
-    struct Chunk {
-        start: u64,
-        end: Option<u64>,
-        items: Vec<(String, u64, Option<u64>)>,
-    }
-    let mut chunks: Vec<Chunk> = Vec::new();
-    for item in targets {
-        let can_merge = if let Some(last) = chunks.last() {
-            match (last.end, item.2) {
-                (Some(le), Some(ie)) => {
-                    item.1 <= le.saturating_add(MAX_GAP_BYTES)
-                        && ie.saturating_sub(last.start) <= MAX_CHUNK_BYTES
-                }
-                _ => false,
-            }
-        } else {
-            false
-        };
-        if can_merge {
-            let last = chunks.last_mut().unwrap();
-            last.end = item.2;
-            last.items.push(item);
-        } else {
-            chunks.push(Chunk {
-                start: item.1,
-                end: item.2,
-                items: vec![item],
+        let key = format!("{}:{}", w_var, w_lvl);
+        let w_lvl_lo = w_lvl.to_ascii_lowercase();
+        let found = entries
+            .iter()
+            .find(|e| e.var == *w_var && e.level.eq_ignore_ascii_case(w_lvl))
+            .or_else(|| {
+                entries.iter().find(|e| {
+                    e.var == *w_var && e.level.to_ascii_lowercase().starts_with(&w_lvl_lo)
+                })
+            });
+        if let Some(e) = found {
+            specs.push(crate::grib2_common::ByteRangeSpec {
+                key,
+                start: e.start,
+                end: e.end,
+                sub_index: e.sub_index,
             });
         }
     }
-
-    // Shared keep-alive connection pool across all parallel workers
-    let shared_agent = http_agent();
-    chunks
-        .into_par_iter()
-        .flat_map(|chunk| {
-            let range_hdr = match chunk.end {
-                Some(e) => format!("bytes={}-{}", chunk.start, e),
-                None => format!("bytes={}-", chunk.start),
-            };
-            let Ok(resp) = shared_agent.get(grib_url).set("Range", &range_hdr).call() else {
-                return Vec::new();
-            };
-            let mut buf = Vec::new();
-            if std::io::Read::read_to_end(&mut resp.into_reader(), &mut buf).is_err() {
-                return Vec::new();
-            }
-            // Decode all GRIB2 messages inside this chunk in parallel!
-            chunk
-                .items
-                .into_par_iter()
-                .filter_map(|(k, s, e)| {
-                    let rel_s = (s.saturating_sub(chunk.start)) as usize;
-                    let rel_e = match e {
-                        Some(ev) => ((ev.saturating_sub(chunk.start)) as usize + 1).min(buf.len()),
-                        None => buf.len(),
-                    };
-                    if rel_s >= rel_e || rel_e > buf.len() {
-                        return None;
-                    }
-                    decode_grib2_message(&buf[rel_s..rel_e]).ok().map(|g| (k, g))
-                })
-                .collect::<Vec<_>>()
-        })
+    crate::grib2_common::fetch_grib2_ranges_parallel(grib_url, &specs)
+        .into_iter()
+        .map(|(k, f)| (k, (f.nx, f.ny, f.values)))
         .collect()
 }
 
-/// Fetches one NOAA HRRR 3 km `wrfsfc` + `wrfprs` hour from S3 targeting `valid_utc` (`+0h..+48h`).
+/// Fetches one NOAA HRRR 3 km `wrfsfc` + `wrfprs` hour from S3 targeting `valid_utc` (`+1h..+48h`).
 pub fn fetch_hrrr_s3_corridor(
     lat: f64,
     lon: f64,
@@ -772,13 +446,25 @@ pub fn fetch_hrrr_s3_corridor(
         return Err(anyhow!("Location outside CONUS HRRR 3 km domain"));
     }
 
+    // Check cache BEFORE making any S3 `.idx` network probes!
+    let valid_cache_key = format!(
+        "hrrr_rust_v3_{}_{:.2}_{:.2}",
+        valid_utc.format("%Y%m%d%H"),
+        lat,
+        lon
+    );
+    if let Some(cached) = cache::get_json::<HrrrCorridorResult>(cache_dir, &valid_cache_key, 2700) {
+        return Ok(cached);
+    }
+
     let now_utc = Utc::now();
+    // Avoid f00 spin-up zeros for precip/snow rates when valid_utc <= now_utc
     let ref_utc = if valid_utc < now_utc {
-        valid_utc
+        valid_utc - ChronoDuration::hours(1)
     } else {
         now_utc - ChronoDuration::minutes(75)
     };
-    let agent = http_agent();
+    let agent = cache::http_client();
 
     type HrrrCycleSelection = (DateTime<Utc>, i64, String, String, Option<String>, String);
     let mut chosen: Option<HrrrCycleSelection> = None;
@@ -790,9 +476,9 @@ pub fn fetch_hrrr_s3_corridor(
             .unwrap()
             .with_nanosecond(0)
             .unwrap();
-        let lead_h = (valid_utc - cand_run).num_hours();
+        let lead_h = ((valid_utc - cand_run).num_minutes() as f64 / 60.0).round() as i64;
         let max_lead = if cand_run.hour().is_multiple_of(6) { 48 } else { 18 };
-        if !(0..=max_lead).contains(&lead_h) {
+        if !(1..=max_lead).contains(&lead_h) {
             continue;
         }
         let ymd = cand_run.format("%Y%m%d").to_string();
@@ -804,16 +490,19 @@ pub fn fetch_hrrr_s3_corridor(
         let prs_grib_url = format!("{}/hrrr.{}/conus/hrrr.t{}z.wrfprsf{}.grib2", HRRR_S3_BASE, ymd, hh, ff);
 
         if let Ok(resp) = agent.get(&sfc_idx_url).call() {
-            if let Ok(sfc_idx) = resp.into_string() {
-                if sfc_idx.len() > 200 {
-                    let prs_idx = agent
-                        .get(&prs_idx_url)
-                        .call()
-                        .ok()
-                        .and_then(|r| r.into_string().ok())
-                        .filter(|t| t.len() > 200);
-                    chosen = Some((cand_run, lead_h, sfc_idx, sfc_grib_url, prs_idx, prs_grib_url));
-                    break;
+            if let Ok(bytes) = cache::read_bounded(resp.into_reader(), 1024 * 1024) {
+                if let Ok(sfc_idx) = String::from_utf8(bytes) {
+                    if sfc_idx.len() > 200 {
+                        let prs_idx = agent
+                            .get(&prs_idx_url)
+                            .call()
+                            .ok()
+                            .and_then(|r| cache::read_bounded(r.into_reader(), 2 * 1024 * 1024).ok())
+                            .and_then(|b| String::from_utf8(b).ok())
+                            .filter(|t| t.len() > 200);
+                        chosen = Some((cand_run, lead_h, sfc_idx, sfc_grib_url, prs_idx, prs_grib_url));
+                        break;
+                    }
                 }
             }
         }
@@ -828,19 +517,7 @@ pub fn fetch_hrrr_s3_corridor(
         lead_h
     );
 
-    let cache_key = format!(
-        "hrrr_rust_v2_{}_{:02}z_f{:02}_{:.2}_{:.2}",
-        run_utc.format("%Y%m%d"),
-        run_utc.hour(),
-        lead_h,
-        lat,
-        lon
-    );
-    if let Some(cached) = cache::get_json::<HrrrCorridorResult>(cache_dir, &cache_key, 3600) {
-        return Ok(cached);
-    }
-
-    let sfc_entries = parse_idx(&sfc_idx_text);
+    let sfc_entries = crate::grib2_common::parse_noaa_idx(&sfc_idx_text);
     let wanted_sfc: Vec<(String, String)> = [
         ("HGT", "surface"),
         ("TMP", "2 m above ground"),
@@ -874,26 +551,30 @@ pub fn fetch_hrrr_s3_corridor(
         wanted_prs.push(("HGT".into(), lvl.clone()));
         wanted_prs.push(("TMP".into(), lvl.clone()));
         wanted_prs.push(("RH".into(), lvl.clone()));
-        if mb >= 500 {
+        if mb >= 400 {
             wanted_prs.push(("CLMR".into(), lvl.clone()));
         }
-        if mb <= 600 {
+        if mb <= 850 {
             wanted_prs.push(("CIMIXR".into(), lvl));
         }
     }
 
-    // Fetch `wrfsfc` and `wrfprs` concurrently in parallel!
-    let (sfc_fields, prs_fields) = rayon::join(
-        || fetch_byte_ranges_parallel(&sfc_grib_url, &sfc_entries, &wanted_sfc),
-        || {
+    // Fetch `wrfsfc` and `wrfprs` concurrently without starving Rayon CPU workers!
+    let (sfc_fields, prs_fields) = std::thread::scope(|s| {
+        let h_sfc = s.spawn(|| fetch_byte_ranges_parallel(&sfc_grib_url, &sfc_entries, &wanted_sfc));
+        let h_prs = s.spawn(|| {
             if let Some(ref prs_txt) = prs_idx_opt {
-                let prs_entries = parse_idx(prs_txt);
+                let prs_entries = crate::grib2_common::parse_noaa_idx(prs_txt);
                 fetch_byte_ranges_parallel(&prs_grib_url, &prs_entries, &wanted_prs)
             } else {
                 HashMap::new()
             }
-        },
-    );
+        });
+        (
+            h_sfc.join().unwrap_or_default(),
+            h_prs.join().unwrap_or_default(),
+        )
+    });
 
     if sfc_fields.is_empty() {
         return Err(anyhow!("Failed to decode HRRR wrfsfc GRIB2 byte ranges"));
@@ -955,8 +636,50 @@ pub fn fetch_hrrr_s3_corridor(
             far: Some(far),
         },
     };
-    cache::put_json(cache_dir, &cache_key, &result);
+    cache::put_json(cache_dir, &valid_cache_key, &result);
     Ok(result)
+}
+
+impl HrrrCorridorResult {
+    /// Converts this 3 km HRRR result into a standardized `ModelCorridorMember` for BMA consensus.
+    pub fn to_corridor_member(&self, lead_hours: f32) -> crate::providers::ModelCorridorMember {
+        let s = &self.origin_surface;
+        let low = s.low_cloud_pct.max(s.bl_cloud_pct) as f32;
+        let mid = s.mid_cloud_pct as f32;
+        let high = s.high_cloud_pct as f32;
+        let wind_ms = (s.wind_u_east_ms.hypot(s.wind_v_north_ms)) as f32;
+        crate::providers::ModelCorridorMember {
+            family: crate::providers::ModelFamily::NoaaHrrr,
+            model_name: format!("NOAA HRRR 3km ({})", self.cycle_tag),
+            resolution_km: 3.0,
+            lead_hours: lead_hours.max(0.0),
+            cloud_low_pct: low.clamp(0.0, 100.0),
+            cloud_mid_pct: mid.clamp(0.0, 100.0),
+            cloud_high_pct: high.clamp(0.0, 100.0),
+            cloud_total_pct: low.max(mid).max(high).clamp(0.0, 100.0),
+            gate_low_pct: low.clamp(0.0, 100.0),
+            gate_mid_pct: mid.clamp(0.0, 100.0),
+            gate_high_pct: high.clamp(0.0, 100.0),
+            precip_mm_hr: s.precip_rate_mm_hr.max(0.0) as f32,
+            precip_prob_pct: None,
+            snow_cm_hr: if s.is_snow {
+                s.precip_rate_mm_hr as f32
+            } else {
+                0.0
+            },
+            temp_c: Some(s.temp_c as f32),
+            dewpoint_c: Some(s.dewpoint_c as f32),
+            wind_kmh: Some(wind_ms * 3.6),
+            visibility_m: None,
+            ceiling_agl_m: Some(s.cloud_base_m as f32),
+            inversion_top_asl_m: None,
+            inversion_strength_k: None,
+            aod_550: Some(s.aod_550 as f32),
+            dust_ugm3: None,
+            ozone_du: None,
+            internal_cloud_spread_pct: None,
+        }
+    }
 }
 
 /// Fetches the full **3-hour HRRR bracket (`t-1h, t, t+1h`)** concurrently via `rayon`

@@ -6,6 +6,7 @@
 //! third-party endpoints directly.
 
 use crate::{
+    cache,
     field_card::FieldReportSummary,
     geocode::PlaceSearchResult,
     hunt::{HuntPhase, HuntRegion, HuntScope, RegionalHuntReport},
@@ -16,7 +17,7 @@ use anyhow::{anyhow, Result};
 use serde::{Deserialize, Serialize};
 use std::time::Duration;
 
-const UA: &str = "PhotoPlannerClient/5.1";
+const UA: &str = "PhotoPlannerClient/5.2";
 
 pub fn configured_api_base_url() -> Option<String> {
     std::env::var("PHOTOPLANNER_API_URL")
@@ -25,11 +26,38 @@ pub fn configured_api_base_url() -> Option<String> {
         .filter(|s| !s.is_empty())
 }
 
-fn api_agent() -> ureq::Agent {
-    ureq::AgentBuilder::new()
-        .timeout_connect(Duration::from_secs(3))
-        .timeout_read(Duration::from_secs(12))
-        .build()
+fn configured_api_key() -> Option<String> {
+    std::env::var("PHOTOPLANNER_API_KEY")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
+fn apply_auth(req: ureq::Request) -> ureq::Request {
+    let req = req.set("User-Agent", UA);
+    if let Some(key) = configured_api_key() {
+        req.set("Authorization", &format!("Bearer {}", key))
+    } else {
+        req
+    }
+}
+
+fn get_with_retry(url: &str) -> Result<ureq::Response> {
+    for attempt in 0..2 {
+        match apply_auth(cache::http_client().get(url)).call() {
+            Ok(resp) => return Ok(resp),
+            Err(ureq::Error::Status(code, _)) if matches!(code, 502 | 503 | 504) && attempt == 0 => {
+                std::thread::sleep(Duration::from_millis(250));
+            }
+            Err(e) => {
+                return Err(anyhow!(
+                    "API call failed: {}",
+                    cache::redact_secrets(&e.to_string())
+                ));
+            }
+        }
+    }
+    Err(anyhow!("API call failed after retry"))
 }
 
 fn url_enc(s: &str) -> String {
@@ -63,13 +91,9 @@ pub fn fetch_forecast_from_api(
         url_enc(date_str),
         local_hour
     );
-    let resp = api_agent()
-        .get(&url)
-        .set("User-Agent", UA)
-        .call()
-        .map_err(|e| anyhow!("API forecast call failed: {}", e))?;
-    let report: WeatherReport = resp
-        .into_json()
+    let resp = get_with_retry(&url)?;
+    let bytes = cache::read_bounded(resp.into_reader(), 12 * 1024 * 1024)?;
+    let report: WeatherReport = serde_json::from_slice(&bytes)
         .map_err(|e| anyhow!("API forecast JSON decode failed: {}", e))?;
     Ok(report)
 }
@@ -99,35 +123,36 @@ pub fn fetch_hunt_from_api(
         url_enc(date_str),
         phase_q
     );
-    let resp = api_agent()
-        .get(&url)
-        .set("User-Agent", UA)
-        .call()
-        .map_err(|e| anyhow!("API hunt call failed: {}", e))?;
-    let report: RegionalHuntReport = resp
-        .into_json()
+    let resp = get_with_retry(&url)?;
+    let bytes = cache::read_bounded(resp.into_reader(), 4 * 1024 * 1024)?;
+    let report: RegionalHuntReport = serde_json::from_slice(&bytes)
         .map_err(|e| anyhow!("API hunt JSON decode failed: {}", e))?;
     Ok(report)
 }
 
-pub fn parse_hunt_scope_param(s: &str) -> HuntScope {
+pub fn parse_hunt_scope_param_strict(s: &str) -> Result<HuntScope> {
     let low = s.trim().to_lowercase();
     if let Some(rest) = low.strip_prefix("radius:") {
-        if let Ok(mi) = rest.parse::<u32>() {
-            return HuntScope::RadiusMiles(mi.clamp(25, 600));
-        }
+        let mi = rest
+            .parse::<u32>()
+            .map_err(|_| anyhow!("Invalid radius value '{}'", rest))?;
+        return Ok(HuntScope::RadiusMiles(mi.clamp(25, 600)));
     }
     if let Some(rest) = low.strip_prefix("region:") {
         return match rest {
-            "bay_area" => HuntScope::Region(HuntRegion::BayArea),
-            "sierra" => HuntScope::Region(HuntRegion::Sierra),
-            "tetons" => HuntScope::Region(HuntRegion::Tetons),
-            "cascades" => HuntScope::Region(HuntRegion::Cascades),
-            "southwest" => HuntScope::Region(HuntRegion::Southwest),
-            _ => HuntScope::RadiusMiles(150),
+            "bay_area" => Ok(HuntScope::Region(HuntRegion::BayArea)),
+            "sierra" => Ok(HuntScope::Region(HuntRegion::Sierra)),
+            "tetons" => Ok(HuntScope::Region(HuntRegion::Tetons)),
+            "cascades" => Ok(HuntScope::Region(HuntRegion::Cascades)),
+            "southwest" => Ok(HuntScope::Region(HuntRegion::Southwest)),
+            _ => Err(anyhow!("Unknown hunt region '{}'", rest)),
         };
     }
-    HuntScope::RadiusMiles(150)
+    Err(anyhow!("Invalid hunt scope '{}'", s))
+}
+
+pub fn parse_hunt_scope_param(s: &str) -> HuntScope {
+    parse_hunt_scope_param_strict(s).unwrap_or(HuntScope::RadiusMiles(150))
 }
 
 pub fn fetch_geocode_from_api(base_url: &str, query: &str) -> Result<Vec<PlaceSearchResult>> {
@@ -136,13 +161,9 @@ pub fn fetch_geocode_from_api(base_url: &str, query: &str) -> Result<Vec<PlaceSe
         base_url.trim_end_matches('/'),
         url_enc(query)
     );
-    let resp = api_agent()
-        .get(&url)
-        .set("User-Agent", UA)
-        .call()
-        .map_err(|e| anyhow!("API geocode call failed: {}", e))?;
-    let list: Vec<PlaceSearchResult> = resp
-        .into_json()
+    let resp = get_with_retry(&url)?;
+    let bytes = cache::read_bounded(resp.into_reader(), 2 * 1024 * 1024)?;
+    let list: Vec<PlaceSearchResult> = serde_json::from_slice(&bytes)
         .map_err(|e| anyhow!("API geocode JSON decode failed: {}", e))?;
     Ok(list)
 }
@@ -158,13 +179,9 @@ pub fn fetch_webcams_from_api(
         lat,
         lon
     );
-    let resp = api_agent()
-        .get(&url)
-        .set("User-Agent", UA)
-        .call()
-        .map_err(|e| anyhow!("API webcams call failed: {}", e))?;
-    let list: Vec<WebcamCandidate> = resp
-        .into_json()
+    let resp = get_with_retry(&url)?;
+    let bytes = cache::read_bounded(resp.into_reader(), 2 * 1024 * 1024)?;
+    let list: Vec<WebcamCandidate> = serde_json::from_slice(&bytes)
         .map_err(|e| anyhow!("API webcams JSON decode failed: {}", e))?;
     Ok(list)
 }
@@ -184,13 +201,16 @@ pub fn submit_field_report_to_api(
     payload: &FieldReportPayload,
 ) -> Result<FieldReportSummary> {
     let url = format!("{}/v1/field-reports", base_url.trim_end_matches('/'));
-    let resp = api_agent()
-        .post(&url)
-        .set("User-Agent", UA)
+    let resp = apply_auth(cache::http_client().post(&url))
         .send_json(serde_json::to_value(payload)?)
-        .map_err(|e| anyhow!("API field-report submit failed: {}", e))?;
-    let summary: FieldReportSummary = resp
-        .into_json()
+        .map_err(|e| {
+            anyhow!(
+                "API field-report submit failed: {}",
+                cache::redact_secrets(&e.to_string())
+            )
+        })?;
+    let bytes = cache::read_bounded(resp.into_reader(), 1024 * 1024)?;
+    let summary: FieldReportSummary = serde_json::from_slice(&bytes)
         .map_err(|e| anyhow!("API field-report JSON decode failed: {}", e))?;
     Ok(summary)
 }
@@ -204,13 +224,9 @@ pub fn fetch_field_report_summary_from_api(
         base_url.trim_end_matches('/'),
         url_enc(spot_name)
     );
-    let resp = api_agent()
-        .get(&url)
-        .set("User-Agent", UA)
-        .call()
-        .map_err(|e| anyhow!("API field-report summary failed: {}", e))?;
-    let summary: FieldReportSummary = resp
-        .into_json()
+    let resp = get_with_retry(&url)?;
+    let bytes = cache::read_bounded(resp.into_reader(), 1024 * 1024)?;
+    let summary: FieldReportSummary = serde_json::from_slice(&bytes)
         .map_err(|e| anyhow!("API field-report summary decode failed: {}", e))?;
     Ok(summary)
 }
@@ -224,5 +240,6 @@ mod tests {
         assert_eq!(parse_hunt_scope_param("radius:300"), HuntScope::RadiusMiles(300));
         assert_eq!(parse_hunt_scope_param("region:sierra"), HuntScope::Region(HuntRegion::Sierra));
         assert_eq!(parse_hunt_scope_param("region:tetons"), HuntScope::Region(HuntRegion::Tetons));
+        assert!(parse_hunt_scope_param_strict("region:unknown_zone").is_err());
     }
 }

@@ -10,7 +10,6 @@ use crate::cache;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use std::path::Path;
-use std::time::Duration;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MetarCloudLayer {
@@ -49,16 +48,32 @@ pub struct MetarObservation {
     /// `true` when station is close enough horizontally (`<= 55 km`) AND vertically (`|dz| <= 700 m`)
     /// to actively fuse into the 0–3 hr nowcast without corrupting high alpine summits from valley airports.
     pub fusion_eligible: bool,
+    /// Upper altitude limit of the automated ASOS/AWOS laser ceilometer (`Some(12000)` ft AGL when
+    /// automated `CLR` is reported — clouds above 12,000 ft AGL such as cirrus are invisible to ASOS!).
+    #[serde(default)]
+    pub ceilometer_max_agl_ft: Option<u32>,
 }
 
 impl MetarObservation {
+    /// Recomputes `obs_age_minutes` dynamically from `obs_time_utc` so cached observations
+    /// never freeze at their original cache-write age.
+    pub fn refresh_age(&mut self, now_utc: DateTime<Utc>) {
+        if let Ok(dt) = DateTime::parse_from_rfc3339(&self.obs_time_utc) {
+            self.obs_age_minutes = now_utc
+                .signed_duration_since(dt.with_timezone(&Utc))
+                .num_minutes()
+                .clamp(0, 720) as u32;
+        }
+    }
+
     /// Concise 1-line summary for HUD display (e.g. `"KSFO (12m) · OVC 900 ft · 5 mi BR"`).
     pub fn compact_summary(&self) -> String {
         let ceil = if let Some(ft) = self.ceiling_agl_ft {
             let cov = self
                 .clouds
                 .iter()
-                .find(|c| matches!(c.cover.as_str(), "OVC" | "BKN" | "VV" | "OVX"))
+                .filter(|c| matches!(c.cover.as_str(), "OVC" | "BKN" | "VV" | "OVX"))
+                .min_by_key(|c| c.base_agl_ft.unwrap_or(u32::MAX))
                 .map(|c| c.cover.as_str())
                 .unwrap_or("OVC");
             format!("{} {} ft", cov, ft)
@@ -118,28 +133,49 @@ fn haversine_km(lat1: f64, lon1: f64, lat2: f64, lon2: f64) -> f64 {
     let dlon = (lon2 - lon1).to_radians();
     let a = (dlat * 0.5).sin().powi(2)
         + lat1.to_radians().cos() * lat2.to_radians().cos() * (dlon * 0.5).sin().powi(2);
-    2.0 * r * a.sqrt().asin()
+    2.0 * r * a.clamp(0.0, 1.0).sqrt().asin()
 }
 
+/// Parses METAR visibility strings including `"10+"`, `"6+"`, `"1/2"`, `"1 1/2"`, `"2 1/4"`,
+/// and dense-fog `"M1/4"` (less than 1/4 statute mile).
 fn parse_vis_mi(v: &serde_json::Value) -> Option<f32> {
     if let Some(n) = v.as_f64() {
         return Some(n.clamp(0.0, 20.0) as f32);
     }
-    let s = v.as_str()?.trim();
-    if s.is_empty() {
+    let raw = v.as_str()?.trim();
+    if raw.is_empty() {
         return None;
     }
-    if s.ends_with('+') {
-        return s.trim_end_matches('+').parse::<f32>().ok().map(|x| x.max(10.0));
+    if let Some(stripped) = raw.strip_suffix('+') {
+        return stripped.trim().parse::<f32>().ok().map(|x| x.clamp(0.0, 20.0));
     }
-    if let Some((num, den)) = s.split_once('/') {
+    // Less-than prefix ("M1/4" = < 0.25 mi dense fog)
+    let (less_than, s) = if let Some(rest) = raw.strip_prefix('M') {
+        (true, rest.trim())
+    } else {
+        (false, raw)
+    };
+    let val = if let Some((whole_part, frac_part)) = s.split_once(' ') {
+        let whole = whole_part.trim().parse::<f32>().ok()?;
+        let (num, den) = frac_part.trim().split_once('/')?;
         let n = num.trim().parse::<f32>().ok()?;
         let d = den.trim().parse::<f32>().ok()?;
-        if d > 0.0 {
-            return Some((n / d).clamp(0.0, 20.0));
+        if d <= 0.0 {
+            return None;
         }
-    }
-    s.parse::<f32>().ok().map(|x| x.clamp(0.0, 20.0))
+        whole + n / d
+    } else if let Some((num, den)) = s.split_once('/') {
+        let n = num.trim().parse::<f32>().ok()?;
+        let d = den.trim().parse::<f32>().ok()?;
+        if d <= 0.0 {
+            return None;
+        }
+        n / d
+    } else {
+        s.parse::<f32>().ok()?
+    };
+    let adjusted = if less_than { val * 0.8 } else { val };
+    Some(adjusted.clamp(0.0, 20.0))
 }
 
 fn cover_to_pct(cover: &str) -> f32 {
@@ -151,6 +187,17 @@ fn cover_to_pct(cover: &str) -> f32 {
         "OVC" | "OVX" | "VV" => 96.0,
         _ => 30.0,
     }
+}
+
+fn parse_awc_timestamp(s: &str) -> Option<DateTime<Utc>> {
+    if let Ok(dt) = DateTime::parse_from_rfc3339(s) {
+        return Some(dt.with_timezone(&Utc));
+    }
+    // AWC frequently emits "YYYY-MM-DD HH:MM:SS" (UTC, space separator, no 'Z')
+    let norm = format!("{}Z", s.trim().replace(' ', "T"));
+    DateTime::parse_from_rfc3339(&norm)
+        .ok()
+        .map(|dt| dt.with_timezone(&Utc))
 }
 
 /// Parses an aviationweather.gov METAR JSON array and selects the best nearby station for `(lat, lon, target_elev_m)`.
@@ -181,18 +228,20 @@ pub fn parse_best_metar_from_json(
         let station_elev_m = item.get("elev").and_then(|v| v.as_f64()).unwrap_or(0.0);
         let elev_diff_m = target_elev_m - station_elev_m;
 
-        // Parse observation timestamp (`obsTime` unix seconds or `reportTime` ISO string)
-        let obs_dt = item
+        // Parse observation timestamp (`obsTime` unix seconds or `reportTime` ISO/AWC string).
+        // Skip records with completely unparseable timestamps rather than faking `obs_age_min = 0`.
+        let Some(obs_dt) = item
             .get("obsTime")
             .and_then(|v| v.as_i64())
             .and_then(|ts| DateTime::<Utc>::from_timestamp(ts, 0))
             .or_else(|| {
                 item.get("reportTime")
                     .and_then(|v| v.as_str())
-                    .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
-                    .map(|dt| dt.with_timezone(&Utc))
+                    .and_then(parse_awc_timestamp)
             })
-            .unwrap_or(now_utc);
+        else {
+            continue;
+        };
         let obs_age_min = now_utc
             .signed_duration_since(obs_dt)
             .num_minutes()
@@ -203,7 +252,10 @@ pub fn parse_best_metar_from_json(
 
         let mut clouds = Vec::new();
         let mut ceiling_agl_ft: Option<u32> = None;
-        let mut sky_cover_pct = 4.0f32;
+        let mut sky_cover_pct = 0.0f32;
+        let mut has_explicit_cloud_report = false;
+        let mut reported_automated_clr = false;
+        let mut reported_full_skc = false;
         if let Some(clds) = item.get("clouds").and_then(|v| v.as_array()) {
             for cld in clds {
                 let cov = cld
@@ -214,6 +266,12 @@ pub fn parse_best_metar_from_json(
                     .to_uppercase();
                 if cov.is_empty() {
                     continue;
+                }
+                has_explicit_cloud_report = true;
+                if cov == "CLR" {
+                    reported_automated_clr = true;
+                } else if matches!(cov.as_str(), "SKC" | "CAVOK") {
+                    reported_full_skc = true;
                 }
                 let base_ft = cld
                     .get("base")
@@ -233,6 +291,25 @@ pub fn parse_best_metar_from_json(
                 });
             }
         }
+        // Top-level vertical visibility (`vertVis`, in feet) captures obscured fog `VV002` ceilings
+        if let Some(vv_ft) = item
+            .get("vertVis")
+            .and_then(|v| v.as_f64())
+            .map(|f| f.max(0.0).round() as u32)
+        {
+            has_explicit_cloud_report = true;
+            sky_cover_pct = sky_cover_pct.max(96.0);
+            ceiling_agl_ft = Some(ceiling_agl_ft.map_or(vv_ft, |prev| prev.min(vv_ft)));
+        }
+        if !has_explicit_cloud_report {
+            // Do not pretend missing cloud array means 4% clear sky; treat as unknown (neutral)
+            sky_cover_pct = 25.0;
+        }
+        let ceilometer_max_agl_ft = if reported_automated_clr && !reported_full_skc {
+            Some(12_000)
+        } else {
+            None
+        };
         let ceiling_asl_m = ceiling_agl_ft.map(|ft| station_elev_m as f32 + (ft as f32) * 0.3048);
         let visibility_mi = item.get("visib").and_then(parse_vis_mi);
         let temp_c = item.get("temp").and_then(|v| v.as_f64()).map(|v| v as f32);
@@ -245,14 +322,43 @@ pub fn parse_best_metar_from_json(
             .unwrap_or("")
             .trim()
             .to_string();
-        let wx_up = wx_string.to_uppercase();
-        let is_fog_or_mist = wx_up.contains("FG") || wx_up.contains("BR");
-        let is_smoke_or_haze = wx_up.contains("FU") || wx_up.contains("HZ") || wx_up.contains("DU");
-        let is_active_precip = wx_up.contains("RA")
-            || wx_up.contains("SN")
-            || wx_up.contains("DZ")
-            || wx_up.contains("TS")
-            || wx_up.contains("SH");
+
+        // Parse weather tokens individually so vicinity codes (`VCFG`, `VCSH`, `VCTS`) do NOT trigger
+        // overhead fog/precip flags, while real ASOS precip (`UP`, `PL`, `GR`, `GS`, `SG`) is caught!
+        let mut is_fog_or_mist = false;
+        let mut is_smoke_or_haze = false;
+        let mut is_active_precip = false;
+        for raw_tok in wx_string.split_whitespace() {
+            let tok = raw_tok.to_ascii_uppercase();
+            if tok.starts_with("VC") {
+                continue;
+            }
+            if tok.contains("FG") || tok.contains("BR") {
+                is_fog_or_mist = true;
+            }
+            if tok.contains("FU")
+                || tok.contains("HZ")
+                || tok.contains("DU")
+                || tok.contains("VA")
+                || tok.contains("SA")
+            {
+                is_smoke_or_haze = true;
+            }
+            if tok.contains("RA")
+                || tok.contains("SN")
+                || tok.contains("DZ")
+                || tok.contains("TS")
+                || tok.contains("SH")
+                || tok.contains("UP")
+                || tok.contains("PL")
+                || tok.contains("GR")
+                || tok.contains("GS")
+                || tok.contains("SG")
+            {
+                is_active_precip = true;
+            }
+        }
+
         let raw_metar = item
             .get("rawOb")
             .and_then(|v| v.as_str())
@@ -266,10 +372,10 @@ pub fn parse_best_metar_from_json(
             .trim()
             .to_string();
 
-        // Elevation-aware station ranking: prefer stations at similar altitude (avoids valley airports
-        // overriding alpine summits when a mountain station like KMMH / KJAC / KTRK is nearby).
-        let score = dist_km + elev_diff_m.abs() / 42.0 + (obs_age_min as f64) * 0.12;
-        let fusion_eligible = dist_km <= 55.0 && elev_diff_m.abs() <= 700.0;
+        // Elevation-aware station ranking: prefer stations at similar altitude + with cloud reports
+        let missing_cld_pen = if has_explicit_cloud_report { 0.0 } else { 28.0 };
+        let score = dist_km + elev_diff_m.abs() / 42.0 + (obs_age_min as f64) * 0.12 + missing_cld_pen;
+        let fusion_eligible = dist_km <= 55.0 && elev_diff_m.abs() <= 700.0 && has_explicit_cloud_report;
 
         let obs = MetarObservation {
             station_id: id.to_string(),
@@ -294,6 +400,7 @@ pub fn parse_best_metar_from_json(
             is_active_precip,
             raw_metar,
             fusion_eligible,
+            ceilometer_max_agl_ft,
         };
 
         if best.as_ref().is_none_or(|(best_s, _)| score < *best_s) {
@@ -304,40 +411,36 @@ pub fn parse_best_metar_from_json(
     best.map(|(_, obs)| obs)
 }
 
-/// Fetches the nearest live NOAA METAR/ASOS observation within ~85 km (15-min disk cache, 4s timeout).
+/// Fetches the nearest live NOAA METAR/ASOS observation within ~85 km (15-min disk cache, shared pool).
 pub fn fetch_nearest_metar(
     lat: f64,
     lon: f64,
     target_elev_m: f64,
     cache_dir: &Path,
 ) -> Option<MetarObservation> {
-    let key = format!("metar_v1_{:.2}_{:.2}_{:.0}", lat, lon, target_elev_m / 100.0);
-    if let Some(cached) = cache::get_json::<MetarObservation>(cache_dir, &key, 900) {
+    let key = format!("metar_v2_{:.2}_{:.2}_{:.0}", lat, lon, target_elev_m / 100.0);
+    if let Some(mut cached) = cache::get_json::<MetarObservation>(cache_dir, &key, 900) {
+        cached.refresh_age(Utc::now());
         return Some(cached);
     }
 
     let dlat = 0.78;
     let dlon = (0.78 / lat.to_radians().cos().abs().max(0.25)).min(1.6);
+    let lat0 = (lat - dlat).clamp(-89.9, 89.9);
+    let lat1 = (lat + dlat).clamp(-89.9, 89.9);
+    let lon0 = (lon - dlon).clamp(-179.9, 179.9);
+    let lon1 = (lon + dlon).clamp(-179.9, 179.9);
     let url = format!(
         "https://aviationweather.gov/api/data/metar?bbox={:.3},{:.3},{:.3},{:.3}&format=json",
-        lat - dlat,
-        lon - dlon,
-        lat + dlat,
-        lon + dlon
+        lat0, lon0, lat1, lon1
     );
 
-    let agent = ureq::AgentBuilder::new()
-        .timeout_connect(Duration::from_secs(3))
-        .timeout_read(Duration::from_secs(4))
-        .user_agent("PhotoPlannerDesktop/1.0 (landscape-forecast)")
-        .build();
-
-    let json = agent
-        .get(&url)
-        .call()
-        .ok()?
-        .into_json::<serde_json::Value>()
-        .ok()?;
+    let resp = cache::http_client().get(&url).call().ok()?;
+    if resp.status() == 204 {
+        return None;
+    }
+    let bytes = cache::read_bounded(resp.into_reader(), 2 * 1024 * 1024).ok()?;
+    let json = serde_json::from_slice::<serde_json::Value>(&bytes).ok()?;
     let obs = parse_best_metar_from_json(&json, lat, lon, target_elev_m, Utc::now())?;
     cache::put_json(cache_dir, &key, &obs);
     Some(obs)

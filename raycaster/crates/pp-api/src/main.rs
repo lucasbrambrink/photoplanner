@@ -13,29 +13,31 @@ use axum::{
     routing::get,
     Json, Router,
 };
-use chrono::Utc;
+use chrono::{NaiveDate, TimeZone, Utc};
 use clap::Parser;
 use pp_render::{
     default_srtm_cache_dir, open_terrain_for_location, TerrariumElevationSurface, TilePyramidCache,
 };
+use pp_solar::solar_position;
 use pp_trails::{discover_routes_for_location, open_default_recreation_db};
 use pp_weather::{
-    api_client::{parse_hunt_scope_param, FieldReportPayload},
-    cache::default_cache_dir,
+    api_client::{parse_hunt_scope_param_strict, FieldReportPayload},
+    cache::{default_cache_dir, validate_iso_date},
     calendar::compute_astro_and_annual_calendar,
     field_card::{submit_local_field_report, summarize_local_field_reports},
     geocode::search_places,
-    hunt::{run_regional_light_hunt, HuntPhase, RegionalHuntReport},
+    hunt::{run_regional_light_hunt, HuntPhase, HuntScope, RegionalHuntReport},
     webcams::find_nearest_webcams,
     WeatherEngine, WeatherReport,
 };
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
+use tokio::sync::{Notify, Semaphore};
 use tower_http::{compression::CompressionLayer, cors::CorsLayer};
 
 #[derive(Parser, Debug)]
@@ -47,37 +49,48 @@ struct Cli {
     /// Listen address (e.g. 0.0.0.0:8787 or 127.0.0.1:8787)
     #[arg(long, default_value = "127.0.0.1:8787")]
     bind: SocketAddr,
-    /// Pre-warm Tier-2 HRRR 3 km forecasts for flagship US corridors on startup & hourly
+    /// Pre-warm Tier-2 HRRR 3 km forecasts for flagship US corridors on startup & every 50 min
     #[arg(long)]
     prewarm: bool,
 }
 
-/// Bounded-capacity TTL response cache with atomic hit/miss telemetry for controlling upstream API costs.
-struct TtlCache<V: Clone> {
+struct LruEntry<V> {
+    inserted: Instant,
+    last_access: AtomicU64,
+    val: Arc<V>,
+}
+
+/// Bounded-capacity true-LRU TTL response cache storing `Arc<V>` (zero deep-clone overhead on hits!)
+/// with atomic hit/miss telemetry for controlling upstream API costs.
+struct TtlCache<V> {
     max_entries: usize,
     ttl_secs: u64,
-    entries: RwLock<HashMap<String, (Instant, V)>>,
+    access_seq: AtomicU64,
+    entries: RwLock<HashMap<String, LruEntry<V>>>,
     hits: AtomicU64,
     misses: AtomicU64,
 }
 
-impl<V: Clone> TtlCache<V> {
+impl<V> TtlCache<V> {
     fn new(max_entries: usize, ttl_secs: u64) -> Self {
         Self {
             max_entries: max_entries.max(8),
             ttl_secs,
+            access_seq: AtomicU64::new(1),
             entries: RwLock::new(HashMap::new()),
             hits: AtomicU64::new(0),
             misses: AtomicU64::new(0),
         }
     }
 
-    fn get(&self, key: &str) -> Option<V> {
+    fn get(&self, key: &str) -> Option<Arc<V>> {
         if let Ok(guard) = self.entries.read() {
-            if let Some((ts, val)) = guard.get(key) {
-                if ts.elapsed().as_secs() < self.ttl_secs {
+            if let Some(entry) = guard.get(key) {
+                if entry.inserted.elapsed().as_secs() < self.ttl_secs {
+                    let seq = self.access_seq.fetch_add(1, Ordering::Relaxed);
+                    entry.last_access.store(seq, Ordering::Relaxed);
                     self.hits.fetch_add(1, Ordering::Relaxed);
-                    return Some(val.clone());
+                    return Some(Arc::clone(&entry.val));
                 }
             }
         }
@@ -85,23 +98,33 @@ impl<V: Clone> TtlCache<V> {
         None
     }
 
-    fn put(&self, key: String, val: V) {
+    fn put(&self, key: String, val: V) -> Arc<V> {
+        let arc_v = Arc::new(val);
+        let seq = self.access_seq.fetch_add(1, Ordering::Relaxed);
         if let Ok(mut guard) = self.entries.write() {
             if guard.len() >= self.max_entries && !guard.contains_key(&key) {
-                // Evict expired entries first; if still full, evict oldest entry
-                guard.retain(|_, (ts, _)| ts.elapsed().as_secs() < self.ttl_secs);
+                // Evict expired entries first; if still full, evict least-recently-used entry
+                guard.retain(|_, e| e.inserted.elapsed().as_secs() < self.ttl_secs);
                 if guard.len() >= self.max_entries {
-                    if let Some(oldest_k) = guard
+                    if let Some(lru_k) = guard
                         .iter()
-                        .min_by_key(|(_, (ts, _))| *ts)
+                        .min_by_key(|(_, e)| e.last_access.load(Ordering::Relaxed))
                         .map(|(k, _)| k.clone())
                     {
-                        guard.remove(&oldest_k);
+                        guard.remove(&lru_k);
                     }
                 }
             }
-            guard.insert(key, (Instant::now(), val));
+            guard.insert(
+                key,
+                LruEntry {
+                    inserted: Instant::now(),
+                    last_access: AtomicU64::new(seq),
+                    val: Arc::clone(&arc_v),
+                },
+            );
         }
+        arc_v
     }
 
     fn stats(&self) -> CacheBucketStats {
@@ -133,6 +156,49 @@ struct CacheBucketStats {
     hit_rate_pct: f64,
 }
 
+/// Async singleflight gate so concurrent cold-miss requests coalesce onto a single upstream call.
+struct AsyncSingleflight {
+    inflight: Mutex<HashMap<String, Arc<Notify>>>,
+}
+
+impl AsyncSingleflight {
+    fn new() -> Self {
+        Self {
+            inflight: Mutex::new(HashMap::new()),
+        }
+    }
+
+    /// Returns `Ok(guard)` if caller is the leader, or `Err(notify)` if caller should wait.
+    fn try_begin(&self, key: &str) -> Result<SingleflightGuard<'_>, Arc<Notify>> {
+        let mut map = self.inflight.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(existing) = map.get(key) {
+            return Err(Arc::clone(existing));
+        }
+        let n = Arc::new(Notify::new());
+        map.insert(key.to_string(), Arc::clone(&n));
+        Ok(SingleflightGuard {
+            sf: self,
+            key: key.to_string(),
+            notify: n,
+        })
+    }
+}
+
+struct SingleflightGuard<'a> {
+    sf: &'a AsyncSingleflight,
+    key: String,
+    notify: Arc<Notify>,
+}
+
+impl Drop for SingleflightGuard<'_> {
+    fn drop(&mut self) {
+        if let Ok(mut map) = self.sf.inflight.lock() {
+            map.remove(&self.key);
+        }
+        self.notify.notify_waiters();
+    }
+}
+
 struct AppState {
     started_at: Instant,
     cache_dir: PathBuf,
@@ -144,32 +210,99 @@ struct AppState {
     trails_cache: TtlCache<Vec<pp_trails::TrailRouteRecord>>,
     webcams_cache: TtlCache<Vec<pp_weather::webcams::WebcamCandidate>>,
     astro_cache: TtlCache<pp_weather::calendar::AstroCalendarReport>,
+    forecast_sf: AsyncSingleflight,
+    tier2_sem: Arc<Semaphore>,
+    tier2_inflight: Mutex<HashSet<String>>,
     prewarm_done: RwLock<usize>,
 }
 
-const FORECAST_TTL_SECS: u64 = 1200; // 20 minutes
+// Prewarmer runs every 50 min (3000 s) < FORECAST_TTL_SECS (3900 s) so flagships NEVER expire mid-cycle!
+const FORECAST_TTL_SECS: u64 = 3900; // 65 minutes
+const PREWARM_INTERVAL_SECS: u64 = 3000; // 50 minutes
 const HUNT_TTL_SECS: u64 = 900; // 15 minutes
 const GEOCODE_TTL_SECS: u64 = 604_800; // 7 days
 const TRAILS_TTL_SECS: u64 = 86_400; // 24 hours (protects OSM Overpass / USGS quotas)
 const WEBCAMS_TTL_SECS: u64 = 900; // 15 minutes
 const ASTRO_TTL_SECS: u64 = 21_600; // 6 hours
 
-fn quantize_forecast_key(lat: f64, lon: f64, date: &str, hour: usize) -> String {
-    let qlat = (lat * 50.0).round() / 50.0; // ~2.2 km grid cell
-    let qlon = (lon * 50.0).round() / 50.0;
-    format!("{:.2}_{:.2}_{}_{:02}", qlat, qlon, date, hour.min(23))
+fn validate_lat_lon(lat: f64, lon: f64) -> Result<(), (StatusCode, String)> {
+    if !lat.is_finite() || !lon.is_finite() || !(-90.0..=90.0).contains(&lat) || !(-180.0..=180.0).contains(&lon) {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            format!("Invalid coordinates: lat={}, lon={}", lat, lon),
+        ));
+    }
+    Ok(())
 }
 
-fn json_with_cache_header<T: Serialize>(val: T, hit: bool) -> axum::response::Response {
+fn validate_elev_m(elev_m: f64) -> Result<f64, (StatusCode, String)> {
+    if !elev_m.is_finite() || !(-500.0..=9000.0).contains(&elev_m) {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            format!("Invalid elev_m={} (must be -500..=9000)", elev_m),
+        ));
+    }
+    Ok(elev_m)
+}
+
+fn validate_date_param(date: &str) -> Result<(), (StatusCode, String)> {
+    if validate_iso_date(date).is_none() {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            format!("Invalid date '{}' (expected YYYY-MM-DD)", date),
+        ));
+    }
+    Ok(())
+}
+
+fn validate_tile_coords(z: u32, x: u32, y: u32) -> bool {
+    if z > 16 {
+        return false;
+    }
+    let limit = 1u32 << z;
+    x < limit && y < limit
+}
+
+/// Quantizes `(lat, lon, elev_m, date, hour)` into a cache key (~2.2 km grid + 50 m elevation bands)
+/// so mountain summits (e.g. Half Dome 2694 m) and adjacent valleys (1200 m) never collide!
+fn quantize_forecast_key(lat: f64, lon: f64, elev_m: f64, date: &str, hour: usize) -> String {
+    let qlat = (lat * 50.0).round() / 50.0; // ~2.2 km grid cell
+    let qlon = (lon * 50.0).round() / 50.0;
+    let qelev = ((elev_m / 50.0).round() as i32) * 50;
+    format!("{:.2}_{:.2}_e{}_{}_{:02}", qlat, qlon, qelev, date, hour.min(23))
+}
+
+fn json_with_cache_header<T: Serialize>(
+    val: T,
+    hit: bool,
+    max_age_secs: u64,
+) -> axum::response::Response {
+    let cc = format!("public, max-age={}", max_age_secs);
     (
         StatusCode::OK,
-        [(
-            header::HeaderName::from_static("x-cache"),
-            if hit { "HIT" } else { "MISS" },
-        )],
+        [
+            (
+                header::HeaderName::from_static("x-cache"),
+                if hit { "HIT".to_string() } else { "MISS".to_string() },
+            ),
+            (header::CACHE_CONTROL, cc),
+        ],
         Json(val),
     )
         .into_response()
+}
+
+/// Strips heavy GPU slab/LUT/satellite pixel buffers for lightweight mobile `?compact=1` payloads.
+fn make_compact_report(rep: &WeatherReport) -> WeatherReport {
+    let mut c = rep.clone();
+    c.corridor_lut = None;
+    c.corridor_slab = None;
+    if let Some(ref mut g) = c.goes_nowcast {
+        g.radar_rgba.clear();
+        g.radar_dim = 0;
+        g.decoded_field = None;
+    }
+    c
 }
 
 #[derive(Serialize)]
@@ -269,25 +402,57 @@ struct ForecastQuery {
     elev_m: Option<f64>,
     date: Option<String>,
     hour: Option<usize>,
+    compact: Option<bool>,
 }
 
 async fn handle_forecast(
     State(st): State<Arc<AppState>>,
     Query(q): Query<ForecastQuery>,
 ) -> impl IntoResponse {
+    if let Err(err) = validate_lat_lon(q.lat, q.lon) {
+        return err.into_response();
+    }
+    let elev_m = match validate_elev_m(q.elev_m.unwrap_or(1500.0)) {
+        Ok(e) => e,
+        Err(err) => return err.into_response(),
+    };
     let date_str = q
         .date
         .unwrap_or_else(|| Utc::now().format("%Y-%m-%d").to_string());
+    if let Err(err) = validate_date_param(&date_str) {
+        return err.into_response();
+    }
     let hour = q.hour.unwrap_or(17).min(23);
-    let elev_m = q.elev_m.unwrap_or(1500.0);
-    let key = quantize_forecast_key(q.lat, q.lon, &date_str, hour);
+    let compact = q.compact.unwrap_or(false);
+    let key = quantize_forecast_key(q.lat, q.lon, elev_m, &date_str, hour);
 
-    // 1. Instant RAM cache hit (<2 ms!)
+    // 1. Instant RAM cache hit (<2 ms, zero deep clone unless compact mode requested!)
     if let Some(rep) = st.forecast_cache.get(&key) {
-        return json_with_cache_header(rep, true);
+        return if compact {
+            json_with_cache_header(make_compact_report(&rep), true, 300)
+        } else {
+            json_with_cache_header(rep.as_ref(), true, 300)
+        };
     }
 
-    // 2. Cold miss: compute Tier-1 fast (~250ms), cache & return immediately, then upgrade to Tier-2 HRRR async!
+    // 2. Singleflight coalescing: if another request is already computing this key, await it and hit cache!
+    let _sf_guard = loop {
+        match st.forecast_sf.try_begin(&key) {
+            Ok(g) => break g,
+            Err(notify) => {
+                notify.notified().await;
+                if let Some(rep) = st.forecast_cache.get(&key) {
+                    return if compact {
+                        json_with_cache_header(make_compact_report(&rep), true, 300)
+                    } else {
+                        json_with_cache_header(rep.as_ref(), true, 300)
+                    };
+                }
+            }
+        }
+    };
+
+    // 3. Cold miss: compute Tier-1 fast (~300ms), cache & return immediately, then queue bounded Tier-2 HRRR upgrade!
     let cache_dir = st.cache_dir.clone();
     let lat = q.lat;
     let lon = q.lon;
@@ -300,18 +465,39 @@ async fn handle_forecast(
 
     match res {
         Ok(Ok(rep1)) => {
-            st.forecast_cache.put(key.clone(), rep1.clone());
-            // Background Tier-2 HRRR 3 km + Corridor LUT upgrade so subsequent calls hit Tier-2 in <2 ms!
-            let st_bg = Arc::clone(&st);
-            let rep_bg = rep1.clone();
-            tokio::task::spawn_blocking(move || {
-                let srtm_dir = default_srtm_cache_dir();
-                let terrain = open_terrain_for_location(lat, lon, 28_000.0, &srtm_dir);
-                let engine = WeatherEngine::new(st_bg.cache_dir.clone());
-                let rep2 = engine.upgrade_to_tier2_hrrr(rep_bg, &terrain);
-                st_bg.forecast_cache.put(key, rep2);
-            });
-            json_with_cache_header(rep1, false)
+            let cached = st.forecast_cache.put(key.clone(), rep1);
+            // Deduplicated, semaphore-bounded background Tier-2 HRRR 3 km + Corridor LUT upgrade
+            let should_spawn = st
+                .tier2_inflight
+                .lock()
+                .map(|mut set| set.insert(key.clone()))
+                .unwrap_or(false);
+            if should_spawn {
+                let st_bg = Arc::clone(&st);
+                let rep_bg = (*cached).clone();
+                let key_bg = key.clone();
+                tokio::spawn(async move {
+                    let _permit = st_bg.tier2_sem.clone().acquire_owned().await;
+                    let st_inner = Arc::clone(&st_bg);
+                    let key_inner = key_bg.clone();
+                    let _ = tokio::task::spawn_blocking(move || {
+                        let srtm_dir = default_srtm_cache_dir();
+                        let terrain = open_terrain_for_location(lat, lon, 28_000.0, &srtm_dir);
+                        let engine = WeatherEngine::new(st_inner.cache_dir.clone());
+                        let rep2 = engine.upgrade_to_tier2_hrrr(rep_bg, &terrain);
+                        st_inner.forecast_cache.put(key_inner, rep2);
+                    })
+                    .await;
+                    if let Ok(mut set) = st_bg.tier2_inflight.lock() {
+                        set.remove(&key_bg);
+                    }
+                });
+            }
+            if compact {
+                json_with_cache_header(make_compact_report(&cached), false, 60)
+            } else {
+                json_with_cache_header(cached.as_ref(), false, 60)
+            }
         }
         Ok(Err(e)) => (StatusCode::BAD_GATEWAY, format!("Forecast error: {}", e)).into_response(),
         Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, format!("Task error: {}", e)).into_response(),
@@ -331,22 +517,40 @@ async fn handle_hunt(
     State(st): State<Arc<AppState>>,
     Query(q): Query<HuntQuery>,
 ) -> impl IntoResponse {
+    if let Err(err) = validate_lat_lon(q.lat, q.lon) {
+        return err.into_response();
+    }
     let date_str = q
         .date
         .unwrap_or_else(|| Utc::now().format("%Y-%m-%d").to_string());
+    if let Err(err) = validate_date_param(&date_str) {
+        return err.into_response();
+    }
     let scope_str = q.scope.unwrap_or_else(|| "radius:150".to_string());
-    let scope = parse_hunt_scope_param(&scope_str);
+    let scope = match parse_hunt_scope_param_strict(&scope_str) {
+        Ok(s) => s,
+        Err(e) => return (StatusCode::BAD_REQUEST, e.to_string()).into_response(),
+    };
     let phase = match q.phase.as_deref() {
         Some("sunrise") => HuntPhase::Sunrise,
-        _ => HuntPhase::Sunset,
+        Some("sunset") | None => HuntPhase::Sunset,
+        Some(other) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                format!("Invalid phase '{}' (expected sunrise|sunset)", other),
+            )
+                .into_response();
+        }
     };
-    let key = format!(
-        "{:.1}_{:.1}_{}_{}_{:?}",
-        q.lat, q.lon, scope_str, date_str, phase
-    );
+    let key = match scope {
+        HuntScope::Region(r) => format!("reg_{}_{}_{:?}", r.code(), date_str, phase),
+        HuntScope::RadiusMiles(mi) => {
+            format!("rad_{}_{:.1}_{:.1}_{}_{:?}", mi, q.lat, q.lon, date_str, phase)
+        }
+    };
 
     if let Some(rep) = st.hunt_cache.get(&key) {
-        return json_with_cache_header(rep, true);
+        return json_with_cache_header(rep.as_ref(), true, 300);
     }
 
     let cache_dir = st.cache_dir.clone();
@@ -359,8 +563,8 @@ async fn handle_hunt(
 
     match res {
         Ok(Ok(rep)) => {
-            st.hunt_cache.put(key, rep.clone());
-            json_with_cache_header(rep, false)
+            let cached = st.hunt_cache.put(key, rep);
+            json_with_cache_header(cached.as_ref(), false, 300)
         }
         Ok(Err(e)) => (StatusCode::BAD_GATEWAY, format!("Hunt error: {}", e)).into_response(),
         Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, format!("Task error: {}", e)).into_response(),
@@ -377,16 +581,19 @@ async fn handle_geocode(
     Query(q): Query<GeocodeQuery>,
 ) -> impl IntoResponse {
     let key = q.q.trim().to_lowercase();
+    if key.is_empty() || key.len() > 160 {
+        return (StatusCode::BAD_REQUEST, "Query must be 1..=160 characters").into_response();
+    }
     if let Some(list) = st.geocode_cache.get(&key) {
-        return json_with_cache_header(list, true);
+        return json_with_cache_header(list.as_ref(), true, 3600);
     }
     let cache_dir = st.cache_dir.clone();
     let query = q.q;
     let res = tokio::task::spawn_blocking(move || search_places(&query, &cache_dir)).await;
     match res {
         Ok(Ok(list)) => {
-            st.geocode_cache.put(key, list.clone());
-            json_with_cache_header(list, false)
+            let cached = st.geocode_cache.put(key, list);
+            json_with_cache_header(cached.as_ref(), false, 3600)
         }
         Ok(Err(e)) => (StatusCode::BAD_GATEWAY, format!("Geocode error: {}", e)).into_response(),
         Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, format!("Task error: {}", e)).into_response(),
@@ -404,10 +611,13 @@ async fn handle_trails(
     State(st): State<Arc<AppState>>,
     Query(q): Query<TrailsQuery>,
 ) -> impl IntoResponse {
+    if let Err(err) = validate_lat_lon(q.lat, q.lon) {
+        return err.into_response();
+    }
     let radius_km = q.radius_km.unwrap_or(10.5).clamp(1.0, 30.0);
     let key = format!("{:.2}_{:.2}_{:.1}", q.lat, q.lon, radius_km);
     if let Some(routes) = st.trails_cache.get(&key) {
-        return json_with_cache_header(routes, true);
+        return json_with_cache_header(routes.as_ref(), true, 3600);
     }
     let tcache = st.trails_cache_dir.clone();
     let tile_cache = Arc::clone(&st.tile_cache);
@@ -428,8 +638,8 @@ async fn handle_trails(
     .await;
     match res {
         Ok(Ok(routes)) => {
-            st.trails_cache.put(key, routes.clone());
-            json_with_cache_header(routes, false)
+            let cached = st.trails_cache.put(key, routes);
+            json_with_cache_header(cached.as_ref(), false, 3600)
         }
         Ok(Err(e)) => (StatusCode::INTERNAL_SERVER_ERROR, format!("Trails error: {}", e)).into_response(),
         Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, format!("Task error: {}", e)).into_response(),
@@ -446,9 +656,12 @@ async fn handle_webcams(
     State(st): State<Arc<AppState>>,
     Query(q): Query<WebcamsQuery>,
 ) -> impl IntoResponse {
+    if let Err(err) = validate_lat_lon(q.lat, q.lon) {
+        return err.into_response();
+    }
     let key = format!("{:.2}_{:.2}", q.lat, q.lon);
     if let Some(list) = st.webcams_cache.get(&key) {
-        return json_with_cache_header(list, true);
+        return json_with_cache_header(list.as_ref(), true, 300);
     }
     let cache_dir = st.cache_dir.clone();
     let lat = q.lat;
@@ -458,8 +671,8 @@ async fn handle_webcams(
             .await;
     match res {
         Ok(list) => {
-            st.webcams_cache.put(key, list.clone());
-            json_with_cache_header(list, false)
+            let cached = st.webcams_cache.put(key, list);
+            json_with_cache_header(cached.as_ref(), false, 300)
         }
         Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, format!("Task error: {}", e)).into_response(),
     }
@@ -477,13 +690,23 @@ async fn handle_astro(
     State(st): State<Arc<AppState>>,
     Query(q): Query<AstroQuery>,
 ) -> impl IntoResponse {
+    if let Err(err) = validate_lat_lon(q.lat, q.lon) {
+        return err.into_response();
+    }
     let date_str = q
         .date
         .unwrap_or_else(|| Utc::now().format("%Y-%m-%d").to_string());
-    let name = q.name.unwrap_or_else(|| "Custom Peak".to_string());
-    let key = format!("{:.2}_{:.2}_{}", q.lat, q.lon, date_str);
+    if let Err(err) = validate_date_param(&date_str) {
+        return err.into_response();
+    }
+    let name = q
+        .name
+        .unwrap_or_else(|| "Custom Peak".to_string())
+        .trim()
+        .to_string();
+    let key = format!("{:.2}_{:.2}_{}_{}", q.lat, q.lon, date_str, name.to_lowercase());
     if let Some(rep) = st.astro_cache.get(&key) {
-        return json_with_cache_header(rep, true);
+        return json_with_cache_header(rep.as_ref(), true, 3600);
     }
     let lat = q.lat;
     let lon = q.lon;
@@ -495,8 +718,8 @@ async fn handle_astro(
     .await;
     match res {
         Ok(rep) => {
-            st.astro_cache.put(key, rep.clone());
-            json_with_cache_header(rep, false)
+            let cached = st.astro_cache.put(key, rep);
+            json_with_cache_header(cached.as_ref(), false, 3600)
         }
         Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, format!("Task error: {}", e)).into_response(),
     }
@@ -506,8 +729,11 @@ async fn handle_tile(
     State(st): State<Arc<AppState>>,
     AxumPath((layer, z, x, y)): AxumPath<(String, u32, u32, u32)>,
 ) -> impl IntoResponse {
-    if z > 16 {
-        return (StatusCode::BAD_REQUEST, "Invalid zoom").into_response();
+    if !validate_tile_coords(z, x, y) {
+        return (StatusCode::BAD_REQUEST, "Invalid tile coordinates").into_response();
+    }
+    if !matches!(layer.as_str(), "elevation" | "imagery") {
+        return (StatusCode::BAD_REQUEST, "Invalid tile layer").into_response();
     }
     let tc = Arc::clone(&st.tile_cache);
     let layer_c = layer.clone();
@@ -546,8 +772,11 @@ async fn handle_get_field_reports(
     State(st): State<Arc<AppState>>,
     Query(q): Query<FieldReportQuery>,
 ) -> impl IntoResponse {
+    let spot = q.spot.trim().to_string();
+    if spot.is_empty() || spot.len() > 160 {
+        return (StatusCode::BAD_REQUEST, "Invalid spot parameter").into_response();
+    }
     let cache_dir = st.cache_dir.clone();
-    let spot = q.spot;
     let res =
         tokio::task::spawn_blocking(move || summarize_local_field_reports(&cache_dir, &spot)).await;
     match res {
@@ -561,6 +790,33 @@ async fn handle_post_field_report(
     State(st): State<Arc<AppState>>,
     Json(p): Json<FieldReportPayload>,
 ) -> impl IntoResponse {
+    if let Err(err) = validate_lat_lon(p.lat, p.lon) {
+        return err.into_response();
+    }
+    if let Err(err) = validate_date_param(&p.date_str) {
+        return err.into_response();
+    }
+    let spot = p.spot_name.trim();
+    if spot.is_empty() || spot.len() > 160 {
+        return (StatusCode::BAD_REQUEST, "Invalid spot_name").into_response();
+    }
+    let out_low = p.outcome.trim().to_lowercase();
+    let crowd_low = p.crowd.trim().to_lowercase();
+    if !matches!(out_low.as_str(), "epic" | "partial" | "bust") {
+        return (
+            StatusCode::BAD_REQUEST,
+            "Invalid outcome (expected epic|partial|bust)",
+        )
+            .into_response();
+    }
+    if !matches!(crowd_low.as_str(), "empty" | "moderate" | "packed") {
+        return (
+            StatusCode::BAD_REQUEST,
+            "Invalid crowd (expected empty|moderate|packed)",
+        )
+            .into_response();
+    }
+
     let cache_dir = st.cache_dir.clone();
     let res = tokio::task::spawn_blocking(move || {
         submit_local_field_report(
@@ -569,8 +825,8 @@ async fn handle_post_field_report(
             p.lat,
             p.lon,
             &p.date_str,
-            &p.outcome,
-            &p.crowd,
+            &out_low,
+            &crowd_low,
         )
     })
     .await;
@@ -601,39 +857,100 @@ fn build_router(state: Arc<AppState>) -> Router {
         .with_state(state)
 }
 
+/// Computes local date string and exact local golden-hour integer (`0..23`) for a flagship coordinate
+/// using real `pp_solar::solar_position` (instead of UTC date and hardcoded 17:00/07:00!).
+fn local_golden_date_and_hour(lat: f64, lon: f64, prefer_sunrise: bool) -> (String, usize) {
+    let approx_off_h = (lon / 15.0).round() as i64;
+    let local_now = Utc::now() + chrono::Duration::hours(approx_off_h);
+    let date = local_now.date_naive();
+    let date_str = date.format("%Y-%m-%d").to_string();
+
+    let mut best_hr = if prefer_sunrise { 7usize } else { 17usize };
+    let mut best_err = f64::INFINITY;
+    for h in 0usize..24usize {
+        let Some(ndt) = NaiveDate::from_ymd_opt(
+            chrono::Datelike::year(&date),
+            chrono::Datelike::month(&date),
+            chrono::Datelike::day(&date),
+        )
+        .and_then(|d| d.and_hms_opt(0, 0, 0)) else {
+            break;
+        };
+        let utc_dt = Utc.from_utc_datetime(&ndt)
+            + chrono::Duration::seconds((h as i64 - approx_off_h) * 3600 + 1800);
+        let sp0 = solar_position(lat, lon, utc_dt);
+        let sp1 = solar_position(lat, lon, utc_dt + chrono::Duration::minutes(15));
+        let rising = sp1.apparent_elevation_deg >= sp0.apparent_elevation_deg;
+        if rising != prefer_sunrise {
+            continue;
+        }
+        let err = (sp0.apparent_elevation_deg - 2.5).abs();
+        if err < best_err {
+            best_err = err;
+            best_hr = h;
+        }
+    }
+    (date_str, best_hr)
+}
+
 async fn run_hourly_hrrr_prewarmer(state: Arc<AppState>) {
-    const FLAGSHIPS: &[(&str, f64, f64, f64, usize)] = &[
-        ("Half Dome", 37.7459, -119.5332, 2694.0, 17),
-        ("Mt. Tamalpais", 37.9235, -122.5965, 784.0, 17),
-        ("Grand Teton", 43.7412, -110.8024, 4199.0, 7),
-        ("Mt. Rainier", 46.8523, -121.7603, 4392.0, 17),
-        ("Moab", 38.7436, -109.4993, 1460.0, 17),
-        ("Mt. Whitney", 36.5785, -118.2923, 4421.0, 7),
+    // (name, lat, lon, elev_m, prefer_sunrise)
+    const FLAGSHIPS: &[(&str, f64, f64, f64, bool)] = &[
+        ("Half Dome", 37.7459, -119.5332, 2694.0, false),
+        ("Mt. Tamalpais", 37.9235, -122.5965, 784.0, false),
+        ("Grand Teton", 43.7412, -110.8024, 4199.0, true),
+        ("Mt. Rainier", 46.8523, -121.7603, 4392.0, false),
+        ("Moab", 38.7436, -109.4993, 1460.0, false),
+        ("Mt. Whitney", 36.5785, -118.2923, 4421.0, true),
     ];
 
     loop {
-        let date_str = Utc::now().format("%Y-%m-%d").to_string();
-        for &(name, lat, lon, elev, hr) in FLAGSHIPS {
+        for &(name, lat, lon, elev, prefer_sr) in FLAGSHIPS {
+            let (d, hr) = local_golden_date_and_hour(lat, lon, prefer_sr);
             let st_c = Arc::clone(&state);
-            let d = date_str.clone();
             let _ = tokio::task::spawn_blocking(move || {
                 let srtm_dir = default_srtm_cache_dir();
                 let terrain = open_terrain_for_location(lat, lon, 28_000.0, &srtm_dir);
                 let engine = WeatherEngine::new(st_c.cache_dir.clone());
                 if let Ok(rep1) = engine.fetch_tier1_fast(lat, lon, elev, &d, hr, Some(&terrain)) {
                     let rep2 = engine.upgrade_to_tier2_hrrr(rep1, &terrain);
-                    let key = quantize_forecast_key(lat, lon, &d, hr);
+                    let key = quantize_forecast_key(lat, lon, elev, &d, hr);
                     st_c.forecast_cache.put(key, rep2);
                     if let Ok(mut p) = st_c.prewarm_done.write() {
                         *p += 1;
                     }
-                    println!("[PREWARM] Cached Tier-2 HRRR corridor for {} ({})", name, d);
+                    println!(
+                        "[PREWARM] Cached Tier-2 HRRR corridor for {} ({} {:02}:00 local)",
+                        name, d, hr
+                    );
                 }
             })
             .await;
         }
-        tokio::time::sleep(Duration::from_secs(3600)).await;
+        tokio::time::sleep(Duration::from_secs(PREWARM_INTERVAL_SECS)).await;
     }
+}
+
+async fn shutdown_signal() {
+    let ctrl_c = async {
+        let _ = tokio::signal::ctrl_c().await;
+    };
+    #[cfg(unix)]
+    let terminate = async {
+        if let Ok(mut sig) =
+            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+        {
+            sig.recv().await;
+        }
+    };
+    #[cfg(not(unix))]
+    let terminate = std::future::pending::<()>();
+
+    tokio::select! {
+        _ = ctrl_c => {},
+        _ = terminate => {},
+    }
+    println!("PhotoPlanner Edge API shutting down gracefully...");
 }
 
 #[tokio::main]
@@ -653,6 +970,9 @@ async fn main() -> anyhow::Result<()> {
         trails_cache: TtlCache::new(512, TRAILS_TTL_SECS),
         webcams_cache: TtlCache::new(512, WEBCAMS_TTL_SECS),
         astro_cache: TtlCache::new(512, ASTRO_TTL_SECS),
+        forecast_sf: AsyncSingleflight::new(),
+        tier2_sem: Arc::new(Semaphore::new(4)),
+        tier2_inflight: Mutex::new(HashSet::new()),
         prewarm_done: RwLock::new(0),
     });
 
@@ -666,7 +986,9 @@ async fn main() -> anyhow::Result<()> {
         "PhotoPlanner Thin Rust Edge API Server listening on http://{} (prewarm={})",
         cli.bind, cli.prewarm
     );
-    axum::serve(listener, app).await?;
+    axum::serve(listener, app)
+        .with_graceful_shutdown(shutdown_signal())
+        .await?;
     Ok(())
 }
 
@@ -675,28 +997,40 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_quantize_forecast_key_groups_nearby_points() {
-        let k1 = quantize_forecast_key(37.7459, -119.5332, "2026-11-30", 17);
-        let k2 = quantize_forecast_key(37.7481, -119.5310, "2026-11-30", 17);
+    fn test_quantize_forecast_key_groups_nearby_points_and_separates_elevations() {
+        let k1 = quantize_forecast_key(37.7459, -119.5332, 2694.0, "2026-11-30", 17);
+        let k2 = quantize_forecast_key(37.7481, -119.5310, 2705.0, "2026-11-30", 17);
         assert_eq!(k1, k2);
-        let k3 = quantize_forecast_key(37.9235, -122.5965, "2026-11-30", 17);
+        // Yosemite Valley floor (1200 m) MUST NOT collide with Half Dome summit (2694 m)!
+        let k_valley = quantize_forecast_key(37.7459, -119.5332, 1200.0, "2026-11-30", 17);
+        assert_ne!(k1, k_valley);
+        let k3 = quantize_forecast_key(37.9235, -122.5965, 784.0, "2026-11-30", 17);
         assert_ne!(k1, k3);
     }
 
     #[test]
-    fn test_ttl_cache_bounds_capacity_and_tracks_hit_rate() {
+    fn test_ttl_cache_bounds_capacity_lru_and_tracks_hit_rate() {
         let c: TtlCache<u32> = TtlCache::new(8, 300);
         assert!(c.get("missing").is_none());
-        for i in 0..12u32 {
+        for i in 0..8u32 {
             c.put(format!("k{}", i), i);
         }
+        // Touch k0 so it becomes most-recently-used and survives eviction!
+        assert_eq!(c.get("k0").as_deref(), Some(&0));
+        c.put("k8".into(), 8);
         let st = c.stats();
         assert!(st.entries <= 8, "Cache must remain bounded at max_entries=8, got {}", st.entries);
-        assert_eq!(c.get("k11"), Some(11));
-        assert_eq!(c.get("k11"), Some(11));
-        let st2 = c.stats();
-        assert_eq!(st2.hits, 2);
-        assert_eq!(st2.misses, 1);
-        assert!(st2.hit_rate_pct > 65.0);
+        assert_eq!(c.get("k0").as_deref(), Some(&0), "Hot LRU entry k0 must survive eviction");
+        assert!(c.get("k1").is_none(), "Coldest LRU entry k1 should be evicted first");
+        assert_eq!(c.get("k8").as_deref(), Some(&8));
+    }
+
+    #[test]
+    fn test_tile_coordinate_bounds_validation() {
+        assert!(validate_tile_coords(0, 0, 0));
+        assert!(!validate_tile_coords(0, 1, 0));
+        assert!(validate_tile_coords(12, 4095, 4095));
+        assert!(!validate_tile_coords(12, 4096, 0));
+        assert!(!validate_tile_coords(17, 0, 0));
     }
 }

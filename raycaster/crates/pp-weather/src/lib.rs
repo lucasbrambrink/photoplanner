@@ -12,14 +12,19 @@ pub mod air_quality;
 pub mod api_client;
 pub mod cache;
 pub mod calendar;
+pub mod calibration;
+pub mod consensus;
 pub mod field_card;
 pub mod geocode;
 pub mod goes;
+pub mod grib2_common;
 pub mod hrrr_grib2;
 pub mod hunt;
 pub mod metar;
 pub mod nws;
 pub mod open_meteo;
+pub mod providers;
+pub mod raob;
 pub mod troposphere;
 pub mod verdict;
 pub mod verify;
@@ -35,11 +40,19 @@ use pp_raycast::{
 use pp_solar::solar_position;
 use pp_terrain::HybridTerrain;
 use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::{mpsc, Arc};
 use std::time::Instant;
 
 pub use air_quality::{fetch_air_quality, AirQualityBundle, HourlyAirQuality, SmokeRegime};
+pub use calibration::{
+    calibrate_inversion_clearance_pct, calibrate_transmittance, is_coastal_marine_zone,
+    CalibratedTransmittance,
+};
+pub use consensus::{
+    evaluate_consensus_ensemble, ConsensusDiagnostics, ForecastRegime, ModelWeightSummary,
+};
 pub use goes::{
     fetch_goes_nowcast, satellite_fusion_weight, GoesCorridorSample, GoesMotionVector,
     GoesNowcastReport, GoesSatellite, GOES_GRID_DIM, GOES_HALF_SPAN_KM,
@@ -49,15 +62,22 @@ pub use hrrr_grib2::{
     HrrrSurfaceSample,
 };
 pub use metar::{fetch_nearest_metar, metar_fusion_weight, MetarCloudLayer, MetarObservation};
-pub use nws::{fetch_nws_summary, NwsAlert, NwsForecastSummary, NwsHourlyPeriod, NwsPeriod};
+pub use nws::{
+    fetch_nws_summary, NwsAlert, NwsForecastSummary, NwsGridHour, NwsHourlyPeriod, NwsPeriod,
+};
 pub use open_meteo::{
     fetch_open_meteo_corridor, DailyForecastDay, HourlySurfacePoint, ModelConsensus,
     OpenMeteoCorridorBundle, TroposphericLevel, CORRIDOR_BACKOFF_KM, TROPOSPHERIC_PRESSURE_HPA,
 };
+pub use providers::{
+    fetch_commercial_ensemble_members, ModelCorridorMember, ModelFamily,
+};
+pub use raob::{fetch_nearest_raob, RaobLevel, RaobSounding};
 pub use troposphere::{
-    compute_five_minute_light_curve, score_day_light_window, CorridorGateSummary, DayLightWindow,
-    LightPhase, LightWindowInputs, PeakCurvePoint, PeakMomentKind, TroposphericCorridorSlab,
-    CANONICAL_LIGHT_GATES_KM, SLAB_ALT_BINS, SLAB_DIST_BINS, SLAB_MAX_ALT_M, SLAB_MAX_DIST_KM,
+    compute_five_minute_light_curve, compute_five_minute_light_curve_for_location,
+    score_day_light_window, CorridorGateSummary, DayLightWindow, LightPhase, LightWindowInputs,
+    PeakCurvePoint, PeakMomentKind, TroposphericCorridorSlab, CANONICAL_LIGHT_GATES_KM,
+    SLAB_ALT_BINS, SLAB_DIST_BINS, SLAB_MAX_ALT_M, SLAB_MAX_DIST_KM,
 };
 pub use verdict::{
     synthesize_verdict, synthesize_verdict_full, synthesize_verdict_with_satellite,
@@ -66,8 +86,8 @@ pub use verdict::{
     SynthesisExtras, WeatherVisualState, WhyThisScore,
 };
 pub use verify::{
-    append_verification_sample, summarize_verification_stats, ForecastVerificationEntry,
-    VerificationSummary,
+    append_verification_sample, append_verification_sample_with_lead,
+    summarize_verification_stats, ForecastVerificationEntry, VerificationSummary,
 };
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -125,7 +145,48 @@ pub struct WeatherReport {
     /// Per-hour (`0..23`) primary blocking cloud-wall distance (`km`) along solar corridor
     #[serde(default)]
     pub hourly_corridor_blocker_km: Vec<Option<f32>>,
+    /// Nearest operational upper-air RAOB radiosonde sounding & detected inversion lid
+    #[serde(default)]
+    pub raob: Option<RaobSounding>,
+    /// Phase-2 commercial-safe multi-source BMA/EMOS consensus diagnostics & weights
+    #[serde(default)]
+    pub consensus_diagnostics: Option<ConsensusDiagnostics>,
+    /// License-compliant data-source attribution strings (NOAA, ECMWF CC-BY-4.0, MET Norway, etc.)
+    #[serde(default)]
+    pub source_attributions: Vec<String>,
     pub verdict: ActionableVerdict,
+}
+
+/// Computes lead hours between the forecast valid timestamp and the actual METAR observation time
+/// (falls back to `Utc::now()` only when `obs_time_utc` is missing or unparseable).
+fn metar_lead_hours_from_obs(valid_utc: DateTime<Utc>, metar: Option<&MetarObservation>) -> f32 {
+    let ref_utc = metar
+        .and_then(|m| DateTime::parse_from_rfc3339(&m.obs_time_utc).ok())
+        .map(|dt| dt.with_timezone(&Utc))
+        .unwrap_or_else(Utc::now);
+    ((valid_utc - ref_utc).num_minutes() as f32 / 60.0).abs()
+}
+
+/// Estimates the physical marine/valley inversion top ASL (m) from RAOB sounding or surface PBL.
+fn estimate_inversion_top_m(
+    raob: Option<&RaobSounding>,
+    surface: &HourlySurfacePoint,
+    target_elev_m: f64,
+    is_coastal: bool,
+) -> Option<f64> {
+    if let Some(r) = raob {
+        if let Some(top_m) = r.inversion_top_asl_m.or(r.inversion_base_asl_m) {
+            if top_m > 60.0 && top_m < 3800.0 {
+                return Some(top_m as f64);
+            }
+        }
+    }
+    if is_coastal && surface.pbl_height_m > 80.0 && surface.pbl_height_m < 2200.0 {
+        // Coastal marine stratus top sits above adjacent sea surface
+        let est = (surface.pbl_height_m + target_elev_m.min(180.0)).clamp(150.0, 2200.0);
+        return Some(est);
+    }
+    None
 }
 
 impl WeatherReport {
@@ -181,7 +242,10 @@ impl WeatherReport {
             None
         };
         let valid_utc = self.valid_utc_for_hour(local_hour);
-        let metar_lead_hours = ((valid_utc - Utc::now()).num_minutes() as f32 / 60.0).abs();
+        let metar_lead_hours = metar_lead_hours_from_obs(valid_utc, self.metar.as_ref());
+        let is_coastal = is_coastal_marine_zone(self.lat, self.lon, self.target_elev_m);
+        let inversion_top_m =
+            estimate_inversion_top_m(self.raob.as_ref(), &pt, self.target_elev_m, is_coastal);
 
         let (hrrr_precip, hrrr_snow, hrrr_gust, hrrr_aod, hrrr_snod) = if near_hrrr {
             if let Some(ref hs) = self.hrrr_surface {
@@ -206,6 +270,13 @@ impl WeatherReport {
             hourly_gate_trans_pct: self.hourly_gate_trans_pct.get(idx).copied(),
             corridor_blocker_km: self.hourly_corridor_blocker_km.get(idx).copied().flatten(),
             hrrr_snow_depth_m: hrrr_snod,
+            inversion_top_m,
+            is_coastal,
+            consensus_diag: if near_center {
+                self.consensus_diagnostics.as_ref()
+            } else {
+                None
+            },
         };
 
         let v = synthesize_verdict_full(
@@ -296,14 +367,314 @@ fn inject_air_quality(hourly: &mut [HourlySurfacePoint], aq: Option<&AirQualityB
         return;
     };
     for (i, pt) in hourly.iter_mut().enumerate() {
-        if let Some(a) = bundle.hourly.get(i) {
+        if let Some(a) = bundle.for_time_or_index(Some(pt.time_iso.as_str()), i) {
             if a.aod_550 > 0.01 {
                 pt.aod_550 = a.aod_550.clamp(0.04, 2.5);
             }
             pt.pm2_5_ugm3 = a.pm2_5_ugm3.max(0.0);
             pt.us_aqi = a.us_aqi;
+            pt.dust_ugm3 = a.dust_ugm3.max(0.0);
         }
     }
+}
+
+/// Injects live measured/forecasted AOD 550nm (AQ/GEFS-Aerosols + HRRR AOTK) into corridor stations
+/// BEFORE running `pp-raycast` so smoky/hazy rays get accurate aerosol extinction instead of static 0.09!
+fn inject_aod_into_corridor_stations(
+    stations: &mut [CorridorStationProfile],
+    surface_aod: f32,
+    hrrr_aod: Option<f64>,
+) {
+    let eff_aod = hrrr_aod
+        .map(|h| (h as f32).max(surface_aod))
+        .unwrap_or(surface_aod)
+        .clamp(0.04, 2.5) as f64;
+    for st in stations.iter_mut() {
+        st.aod_550nm = st.aod_550nm.max(eff_aod);
+    }
+}
+
+/// Converts Open-Meteo's orthogonal model consensus snapshot into `ModelCorridorMember`s
+/// (excluding families already directly supplied by native GRIB2/commercial feeds).
+fn open_meteo_consensus_to_members(
+    consensus: &ModelConsensus,
+    gate_trans_pct: f32,
+    lead_hours: f32,
+    existing_families: &HashSet<ModelFamily>,
+) -> Vec<ModelCorridorMember> {
+    let mut out = Vec::new();
+    for (i, name) in consensus.model_names.iter().enumerate() {
+        let family = if name.contains("ECMWF") || name.contains("IFS") {
+            ModelFamily::EcmwfIfs
+        } else if name.contains("GFS") {
+            ModelFamily::NoaaGfs
+        } else if name.contains("ICON") {
+            ModelFamily::DwdIcon
+        } else if name.contains("GEM") || name.contains("HRDPS") {
+            ModelFamily::EcccHrdps
+        } else if name.contains("HRRR") {
+            ModelFamily::NoaaHrrr
+        } else {
+            continue;
+        };
+        if existing_families.contains(&family) {
+            continue;
+        }
+        let low = consensus.cloud_low_pcts.get(i).copied().unwrap_or(30.0) as f32;
+        let mid = consensus.cloud_mid_pcts.get(i).copied().unwrap_or(30.0) as f32;
+        let high = consensus.cloud_high_pcts.get(i).copied().unwrap_or(30.0) as f32;
+        let prec = consensus.precip_mm_vals.get(i).copied().unwrap_or(0.0) as f32;
+        // Derive corridor gate cloud proxies from the 16-station Open-Meteo horizon gate transmittance
+        let gate_block = (100.0 - gate_trans_pct).clamp(0.0, 100.0);
+        let gate_low = (0.55 * low + 0.45 * gate_block).clamp(0.0, 100.0);
+        let gate_mid = (0.60 * mid + 0.40 * gate_block).clamp(0.0, 100.0);
+        out.push(ModelCorridorMember {
+            family,
+            model_name: name.clone(),
+            resolution_km: match family {
+                ModelFamily::NoaaHrrr => 3.0,
+                ModelFamily::DwdIcon => 13.0,
+                ModelFamily::EcmwfIfs => 25.0,
+                ModelFamily::NoaaGfs => 25.0,
+                ModelFamily::EcccHrdps => 15.0,
+                _ => 25.0,
+            },
+            lead_hours,
+            cloud_low_pct: low,
+            cloud_mid_pct: mid,
+            cloud_high_pct: high,
+            cloud_total_pct: low.max(mid).max(high),
+            gate_low_pct: gate_low,
+            gate_mid_pct: gate_mid,
+            gate_high_pct: high,
+            precip_mm_hr: prec,
+            precip_prob_pct: None,
+            snow_cm_hr: 0.0,
+            temp_c: None,
+            dewpoint_c: None,
+            wind_kmh: None,
+            visibility_m: None,
+            ceiling_agl_m: None,
+            inversion_top_asl_m: None,
+            inversion_strength_k: None,
+            aod_550: None,
+            dust_ugm3: None,
+            ozone_du: None,
+            internal_cloud_spread_pct: None,
+        });
+    }
+    out
+}
+
+/// Merges additional direct commercial-safe NWP members into `ModelConsensus` so `WhyThisScore`
+/// and `ProbabilisticForecast` expose every contributing physical model cleanly.
+fn merge_members_into_consensus(
+    consensus: &mut ModelConsensus,
+    members: &[ModelCorridorMember],
+) {
+    let existing_names: HashSet<String> = consensus
+        .model_names
+        .iter()
+        .map(|s| s.to_lowercase())
+        .collect();
+    for m in members {
+        let key = m.model_name.to_lowercase();
+        if existing_names.contains(&key) {
+            continue;
+        }
+        consensus.model_names.push(m.model_name.clone());
+        consensus.cloud_low_pcts.push(m.cloud_low_pct as f64);
+        consensus.cloud_mid_pcts.push(m.cloud_mid_pct as f64);
+        consensus.cloud_high_pcts.push(m.cloud_high_pct as f64);
+        consensus.cloud_total_pcts.push(m.cloud_total_pct as f64);
+        consensus.precip_mm_vals.push(m.precip_mm_hr as f64);
+    }
+    if consensus.cloud_total_pcts.len() >= 2 {
+        let mn = consensus
+            .cloud_total_pcts
+            .iter()
+            .copied()
+            .fold(f64::INFINITY, f64::min);
+        let mx = consensus
+            .cloud_total_pcts
+            .iter()
+            .copied()
+            .fold(f64::NEG_INFINITY, f64::max);
+        consensus.spread_cloud_pct = (mx - mn).clamp(0.0, 100.0);
+    }
+}
+
+/// Synthesizes a clean fallback `OpenMeteoCorridorBundle` from direct commercial-safe NWP members
+/// (NOAA NBM/NAM/GFS, ECMWF AWS S3, ECCC HRDPS, MET Norway), HRRR, and/or NWS when Open-Meteo is
+/// unavailable or gated in commercial mode without an API key.
+#[allow(clippy::too_many_arguments)]
+fn synthesize_commercial_fallback_bundle(
+    lat: f64,
+    lon: f64,
+    target_elev_m: f64,
+    date_str: &str,
+    sun_azimuth_deg: f64,
+    approx_offset_h: i64,
+    nws: Option<&NwsForecastSummary>,
+    members: &[ModelCorridorMember],
+    hrrr: Option<&HrrrCorridorResult>,
+) -> Option<OpenMeteoCorridorBundle> {
+    if members.is_empty() && nws.is_none() && hrrr.is_none() {
+        return None;
+    }
+
+    let mut low_acc = 0.0f64;
+    let mut mid_acc = 0.0f64;
+    let mut high_acc = 0.0f64;
+    let mut prec_acc = 0.0f64;
+    let mut temp_acc = 0.0f64;
+    let mut temp_n = 0usize;
+    let mut wind_acc = 0.0f64;
+    let mut wind_n = 0usize;
+    let mut model_names = Vec::new();
+    let mut c_lows = Vec::new();
+    let mut c_mids = Vec::new();
+    let mut c_highs = Vec::new();
+    let mut c_tots = Vec::new();
+    let mut p_vals = Vec::new();
+
+    for m in members {
+        low_acc += m.cloud_low_pct as f64;
+        mid_acc += m.cloud_mid_pct as f64;
+        high_acc += m.cloud_high_pct as f64;
+        prec_acc += m.precip_mm_hr as f64;
+        if let Some(t) = m.temp_c {
+            temp_acc += t as f64;
+            temp_n += 1;
+        }
+        if let Some(w) = m.wind_kmh {
+            wind_acc += w as f64;
+            wind_n += 1;
+        }
+        model_names.push(m.model_name.clone());
+        c_lows.push(m.cloud_low_pct as f64);
+        c_mids.push(m.cloud_mid_pct as f64);
+        c_highs.push(m.cloud_high_pct as f64);
+        c_tots.push(m.cloud_total_pct as f64);
+        p_vals.push(m.precip_mm_hr as f64);
+    }
+
+    let (base_low, base_mid, base_high, base_prec, base_temp, base_wind) = if !members.is_empty() {
+        let n = members.len() as f64;
+        (
+            low_acc / n,
+            mid_acc / n,
+            high_acc / n,
+            prec_acc / n,
+            if temp_n > 0 { temp_acc / temp_n as f64 } else { 10.0 },
+            if wind_n > 0 { wind_acc / wind_n as f64 } else { 12.0 },
+        )
+    } else if let Some(h) = hrrr {
+        let s = &h.origin_surface;
+        let w = (s.wind_u_east_ms.hypot(s.wind_v_north_ms) * 3.6).max(2.0);
+        model_names.push("NOAA HRRR 3km".into());
+        c_lows.push(s.low_cloud_pct);
+        c_mids.push(s.mid_cloud_pct);
+        c_highs.push(s.high_cloud_pct);
+        c_tots.push(s.low_cloud_pct.max(s.mid_cloud_pct).max(s.high_cloud_pct));
+        p_vals.push(s.precip_rate_mm_hr);
+        (s.low_cloud_pct, s.mid_cloud_pct, s.high_cloud_pct, s.precip_rate_mm_hr, s.temp_c, w)
+    } else {
+        let nws_s = nws?;
+        let p0 = nws_s.periods.first();
+        let temp_c = p0.map(|p| (p.temperature_f - 32.0) * 5.0 / 9.0).unwrap_or(10.0);
+        let fc_low = p0.map(|p| p.short_forecast.to_lowercase()).unwrap_or_default();
+        let is_wet = fc_low.contains("rain") || fc_low.contains("snow") || fc_low.contains("shower");
+        let cc = if fc_low.contains("clear") || fc_low.contains("sunny") {
+            15.0
+        } else if fc_low.contains("partly") {
+            48.0
+        } else if fc_low.contains("mostly cloudy") {
+            78.0
+        } else if fc_low.contains("cloud") || is_wet {
+            90.0
+        } else {
+            40.0
+        };
+        model_names.push(format!("NOAA NWS ({})", nws_s.office));
+        c_lows.push(cc * 0.5);
+        c_mids.push(cc * 0.65);
+        c_highs.push(cc * 0.55);
+        c_tots.push(cc);
+        p_vals.push(if is_wet { 1.4 } else { 0.0 });
+        (cc * 0.5, cc * 0.65, cc * 0.55, if is_wet { 1.4 } else { 0.0 }, temp_c, 12.0)
+    };
+
+    let base_tot = base_low.max(base_mid).max(base_high);
+    let is_snow = base_prec >= 0.15 && base_temp <= 1.0;
+    let wmo = if is_snow {
+        73
+    } else if base_prec >= 0.2 {
+        63
+    } else if base_tot > 75.0 {
+        3
+    } else if base_tot > 35.0 {
+        2
+    } else {
+        0
+    };
+    let hourly_pts: Vec<HourlySurfacePoint> = (0..24)
+        .map(|h| HourlySurfacePoint {
+            time_iso: format!("{}T{:02}:00", date_str, h),
+            temp_c: base_temp,
+            dewpoint_c: base_temp - 4.0,
+            rh_pct: if base_prec >= 0.2 { 86.0 } else { 58.0 },
+            cloud_total_pct: base_tot,
+            cloud_low_pct: base_low,
+            cloud_mid_pct: base_mid,
+            cloud_high_pct: base_high,
+            precip_prob_pct: if base_prec >= 0.2 { 70.0 } else { 10.0 },
+            precip_mm_hr: base_prec,
+            rain_mm_hr: if is_snow { 0.0 } else { base_prec },
+            snowfall_cm_hr: if is_snow { base_prec * 0.9 } else { 0.0 },
+            weather_code: wmo,
+            wind_speed_kmh: base_wind,
+            wind_gust_kmh: base_wind * 1.4,
+            wind_dir_deg: 260.0,
+            visibility_m: if base_prec >= 0.2 { 7000.0 } else { 24_000.0 },
+            freezing_level_m: (target_elev_m + (base_temp / 0.0065)).clamp(0.0, 5500.0),
+            cape_jkg: 0.0,
+            pbl_height_m: 1100.0,
+            ..Default::default()
+        })
+        .collect();
+
+    let mut consensus = ModelConsensus {
+        model_names,
+        cloud_total_pcts: c_tots,
+        cloud_low_pcts: c_lows,
+        cloud_mid_pcts: c_mids,
+        cloud_high_pcts: c_highs,
+        precip_mm_vals: p_vals,
+        spread_cloud_pct: 12.0,
+        ..Default::default()
+    };
+    if consensus.cloud_total_pcts.len() >= 2 {
+        let mn = consensus.cloud_total_pcts.iter().copied().fold(f64::INFINITY, f64::min);
+        let mx = consensus.cloud_total_pcts.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+        consensus.spread_cloud_pct = (mx - mn).clamp(0.0, 100.0);
+    }
+
+    Some(OpenMeteoCorridorBundle {
+        date_str: date_str.to_string(),
+        origin_lat: lat,
+        origin_lon: lon,
+        sun_azimuth_deg,
+        utc_offset_seconds: (approx_offset_h * 3600) as i32,
+        target_hourly: hourly_pts,
+        corridor_stations: Vec::new(),
+        tropospheric_hourly: Vec::new(),
+        consensus,
+        daily_outlook: Vec::new(),
+        seven_day_light_windows: Vec::new(),
+        hourly_gate_trans_pct: Vec::new(),
+        hourly_corridor_blocker_km: Vec::new(),
+    })
 }
 
 impl WeatherEngine {
@@ -311,8 +682,9 @@ impl WeatherEngine {
         Self { cache_dir }
     }
 
-    /// **Tier 1 Fast Fetch (~0.5–1.5 s)**: Fetches Open-Meteo 16-station corridor, NOAA NWS,
-    /// NOAA METAR/ASOS, Open-Meteo Air Quality, and NOAA GOES-18/19 all concurrently in parallel!
+    /// **Tier 1 Fast Fetch (~0.5–1.5 s)**: Fetches Open-Meteo 16-station corridor (when licensed),
+    /// NOAA NWS, NOAA METAR/ASOS, Air Quality / GEFS-Aerosols, MET Norway, RAOB sounding, and
+    /// NOAA GOES-18/19 all concurrently in parallel!
     pub fn fetch_tier1_fast(
         &self,
         lat: f64,
@@ -325,11 +697,10 @@ impl WeatherEngine {
         self.fetch_parallel_internal(lat, lon, target_elev_m, date_str, local_hour, terrain, None, false)
     }
 
-    /// **Unified Single-Pass Full Weather + HRRR 3 km S3 Fetch (~2.5–4.5 s)**:
-    /// Launches ALL 6 network data sources in parallel immediately (Open-Meteo 16-station +
-    /// NOAA NWS + NOAA METAR + Open-Meteo Air Quality + NOAA GOES-18/19 + single-hour HRRR 3 km S3)
-    /// while the caller streams USGS 3DEP Terrain DEM concurrently. Only waits for `terrain_rx`
-    /// right before the ~15 ms in-process `pp-raycast` LUT evaluation!
+    /// **Unified Single-Pass Full Weather + Multi-Source Consensus + HRRR 3 km S3 Fetch (~2.5–4.5 s)**:
+    /// Launches ALL weather/sensor/satellite/RAOB/commercial-ensemble/HRRR fetches in parallel
+    /// immediately while the caller streams USGS 3DEP Terrain DEM concurrently. Only waits for
+    /// `terrain_rx` right before the ~15 ms in-process `pp-raycast` LUT evaluation!
     pub fn fetch_full_parallel_for_terrain(
         &self,
         lat: f64,
@@ -363,6 +734,9 @@ impl WeatherEngine {
         terrain_rx: Option<mpsc::Receiver<Option<Arc<HybridTerrain>>>>,
         include_hrrr: bool,
     ) -> Result<WeatherReport> {
+        if cache::validate_iso_date(date_str).is_none() {
+            return Err(anyhow::anyhow!("Invalid ISO date '{}'", date_str));
+        }
         let t0 = Instant::now();
         let naive = NaiveDate::parse_from_str(date_str, "%Y-%m-%d")
             .unwrap_or_else(|_| Utc::now().date_naive());
@@ -371,9 +745,10 @@ impl WeatherEngine {
             .from_utc_datetime(&naive.and_hms_opt(0, 0, 0).unwrap())
             + chrono::Duration::hours(local_hour as i64 - approx_offset_h);
         let sp = solar_position(lat, lon, approx_utc);
+        let is_coastal = is_coastal_marine_zone(lat, lon, target_elev_m);
 
-        // Fan out ALL external weather/sensor/satellite/HRRR fetches on a dedicated 16-worker I/O pool
-        // so weather HTTP requests NEVER starve or deadlock against terrain tile downloads!
+        // Fan out ALL external weather/sensor/satellite/RAOB/commercial-ensemble/HRRR fetches on
+        // a dedicated 16-worker I/O pool so weather HTTP requests NEVER starve or deadlock terrain tiles!
         static WEATHER_IO_POOL: std::sync::OnceLock<rayon::ThreadPool> = std::sync::OnceLock::new();
         let io_pool = WEATHER_IO_POOL.get_or_init(|| {
             rayon::ThreadPoolBuilder::new()
@@ -383,8 +758,12 @@ impl WeatherEngine {
                 .expect("weather io thread pool")
         });
         let approx_temp_c = (15.0 - target_elev_m * 0.0065).clamp(-15.0, 22.0) as f32;
+        let fetch_heavy_commercial = include_hrrr || cache::is_commercial_mode();
 
-        let (((om_res, nws_res), (metar_res, aq_res)), (goes_raw, hrrr_res)) = io_pool.install(|| {
+        let (
+            ((om_res, nws_res), (metar_res, aq_res)),
+            ((goes_raw, hrrr_res), (raob_res, commercial_members)),
+        ) = io_pool.install(|| {
             rayon::join(
                 || {
                     rayon::join(
@@ -414,26 +793,53 @@ impl WeatherEngine {
                 || {
                     rayon::join(
                         || {
-                            fetch_goes_nowcast(
-                                lat,
-                                lon,
-                                target_elev_m as f32,
-                                approx_utc,
-                                sp.azimuth_deg,
-                                sp.apparent_elevation_deg.max(0.5),
-                                approx_temp_c,
-                                14.0,
-                                270.0,
-                                &[],
-                                &self.cache_dir,
+                            rayon::join(
+                                || {
+                                    fetch_goes_nowcast(
+                                        lat,
+                                        lon,
+                                        target_elev_m as f32,
+                                        approx_utc,
+                                        sp.azimuth_deg,
+                                        sp.apparent_elevation_deg.max(0.5),
+                                        approx_temp_c,
+                                        14.0,
+                                        270.0,
+                                        &[],
+                                        &self.cache_dir,
+                                    )
+                                },
+                                || {
+                                    if include_hrrr {
+                                        fetch_hrrr_s3_corridor(lat, lon, approx_utc, &self.cache_dir).ok()
+                                    } else {
+                                        None
+                                    }
+                                },
                             )
                         },
                         || {
-                            if include_hrrr {
-                                fetch_hrrr_s3_corridor(lat, lon, approx_utc, &self.cache_dir).ok()
-                            } else {
-                                None
-                            }
+                            rayon::join(
+                                || {
+                                    fetch_nearest_raob(
+                                        lat,
+                                        lon,
+                                        is_coastal,
+                                        approx_utc,
+                                        &self.cache_dir,
+                                    )
+                                },
+                                || {
+                                    fetch_commercial_ensemble_members(
+                                        lat,
+                                        lon,
+                                        sp.azimuth_deg,
+                                        approx_utc,
+                                        fetch_heavy_commercial,
+                                        &self.cache_dir,
+                                    )
+                                },
+                            )
                         },
                     )
                 },
@@ -443,93 +849,28 @@ impl WeatherEngine {
         let mut om = match om_res {
             Ok(b) => b,
             Err(om_err) => {
-                if let Some(ref nws) = nws_res {
-                    let p0 = nws.periods.first();
-                    let temp_c = p0.map(|p| (p.temperature_f - 32.0) * 5.0 / 9.0).unwrap_or(10.0);
-                    let pop = p0.and_then(|p| p.precip_prob_pct).unwrap_or(10.0);
-                    let fc_low = p0
-                        .map(|p| p.short_forecast.to_lowercase())
-                        .unwrap_or_default();
-                    let is_snow = fc_low.contains("snow") || fc_low.contains("flurr");
-                    let is_rain = fc_low.contains("rain") || fc_low.contains("shower");
-                    let cloud_pct = if fc_low.contains("clear") || fc_low.contains("sunny") {
-                        15.0
-                    } else if fc_low.contains("partly") {
-                        48.0
-                    } else if fc_low.contains("mostly cloudy") {
-                        78.0
-                    } else if fc_low.contains("cloud") || is_rain || is_snow {
-                        90.0
-                    } else {
-                        40.0
-                    };
-                    let wmo = if is_snow {
-                        73
-                    } else if is_rain {
-                        63
-                    } else if cloud_pct > 75.0 {
-                        3
-                    } else if cloud_pct > 35.0 {
-                        2
-                    } else {
-                        0
-                    };
-                    let hourly_pts: Vec<HourlySurfacePoint> = (0..24)
-                        .map(|h| HourlySurfacePoint {
-                            time_iso: format!("{}T{:02}:00", date_str, h),
-                            temp_c,
-                            dewpoint_c: temp_c - 4.0,
-                            rh_pct: if is_rain || is_snow { 86.0 } else { 52.0 },
-                            cloud_total_pct: cloud_pct,
-                            cloud_low_pct: cloud_pct * 0.5,
-                            cloud_mid_pct: cloud_pct * 0.65,
-                            cloud_high_pct: cloud_pct * 0.55,
-                            precip_prob_pct: pop,
-                            precip_mm_hr: if is_rain || is_snow { 1.4 } else { 0.0 },
-                            rain_mm_hr: if is_rain && !is_snow { 1.4 } else { 0.0 },
-                            snowfall_cm_hr: if is_snow { 1.2 } else { 0.0 },
-                            weather_code: wmo,
-                            wind_speed_kmh: 12.0,
-                            wind_gust_kmh: 20.0,
-                            wind_dir_deg: 250.0,
-                            visibility_m: if is_snow || is_rain { 7000.0 } else { 24000.0 },
-                            freezing_level_m: (target_elev_m + (temp_c / 0.0065)).clamp(0.0, 5500.0),
-                            cape_jkg: 0.0,
-                            pbl_height_m: 1200.0,
-                            ..Default::default()
-                        })
-                        .collect();
-                    OpenMeteoCorridorBundle {
-                        date_str: date_str.to_string(),
-                        origin_lat: lat,
-                        origin_lon: lon,
-                        sun_azimuth_deg: sp.azimuth_deg,
-                        utc_offset_seconds: (approx_offset_h * 3600) as i32,
-                        target_hourly: hourly_pts,
-                        corridor_stations: Vec::new(),
-                        tropospheric_hourly: Vec::new(),
-                        consensus: ModelConsensus {
-                            model_names: vec![format!("NOAA NWS ({})", nws.office)],
-                            cloud_total_pcts: vec![cloud_pct],
-                            precip_mm_vals: vec![if is_rain || is_snow { 1.4 } else { 0.0 }],
-                            spread_cloud_pct: 12.0,
-                            ..Default::default()
-                        },
-                        daily_outlook: Vec::new(),
-                        seven_day_light_windows: Vec::new(),
-                        hourly_gate_trans_pct: Vec::new(),
-                        hourly_corridor_blocker_km: Vec::new(),
-                    }
+                if let Some(fb) = synthesize_commercial_fallback_bundle(
+                    lat,
+                    lon,
+                    target_elev_m,
+                    date_str,
+                    sp.azimuth_deg,
+                    approx_offset_h,
+                    nws_res.as_ref(),
+                    &commercial_members,
+                    hrrr_res.as_ref(),
+                ) {
+                    fb
                 } else {
                     return Err(om_err);
                 }
             }
         };
 
-        // Inject live Open-Meteo Air Quality (AOD 550nm, PM2.5, US AQI) into all 24 hours
+        // Inject time-aligned live Air Quality / GEFS-Aerosols (AOD 550nm, PM2.5, dust, US AQI) into all 24 hours
         inject_air_quality(&mut om.target_hourly, aq_res.as_ref());
 
-        // Fuse official NOAA NWS hourly + 12h period forecasts into Open-Meteo for US locations
+        // Fuse official NOAA NWS numeric NDFD grid + hourly + 12h period forecasts for US locations
         if let Some(ref nws) = nws_res {
             fuse_nws_into_hourly(&mut om.target_hourly, nws, target_elev_m);
             fuse_nws_into_daily(&mut om.daily_outlook, nws);
@@ -541,14 +882,23 @@ impl WeatherEngine {
         let sp_exact = solar_position(lat, lon, exact_utc);
         let h_idx = local_hour.min(om.target_hourly.len().saturating_sub(1));
         let surface = om.target_hourly[h_idx].clone();
+        let tropo_now: Vec<TroposphericLevel> = om
+            .tropospheric_hourly
+            .get(h_idx)
+            .cloned()
+            .unwrap_or_default();
 
-        // Re-advect the already-downloaded GOES satellite field to DST-exact UTC & solar azimuth (<0.05 ms!)
+        // Refine GOES satellite field with real DST-exact UTC, real surface T, and real 850/700/500 hPa winds!
         let goes_nowcast = goes_raw.map(|g| {
-            g.re_advect_for_time(
+            g.refine_with_real_meteorology(
                 exact_utc,
                 target_elev_m as f32,
                 sp_exact.azimuth_deg,
                 sp_exact.apparent_elevation_deg.max(0.5),
+                surface.temp_c as f32,
+                surface.wind_speed_kmh,
+                surface.wind_dir_deg,
+                &tropo_now,
             )
         });
 
@@ -558,8 +908,10 @@ impl WeatherEngine {
                 .ok()
                 .flatten()
         });
-        let terrain_opt: Option<&HybridTerrain> =
-            terrain_ref.or(terrain_owned.as_deref());
+        let terrain_opt: Option<&HybridTerrain> = terrain_ref.or(terrain_owned.as_deref());
+
+        let lead_hours_f32 = ((exact_utc - Utc::now()).num_minutes() as f32 / 60.0).max(0.0);
+        let hrrr_member = hrrr_res.as_ref().map(|h| h.to_corridor_member(lead_hours_f32));
 
         let (hrrr_grid, hrrr_surface, hrrr_cycle, tier) = if let Some(hrrr) = hrrr_res {
             (
@@ -577,6 +929,13 @@ impl WeatherEngine {
         } else {
             None
         };
+
+        // Inject live AOD (AQ/GEFS-Aerosols + HRRR AOTK) into corridor stations BEFORE raycasting!
+        inject_aod_into_corridor_stations(
+            &mut om.corridor_stations,
+            surface.aod_550,
+            hrrr_surface.as_ref().map(|hs| hs.aod_550),
+        );
 
         let corridor_state = AtmosphericCorridorState {
             azimuth_center_deg: sp_exact.azimuth_deg,
@@ -618,13 +977,83 @@ impl WeatherEngine {
             (None, None, None)
         };
 
-        let tropo_now: &[TroposphericLevel] = om
-            .tropospheric_hourly
-            .get(h_idx)
-            .map(|v| v.as_slice())
-            .unwrap_or(&[]);
+        // Assemble deduplicated multi-source Phase-2 ensemble (direct commercial GRIB2 + HRRR + Open-Meteo orthogonal members)
+        let mut all_members: Vec<ModelCorridorMember> = Vec::new();
+        let mut seen_families: HashSet<ModelFamily> = HashSet::new();
+        if let Some(hm) = hrrr_member {
+            seen_families.insert(hm.family);
+            all_members.push(hm);
+        }
+        for m in commercial_members {
+            if seen_families.insert(m.family) {
+                all_members.push(m);
+            }
+        }
+        let base_gate_pct = corridor_ray
+            .as_ref()
+            .map(|c| (c.transmittance_expected * 100.0) as f32)
+            .or_else(|| om.hourly_gate_trans_pct.get(h_idx).copied())
+            .unwrap_or((100.0 - surface.cloud_total_pct * 0.75) as f32);
+        let om_members = open_meteo_consensus_to_members(
+            &om.consensus,
+            base_gate_pct,
+            lead_hours_f32,
+            &seen_families,
+        );
+        for m in om_members {
+            if seen_families.insert(m.family) {
+                all_members.push(m);
+            }
+        }
+        merge_members_into_consensus(&mut om.consensus, &all_members);
 
-        let metar_lead_hours = ((exact_utc - Utc::now()).num_minutes() as f32 / 60.0).abs();
+        let metar_lead_hours = metar_lead_hours_from_obs(exact_utc, metar_res.as_ref());
+        let metar_w = metar_res
+            .as_ref()
+            .map(|m| metar_fusion_weight(metar_lead_hours, m.obs_age_minutes, m.fusion_eligible))
+            .unwrap_or(0.0);
+        let goes_obs_opt = goes_nowcast
+            .as_ref()
+            .filter(|g| g.fusion_weight > 0.05)
+            .map(|g| {
+                let sigma = (28.0 * (1.0 - g.fusion_weight as f64 * 0.72)).clamp(8.0, 28.0);
+                (g.gate_transmittance_pct as f64, sigma)
+            });
+        let metar_obs_opt = metar_res
+            .as_ref()
+            .filter(|_| metar_w > 0.05)
+            .map(|m| {
+                let sigma = (24.0 * (1.0 - metar_w as f64 * 0.65)).clamp(8.0, 24.0);
+                (m.sky_cover_pct as f64, sigma)
+            });
+
+        let consensus_diagnostics = evaluate_consensus_ensemble(
+            &all_members,
+            lat,
+            lon,
+            target_elev_m,
+            lead_hours_f32 as f64,
+            goes_obs_opt,
+            metar_obs_opt,
+            raob_res.is_some(),
+        );
+        let mut source_attributions = consensus_diagnostics
+            .as_ref()
+            .map(|d| d.source_attributions.clone())
+            .unwrap_or_default();
+        if nws_res.is_some() && !source_attributions.iter().any(|s| s.contains("NWS")) {
+            source_attributions.push("NOAA/NWS Forecasts (Public Domain)".into());
+        }
+        if goes_nowcast.is_some() && !source_attributions.iter().any(|s| s.contains("GOES")) {
+            source_attributions.push("NOAA GOES-18/19 ABI Satellite".into());
+        }
+        if metar_res.is_some() && !source_attributions.iter().any(|s| s.contains("METAR")) {
+            source_attributions.push("NOAA AWC METAR/ASOS".into());
+        }
+
+        let inversion_top_m =
+            estimate_inversion_top_m(raob_res.as_ref(), &surface, target_elev_m, is_coastal);
+
         let extras = SynthesisExtras {
             goes: goes_nowcast.as_ref(),
             metar: metar_res.as_ref(),
@@ -636,6 +1065,9 @@ impl WeatherEngine {
                 .copied()
                 .flatten(),
             hrrr_snow_depth_m: hrrr_surface.as_ref().map(|hs| hs.snow_depth_m),
+            inversion_top_m,
+            is_coastal,
+            consensus_diag: consensus_diagnostics.as_ref(),
         };
 
         let verdict = synthesize_verdict_full(
@@ -654,7 +1086,7 @@ impl WeatherEngine {
 
         let corridor_slab = Some(TroposphericCorridorSlab::from_forecast_with_goes(
             &om.corridor_stations,
-            tropo_now,
+            &tropo_now,
             &verdict.visual_state,
             target_elev_m as f32,
             sp_exact.apparent_elevation_deg as f32,
@@ -696,6 +1128,9 @@ impl WeatherEngine {
             hrrr_valid_hour,
             hourly_gate_trans_pct: om.hourly_gate_trans_pct,
             hourly_corridor_blocker_km: om.hourly_corridor_blocker_km,
+            raob: raob_res,
+            consensus_diagnostics,
+            source_attributions,
             verdict,
         })
     }
@@ -731,6 +1166,9 @@ impl WeatherEngine {
                 stations = om.corridor_stations;
             }
         }
+        let hs = hrrr.origin_surface.clone();
+        inject_aod_into_corridor_stations(&mut stations, report.surface.aod_550, Some(hs.aod_550));
+
         let corridor_state = AtmosphericCorridorState {
             azimuth_center_deg: report.sun_azimuth_deg,
             max_corridor_km: DEFAULT_MAX_CORRIDOR_KM,
@@ -765,9 +1203,15 @@ impl WeatherEngine {
             24,
         );
 
-        let hs = hrrr.origin_surface.clone();
-        let metar_lead_hours = ((valid_utc - Utc::now()).num_minutes() as f32 / 60.0).abs();
+        let metar_lead_hours = metar_lead_hours_from_obs(valid_utc, report.metar.as_ref());
         let h_idx = report.local_hour.min(report.hourly.len().saturating_sub(1));
+        let is_coastal = is_coastal_marine_zone(report.lat, report.lon, report.target_elev_m);
+        let inversion_top_m = estimate_inversion_top_m(
+            report.raob.as_ref(),
+            &report.surface,
+            report.target_elev_m,
+            is_coastal,
+        );
         let extras = SynthesisExtras {
             goes: report.goes_nowcast.as_ref(),
             metar: report.metar.as_ref(),
@@ -779,6 +1223,9 @@ impl WeatherEngine {
                 .copied()
                 .flatten(),
             hrrr_snow_depth_m: Some(hs.snow_depth_m),
+            inversion_top_m,
+            is_coastal,
+            consensus_diag: report.consensus_diagnostics.as_ref(),
         };
         report.verdict = synthesize_verdict_full(
             &report.surface,
@@ -817,14 +1264,23 @@ impl WeatherEngine {
     }
 }
 
-/// Fuses official NOAA NWS `forecastHourly` and 12-hour `periods` into Open-Meteo's 24-hour
-/// local series so US precipitation probability, weather codes, cloud decks, and wet/snow rates
-/// match `weather.gov` accurately (preventing dry global-model misses on active storm days).
+/// Fuses official NOAA NWS numeric `forecastGridData` (NDFD), `forecastHourly`, and 12-hour
+/// `periods` into the 24-hour local series symmetrically (eliminating the one-way wet ratchet,
+/// overnight `00:00..05:59` period mismatch, and 12h high-temperature sunrise contamination).
 pub fn fuse_nws_into_hourly(
     hourly: &mut [HourlySurfacePoint],
     nws: &NwsForecastSummary,
     target_elev_m: f64,
 ) {
+    // Infer local UTC offset from NWS ISO-8601 timestamps (e.g. `2026-11-30T16:00:00-08:00`)
+    let inferred_offset_sec: Option<i64> = nws
+        .hourly_periods
+        .first()
+        .map(|h| h.start_time_iso.as_str())
+        .or_else(|| nws.periods.first().map(|p| p.start_time_iso.as_str()))
+        .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
+        .map(|dt| dt.offset().local_minus_utc() as i64);
+
     for pt in hourly.iter_mut() {
         // `pt.time_iso` is `"YYYY-MM-DDTHH:00"` (local time)
         let prefix = pt.time_iso.get(0..13).unwrap_or("");
@@ -836,45 +1292,130 @@ pub fn fuse_nws_into_hourly(
             .unwrap_or(12);
         let is_day = (6..18).contains(&hour_u);
 
+        // Compute UTC hour key for numeric NDFD `grid_hourly` matching
+        let utc_hour_key = inferred_offset_sec.and_then(|off_s| {
+            let nd = NaiveDate::parse_from_str(date_part, "%Y-%m-%d").ok()?;
+            let local_dt = nd.and_hms_opt(hour_u.min(23), 0, 0)?;
+            let utc_dt = Utc.from_utc_datetime(&local_dt) - chrono::Duration::seconds(off_s);
+            Some(utc_dt.format("%Y-%m-%dT%H").to_string())
+        });
+
+        // 0) Apply symmetric numeric NDFD `grid_hourly` first when available (sky cover, PoP, QPF, snow, gusts, vis)
+        let mut applied_numeric_grid = false;
+        if let Some(ref ukey) = utc_hour_key {
+            if let Some(gh) = nws.grid_hourly.iter().find(|g| g.valid_utc_hour == *ukey) {
+                applied_numeric_grid = true;
+                if let Some(sky) = gh.sky_cover_pct {
+                    let sky_f = (sky as f64).clamp(0.0, 100.0);
+                    pt.cloud_total_pct = 0.50 * pt.cloud_total_pct + 0.50 * sky_f;
+                    // Scale low/mid/high proportionally when numeric NDFD sky cover strongly clears or thickens
+                    if pt.cloud_total_pct < 25.0 && sky_f < 25.0 {
+                        pt.cloud_low_pct = pt.cloud_low_pct.min(sky_f + 15.0);
+                        pt.cloud_mid_pct = pt.cloud_mid_pct.min(sky_f + 20.0);
+                    }
+                }
+                if let Some(pop) = gh.pop_pct {
+                    // Symmetric blend weighted toward official NDFD PoP (no one-way wet ratchet)
+                    let pop_f = (pop as f64).clamp(0.0, 100.0);
+                    pt.precip_prob_pct = if pop_f >= 50.0 {
+                        pt.precip_prob_pct.max(pop_f)
+                    } else {
+                        0.45 * pt.precip_prob_pct + 0.55 * pop_f
+                    };
+                }
+                if let Some(qpf) = gh.qpf_mm_hr {
+                    let qpf_f = (qpf as f64).max(0.0);
+                    pt.precip_mm_hr = 0.45 * pt.precip_mm_hr + 0.55 * qpf_f;
+                }
+                if let Some(sn) = gh.snow_cm_hr {
+                    let sn_f = (sn as f64).max(0.0);
+                    pt.snowfall_cm_hr = 0.45 * pt.snowfall_cm_hr + 0.55 * sn_f;
+                }
+                if let Some(g_kmh) = gh.wind_gust_kmh {
+                    if g_kmh > 1.0 {
+                        pt.wind_gust_kmh = 0.50 * pt.wind_gust_kmh + 0.50 * g_kmh as f64;
+                    }
+                }
+                if let Some(vis_m) = gh.visibility_m {
+                    if vis_m > 50.0 {
+                        pt.visibility_m = 0.50 * pt.visibility_m + 0.50 * vis_m as f64;
+                    }
+                }
+            }
+        }
+
         // 1) Prefer exact hourly match from NWS `forecastHourly`
-        let (matched_pop, matched_fc, matched_temp_f, matched_wind_mph) = if let Some(hp) = nws
-            .hourly_periods
-            .iter()
-            .find(|h| !prefix.is_empty() && h.start_time_iso.starts_with(prefix))
-        {
-            (
-                hp.precip_prob_pct,
-                Some(hp.short_forecast.as_str()),
-                Some(hp.temperature_f),
-                Some(hp.wind_speed_mph),
-            )
-        } else if let Some(p) = nws.periods.iter().find(|p| {
-            !date_part.is_empty()
-                && p.start_time_iso.starts_with(date_part)
-                && p.is_daytime == is_day
-        }) {
-            // 2) Fallback to matching 12-hour NWS period (covers earlier hours of today & days 4-5)
-            (
-                p.precip_prob_pct,
-                Some(p.short_forecast.as_str()),
-                Some(p.temperature_f),
-                None,
-            )
-        } else {
-            (None, None, None, None)
-        };
+        let (matched_pop, matched_fc, matched_temp_f, matched_wind_mph, matched_gust_mph, is_hourly_match) =
+            if let Some(hp) = nws
+                .hourly_periods
+                .iter()
+                .find(|h| !prefix.is_empty() && h.start_time_iso.starts_with(prefix))
+            {
+                (
+                    hp.precip_prob_pct,
+                    Some(hp.short_forecast.as_str()),
+                    Some(hp.temperature_f),
+                    Some(hp.wind_speed_mph),
+                    hp.wind_gust_mph,
+                    true,
+                )
+            } else {
+                // 2) Fallback to matching 12-hour NWS period: for overnight `00:00..05:59`, match
+                //    the previous date's nighttime period (`!is_daytime`) rather than next night's!
+                let period_date = if hour_u < 6 {
+                    NaiveDate::parse_from_str(date_part, "%Y-%m-%d")
+                        .ok()
+                        .and_then(|d| d.pred_opt())
+                        .map(|d| d.format("%Y-%m-%d").to_string())
+                        .unwrap_or_else(|| date_part.to_string())
+                } else {
+                    date_part.to_string()
+                };
+                if let Some(p) = nws.periods.iter().find(|p| {
+                    !period_date.is_empty()
+                        && p.start_time_iso.starts_with(&period_date)
+                        && p.is_daytime == is_day
+                }) {
+                    // Only blend 12h period high/low temp near the diurnal extremum hours (never blend afternoon high into 06:00 sunrise!)
+                    let temp_ok = (is_day && (11..=16).contains(&hour_u))
+                        || (!is_day && (2..=6).contains(&hour_u));
+                    (
+                        p.precip_prob_pct,
+                        Some(p.short_forecast.as_str()),
+                        if temp_ok { Some(p.temperature_f) } else { None },
+                        None,
+                        None,
+                        false,
+                    )
+                } else {
+                    (None, None, None, None, None, false)
+                }
+            };
 
         if let Some(pop) = matched_pop {
-            pt.precip_prob_pct = pt.precip_prob_pct.max(pop);
+            if !applied_numeric_grid {
+                // Symmetric blend when NWS is dry; protect against dry global misses when NWS >= 50%
+                pt.precip_prob_pct = if pop >= 50.0 {
+                    pt.precip_prob_pct.max(pop)
+                } else if is_hourly_match {
+                    0.45 * pt.precip_prob_pct + 0.55 * pop
+                } else {
+                    pt.precip_prob_pct.max(pop * 0.75)
+                };
+            }
         }
         if let Some(tf) = matched_temp_f {
             let nws_c = (tf - 32.0) * 5.0 / 9.0;
-            // Blend smoothly toward official NWS elevation-grid temperature
             pt.temp_c = 0.45 * pt.temp_c + 0.55 * nws_c;
         }
         if let Some(wmph) = matched_wind_mph {
             if wmph > 0.5 {
-                pt.wind_speed_kmh = pt.wind_speed_kmh.max(wmph * 1.60934);
+                pt.wind_speed_kmh = 0.50 * pt.wind_speed_kmh + 0.50 * (wmph * 1.60934);
+            }
+        }
+        if let Some(gmph) = matched_gust_mph {
+            if gmph > 0.5 {
+                pt.wind_gust_kmh = pt.wind_gust_kmh.max(gmph * 1.60934);
             }
         }
 
@@ -893,6 +1434,9 @@ pub fn fuse_nws_into_hourly(
             || fc_low.contains("drizzle");
         let nws_fog = fc_low.contains("fog") || fc_low.contains("mist");
         let nws_overcast = fc_low.contains("cloudy") || fc_low.contains("overcast");
+        let nws_clear = (fc_low.contains("sunny") || fc_low.contains("clear"))
+            && !fc_low.contains("partly")
+            && !fc_low.contains("mostly cloudy");
 
         if (nws_storm || nws_snow || nws_rain) && nws_pop >= 40.0 {
             let heavy = fc_low.contains("heavy");
@@ -908,7 +1452,9 @@ pub fn fuse_nws_into_hourly(
                 pt.weather_code = 95;
                 pt.precip_mm_hr = pt.precip_mm_hr.max(if heavy { 5.0 } else { 2.2 });
                 pt.rain_mm_hr = pt.rain_mm_hr.max(pt.precip_mm_hr);
-            } else if nws_snow && (!nws_rain || pt.temp_c <= 1.2 || target_elev_m >= pt.freezing_level_m - 120.0) {
+            } else if nws_snow
+                && (!nws_rain || pt.temp_c <= 1.2 || target_elev_m >= pt.freezing_level_m - 120.0)
+            {
                 if pt.weather_code < 71 {
                     pt.weather_code = if heavy { 75 } else { 73 };
                 }
@@ -937,7 +1483,10 @@ pub fn fuse_nws_into_hourly(
                     pt.rain_mm_hr = pt.rain_mm_hr.max(pt.precip_mm_hr);
                 }
             }
-        } else if nws_overcast && !fc_low.contains("partly") {
+        } else if !applied_numeric_grid && nws_clear && is_hourly_match && nws_pop <= 15.0 {
+            // Symmetric dry/clear pull when official hourly NWS says Clear/Sunny
+            pt.cloud_total_pct = 0.55 * pt.cloud_total_pct + 0.45 * 12.0;
+        } else if !applied_numeric_grid && nws_overcast && !fc_low.contains("partly") {
             pt.cloud_total_pct = pt.cloud_total_pct.max(82.0);
             pt.cloud_mid_pct = pt.cloud_mid_pct.max(68.0);
             if pt.weather_code < 3 {
@@ -1082,9 +1631,11 @@ mod tests {
                 temperature_f: 41.0,
                 precip_prob_pct: Some(70.0),
                 wind_speed_mph: 7.5,
+                wind_gust_mph: None,
                 wind_direction: "S".into(),
                 short_forecast: "Light Rain Likely".into(),
             }],
+            grid_hourly: vec![],
             alerts: vec![],
         };
 
@@ -1211,6 +1762,9 @@ mod tests {
             hrrr_valid_hour: Some(16),
             hourly_gate_trans_pct: gate_pcts,
             hourly_corridor_blocker_km: blockers,
+            raob: None,
+            consensus_diagnostics: None,
+            source_attributions: Vec::new(),
             verdict,
         };
 

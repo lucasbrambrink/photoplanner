@@ -9,9 +9,16 @@ use crate::open_meteo::HourlySurfacePoint;
 use crate::verdict::ActionableVerdict;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
-use std::fs::{self, OpenOptions};
-use std::io::Write;
+use std::fs::{self, File, OpenOptions};
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
+
+static VERIFY_FILE_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+
+fn verify_lock() -> &'static Mutex<()> {
+    VERIFY_FILE_LOCK.get_or_init(|| Mutex::new(()))
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ForecastVerificationEntry {
@@ -23,20 +30,35 @@ pub struct ForecastVerificationEntry {
     pub target_elev_m: f64,
     pub forecast_date: String,
     pub local_hour: usize,
+    #[serde(default)]
+    pub lead_hours: f32,
     pub pred_quality_p50: u8,
     pub pred_cloud_total_pct: f32,
     pub pred_cloud_low_pct: f32,
+    #[serde(default)]
+    pub raw_model_cloud_pct: Option<f32>,
+    #[serde(default)]
+    pub pred_light_p10_pct: Option<f32>,
+    #[serde(default)]
+    pub pred_light_p50_pct: Option<f32>,
+    #[serde(default)]
+    pub pred_light_p90_pct: Option<f32>,
     pub pred_visibility_mi: f32,
     pub pred_aod_550: f32,
     pub obs_metar_station: Option<String>,
     pub obs_metar_dist_km: Option<f32>,
+    #[serde(default)]
+    pub obs_metar_time_utc: Option<String>,
     pub obs_metar_sky_pct: Option<f32>,
     pub obs_metar_ceiling_agl_ft: Option<u32>,
     pub obs_metar_vis_mi: Option<f32>,
     pub obs_metar_wx: Option<String>,
-    /// Signed sky-cover error (`pred - obs`, percentage points) when METAR is present
+    /// True only when METAR is spatially eligible AND temporally coincident (`|lead_hours| <= 0.75 h`)
+    #[serde(default)]
+    pub coincident_metar: bool,
+    /// Signed sky-cover error (`pred - obs`, percentage points) when coincident METAR is present
     pub err_sky_pct: Option<f32>,
-    /// Signed visibility error (`pred - obs`, statute miles) when METAR visibility is present
+    /// Signed visibility error (`pred - obs`, statute miles) when coincident METAR visibility is present
     pub err_vis_mi: Option<f32>,
 }
 
@@ -44,18 +66,41 @@ pub struct ForecastVerificationEntry {
 pub struct VerificationSummary {
     pub sample_count: usize,
     pub metar_matched_count: usize,
+    pub coincident_metar_count: usize,
     pub mae_sky_cover_pct: f32,
+    pub me_sky_cover_pct: f32,
+    pub rmse_sky_cover_pct: f32,
     pub mae_visibility_mi: f32,
+    pub me_visibility_mi: f32,
+    pub rmse_visibility_mi: f32,
 }
 
 pub fn verification_log_path(cache_dir: &Path) -> PathBuf {
     cache_dir.join("verification_log.jsonl")
 }
 
-/// Appends one verification sample per `(location, date, local_hour)` to `verification_log.jsonl`.
-/// Returns `true` if a new row was written, or `false` if already logged for this location/hour.
+/// Reads at most the last `max_bytes` of a file to check recent dedup keys without loading multi-MB logs.
+fn read_file_tail(path: &Path, max_bytes: u64) -> String {
+    let Ok(mut f) = File::open(path) else {
+        return String::new();
+    };
+    let Ok(meta) = f.metadata() else {
+        return String::new();
+    };
+    let len = meta.len();
+    if len > max_bytes {
+        let _ = f.seek(SeekFrom::Start(len - max_bytes));
+    }
+    let mut buf = String::new();
+    let _ = f.read_to_string(&mut buf);
+    buf
+}
+
+/// Appends one verification sample per `(location, date, local_hour)` with explicit lead time and
+/// pre-fusion raw model cloud cover. METAR error residuals are ONLY recorded when the observation
+/// is spatially eligible (`fusion_eligible`) AND temporally coincident (`|lead_hours| <= 0.75 h`).
 #[allow(clippy::too_many_arguments)]
-pub fn append_verification_sample(
+pub fn append_verification_sample_with_lead(
     cache_dir: &Path,
     location_name: &str,
     lat: f64,
@@ -63,6 +108,8 @@ pub fn append_verification_sample(
     target_elev_m: f64,
     forecast_date: &str,
     local_hour: usize,
+    lead_hours: f32,
+    raw_model_cloud_pct: Option<f32>,
     surface: &HourlySurfacePoint,
     verdict: &ActionableVerdict,
     metar: Option<&MetarObservation>,
@@ -76,16 +123,22 @@ pub fn append_verification_sample(
         local_hour,
         now_utc.format("%Y%m%d%H")
     );
+    let _guard = verify_lock().lock().unwrap_or_else(|e| e.into_inner());
     let path = verification_log_path(cache_dir);
-    if let Ok(existing) = fs::read_to_string(&path) {
-        if existing.lines().rev().take(64).any(|l| l.contains(&dedup_key)) {
-            return false;
-        }
+    let tail = read_file_tail(&path, 32 * 1024);
+    if tail.lines().rev().take(64).any(|l| l.contains(&dedup_key)) {
+        return false;
     }
 
     let pred_vis_mi = (surface.visibility_m / 1609.34).clamp(0.1, 15.0) as f32;
+    let coincident = metar.is_some_and(|m| {
+        m.fusion_eligible && lead_hours.abs() <= 0.75 && m.obs_age_minutes <= 90
+    });
     let obs_sky = metar.map(|m| m.sky_cover_pct);
     let obs_vis = metar.and_then(|m| m.visibility_mi);
+    // Use pre-fusion raw model cloud cover when available so we verify the model instead of circularly verifying METAR against itself!
+    let eval_cloud = raw_model_cloud_pct.unwrap_or(surface.cloud_total_pct as f32);
+
     let entry = ForecastVerificationEntry {
         logged_utc: now_utc.to_rfc3339(),
         dedup_key,
@@ -95,19 +148,34 @@ pub fn append_verification_sample(
         target_elev_m,
         forecast_date: forecast_date.to_string(),
         local_hour,
+        lead_hours,
         pred_quality_p50: verdict.light_quality_score,
         pred_cloud_total_pct: surface.cloud_total_pct as f32,
         pred_cloud_low_pct: surface.cloud_low_pct as f32,
+        raw_model_cloud_pct,
+        pred_light_p10_pct: Some(verdict.light_p10_pct as f32),
+        pred_light_p50_pct: Some(verdict.light_p50_pct as f32),
+        pred_light_p90_pct: Some(verdict.light_p90_pct as f32),
         pred_visibility_mi: pred_vis_mi,
         pred_aod_550: verdict.visual_state.aod_550,
         obs_metar_station: metar.map(|m| m.station_id.clone()),
         obs_metar_dist_km: metar.map(|m| m.distance_km),
+        obs_metar_time_utc: metar.map(|m| m.obs_time_utc.clone()),
         obs_metar_sky_pct: obs_sky,
         obs_metar_ceiling_agl_ft: metar.and_then(|m| m.ceiling_agl_ft),
         obs_metar_vis_mi: obs_vis,
         obs_metar_wx: metar.map(|m| m.wx_string.clone()),
-        err_sky_pct: obs_sky.map(|o| surface.cloud_total_pct as f32 - o),
-        err_vis_mi: obs_vis.map(|o| pred_vis_mi.min(10.0) - o.min(10.0)),
+        coincident_metar: coincident,
+        err_sky_pct: if coincident {
+            obs_sky.map(|o| eval_cloud - o)
+        } else {
+            None
+        },
+        err_vis_mi: if coincident {
+            obs_vis.map(|o| pred_vis_mi.min(10.0) - o.min(10.0))
+        } else {
+            None
+        },
     };
 
     if fs::create_dir_all(cache_dir).is_err() {
@@ -122,7 +190,39 @@ pub fn append_verification_sample(
     writeln!(f, "{}", line).is_ok()
 }
 
-/// Summarizes stored verification residuals (mean absolute errors vs. live METAR observations).
+/// Backward-compatible wrapper assuming a live (`lead_hours = 0.0`) snapshot.
+#[allow(clippy::too_many_arguments)]
+pub fn append_verification_sample(
+    cache_dir: &Path,
+    location_name: &str,
+    lat: f64,
+    lon: f64,
+    target_elev_m: f64,
+    forecast_date: &str,
+    local_hour: usize,
+    surface: &HourlySurfacePoint,
+    verdict: &ActionableVerdict,
+    metar: Option<&MetarObservation>,
+    now_utc: DateTime<Utc>,
+) -> bool {
+    append_verification_sample_with_lead(
+        cache_dir,
+        location_name,
+        lat,
+        lon,
+        target_elev_m,
+        forecast_date,
+        local_hour,
+        0.0,
+        None,
+        surface,
+        verdict,
+        metar,
+        now_utc,
+    )
+}
+
+/// Summarizes stored verification residuals (ME bias, MAE, RMSE vs. coincident METAR observations).
 pub fn summarize_verification_stats(cache_dir: &Path) -> VerificationSummary {
     let path = verification_log_path(cache_dir);
     let Ok(text) = fs::read_to_string(&path) else {
@@ -130,8 +230,12 @@ pub fn summarize_verification_stats(cache_dir: &Path) -> VerificationSummary {
     };
     let mut sum = VerificationSummary::default();
     let mut sky_abs = 0.0f32;
+    let mut sky_signed = 0.0f32;
+    let mut sky_sq = 0.0f32;
     let mut sky_n = 0usize;
     let mut vis_abs = 0.0f32;
+    let mut vis_signed = 0.0f32;
+    let mut vis_sq = 0.0f32;
     let mut vis_n = 0usize;
 
     for line in text.lines() {
@@ -142,20 +246,33 @@ pub fn summarize_verification_stats(cache_dir: &Path) -> VerificationSummary {
         if e.obs_metar_station.is_some() {
             sum.metar_matched_count += 1;
         }
+        if e.coincident_metar {
+            sum.coincident_metar_count += 1;
+        }
         if let Some(es) = e.err_sky_pct {
             sky_abs += es.abs();
+            sky_signed += es;
+            sky_sq += es * es;
             sky_n += 1;
         }
         if let Some(ev) = e.err_vis_mi {
             vis_abs += ev.abs();
+            vis_signed += ev;
+            vis_sq += ev * ev;
             vis_n += 1;
         }
     }
     if sky_n > 0 {
-        sum.mae_sky_cover_pct = sky_abs / sky_n as f32;
+        let n = sky_n as f32;
+        sum.mae_sky_cover_pct = sky_abs / n;
+        sum.me_sky_cover_pct = sky_signed / n;
+        sum.rmse_sky_cover_pct = (sky_sq / n).sqrt();
     }
     if vis_n > 0 {
-        sum.mae_visibility_mi = vis_abs / vis_n as f32;
+        let n = vis_n as f32;
+        sum.mae_visibility_mi = vis_abs / n;
+        sum.me_visibility_mi = vis_signed / n;
+        sum.rmse_visibility_mi = (vis_sq / n).sqrt();
     }
     sum
 }
@@ -199,6 +316,7 @@ mod tests {
             aod_550: 0.14,
             pm2_5_ugm3: 8.0,
             us_aqi: 32,
+            dust_ugm3: 0.0,
         };
         let verdict = synthesize_verdict(&pt, 35.0, None, None, &ModelConsensus::default(), None, None, None, None, None);
         let metar = MetarObservation {
@@ -212,6 +330,7 @@ mod tests {
             clouds: vec![],
             ceiling_agl_ft: Some(900),
             ceiling_asl_m: Some(278.0),
+            ceilometer_max_agl_ft: None,
             sky_cover_pct: 96.0,
             visibility_mi: Some(4.0),
             temp_c: Some(12.0),
@@ -253,9 +372,25 @@ mod tests {
             Some(&metar),
             now,
         ));
+        // Future forecast (+24h) MUST NOT score against current METAR
+        assert!(append_verification_sample_with_lead(
+            &tmp,
+            "San Francisco",
+            37.82,
+            -122.48,
+            35.0,
+            "2026-12-04",
+            16,
+            24.0,
+            Some(60.0),
+            &pt,
+            &verdict,
+            Some(&metar),
+            now,
+        ));
         let stats = summarize_verification_stats(&tmp);
-        assert_eq!(stats.sample_count, 1);
-        assert_eq!(stats.metar_matched_count, 1);
+        assert_eq!(stats.sample_count, 2);
+        assert_eq!(stats.coincident_metar_count, 1);
         assert!((stats.mae_sky_cover_pct - 36.0).abs() < 0.5);
         assert!((stats.mae_visibility_mi - 2.0).abs() < 0.2);
 

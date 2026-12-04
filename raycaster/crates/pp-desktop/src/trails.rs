@@ -2423,6 +2423,9 @@ mod tests {
             hrrr_valid_hour: None,
             hourly_gate_trans_pct: Vec::new(),
             hourly_corridor_blocker_km: Vec::new(),
+            raob: None,
+            consensus_diagnostics: None,
+            source_attributions: Vec::new(),
             verdict,
         };
 

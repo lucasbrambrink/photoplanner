@@ -5,7 +5,6 @@ use crate::cache;
 use anyhow::{anyhow, Result};
 use serde::{Deserialize, Serialize};
 use std::path::Path;
-use std::time::Duration;
 
 const ALERTCA_CATALOG_URL: &str =
     "https://cameras.alertcalifornia.org/public-camera-data/all_cameras-v3.json";
@@ -14,6 +13,8 @@ const PHENOCAM_CATALOG_URL: &str =
     "https://phenocam.nau.edu/api/cameras/?limit=2000&format=json";
 const PHENOCAM_BASE_URL: &str = "https://phenocam.nau.edu";
 const UA: &str = "PhotoPlannerDesktop/5.0 (Mountain Webcam Verification)";
+const MAX_WEBCAM_CATALOG_BYTES: usize = 16 * 1024 * 1024;
+const MAX_WEBCAM_IMAGE_BYTES: usize = 4 * 1024 * 1024;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WebcamCandidate {
@@ -68,15 +69,8 @@ fn haversine_km(lat1: f64, lon1: f64, lat2: f64, lon2: f64) -> f64 {
     let p2 = lat2.to_radians();
     let dp = (lat2 - lat1).to_radians();
     let dl = (lon2 - lon1).to_radians();
-    let a = (dp * 0.5).sin().powi(2) + p1.cos() * p2.cos() * (dl * 0.5).sin().powi(2);
-    2.0 * r * a.sqrt().min(1.0).asin()
-}
-
-fn http_agent() -> ureq::Agent {
-    ureq::AgentBuilder::new()
-        .timeout_connect(Duration::from_secs(5))
-        .timeout_read(Duration::from_secs(10))
-        .build()
+    let a = ((dp * 0.5).sin().powi(2) + p1.cos() * p2.cos() * (dl * 0.5).sin().powi(2)).clamp(0.0, 1.0);
+    2.0 * r * a.sqrt().asin()
 }
 
 fn load_alertca_catalog(cache_dir: &Path) -> Vec<CachedCamEntry> {
@@ -84,11 +78,13 @@ fn load_alertca_catalog(cache_dir: &Path) -> Vec<CachedCamEntry> {
     if let Some(cached) = cache::get_json::<Vec<CachedCamEntry>>(cache_dir, key, 24 * 3600) {
         return cached;
     }
-    let agent = http_agent();
-    let Ok(resp) = agent.get(ALERTCA_CATALOG_URL).set("User-Agent", UA).call() else {
+    let Ok(resp) = cache::http_client().get(ALERTCA_CATALOG_URL).set("User-Agent", UA).call() else {
         return Vec::new();
     };
-    let Ok(json) = resp.into_json::<serde_json::Value>() else {
+    let Ok(bytes) = cache::read_bounded(resp.into_reader(), MAX_WEBCAM_CATALOG_BYTES) else {
+        return Vec::new();
+    };
+    let Ok(json) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
         return Vec::new();
     };
     let Some(feats) = json.get("features").and_then(|v| v.as_array()) else {
@@ -152,11 +148,13 @@ fn load_phenocam_catalog(cache_dir: &Path) -> Vec<CachedCamEntry> {
     if let Some(cached) = cache::get_json::<Vec<CachedCamEntry>>(cache_dir, key, 24 * 3600) {
         return cached;
     }
-    let agent = http_agent();
-    let Ok(resp) = agent.get(PHENOCAM_CATALOG_URL).set("User-Agent", UA).call() else {
+    let Ok(resp) = cache::http_client().get(PHENOCAM_CATALOG_URL).set("User-Agent", UA).call() else {
         return Vec::new();
     };
-    let Ok(json) = resp.into_json::<serde_json::Value>() else {
+    let Ok(bytes) = cache::read_bounded(resp.into_reader(), MAX_WEBCAM_CATALOG_BYTES) else {
+        return Vec::new();
+    };
+    let Ok(json) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
         return Vec::new();
     };
     let Some(arr) = json.get("results").and_then(|v| v.as_array()) else {
@@ -217,16 +215,26 @@ pub fn find_nearest_webcams(
     limit: usize,
     cache_dir: &Path,
 ) -> Vec<WebcamCandidate> {
-    let (ac, pc) = rayon::join(
-        || {
-            if (32.0..=43.0).contains(&lat) && (-125.0..=-114.0).contains(&lon) {
+    let margin_deg = (max_radius_km / 111.0).clamp(0.5, 5.0);
+    let in_alertca_bbox = lat >= 32.0 - margin_deg
+        && lat <= 43.0 + margin_deg
+        && lon >= -125.0 - margin_deg
+        && lon <= -114.0 + margin_deg;
+
+    let (ac, pc) = std::thread::scope(|s| {
+        let h_ac = s.spawn(move || {
+            if in_alertca_bbox {
                 load_alertca_catalog(cache_dir)
             } else {
                 Vec::new()
             }
-        },
-        || load_phenocam_catalog(cache_dir),
-    );
+        });
+        let h_pc = s.spawn(move || load_phenocam_catalog(cache_dir));
+        (
+            h_ac.join().unwrap_or_default(),
+            h_pc.join().unwrap_or_default(),
+        )
+    });
 
     let mut cands: Vec<WebcamCandidate> = ac
         .into_iter()
@@ -253,18 +261,28 @@ pub fn find_nearest_webcams(
         })
         .collect();
 
-    cands.sort_by(|a, b| {
-        a.distance_km
-            .partial_cmp(&b.distance_km)
-            .unwrap_or(std::cmp::Ordering::Equal)
-    });
+    cands.sort_by(|a, b| a.distance_km.total_cmp(&b.distance_km));
     cands.truncate(limit);
     cands
 }
 
-/// Segments upper sky band (`y in [6%, 24%]`) to compute empirical sky warmth (`R/B`),
-/// crimson index (`R/G`), saturation, and `0..100` empirical alpenglow score.
-pub fn analyze_webcam_sky_chromaticity(rgba: &[u8], width: u32, height: u32) -> SkyChromaticityMetrics {
+#[inline]
+fn srgb_to_linear(c: f32) -> f32 {
+    if c <= 0.04045 {
+        c / 12.92
+    } else {
+        ((c + 0.055) / 1.055).powf(2.4)
+    }
+}
+
+/// Segments upper sky band (`y in [6%, 26%]`) in linear light with a joint per-pixel warm-sky mask
+/// and optional solar-elevation twilight gate (`-6°..+12°`) to prevent midday/night false positives.
+pub fn analyze_webcam_sky_chromaticity_with_sun(
+    rgba: &[u8],
+    width: u32,
+    height: u32,
+    sun_el_deg: Option<f64>,
+) -> SkyChromaticityMetrics {
     if width < 16 || height < 16 || rgba.len() < (width * height * 4) as usize {
         return SkyChromaticityMetrics {
             rb_warmth: 1.0,
@@ -275,10 +293,23 @@ pub fn analyze_webcam_sky_chromaticity(rgba: &[u8], width: u32, height: u32) -> 
         };
     }
 
+    if let Some(el) = sun_el_deg {
+        if el < -8.0 {
+            return SkyChromaticityMetrics {
+                rb_warmth: 1.0,
+                rg_crimson: 1.0,
+                saturation_p85: 0.0,
+                empirical_alpenglow_score: 0.0,
+                sky_label: "Night / Pre-Twilight".to_string(),
+            };
+        }
+    }
+
     let y0 = ((height as f32) * 0.06) as u32;
     let y1 = ((height as f32) * 0.26) as u32;
     let step = (width / 120).max(1);
 
+    let mut pixel_scores = Vec::with_capacity(1200);
     let mut rb_vals = Vec::with_capacity(1200);
     let mut rg_vals = Vec::with_capacity(1200);
     let mut sat_vals = Vec::with_capacity(1200);
@@ -288,25 +319,35 @@ pub fn analyze_webcam_sky_chromaticity(rgba: &[u8], width: u32, height: u32) -> 
     for y in (y0..y1).step_by(step as usize) {
         for x in (0..width).step_by(step as usize) {
             let idx = ((y * width + x) * 4) as usize;
-            let r = rgba[idx] as f32 / 255.0;
-            let g = rgba[idx + 1] as f32 / 255.0;
-            let b = rgba[idx + 2] as f32 / 255.0;
-            let luma = 0.299 * r + 0.587 * g + 0.114 * b;
+            let r_s = rgba[idx] as f32 / 255.0;
+            let g_s = rgba[idx + 1] as f32 / 255.0;
+            let b_s = rgba[idx + 2] as f32 / 255.0;
+            let luma = 0.299 * r_s + 0.587 * g_s + 0.114 * b_s;
             luma_sum += luma;
             count += 1;
             if luma > 0.08 {
-                let cmax = r.max(g).max(b);
-                let cmin = r.min(g).min(b);
+                let r = srgb_to_linear(r_s);
+                let g = srgb_to_linear(g_s);
+                let b = srgb_to_linear(b_s);
+                let cmax = r_s.max(g_s).max(b_s);
+                let cmin = r_s.min(g_s).min(b_s);
                 let sat = if cmax > 1e-4 { (cmax - cmin) / cmax } else { 0.0 };
-                rb_vals.push(r / (b + 0.05));
-                rg_vals.push(r / (g + 0.05));
+                let rb = (r / (b + 0.02)).sqrt();
+                let rg = (r / (g + 0.02)).sqrt();
+                // Joint per-pixel warmth/crimson/saturation score so disparate blue+red pixels never combine!
+                let p_warm = ((rb - 1.02) * 52.0).clamp(0.0, 55.0);
+                let p_crim = ((rg - 1.04) * 75.0).clamp(0.0, 25.0);
+                let p_sat = if rb > 1.05 { (sat * 35.0).clamp(0.0, 20.0) } else { 0.0 };
+                pixel_scores.push((p_warm + p_crim + p_sat).clamp(0.0, 100.0));
+                rb_vals.push(rb);
+                rg_vals.push(rg);
                 sat_vals.push(sat);
             }
         }
     }
 
     let mean_luma = if count > 0 { luma_sum / count as f32 } else { 0.0 };
-    if rb_vals.len() < 10 || mean_luma < 0.06 {
+    if pixel_scores.len() < 10 || mean_luma < 0.06 {
         return SkyChromaticityMetrics {
             rb_warmth: 1.0,
             rg_crimson: 1.0,
@@ -317,7 +358,7 @@ pub fn analyze_webcam_sky_chromaticity(rgba: &[u8], width: u32, height: u32) -> 
     }
 
     let pct = |v: &mut Vec<f32>, p: f32| -> f32 {
-        v.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+        v.sort_by(|a, b| a.total_cmp(b));
         let idx = ((v.len() as f32 - 1.0) * p).round() as usize;
         v[idx.min(v.len() - 1)]
     };
@@ -325,13 +366,21 @@ pub fn analyze_webcam_sky_chromaticity(rgba: &[u8], width: u32, height: u32) -> 
     let rb_p90 = pct(&mut rb_vals, 0.90);
     let rg_p90 = pct(&mut rg_vals, 0.90);
     let sat_p85 = pct(&mut sat_vals, 0.85);
+    let mut score = pct(&mut pixel_scores, 0.88);
 
-    let warmth_score = ((rb_p90 - 0.95) * 58.0).clamp(0.0, 55.0);
-    let crimson_score = ((rg_p90 - 1.02) * 85.0).clamp(0.0, 25.0);
-    let sat_score = (sat_p85 * 35.0).clamp(0.0, 20.0);
-    let score = (warmth_score + crimson_score + sat_score).clamp(0.0, 100.0);
+    // Suppress midday false positives (sun > +14° cannot produce sunset/sunrise alpenglow)
+    let off_twilight = sun_el_deg.is_some_and(|el| el > 14.0);
+    if off_twilight {
+        score = (score * 0.25).min(24.0);
+    }
 
-    let sky_label = if score >= 62.0 {
+    let sky_label = if off_twilight {
+        if sat_p85 < 0.14 {
+            "Daytime Overcast / Haze"
+        } else {
+            "Daytime Sky (Off-Twilight)"
+        }
+    } else if score >= 62.0 {
         "Active Sunset / Alpenglow Fire"
     } else if score >= 36.0 {
         "Warm Golden Horizon"
@@ -350,17 +399,19 @@ pub fn analyze_webcam_sky_chromaticity(rgba: &[u8], width: u32, height: u32) -> 
     }
 }
 
+/// Backward-compatible wrapper analyzing upper sky chromaticity without an explicit solar angle.
+pub fn analyze_webcam_sky_chromaticity(rgba: &[u8], width: u32, height: u32) -> SkyChromaticityMetrics {
+    analyze_webcam_sky_chromaticity_with_sun(rgba, width, height, None)
+}
+
 /// Downloads, resizes (<= 640px wide for fast UI upload), decodes, and analyzes a live webcam frame.
 pub fn fetch_live_webcam_frame(cam: &WebcamCandidate) -> Result<LoadedWebcamFrame> {
-    let agent = http_agent();
-    let resp = agent
+    let resp = cache::http_client()
         .get(&cam.image_url)
         .set("User-Agent", UA)
         .call()
         .map_err(|e| anyhow!("Webcam image fetch failed: {}", e))?;
-    let mut bytes = Vec::with_capacity(120_000);
-    resp.into_reader()
-        .read_to_end(&mut bytes)
+    let bytes = cache::read_bounded(resp.into_reader(), MAX_WEBCAM_IMAGE_BYTES)
         .map_err(|e| anyhow!("Webcam read error: {}", e))?;
 
     let dyn_img = image::load_from_memory(&bytes)
@@ -373,7 +424,8 @@ pub fn fetch_live_webcam_frame(cam: &WebcamCandidate) -> Result<LoadedWebcamFram
     let rgba_img = resized.to_rgba8();
     let (w, h) = rgba_img.dimensions();
     let rgba = rgba_img.into_raw();
-    let metrics = analyze_webcam_sky_chromaticity(&rgba, w, h);
+    let sun_el = pp_solar::solar_position(cam.lat, cam.lon, chrono::Utc::now()).apparent_elevation_deg;
+    let metrics = analyze_webcam_sky_chromaticity_with_sun(&rgba, w, h, Some(sun_el));
 
     Ok(LoadedWebcamFrame {
         camera: cam.clone(),
