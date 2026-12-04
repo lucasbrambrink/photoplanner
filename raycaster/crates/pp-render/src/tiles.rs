@@ -264,9 +264,10 @@ impl Default for TilePyramidCache {
 impl TilePyramidCache {
     pub fn new(config: TileSourceConfig) -> Self {
         let http_agent = ureq::AgentBuilder::new()
-            .timeout_connect(Duration::from_secs(3))
-            .timeout_read(Duration::from_secs(5))
-            .timeout(Duration::from_secs(7))
+            .max_idle_connections_per_host(16)
+            .timeout_connect(Duration::from_secs(4))
+            .timeout_read(Duration::from_secs(9))
+            .timeout(Duration::from_secs(14))
             .build();
         Self {
             config,
@@ -298,7 +299,7 @@ impl TilePyramidCache {
             .join(format!("{}_{}.jpg", x, y))
     }
 
-    /// Returns raw elevation PNG bytes (from disk cache or HTTP), writing atomically to disk.
+    /// Returns raw elevation PNG bytes (from disk cache or HTTP with retries), writing atomically to disk.
     pub fn fetch_elevation_raw_bytes(&self, z: u32, x: u32, y: u32) -> Option<Vec<u8>> {
         let path = self.elev_disk_path(z, x, y);
         if let Ok(bytes) = fs::read(&path) {
@@ -307,24 +308,31 @@ impl TilePyramidCache {
             }
         }
         let url = format_tile_url(&self.config.elevation_url_template, z, x, y);
-        match self.http_agent.get(&url).set("User-Agent", UA).call() {
-            Ok(resp) => {
-                let mut bytes = Vec::with_capacity(48_000);
-                if std::io::Read::read_to_end(&mut resp.into_reader(), &mut bytes).is_ok()
-                    && bytes.len() > 128
-                {
-                    if let Some(parent) = path.parent() {
-                        let _ = fs::create_dir_all(parent);
+        for attempt in 0..3u32 {
+            match self.http_agent.get(&url).set("User-Agent", UA).call() {
+                Ok(resp) => {
+                    let mut bytes = Vec::with_capacity(48_000);
+                    if std::io::Read::read_to_end(&mut resp.into_reader(), &mut bytes).is_ok()
+                        && bytes.len() > 128
+                    {
+                        if let Some(parent) = path.parent() {
+                            let _ = fs::create_dir_all(parent);
+                        }
+                        let tmp =
+                            path.with_extension(format!("tmp.{:?}", std::thread::current().id()));
+                        if fs::write(&tmp, &bytes).is_ok() {
+                            let _ = fs::rename(&tmp, &path);
+                        }
+                        return Some(bytes);
                     }
-                    let tmp = path.with_extension(format!("tmp.{:?}", std::thread::current().id()));
-                    if fs::write(&tmp, &bytes).is_ok() {
-                        let _ = fs::rename(&tmp, &path);
-                    }
-                    return Some(bytes);
                 }
-            }
-            Err(e) => {
-                eprintln!("[tiles] elev fetch failed {}: {}", url, e);
+                Err(e) => {
+                    if attempt == 2 {
+                        eprintln!("[tiles] elev fetch failed after 3 tries {}: {}", url, e);
+                    } else {
+                        std::thread::sleep(Duration::from_millis(150 * (attempt as u64 + 1)));
+                    }
+                }
             }
         }
         None
@@ -346,7 +354,7 @@ impl TilePyramidCache {
         Some(decoded)
     }
 
-    /// Returns raw imagery tile bytes (from disk cache or HTTP), with fallback URL support.
+    /// Returns raw imagery tile bytes (from disk cache or HTTP with fallback & retry).
     pub fn fetch_imagery_raw_bytes(&self, z: u32, x: u32, y: u32) -> Option<Vec<u8>> {
         let path = self.img_disk_path(z, x, y);
         if let Ok(bytes) = fs::read(&path) {
@@ -358,20 +366,26 @@ impl TilePyramidCache {
         if let Some(ref fb) = self.config.imagery_fallback_url_template {
             urls.push(format_tile_url(fb, z, x, y));
         }
-        for url in urls {
-            if let Ok(resp) = self.http_agent.get(&url).set("User-Agent", UA).call() {
-                let mut bytes = Vec::with_capacity(32_000);
-                if std::io::Read::read_to_end(&mut resp.into_reader(), &mut bytes).is_ok()
-                    && bytes.len() > 600
-                {
-                    if let Some(parent) = path.parent() {
-                        let _ = fs::create_dir_all(parent);
+        for url in &urls {
+            for attempt in 0..2u32 {
+                if let Ok(resp) = self.http_agent.get(url).set("User-Agent", UA).call() {
+                    let mut bytes = Vec::with_capacity(32_000);
+                    if std::io::Read::read_to_end(&mut resp.into_reader(), &mut bytes).is_ok()
+                        && bytes.len() > 600
+                    {
+                        if let Some(parent) = path.parent() {
+                            let _ = fs::create_dir_all(parent);
+                        }
+                        let tmp =
+                            path.with_extension(format!("tmp.{:?}", std::thread::current().id()));
+                        if fs::write(&tmp, &bytes).is_ok() {
+                            let _ = fs::rename(&tmp, &path);
+                        }
+                        return Some(bytes);
                     }
-                    let tmp = path.with_extension(format!("tmp.{:?}", std::thread::current().id()));
-                    if fs::write(&tmp, &bytes).is_ok() {
-                        let _ = fs::rename(&tmp, &path);
-                    }
-                    return Some(bytes);
+                }
+                if attempt == 0 {
+                    std::thread::sleep(Duration::from_millis(120));
                 }
             }
         }
@@ -396,6 +410,9 @@ impl TilePyramidCache {
 
     /// Streams & samples a `res × res` row-major f32 elevation heightmap (south-up, west-to-east)
     /// directly from the Terrarium XYZ tile pyramid using Rayon parallelism.
+    ///
+    /// Guarantees **zero chunk holes**: any tile that fails after retries automatically falls back
+    /// to its parent zoom tile `(zoom - 1)` so we never render sea-level cliff artifacts!
     pub fn sample_heightmap_grid(
         &self,
         origin_lat: f64,
@@ -426,13 +443,51 @@ impl TilePyramidCache {
             }
         }
         let fetched: HashMap<(u32, u32), Arc<TerrariumTile>> = coords
-            .into_par_iter()
-            .filter_map(|(tx, ty)| {
+            .par_iter()
+            .filter_map(|&(tx, ty)| {
                 self.fetch_elevation_tile(zoom, tx, ty)
                     .map(|t| ((tx, ty), t))
             })
             .collect();
         if fetched.is_empty() {
+            return (vec![0.0; res * res], false);
+        }
+
+        // Fetch parent-zoom fallback tiles for any missing tile so zero-elevation holes can never occur
+        let parent_zoom = zoom.saturating_sub(1);
+        let max_parent_tile = (1u32 << parent_zoom).saturating_sub(1);
+        let mut parent_coords: Vec<(u32, u32)> = coords
+            .iter()
+            .filter(|coord| !fetched.contains_key(coord))
+            .map(|&(tx, ty)| (tx / 2, ty / 2))
+            .collect();
+        parent_coords.sort_unstable();
+        parent_coords.dedup();
+
+        let parent_fetched: HashMap<(u32, u32), Arc<TerrariumTile>> = if !parent_coords.is_empty() && zoom > 6 {
+            parent_coords
+                .into_par_iter()
+                .filter_map(|(px, py)| {
+                    self.fetch_elevation_tile(parent_zoom, px, py)
+                        .map(|t| ((px, py), t))
+                })
+                .collect()
+        } else {
+            HashMap::new()
+        };
+
+        // Verify every required tile is covered by either exact zoom or parent zoom; never emit chunk holes
+        let all_covered = coords
+            .iter()
+            .all(|&(tx, ty)| fetched.contains_key(&(tx, ty)) || parent_fetched.contains_key(&(tx / 2, ty / 2)));
+        if !all_covered {
+            eprintln!(
+                "[tiles] heightmap z={} incomplete ({}/{} tiles, {} parent fallbacks); deferring to fallback",
+                zoom,
+                fetched.len(),
+                coords.len(),
+                parent_fetched.len()
+            );
             return (vec![0.0; res * res], false);
         }
 
@@ -453,6 +508,13 @@ impl TilePyramidCache {
                     let ty = (fy.floor() as i64).clamp(0, max_tile as i64) as u32;
                     if let Some(tile) = fetched.get(&(tx, ty)) {
                         *cell = tile.sample_bilinear(fx - tx as f64, fy - ty as f64);
+                    } else if zoom > 6 {
+                        let (pfx, pfy) = latlon_to_tile_f(lat, lon, parent_zoom);
+                        let ptx = (pfx.floor() as i64).clamp(0, max_parent_tile as i64) as u32;
+                        let pty = (pfy.floor() as i64).clamp(0, max_parent_tile as i64) as u32;
+                        if let Some(ptile) = parent_fetched.get(&(ptx, pty)) {
+                            *cell = ptile.sample_bilinear(pfx - ptx as f64, pfy - pty as f64);
+                        }
                     }
                 }
             });
@@ -492,13 +554,13 @@ impl TilePyramidCache {
             }
         }
         let fetched: HashMap<(u32, u32), Arc<RgbaImage>> = coords
-            .into_par_iter()
-            .filter_map(|(tx, ty)| {
+            .par_iter()
+            .filter_map(|&(tx, ty)| {
                 self.fetch_imagery_tile(zoom, tx, ty)
                     .map(|img| ((tx, ty), img))
             })
             .collect();
-        if fetched.is_empty() {
+        if fetched.len() * 2 < coords.len().max(1) {
             return (vec![128u8; (out_res * out_res * 4) as usize], false);
         }
 
