@@ -814,6 +814,43 @@ pub fn build_streamed_terrain_scene_data(
     finalize_terrain_scene_data(origin_lat, origin_lon, span_m, heights_m, imagery)
 }
 
+/// Stage-1 mobile fast path: streams ONLY lightweight z11 AWS Terrarium elevation tiles (~9 tiles,
+/// <600 ms cold) without blocking on high-res satellite orthoimagery so 3D mountains, shadows,
+/// trees, and light rays appear almost immediately while HD imagery upgrades in the background.
+pub fn build_fast_elevation_scene_data(
+    origin_lat: f64,
+    origin_lon: f64,
+    span_m: f64,
+    tile_cache: &TilePyramidCache,
+) -> Option<TerrainSceneData> {
+    let res = HEIGHTMAP_RES as usize;
+    let fast_zoom = choose_elevation_zoom(span_m).min(11);
+    let (heights_m, elev_ok) =
+        tile_cache.sample_heightmap_grid(origin_lat, origin_lon, span_m, res, fast_zoom);
+    if !elev_ok {
+        return None;
+    }
+    let placeholder_res = 64u32;
+    let placeholder_rgba = vec![128u8; (placeholder_res * placeholder_res * 4) as usize];
+    let near_span = (span_m * 0.16).clamp(NEAR_IMAGERY_SPAN_M, 14_000.0);
+    let imagery = NestedImageryAtlases {
+        near_rgba: placeholder_rgba.clone(),
+        near_res: placeholder_res,
+        near_span_m: near_span,
+        wide_rgba: placeholder_rgba,
+        wide_res: placeholder_res,
+        wide_span_m: span_m,
+        has_live_imagery: false,
+    };
+    Some(finalize_terrain_scene_data(
+        origin_lat,
+        origin_lon,
+        span_m,
+        heights_m,
+        imagery,
+    ))
+}
+
 /// Builds the complete `1024x1024` terrain heightmap, LiDAR-grade normal/curvature/AO detail map,
 /// nested multi-resolution satellite imagery atlases, and ~42,000 GPU-instanced 3D conifer trees.
 pub fn build_terrain_scene_data(

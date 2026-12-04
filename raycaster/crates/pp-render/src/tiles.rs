@@ -250,6 +250,7 @@ impl<K: Eq + std::hash::Hash + Copy, V: Clone> BoundedCache<K, V> {
 /// Thread-safe 3-tier XYZ Tile Pyramid Cache (RAM LRU -> Persistent Disk -> Parallel HTTP).
 pub struct TilePyramidCache {
     pub config: TileSourceConfig,
+    http_agent: ureq::Agent,
     elev_mem: Mutex<BoundedCache<(u32, u32, u32), Arc<TerrariumTile>>>,
     img_mem: Mutex<BoundedCache<(u32, u32, u32), Arc<RgbaImage>>>,
 }
@@ -262,8 +263,14 @@ impl Default for TilePyramidCache {
 
 impl TilePyramidCache {
     pub fn new(config: TileSourceConfig) -> Self {
+        let http_agent = ureq::AgentBuilder::new()
+            .timeout_connect(Duration::from_secs(3))
+            .timeout_read(Duration::from_secs(5))
+            .timeout(Duration::from_secs(7))
+            .build();
         Self {
             config,
+            http_agent,
             elev_mem: Mutex::new(BoundedCache::new(384)),
             img_mem: Mutex::new(BoundedCache::new(384)),
         }
@@ -300,23 +307,24 @@ impl TilePyramidCache {
             }
         }
         let url = format_tile_url(&self.config.elevation_url_template, z, x, y);
-        let agent = ureq::AgentBuilder::new()
-            .timeout_connect(Duration::from_secs(4))
-            .timeout_read(Duration::from_secs(8))
-            .build();
-        if let Ok(resp) = agent.get(&url).set("User-Agent", UA).call() {
-            let mut bytes = Vec::with_capacity(48_000);
-            if std::io::Read::read_to_end(&mut resp.into_reader(), &mut bytes).is_ok()
-                && bytes.len() > 128
-            {
-                if let Some(parent) = path.parent() {
-                    let _ = fs::create_dir_all(parent);
+        match self.http_agent.get(&url).set("User-Agent", UA).call() {
+            Ok(resp) => {
+                let mut bytes = Vec::with_capacity(48_000);
+                if std::io::Read::read_to_end(&mut resp.into_reader(), &mut bytes).is_ok()
+                    && bytes.len() > 128
+                {
+                    if let Some(parent) = path.parent() {
+                        let _ = fs::create_dir_all(parent);
+                    }
+                    let tmp = path.with_extension(format!("tmp.{:?}", std::thread::current().id()));
+                    if fs::write(&tmp, &bytes).is_ok() {
+                        let _ = fs::rename(&tmp, &path);
+                    }
+                    return Some(bytes);
                 }
-                let tmp = path.with_extension(format!("tmp.{:?}", std::thread::current().id()));
-                if fs::write(&tmp, &bytes).is_ok() {
-                    let _ = fs::rename(&tmp, &path);
-                }
-                return Some(bytes);
+            }
+            Err(e) => {
+                eprintln!("[tiles] elev fetch failed {}: {}", url, e);
             }
         }
         None
@@ -346,16 +354,12 @@ impl TilePyramidCache {
                 return Some(bytes);
             }
         }
-        let agent = ureq::AgentBuilder::new()
-            .timeout_connect(Duration::from_secs(4))
-            .timeout_read(Duration::from_secs(8))
-            .build();
         let mut urls = vec![format_tile_url(&self.config.imagery_url_template, z, x, y)];
         if let Some(ref fb) = self.config.imagery_fallback_url_template {
             urls.push(format_tile_url(fb, z, x, y));
         }
         for url in urls {
-            if let Ok(resp) = agent.get(&url).set("User-Agent", UA).call() {
+            if let Ok(resp) = self.http_agent.get(&url).set("User-Agent", UA).call() {
                 let mut bytes = Vec::with_capacity(32_000);
                 if std::io::Read::read_to_end(&mut resp.into_reader(), &mut bytes).is_ok()
                     && bytes.len() > 600

@@ -16,10 +16,11 @@ use chrono::{Duration as ChronoDuration, NaiveDate, TimeZone, Utc};
 use glam::Vec3;
 use pp_atmosphere::{GRID_NX, GRID_NY, GRID_NZ};
 use pp_render::{
-    build_city_landmarks_mesh, build_fluid_cloud_volume_with_sounding,
-    build_streamed_terrain_scene_data, fetch_osm_buildings_cached, open_terrain_for_location,
-    CameraMode, FrameParams, PhotoRenderer, SceneCamera, SurfaceStyle, TerrainSceneData,
-    TilePyramidCache, TileSourceConfig, DEFAULT_TERRAIN_SPAN_M,
+    build_city_landmarks_mesh, build_fast_elevation_scene_data,
+    build_fluid_cloud_volume_with_sounding, build_streamed_terrain_scene_data,
+    fetch_osm_buildings_cached, open_terrain_for_location, CameraMode, FrameParams, PhotoRenderer,
+    SceneCamera, SurfaceStyle, TerrainSceneData, TilePyramidCache, TileSourceConfig,
+    DEFAULT_TERRAIN_SPAN_M,
 };
 use pp_solar::{
     best_milky_way_hour_for_date, galactic_frame_world_axes, lunar_position, solar_position,
@@ -35,12 +36,14 @@ use pp_weather::{
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver};
 use std::sync::Arc;
+use std::time::Instant;
 
 enum BackgroundMsg {
     TerrainReady {
         gen: u64,
         scene: Arc<TerrainSceneData>,
         landmarks: Vec<pp_render::LandmarkVertex>,
+        is_upgrade: bool,
     },
     WeatherTier1 {
         gen: u64,
@@ -850,9 +853,11 @@ impl MobileEngine {
                     gen,
                     scene,
                     landmarks,
+                    is_upgrade,
                 } if gen == self.generation => {
+                    let was_ready = self.pipeline.terrain_ready;
                     self.center_elev_m = scene.center_elev_m;
-                    if self.camera.mode == CameraMode::Orbit {
+                    if !was_ready && self.camera.mode == CameraMode::Orbit {
                         self.camera.target.y = scene.center_elev_m - 120.0;
                     }
                     self.renderer
@@ -864,8 +869,10 @@ impl MobileEngine {
                     self.clamp_camera_above_terrain();
                     self.pipeline.terrain_ready = true;
                     self.refresh_pipeline_status();
-                    self.spawn_cloud_rebuild();
-                    self.spawn_trails_load(scene);
+                    if !was_ready || !is_upgrade {
+                        self.spawn_cloud_rebuild();
+                        self.spawn_trails_load(scene);
+                    }
                     self.dirty = true;
                     changed = true;
                 }
@@ -983,15 +990,39 @@ impl MobileEngine {
         let srtm_dir = self.cache_dir.join("srtm");
         let tx = self.tx.clone();
 
-        // Fast Stage-1 XYZ Tile Pyramid stream (~400-1200ms) without blocking on SRTM/1m 3DEP!
-        std::thread::spawn(move || {
+        // 2-Stage Progressive 3D Terrain Streaming:
+        // Stage 1 (<1s): Fast z11 AWS Terrarium elevation only -> renders full 3D mountains,
+        //   compute shadows, trees & light rays immediately without waiting on satellite imagery.
+        // Stage 2 (background): Upgrades to z12 elevation + HD USGS NAIP / ESRI satellite orthoimagery.
+        spawn_mobile_worker("lf-terrain", move || {
+            let t0 = Instant::now();
             let _ = tx.send(BackgroundMsg::LoadStatus {
                 gen,
-                label: "Streaming 3D elevation & satellite tiles…".into(),
+                label: "Streaming 3D elevation…".into(),
             });
+
+            if let Some(fast_scene) =
+                build_fast_elevation_scene_data(lat, lon, span_m, &tile_cache)
+            {
+                eprintln!(
+                    "[pp-mobile-core] Stage-1 fast 3D elevation ready in {} ms (elev {:.0}..{:.0} m)",
+                    t0.elapsed().as_millis(),
+                    fast_scene.min_elev_m,
+                    fast_scene.max_elev_m
+                );
+                let fast_arc = Arc::new(fast_scene);
+                let _ = tx.send(BackgroundMsg::TerrainReady {
+                    gen,
+                    scene: fast_arc,
+                    landmarks: Vec::new(),
+                    is_upgrade: false,
+                });
+            }
+
+            // Stage 2: Full HD satellite imagery + z12 elevation (+ SRTM fallback if offline)
+            let t1 = Instant::now();
             let mut scene =
                 build_streamed_terrain_scene_data(lat, lon, span_m, &tile_cache, None);
-            // If Terrarium tiles returned flat/offline, fall back to HybridTerrain (SRTM + 3DEP)
             if (scene.max_elev_m - scene.min_elev_m).abs() < 1.0 {
                 let terrain = open_terrain_for_location(lat, lon, span_m, &srtm_dir);
                 scene = build_streamed_terrain_scene_data(
@@ -1002,6 +1033,13 @@ impl MobileEngine {
                     Some(&terrain),
                 );
             }
+            eprintln!(
+                "[pp-mobile-core] Stage-2 HD terrain ready in {} ms (live_imagery={}, elev {:.0}..{:.0} m)",
+                t1.elapsed().as_millis(),
+                scene.imagery.has_live_imagery,
+                scene.min_elev_m,
+                scene.max_elev_m
+            );
             let scene = Arc::new(scene);
             let buildings = if (lat - 37.78).abs() < 0.25 && (lon + 122.45).abs() < 0.25 {
                 fetch_osm_buildings_cached(lat, lon, 7_500.0)
@@ -1013,6 +1051,7 @@ impl MobileEngine {
                 gen,
                 scene,
                 landmarks,
+                is_upgrade: true,
             });
         });
 
@@ -1032,7 +1071,7 @@ impl MobileEngine {
         let api_base = self.config.api_base_url.clone();
         let tx = self.tx.clone();
 
-        std::thread::spawn(move || {
+        spawn_mobile_worker("lf-weather", move || {
             if let Some(ref api) = api_base {
                 if let Ok(rep) = fetch_forecast_from_api(api, lat, lon, elev, &date_str, hour) {
                     let tier = rep.tier.max(1);
@@ -1077,7 +1116,7 @@ impl MobileEngine {
             .unwrap_or_default();
         let tx = self.tx.clone();
 
-        std::thread::spawn(move || {
+        spawn_mobile_worker("lf-clouds", move || {
             let (solver, _tel) = build_fluid_cloud_volume_with_sounding(
                 &scene,
                 &vis,
@@ -1103,7 +1142,7 @@ impl MobileEngine {
         let _ = std::fs::create_dir_all(&trails_dir);
         let tx = self.tx.clone();
 
-        std::thread::spawn(move || {
+        spawn_mobile_worker("lf-trails", move || {
             let Ok(db) = open_default_recreation_db() else {
                 return;
             };
@@ -1504,4 +1543,30 @@ fn portrait_distance_scale(aspect: f32) -> f32 {
         1.0
     }
 }
+
+/// Spawns a background worker with a 4 MB stack (iOS defaults secondary threads to 512 KB,
+/// which can overflow during parallel PNG/JPEG/GRIB2 decoding or Rayon joins).
+fn spawn_mobile_worker<F>(name: &str, f: F)
+where
+    F: FnOnce() + Send + 'static,
+{
+    let worker_name = name.to_string();
+    let res = std::thread::Builder::new()
+        .name(worker_name.clone())
+        .stack_size(4 * 1024 * 1024)
+        .spawn(move || {
+            if let Err(payload) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)) {
+                let msg = payload
+                    .downcast_ref::<&str>()
+                    .copied()
+                    .or_else(|| payload.downcast_ref::<String>().map(|s| s.as_str()))
+                    .unwrap_or("unknown panic");
+                eprintln!("[pp-mobile-core] worker '{}' panicked: {}", worker_name, msg);
+            }
+        });
+    if let Err(e) = res {
+        eprintln!("[pp-mobile-core] failed to spawn worker '{}': {}", name, e);
+    }
+}
+
 
