@@ -275,13 +275,19 @@ fn srgb_to_linear(c: f32) -> f32 {
     }
 }
 
-/// Segments upper sky band (`y in [6%, 26%]`) in linear light with a joint per-pixel warm-sky mask
-/// and optional solar-elevation twilight gate (`-6°..+12°`) to prevent midday/night false positives.
-pub fn analyze_webcam_sky_chromaticity_with_sun(
+/// Segments upper sky band using camera pitch & FOV (pitch-aware horizon segmentation), rejects
+/// IR/monochrome night-vision feeds and direct sun-glare clipping, and applies a twilight elevation gate.
+#[allow(clippy::too_many_arguments)]
+pub fn analyze_webcam_sky_chromaticity_full(
     rgba: &[u8],
     width: u32,
     height: u32,
     sun_el_deg: Option<f64>,
+    sun_az_deg: Option<f64>,
+    cam_az_deg: Option<f64>,
+    cam_pitch_deg: Option<f64>,
+    cam_fov_deg: Option<f64>,
+    is_stale: bool,
 ) -> SkyChromaticityMetrics {
     if width < 16 || height < 16 || rgba.len() < (width * height * 4) as usize {
         return SkyChromaticityMetrics {
@@ -290,6 +296,15 @@ pub fn analyze_webcam_sky_chromaticity_with_sun(
             saturation_p85: 0.0,
             empirical_alpenglow_score: 0.0,
             sky_label: "No Frame".to_string(),
+        };
+    }
+    if is_stale {
+        return SkyChromaticityMetrics {
+            rb_warmth: 1.0,
+            rg_crimson: 1.0,
+            saturation_p85: 0.0,
+            empirical_alpenglow_score: 0.0,
+            sky_label: "Stale Frame (>90m old)".to_string(),
         };
     }
 
@@ -305,15 +320,34 @@ pub fn analyze_webcam_sky_chromaticity_with_sun(
         }
     }
 
+    // Pitch-aware horizon estimation: positive pitch looks up -> horizon sits lower in frame;
+    // negative pitch looks down -> horizon sits higher in frame.
+    let v_fov = (cam_fov_deg.unwrap_or(55.0) * 0.62).clamp(20.0, 75.0);
+    let pitch = cam_pitch_deg.unwrap_or(-2.0).clamp(-35.0, 35.0);
+    let horizon_frac = (0.50 + pitch / v_fov).clamp(0.18, 0.72) as f32;
     let y0 = ((height as f32) * 0.06) as u32;
-    let y1 = ((height as f32) * 0.26) as u32;
+    let y1 = (((height as f32) * (horizon_frac - 0.04).clamp(0.14, 0.45)) as u32).max(y0 + 2);
     let step = (width / 120).max(1);
+
+    // Check if camera points directly into the solar disk (sun-azimuth clipping risk)
+    let looking_into_sun = match (sun_az_deg, cam_az_deg, sun_el_deg) {
+        (Some(saz), Some(caz), Some(sel)) => {
+            let mut daz = (saz - caz).rem_euclid(360.0);
+            if daz > 180.0 {
+                daz = 360.0 - daz;
+            }
+            daz <= 16.0 && sel > -1.0 && sel < 25.0
+        }
+        _ => false,
+    };
 
     let mut pixel_scores = Vec::with_capacity(1200);
     let mut rb_vals = Vec::with_capacity(1200);
     let mut rg_vals = Vec::with_capacity(1200);
     let mut sat_vals = Vec::with_capacity(1200);
+    let mut chroma_diff_vals = Vec::with_capacity(1200);
     let mut luma_sum = 0.0f32;
+    let mut clipped_count = 0u32;
     let mut count = 0u32;
 
     for y in (y0..y1).step_by(step as usize) {
@@ -325,16 +359,22 @@ pub fn analyze_webcam_sky_chromaticity_with_sun(
             let luma = 0.299 * r_s + 0.587 * g_s + 0.114 * b_s;
             luma_sum += luma;
             count += 1;
+            let cmax = r_s.max(g_s).max(b_s);
+            let cmin = r_s.min(g_s).min(b_s);
+            let sat = if cmax > 1e-4 { (cmax - cmin) / cmax } else { 0.0 };
+            chroma_diff_vals.push((r_s - g_s).abs() + (g_s - b_s).abs());
+
+            // Reject blown-out solar glare / clipped highlights when pointing near the sun
+            if cmax > 0.97 && (sat < 0.10 || (looking_into_sun && luma > 0.90)) {
+                clipped_count += 1;
+                continue;
+            }
             if luma > 0.08 {
                 let r = srgb_to_linear(r_s);
                 let g = srgb_to_linear(g_s);
                 let b = srgb_to_linear(b_s);
-                let cmax = r_s.max(g_s).max(b_s);
-                let cmin = r_s.min(g_s).min(b_s);
-                let sat = if cmax > 1e-4 { (cmax - cmin) / cmax } else { 0.0 };
                 let rb = (r / (b + 0.02)).sqrt();
                 let rg = (r / (g + 0.02)).sqrt();
-                // Joint per-pixel warmth/crimson/saturation score so disparate blue+red pixels never combine!
                 let p_warm = ((rb - 1.02) * 52.0).clamp(0.0, 55.0);
                 let p_crim = ((rg - 1.04) * 75.0).clamp(0.0, 25.0);
                 let p_sat = if rb > 1.05 { (sat * 35.0).clamp(0.0, 20.0) } else { 0.0 };
@@ -344,6 +384,23 @@ pub fn analyze_webcam_sky_chromaticity_with_sun(
                 sat_vals.push(sat);
             }
         }
+    }
+
+    let pct = |v: &mut Vec<f32>, p: f32| -> f32 {
+        v.sort_by(|a, b| a.total_cmp(b));
+        let idx = ((v.len() as f32 - 1.0) * p).round() as usize;
+        v[idx.min(v.len() - 1)]
+    };
+
+    // Detect monochrome / IR night-vision camera feeds (near-zero inter-channel color difference)
+    if !chroma_diff_vals.is_empty() && pct(&mut chroma_diff_vals, 0.95) < 0.028 {
+        return SkyChromaticityMetrics {
+            rb_warmth: 1.0,
+            rg_crimson: 1.0,
+            saturation_p85: 0.0,
+            empirical_alpenglow_score: 0.0,
+            sky_label: "IR / Monochrome Feed".to_string(),
+        };
     }
 
     let mean_luma = if count > 0 { luma_sum / count as f32 } else { 0.0 };
@@ -357,18 +414,17 @@ pub fn analyze_webcam_sky_chromaticity_with_sun(
         };
     }
 
-    let pct = |v: &mut Vec<f32>, p: f32| -> f32 {
-        v.sort_by(|a, b| a.total_cmp(b));
-        let idx = ((v.len() as f32 - 1.0) * p).round() as usize;
-        v[idx.min(v.len() - 1)]
-    };
-
     let rb_p90 = pct(&mut rb_vals, 0.90);
     let rg_p90 = pct(&mut rg_vals, 0.90);
     let sat_p85 = pct(&mut sat_vals, 0.85);
     let mut score = pct(&mut pixel_scores, 0.88);
 
-    // Suppress midday false positives (sun > +14° cannot produce sunset/sunrise alpenglow)
+    // Dampen score if heavy direct solar glare clipped > 30% of the upper sky
+    let clip_frac = clipped_count as f32 / count.max(1) as f32;
+    if looking_into_sun && clip_frac > 0.25 {
+        score *= (1.0 - (clip_frac - 0.25) * 1.1).clamp(0.35, 1.0);
+    }
+
     let off_twilight = sun_el_deg.is_some_and(|el| el > 14.0);
     if off_twilight {
         score = (score * 0.25).min(24.0);
@@ -399,18 +455,34 @@ pub fn analyze_webcam_sky_chromaticity_with_sun(
     }
 }
 
+/// Segments upper sky band in linear light with optional solar-elevation twilight gate.
+pub fn analyze_webcam_sky_chromaticity_with_sun(
+    rgba: &[u8],
+    width: u32,
+    height: u32,
+    sun_el_deg: Option<f64>,
+) -> SkyChromaticityMetrics {
+    analyze_webcam_sky_chromaticity_full(rgba, width, height, sun_el_deg, None, None, None, None, false)
+}
+
 /// Backward-compatible wrapper analyzing upper sky chromaticity without an explicit solar angle.
 pub fn analyze_webcam_sky_chromaticity(rgba: &[u8], width: u32, height: u32) -> SkyChromaticityMetrics {
     analyze_webcam_sky_chromaticity_with_sun(rgba, width, height, None)
 }
 
-/// Downloads, resizes (<= 640px wide for fast UI upload), decodes, and analyzes a live webcam frame.
+/// Downloads, resizes (<= 640px wide for fast UI upload), decodes, checks HTTP `Last-Modified`
+/// freshness, and analyzes a live webcam frame with pitch-aware horizon segmentation.
 pub fn fetch_live_webcam_frame(cam: &WebcamCandidate) -> Result<LoadedWebcamFrame> {
     let resp = cache::http_client()
         .get(&cam.image_url)
         .set("User-Agent", UA)
         .call()
         .map_err(|e| anyhow!("Webcam image fetch failed: {}", e))?;
+    let is_stale = resp
+        .header("Last-Modified")
+        .and_then(|lm| chrono::DateTime::parse_from_rfc2822(lm).ok())
+        .map(|dt| (chrono::Utc::now() - dt.with_timezone(&chrono::Utc)).num_minutes() > 90)
+        .unwrap_or(false);
     let bytes = cache::read_bounded(resp.into_reader(), MAX_WEBCAM_IMAGE_BYTES)
         .map_err(|e| anyhow!("Webcam read error: {}", e))?;
 
@@ -424,8 +496,18 @@ pub fn fetch_live_webcam_frame(cam: &WebcamCandidate) -> Result<LoadedWebcamFram
     let rgba_img = resized.to_rgba8();
     let (w, h) = rgba_img.dimensions();
     let rgba = rgba_img.into_raw();
-    let sun_el = pp_solar::solar_position(cam.lat, cam.lon, chrono::Utc::now()).apparent_elevation_deg;
-    let metrics = analyze_webcam_sky_chromaticity_with_sun(&rgba, w, h, Some(sun_el));
+    let sp = pp_solar::solar_position(cam.lat, cam.lon, chrono::Utc::now());
+    let metrics = analyze_webcam_sky_chromaticity_full(
+        &rgba,
+        w,
+        h,
+        Some(sp.apparent_elevation_deg),
+        Some(sp.azimuth_deg),
+        cam.azimuth_deg,
+        cam.pitch_deg,
+        cam.fov_deg,
+        is_stale,
+    );
 
     Ok(LoadedWebcamFrame {
         camera: cam.clone(),
@@ -441,7 +523,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_chromaticity_detects_warm_alpenglow_vs_overcast() {
+    fn test_chromaticity_detects_warm_alpenglow_vs_overcast_ir_and_stale() {
         let mut warm = vec![0u8; 64 * 64 * 4];
         for px in warm.chunks_exact_mut(4) {
             px[0] = 245;
@@ -461,5 +543,32 @@ mod tests {
         }
         let m_grey = analyze_webcam_sky_chromaticity(&grey, 64, 64);
         assert!(m_grey.empirical_alpenglow_score < 20.0);
+
+        // Monochrome IR camera feed must be rejected cleanly
+        let mut ir = vec![0u8; 64 * 64 * 4];
+        for px in ir.chunks_exact_mut(4) {
+            px[0] = 128;
+            px[1] = 128;
+            px[2] = 128;
+            px[3] = 255;
+        }
+        let m_ir = analyze_webcam_sky_chromaticity(&ir, 64, 64);
+        assert_eq!(m_ir.empirical_alpenglow_score, 0.0);
+        assert!(m_ir.sky_label.contains("Monochrome"));
+
+        // Stale frame (>90m old) must be rejected cleanly
+        let m_stale = analyze_webcam_sky_chromaticity_full(
+            &warm,
+            64,
+            64,
+            Some(2.0),
+            None,
+            None,
+            None,
+            None,
+            true,
+        );
+        assert_eq!(m_stale.empirical_alpenglow_score, 0.0);
+        assert!(m_stale.sky_label.contains("Stale"));
     }
 }

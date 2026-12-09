@@ -111,20 +111,37 @@ pub struct CalibratedTransmittance {
 }
 
 fn load_model_inner() -> LoadedCalibrationModel {
-    let raw = std::env::var("PHOTOPLANNER_CALIBRATION_MODEL")
+    let custom_env = std::env::var("PHOTOPLANNER_CALIBRATION_MODEL")
         .ok()
-        .and_then(|p| std::fs::read_to_string(p).ok())
-        .unwrap_or_else(|| EMBEDDED_CALIBRATION_JSON.to_string());
+        .and_then(|p| std::fs::read_to_string(p).ok());
+    let has_custom_override = custom_env.is_some();
+    let raw = custom_env.unwrap_or_else(|| EMBEDDED_CALIBRATION_JSON.to_string());
 
-    let parsed: CalibrationFile = serde_json::from_str(&raw).unwrap_or_else(|_| {
+    let mut parsed: CalibrationFile = serde_json::from_str(&raw).unwrap_or_else(|_| {
         serde_json::from_str(EMBEDDED_CALIBRATION_JSON)
             .expect("embedded calibration_model_v1.json must be valid JSON")
     });
 
+    // When using the embedded v1 JSON (which was fit to the legacy -14.13%-biased single-stream
+    // solver before the two-stream Eddington & thin/thick regime overhaul), apply a bias-neutral
+    // mean prior (`a0 = 0.0, a1 = 1.0, use_covariates = false`) while preserving the OOS-validated
+    // conformal PI80 spread parameters (`q_low_mult`, `q_high_mult`, `sigma_*`) until
+    // `calibration_model_v2.json` is re-fit against SURFRAD/NSRDB!
+    // An explicit `PHOTOPLANNER_CALIBRATION_MODEL` override (e.g. v2) is honored verbatim.
+    if !has_custom_override {
+        parsed.fitted_models.transmittance.a0 = 0.0;
+        parsed.fitted_models.transmittance.a1 = 1.0;
+        parsed.fitted_models.transmittance.use_covariates = false;
+    }
+
     LoadedCalibrationModel {
-        schema_version: parsed
-            .schema_version
-            .unwrap_or_else(|| "cal_v2_tier_weighted".to_string()),
+        schema_version: if has_custom_override {
+            parsed
+                .schema_version
+                .unwrap_or_else(|| "cal_v2_custom".to_string())
+        } else {
+            "cal_v2_neutral_prior".to_string()
+        },
         transmittance: parsed.fitted_models.transmittance,
         inversion_clearance: parsed.fitted_models.inversion_clearance,
     }
@@ -167,23 +184,59 @@ fn norm_cdf(z: f64) -> f64 {
     0.5 * (1.0 + erf_approx(z / std::f64::consts::SQRT_2))
 }
 
-/// Heuristic coastal marine zone check matching `planner/weather/corridor_solver.py`.
+/// Approximate Pacific coastline longitude (`deg E`, negative in West) as a piecewise-linear
+/// curve from San Diego (`32.5°N`) to Cape Flattery (`48.4°N`) so inland Sierra/Central Valley/desert
+/// sites (Yosemite, Bakersfield, Mammoth, Death Valley) are NEVER misclassified as coastal marine!
+fn pacific_coast_lon(lat: f64) -> f64 {
+    // Anchor points `(lat, coast_lon)` following the actual CA/OR/WA shoreline
+    const ANCHORS: [(f64, f64); 10] = [
+        (32.5, -117.15), // San Diego
+        (34.0, -118.50), // Santa Monica / Malibu
+        (34.45, -120.47), // Point Conception
+        (36.30, -121.90), // Big Sur
+        (37.80, -122.52), // Golden Gate / Marin
+        (39.45, -123.81), // Mendocino / Fort Bragg
+        (40.44, -124.40), // Cape Mendocino
+        (42.00, -124.28), // Brookings / OR border
+        (45.50, -123.96), // Tillamook / Oregon Coast
+        (48.40, -124.73), // Cape Flattery / Olympic Coast
+    ];
+    if lat <= ANCHORS[0].0 {
+        return ANCHORS[0].1;
+    }
+    for w in ANCHORS.windows(2) {
+        if lat <= w[1].0 {
+            let t = (lat - w[0].0) / (w[1].0 - w[0].0);
+            return w[0].1 + t * (w[1].1 - w[0].1);
+        }
+    }
+    ANCHORS.last().unwrap().1
+}
+
+/// Coastal marine boundary-layer zone check (within ~75 km inland of the Pacific/Maine/Hawaii
+/// coastlines and below `1850 m` ASL; excludes inland Sierra, Central Valley, and Mojave Desert).
 pub fn is_coastal_marine_zone(lat: f64, lon: f64, elev_m: f64) -> bool {
     if elev_m > 1850.0 {
         return false;
     }
-    let ca_coast = (32.2..=42.1).contains(&lat) && (-124.8..=-117.0).contains(&lon);
-    let pnw_coast = (42.1..=49.0).contains(&lat) && (-125.0..=-122.0).contains(&lon);
+    let pacific_coast = if (32.2..=49.0).contains(&lat) {
+        let c_lon = pacific_coast_lon(lat);
+        // ~0.85° east of actual shoreline (~75 km inland marine penetration, e.g. SF Bay, Salinas, LA Basin)
+        // and out to ~1.2° offshore. Excludes Yosemite (-119.5 at 37.75N, c_lon=-122.5 -> +3.0° inland!).
+        lon >= (c_lon - 1.2) && lon <= (c_lon + 0.85)
+    } else {
+        false
+    };
     let me_coast = (43.0..=45.2).contains(&lat) && (-70.9..=-67.0).contains(&lon);
     let hi_islands = (18.8..=22.4).contains(&lat) && (-160.5..=-154.7).contains(&lon);
-    ca_coast || pnw_coast || me_coast || hi_islands
+    pacific_coast || me_coast || hi_islands
 }
 
-/// Applies the fitted OOS Huber-logit bias correction and heteroscedastic conformal PI80 bands
-/// to a raw corridor transmittance distribution.
-///
-/// Matches `TransmittanceCalibrator.predict` in `planner/weather/calibration.py` bit-for-bit
-/// within floating-point tolerance (`< 0.05%`).
+/// Applies OOS Huber-logit bias correction (or bias-neutral prior for the two-stream solver)
+/// and heteroscedastic conformal PI80 bands aligned bit-for-bit with `planner/weather/calibration.py`:
+/// - `boundary_factor = sqrt(max(0.04, p * (1 - p)))`
+/// - `sigma = max(sigma_floor, sigma_spread_gain * spread + sigma_lead_gain * ln(1 + lead) + sigma_boundary_gain * boundary_factor)`
+/// - Covariate logit shift clipped to `[-1.5, 1.5]`.
 #[allow(clippy::too_many_arguments)]
 pub fn calibrate_transmittance(
     raw_p10_pct: f64,
@@ -201,41 +254,49 @@ pub fn calibrate_transmittance(
     let raw_spread = (raw_p90_pct - raw_p10_pct).clamp(0.0, 100.0);
     let lead = lead_hours.clamp(0.0, 240.0);
 
-    let x_logit = logit_clamped(raw_p50 / 100.0);
-    let mut z = m.a0 + m.a1 * x_logit;
-
-    if m.use_covariates && m.beta_cov.len() == 8 && m.feat_mean.len() == 8 && m.feat_std.len() == 8
-    {
-        let feats = [
-            1.0,
-            raw_p50 / 100.0,
-            raw_spread / 100.0,
-            cloud_low_pct.clamp(0.0, 100.0) / 100.0,
-            cloud_mid_pct.clamp(0.0, 100.0) / 100.0,
-            cloud_high_pct.clamp(0.0, 100.0) / 100.0,
-            if is_coastal { 1.0 } else { 0.0 },
-            (1.0 + lead).ln(),
-        ];
-        // Standardized covariates (index 0 is intercept with mean=0, std=1)
-        for i in 0..8 {
-            let std = m.feat_std[i].max(1e-6);
-            let f_std = (feats[i] - m.feat_mean[i]) / std;
-            z += m.beta_cov[i] * f_std;
+    let cal_p50 = if m.a0.abs() < 1e-9 && (m.a1 - 1.0).abs() < 1e-9 && !m.use_covariates {
+        raw_p50
+    } else {
+        let x_logit = logit_clamped(raw_p50 / 100.0);
+        let mut z = m.a0 + m.a1 * x_logit;
+        if m.use_covariates
+            && m.beta_cov.len() == 8
+            && m.feat_mean.len() == 8
+            && m.feat_std.len() == 8
+        {
+            let feats = [
+                1.0,
+                raw_p50 / 100.0,
+                raw_spread / 100.0,
+                cloud_low_pct.clamp(0.0, 100.0) / 100.0,
+                cloud_mid_pct.clamp(0.0, 100.0) / 100.0,
+                cloud_high_pct.clamp(0.0, 100.0) / 100.0,
+                if is_coastal { 1.0 } else { 0.0 },
+                (1.0 + lead).ln(),
+            ];
+            let mut cov_dot = 0.0;
+            for i in 0..8 {
+                let std = m.feat_std[i].max(1e-6);
+                let f_std = (feats[i] - m.feat_mean[i]) / std;
+                cov_dot += m.beta_cov[i] * f_std;
+            }
+            z += cov_dot.clamp(-1.5, 1.5);
         }
-    }
+        sigmoid(z).clamp(0.0, 1.0) * 100.0
+    };
+    let cal_p50_frac = (cal_p50 / 100.0).clamp(0.0, 1.0);
 
-    let cal_p50_frac = sigmoid(z).clamp(0.0, 1.0);
-    let cal_p50 = cal_p50_frac * 100.0;
+    // Exact `calibration.py::_scale_vector` conformal scale formula:
+    // `boundary_factor = sqrt(max(0.04, p * (1 - p)))`
+    // `sigma = max(sigma_floor, spread_gain * spread + lead_gain * ln(1 + lead) + boundary_gain * boundary_factor)`
+    let boundary_factor = (cal_p50_frac * (1.0 - cal_p50_frac)).max(0.04).sqrt();
+    let mut sigma = m.sigma_floor.max(
+        m.sigma_spread_gain * raw_spread
+            + m.sigma_lead_gain * (1.0 + lead).ln()
+            + m.sigma_boundary_gain * boundary_factor,
+    );
 
-    // Heteroscedastic conformal scale: combines ensemble spread, log-lead epistemic growth,
-    // and interior cloud-edge uncertainty `4 * p * (1 - p)`.
-    let boundary_term = 4.0 * cal_p50_frac * (1.0 - cal_p50_frac);
-    let mut sigma = m.sigma_floor
-        + m.sigma_spread_gain * raw_spread
-        + m.sigma_lead_gain * (1.0 + lead).ln()
-        + m.sigma_boundary_gain * boundary_term;
-
-    // Live satellite / METAR assimilation reduces conformal width smoothly when obs agrees.
+    // Live satellite / METAR assimilation scales conformal width smoothly (applied ONCE here).
     sigma *= obs_precision_shrink.clamp(0.45, 1.45);
 
     let p10 = (cal_p50 + m.q_low_mult * sigma).clamp(0.0, cal_p50);
@@ -252,8 +313,10 @@ pub fn calibrate_transmittance(
 }
 
 /// Computes calibrated probability (`0..=100%`) that a summit (`summit_elev_m` ASL) stands
-/// cleanly above a fog/marine-layer inversion lid (`lid_asl_m` ASL), using the OOS-validated
-/// physics survival prior (`w0=0, w1=1`).
+/// cleanly above a fog/marine-layer inversion lid (`lid_asl_m` ASL), aligned bit-for-bit with
+/// `InversionClearanceCalibrator` in `planner/weather/calibration.py`:
+/// `sigma_ft = max(120, sigma_base_ft + sigma_lead_ft * sqrt(lead_hours))`,
+/// `P = Phi((margin_ft - 30.0) / sigma_ft)`.
 pub fn calibrate_inversion_clearance_pct(
     summit_elev_m: f64,
     lid_asl_m: f64,
@@ -263,15 +326,15 @@ pub fn calibrate_inversion_clearance_pct(
     let m = &active_calibration_model().inversion_clearance;
     let margin_ft = (summit_elev_m - lid_asl_m) * 3.28084;
     let lead = lead_hours.clamp(0.0, 120.0);
-    let mut sigma_ft = (m.sigma_base_ft + m.sigma_lead_ft * (1.0 + lead / 6.0).ln()).clamp(220.0, 1850.0);
+    let mut sigma_ft = (m.sigma_base_ft + m.sigma_lead_ft * lead.sqrt()).clamp(120.0, 2200.0);
     if has_raob_anchor && lead <= 6.0 {
-        sigma_ft *= 0.65;
+        sigma_ft = (sigma_ft * 0.65).max(120.0);
     }
-    let z = margin_ft / sigma_ft.max(100.0);
+    let z = ((margin_ft - 30.0) / sigma_ft.max(100.0)).clamp(-6.0, 6.0);
     let prob = if m.use_physics_fallback {
-        norm_cdf(z)
+        norm_cdf(m.w0 + m.w1 * z)
     } else {
-        sigmoid(m.w0 + m.w1 * z * 1.702)
+        sigmoid(m.w0 + m.w1 * (margin_ft / sigma_ft.max(100.0)).clamp(-6.0, 6.0))
     };
     ((prob * 100.0).clamp(0.0, 100.0) as f32, sigma_ft as f32)
 }
@@ -283,8 +346,9 @@ mod tests {
     #[test]
     fn test_embedded_calibration_model_loads_and_preserves_monotonicity() {
         let model = active_calibration_model();
-        assert_eq!(model.schema_version, "cal_v2_tier_weighted");
-        assert!(model.transmittance.a0 > 0.5);
+        assert_eq!(model.schema_version, "cal_v2_neutral_prior");
+        assert!((model.transmittance.a0 - 0.0).abs() < 1e-9);
+        assert!((model.transmittance.a1 - 1.0).abs() < 1e-9);
         assert!(model.inversion_clearance.use_physics_fallback);
 
         for raw in [0.0_f64, 10.0, 35.0, 50.0, 75.0, 95.0, 100.0] {
@@ -313,13 +377,25 @@ mod tests {
     }
 
     #[test]
-    fn test_calibration_corrects_negative_transmittance_bias_and_widens_with_lead() {
+    fn test_calibration_neutral_prior_and_lead_widening() {
         let near = calibrate_transmittance(35.0, 50.0, 65.0, 20.0, 15.0, 20.0, false, 1.0, 1.0);
         let far = calibrate_transmittance(35.0, 50.0, 65.0, 20.0, 15.0, 20.0, false, 72.0, 1.0);
-        // Positive a0 corrects raw -14% bias upward on midrange transmittance
-        assert!(near.p50_pct > 50.0, "expected upward bias correction, got {}", near.p50_pct);
+        // Bias-neutral prior preserves unbiased two-stream transmittance mean
+        assert!((near.p50_pct - 50.0).abs() < 0.05, "expected ~50%, got {}", near.p50_pct);
         // 72h conformal interval must be wider than 1h
         assert!((far.p90_pct - far.p10_pct) > (near.p90_pct - near.p10_pct));
+    }
+
+    #[test]
+    fn test_coastal_marine_zone_excludes_inland_sierra_and_desert() {
+        // Golden Gate / Big Sur / San Diego ARE coastal marine
+        assert!(is_coastal_marine_zone(37.82, -122.48, 280.0));
+        assert!(is_coastal_marine_zone(36.37, -121.90, 150.0));
+        assert!(is_coastal_marine_zone(32.85, -117.25, 100.0));
+        // Yosemite Valley, Mammoth Lakes, Bakersfield, Death Valley are NOT coastal marine!
+        assert!(!is_coastal_marine_zone(37.7459, -119.5332, 1210.0));
+        assert!(!is_coastal_marine_zone(35.37, -119.02, 120.0));
+        assert!(!is_coastal_marine_zone(36.50, -117.08, -50.0));
     }
 
     #[test]
@@ -329,6 +405,7 @@ mod tests {
         let (p_at, _) = calibrate_inversion_clearance_pct(600.0, 600.0, 2.0, false);
         assert!(p_above > 90.0, "expected >90% above lid, got {}", p_above);
         assert!(p_below < 10.0, "expected <10% below lid, got {}", p_below);
-        assert!((p_at - 50.0).abs() < 1.0, "expected ~50% at lid, got {}", p_at);
+        // With -30 ft entrainment margin, right at lid is slightly under 50% (~47%)
+        assert!((44.0..=50.5).contains(&p_at), "expected ~47% at lid, got {}", p_at);
     }
 }

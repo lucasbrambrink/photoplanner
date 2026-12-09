@@ -2306,6 +2306,7 @@ mod tests {
                 temp_c: 5.0,
                 wind_kmh: 14.0,
                 visibility_m: 6000.0,
+                ..Default::default()
             },
         );
         let epic_wed = score_day_light_window(
@@ -2331,6 +2332,7 @@ mod tests {
                 temp_c: 6.0,
                 wind_kmh: 9.0,
                 visibility_m: 30000.0,
+                ..Default::default()
             },
         );
         let epic_thu_sr = score_day_light_window(
@@ -2356,6 +2358,7 @@ mod tests {
                 temp_c: 1.0,
                 wind_kmh: 8.0,
                 visibility_m: 32000.0,
+                ..Default::default()
             },
         );
 
@@ -2422,6 +2425,8 @@ mod tests {
             hrrr_surface: None,
             hrrr_valid_hour: None,
             hourly_gate_trans_pct: Vec::new(),
+            hourly_sunrise_gate_trans_pct: Vec::new(),
+            hourly_sunset_gate_trans_pct: Vec::new(),
             hourly_corridor_blocker_km: Vec::new(),
             raob: None,
             consensus_diagnostics: None,

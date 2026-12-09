@@ -29,6 +29,7 @@ pub enum ModelFamily {
     EcmwfIfs,
     EcmwfAifs,
     EcccHrdps,
+    EcccGemGlobal,
     DwdIcon,
     MetNorway,
     OpenMeteoCommercial,
@@ -45,6 +46,7 @@ impl ModelFamily {
             Self::EcmwfIfs => "ECMWF IFS 0.25°",
             Self::EcmwfAifs => "ECMWF AIFS AI",
             Self::EcccHrdps => "ECCC HRDPS 2.5km",
+            Self::EcccGemGlobal => "ECCC GEM Global",
             Self::DwdIcon => "DWD ICON",
             Self::MetNorway => "MET Norway",
             Self::OpenMeteoCommercial => "Open-Meteo",
@@ -60,7 +62,7 @@ impl ModelFamily {
             Self::NoaaNbm => "nbm_calibrated",
             Self::NoaaGfs | Self::NoaaGefs => "ncep_gfs",
             Self::EcmwfIfs | Self::EcmwfAifs => "ecmwf_ifs",
-            Self::EcccHrdps => "eccc_gem",
+            Self::EcccHrdps | Self::EcccGemGlobal => "eccc_gem",
             Self::DwdIcon => "dwd_icon",
             Self::MetNorway => "met_no",
             Self::OpenMeteoCommercial => "open_meteo",
@@ -73,7 +75,9 @@ impl ModelFamily {
                 "NOAA NODD (Public Domain)"
             }
             Self::EcmwfIfs | Self::EcmwfAifs => "ECMWF Open Data (CC BY 4.0)",
-            Self::EcccHrdps => "ECCC MSC Open Data (Open Government Licence – Canada)",
+            Self::EcccHrdps | Self::EcccGemGlobal => {
+                "ECCC MSC Open Data (Open Government Licence – Canada)"
+            }
             Self::DwdIcon => "DWD Open Data (CC BY 4.0)",
             Self::MetNorway => "MET Norway (CC BY 4.0)",
             Self::OpenMeteoCommercial => "Open-Meteo (CC BY 4.0)",
@@ -92,7 +96,7 @@ pub struct ModelCorridorMember {
     pub cloud_mid_pct: f32,
     pub cloud_high_pct: f32,
     pub cloud_total_pct: f32,
-    /// Horizon corridor (`40..120 km` along solar azimuth) cloud deck estimates (`0..100%`)
+    /// Horizon corridor (`35..175 km` along solar azimuth) cloud deck estimates (`0..100%`)
     pub gate_low_pct: f32,
     pub gate_mid_pct: f32,
     pub gate_high_pct: f32,
@@ -164,6 +168,72 @@ fn sample_corridor_avg(
     }
 }
 
+/// Standard atmospheric lapse-rate adjustment (`-6.5 °C/km`) when a coarse model's surface
+/// orography (`model_sfc_elev_m`) differs from the actual photography target elevation.
+fn lapse_adjust_temp(
+    temp_c: Option<f32>,
+    model_sfc_elev_m: Option<f32>,
+    target_elev_m: Option<f64>,
+) -> Option<f32> {
+    let t = temp_c?;
+    if let (Some(msfc), Some(telev)) = (model_sfc_elev_m, target_elev_m) {
+        if msfc.is_finite() && telev.is_finite() {
+            let dz_m = (telev as f32 - msfc).clamp(-2800.0, 2800.0);
+            return Some(t - 0.0065 * dz_m);
+        }
+    }
+    Some(t)
+}
+
+/// Infers whether a decoded cloud-fraction grid is encoded in `0..1` (returns `100.0`) or `0..100`
+/// (returns `1.0`) by inspecting the **entire grid's maximum finite value** rather than a single
+/// point (eliminating 100× clear-sky spikes when a point happens to have `0.8%` cloud cover!).
+fn field_pct_scale(field: Option<&DecodedGrib2Field>) -> f64 {
+    let Some(f) = field else {
+        return 1.0;
+    };
+    let mut max_v = 0.0_f32;
+    // Stride across grid for speed on large grids while catching any >1.5% cloud deck anywhere on Earth
+    let stride = (f.values.len() / 4096).max(1);
+    for &v in f.values.iter().step_by(stride) {
+        if v.is_finite() && v > max_v {
+            max_v = v;
+            if max_v > 1.5 {
+                return 1.0;
+            }
+        }
+    }
+    if max_v > 0.0 && max_v <= 1.05 {
+        100.0
+    } else {
+        1.0
+    }
+}
+
+/// Parses accumulation window duration in hours from a NOAA `.idx` `fcst_info` string such as
+/// `"0-1 hour acc fcst"`, `"1-7 hour acc fcst"`, or `"6-18 hour acc fcst"`.
+fn parse_accum_hours(fcst_info: &str) -> f32 {
+    let lower = fcst_info.to_ascii_lowercase();
+    for tok in lower.split_whitespace() {
+        if let Some((a, b)) = tok.split_once('-') {
+            if let (Ok(h0), Ok(h1)) = (a.parse::<f32>(), b.parse::<f32>()) {
+                if h1 > h0 {
+                    return (h1 - h0).clamp(1.0, 24.0);
+                }
+            }
+        }
+    }
+    1.0
+}
+
+fn is_deterministic_nbm_meta(extra_meta: &str) -> bool {
+    let lower = extra_meta.to_ascii_lowercase();
+    !lower.contains("prob")
+        && !lower.contains("std dev")
+        && !lower.contains("percentile")
+        && !lower.contains("spread")
+}
+
 fn in_conus(lat: f64, lon: f64) -> bool {
     (24.0..=50.5).contains(&lat) && (-126.0..=-66.0).contains(&lon)
 }
@@ -178,6 +248,17 @@ pub fn fetch_noaa_nbm_member(
     lon: f64,
     sun_az_deg: f64,
     valid_utc: DateTime<Utc>,
+    cache_dir: &Path,
+) -> Option<ModelCorridorMember> {
+    fetch_noaa_nbm_member_at_elev(lat, lon, sun_az_deg, valid_utc, None, cache_dir)
+}
+
+pub fn fetch_noaa_nbm_member_at_elev(
+    lat: f64,
+    lon: f64,
+    sun_az_deg: f64,
+    valid_utc: DateTime<Utc>,
+    target_elev_m: Option<f64>,
     cache_dir: &Path,
 ) -> Option<ModelCorridorMember> {
     let region = if in_conus(lat, lon) {
@@ -196,12 +277,14 @@ pub fn fetch_noaa_nbm_member(
         return None;
     }
 
+    let elev_tag = target_elev_m.map(|e| (e / 50.0).round() as i32).unwrap_or(-999);
     let cache_key = format!(
-        "prov_nbm_v1_{}_{:.2}_{:.2}_{:.0}_{}",
+        "prov_nbm_v2_{}_{:.2}_{:.2}_{:.0}_{}_{}",
         region,
         lat,
         lon,
         sun_az_deg,
+        elev_tag,
         valid_utc.format("%Y%m%d%H")
     );
     if let Some(cached) = cache::get_json::<ModelCorridorMember>(cache_dir, &cache_key, 1800) {
@@ -261,19 +344,20 @@ pub fn fetch_noaa_nbm_member(
     let wanted: &[(&str, &str, &str)] = &[
         ("sky", "TCDC", "surface"),
         ("sky_alt", "SKY", "surface"),
-        ("pop", "APCP", "surface"),
         ("vis", "VIS", "surface"),
         ("ceil", "CEIL", "cloud ceiling"),
         ("tmp", "TMP", "2 m above ground"),
         ("dpt", "DPT", "2 m above ground"),
         ("wind", "WIND", "10 m above ground"),
+        ("hgt", "HGT", "surface"),
     ];
     let mut specs = Vec::new();
     for &(key, var, lvl) in wanted {
-        if let Some(e) = entries
-            .iter()
-            .find(|e| e.var == var && e.level.to_ascii_lowercase().contains(lvl))
-        {
+        if let Some(e) = entries.iter().find(|e| {
+            e.var == var
+                && e.level.to_ascii_lowercase().contains(lvl)
+                && is_deterministic_nbm_meta(&e.extra_meta)
+        }) {
             specs.push(ByteRangeSpec {
                 key: key.to_string(),
                 start: e.start,
@@ -282,6 +366,52 @@ pub fn fetch_noaa_nbm_member(
             });
         }
     }
+    // Select deterministic APCP with shortest accumulation window (avoiding `prob >0.254` / `ens std dev`!)
+    let apcp_entry = entries
+        .iter()
+        .filter(|e| {
+            e.var == "APCP"
+                && e.level.to_ascii_lowercase().contains("surface")
+                && is_deterministic_nbm_meta(&e.extra_meta)
+        })
+        .min_by(|a, b| {
+            parse_accum_hours(&a.fcst_info)
+                .partial_cmp(&parse_accum_hours(&b.fcst_info))
+                .unwrap_or(std::cmp::Ordering::Equal)
+        });
+    let apcp_accum_h = apcp_entry
+        .map(|e| parse_accum_hours(&e.fcst_info))
+        .unwrap_or(1.0);
+    if let Some(e) = apcp_entry {
+        specs.push(ByteRangeSpec {
+            key: "apcp".to_string(),
+            start: e.start,
+            end: e.end,
+            sub_index: e.sub_index,
+        });
+    }
+    // Also grab calibrated NBM PoP (`APCP` `prob >0.254` shortest window)
+    if let Some(e) = entries
+        .iter()
+        .filter(|e| {
+            e.var == "APCP"
+                && e.level.to_ascii_lowercase().contains("surface")
+                && e.extra_meta.to_ascii_lowercase().contains("prob >0.254")
+        })
+        .min_by(|a, b| {
+            parse_accum_hours(&a.fcst_info)
+                .partial_cmp(&parse_accum_hours(&b.fcst_info))
+                .unwrap_or(std::cmp::Ordering::Equal)
+        })
+    {
+        specs.push(ByteRangeSpec {
+            key: "pop_prob".to_string(),
+            start: e.start,
+            end: e.end,
+            sub_index: e.sub_index,
+        });
+    }
+
     if specs.is_empty() {
         return None;
     }
@@ -290,27 +420,55 @@ pub fn fetch_noaa_nbm_member(
     let sky_field = fields.get("sky").or_else(|| fields.get("sky_alt"));
     let total_sky = sample_corridor_avg(sky_field, lat, lon, sun_az_deg, &[0.0], 1.0)?
         .clamp(0.0, 100.0);
-    let gate_sky = sample_corridor_avg(sky_field, lat, lon, sun_az_deg, &[35.0, 75.0, 115.0], 1.0)
-        .unwrap_or(total_sky)
-        .clamp(0.0, 100.0);
-    let precip_mm = sample_corridor_avg(fields.get("pop"), lat, lon, sun_az_deg, &[0.0], 1.0)
-        .unwrap_or(0.0)
-        .max(0.0);
+    let gate_sky = sample_corridor_avg(
+        sky_field,
+        lat,
+        lon,
+        sun_az_deg,
+        &[35.0, 75.0, 125.0, 175.0],
+        1.0,
+    )
+    .unwrap_or(total_sky)
+    .clamp(0.0, 100.0);
+    let precip_mm = sample_corridor_avg(fields.get("apcp"), lat, lon, sun_az_deg, &[0.0], 1.0)
+        .map(|v| (v / apcp_accum_h.max(1.0)).max(0.0))
+        .unwrap_or(0.0);
+    let pop_prob = sample_corridor_avg(fields.get("pop_prob"), lat, lon, sun_az_deg, &[0.0], 1.0)
+        .map(|v| v.clamp(0.0, 100.0));
     let vis_m = sample_corridor_avg(fields.get("vis"), lat, lon, sun_az_deg, &[0.0], 1.0)
         .map(|v| v.clamp(100.0, 40_000.0));
     let ceil_m = sample_corridor_avg(fields.get("ceil"), lat, lon, sun_az_deg, &[0.0], 1.0)
         .filter(|&c| c > 10.0 && c < 15_000.0);
-    let temp_c = sample_corridor_avg(fields.get("tmp"), lat, lon, sun_az_deg, &[0.0], 1.0)
-        .map(|k| k - 273.15);
-    let dew_c = sample_corridor_avg(fields.get("dpt"), lat, lon, sun_az_deg, &[0.0], 1.0)
-        .map(|k| k - 273.15);
+    let model_sfc_elev_m = sample_corridor_avg(fields.get("hgt"), lat, lon, sun_az_deg, &[0.0], 1.0);
+    let temp_c = lapse_adjust_temp(
+        sample_corridor_avg(fields.get("tmp"), lat, lon, sun_az_deg, &[0.0], 1.0)
+            .map(|k| k - 273.15),
+        model_sfc_elev_m,
+        target_elev_m,
+    );
+    let dew_c = lapse_adjust_temp(
+        sample_corridor_avg(fields.get("dpt"), lat, lon, sun_az_deg, &[0.0], 1.0)
+            .map(|k| k - 273.15),
+        model_sfc_elev_m,
+        target_elev_m,
+    );
     let wind_kmh = sample_corridor_avg(fields.get("wind"), lat, lon, sun_az_deg, &[0.0], 3.6);
 
-    // Infer low/mid/high partition when ceiling is reported
-    let (low_pct, mid_pct, high_pct) = match ceil_m {
-        Some(c) if c < 2400.0 => (total_sky, total_sky * 0.45, total_sky * 0.25),
-        Some(c) if c < 6000.0 => (total_sky * 0.25, total_sky * 0.85, total_sky * 0.40),
-        _ => (total_sky * 0.35, total_sky * 0.45, total_sky * 0.60),
+    // Infer low/mid/high partition ratios cleanly (never zeroing gate clouds when overhead is 0%!)
+    let (r_low, r_mid, r_high) = match ceil_m {
+        Some(c) if c < 2400.0 => (1.0_f32, 0.45_f32, 0.25_f32),
+        Some(c) if c < 6000.0 => (0.25, 0.85, 0.40),
+        _ => (0.35, 0.45, 0.60),
+    };
+    let low_pct = (total_sky * r_low).clamp(0.0, 100.0);
+    let mid_pct = (total_sky * r_mid).clamp(0.0, 100.0);
+    let high_pct = (total_sky * r_high).clamp(0.0, 100.0);
+    // For the distant horizon gate, use the ceiling-informed ratios when overhead is cloudy,
+    // or balanced default ratios `(0.45, 0.45, 0.55)` when overhead is clear so a distant cloud wall is preserved!
+    let (gr_low, gr_mid, gr_high) = if total_sky >= 10.0 {
+        (r_low, r_mid, r_high)
+    } else {
+        (0.45_f32, 0.45_f32, 0.55_f32)
     };
 
     let member = ModelCorridorMember {
@@ -318,15 +476,15 @@ pub fn fetch_noaa_nbm_member(
         model_name: "NOAA NBM 2.5km".to_string(),
         resolution_km: 2.5,
         lead_hours: lead_h,
-        cloud_low_pct: low_pct.clamp(0.0, 100.0),
-        cloud_mid_pct: mid_pct.clamp(0.0, 100.0),
-        cloud_high_pct: high_pct.clamp(0.0, 100.0),
+        cloud_low_pct: low_pct,
+        cloud_mid_pct: mid_pct,
+        cloud_high_pct: high_pct,
         cloud_total_pct: total_sky,
-        gate_low_pct: (gate_sky * (low_pct / total_sky.max(1.0))).clamp(0.0, 100.0),
-        gate_mid_pct: (gate_sky * (mid_pct / total_sky.max(1.0))).clamp(0.0, 100.0),
-        gate_high_pct: (gate_sky * (high_pct / total_sky.max(1.0))).clamp(0.0, 100.0),
+        gate_low_pct: (gate_sky * gr_low).clamp(0.0, 100.0),
+        gate_mid_pct: (gate_sky * gr_mid).clamp(0.0, 100.0),
+        gate_high_pct: (gate_sky * gr_high).clamp(0.0, 100.0),
         precip_mm_hr: precip_mm,
-        precip_prob_pct: None,
+        precip_prob_pct: pop_prob,
         snow_cm_hr: if temp_c.unwrap_or(5.0) <= 0.5 && precip_mm > 0.05 {
             precip_mm * 0.9
         } else {
@@ -357,6 +515,17 @@ pub fn fetch_noaa_nam_nest_member(
     valid_utc: DateTime<Utc>,
     cache_dir: &Path,
 ) -> Option<ModelCorridorMember> {
+    fetch_noaa_nam_nest_member_at_elev(lat, lon, sun_az_deg, valid_utc, None, cache_dir)
+}
+
+pub fn fetch_noaa_nam_nest_member_at_elev(
+    lat: f64,
+    lon: f64,
+    sun_az_deg: f64,
+    valid_utc: DateTime<Utc>,
+    target_elev_m: Option<f64>,
+    cache_dir: &Path,
+) -> Option<ModelCorridorMember> {
     if !in_conus(lat, lon) {
         return None;
     }
@@ -365,11 +534,13 @@ pub fn fetch_noaa_nam_nest_member(
     if !(-3.0..=60.0).contains(&lead_now) {
         return None;
     }
+    let elev_tag = target_elev_m.map(|e| (e / 50.0).round() as i32).unwrap_or(-999);
     let cache_key = format!(
-        "prov_namnest_v1_{:.2}_{:.2}_{:.0}_{}",
+        "prov_namnest_v2_{:.2}_{:.2}_{:.0}_{}_{}",
         lat,
         lon,
         sun_az_deg,
+        elev_tag,
         valid_utc.format("%Y%m%d%H")
     );
     if let Some(cached) = cache::get_json::<ModelCorridorMember>(cache_dir, &cache_key, 2400) {
@@ -419,6 +590,7 @@ pub fn fetch_noaa_nam_nest_member(
         ("tmp2m", "TMP", "2 m above ground"),
         ("dpt2m", "DPT", "2 m above ground"),
         ("vis", "VIS", "surface"),
+        ("hgt", "HGT", "surface"),
         ("t925", "TMP", "925 mb"),
         ("t850", "TMP", "850 mb"),
     ];
@@ -441,20 +613,22 @@ pub fn fetch_noaa_nam_nest_member(
     }
 
     let fields = fetch_grib2_ranges_parallel(&grib_url, &specs);
-    let low = sample_corridor_avg(fields.get("lcdc"), lat, lon, sun_az_deg, &[0.0], 1.0)
-        .unwrap_or(0.0)
-        .clamp(0.0, 100.0);
-    let mid = sample_corridor_avg(fields.get("mcdc"), lat, lon, sun_az_deg, &[0.0], 1.0)
-        .unwrap_or(0.0)
-        .clamp(0.0, 100.0);
-    let high = sample_corridor_avg(fields.get("hcdc"), lat, lon, sun_az_deg, &[0.0], 1.0)
-        .unwrap_or(0.0)
-        .clamp(0.0, 100.0);
-    let tot = sample_corridor_avg(fields.get("tcdc"), lat, lon, sun_az_deg, &[0.0], 1.0)
+    let low_opt = sample_corridor_avg(fields.get("lcdc"), lat, lon, sun_az_deg, &[0.0], 1.0);
+    let mid_opt = sample_corridor_avg(fields.get("mcdc"), lat, lon, sun_az_deg, &[0.0], 1.0);
+    let high_opt = sample_corridor_avg(fields.get("hcdc"), lat, lon, sun_az_deg, &[0.0], 1.0);
+    let tot_opt = sample_corridor_avg(fields.get("tcdc"), lat, lon, sun_az_deg, &[0.0], 1.0);
+    // Require at least one cloud field to succeed so failed HTTP chunks never masquerade as 0% clear sky!
+    if low_opt.is_none() && mid_opt.is_none() && high_opt.is_none() && tot_opt.is_none() {
+        return None;
+    }
+    let low = low_opt.unwrap_or(0.0).clamp(0.0, 100.0);
+    let mid = mid_opt.unwrap_or(0.0).clamp(0.0, 100.0);
+    let high = high_opt.unwrap_or(0.0).clamp(0.0, 100.0);
+    let tot = tot_opt
         .unwrap_or_else(|| low.max(mid).max(high))
         .clamp(0.0, 100.0);
 
-    let g_dists = [35.0, 75.0, 115.0];
+    let g_dists = [35.0, 75.0, 125.0, 175.0];
     let g_low = sample_corridor_avg(fields.get("lcdc"), lat, lon, sun_az_deg, &g_dists, 1.0)
         .unwrap_or(low)
         .clamp(0.0, 100.0);
@@ -468,19 +642,37 @@ pub fn fetch_noaa_nam_nest_member(
     let prate_mm = sample_corridor_avg(fields.get("prate"), lat, lon, sun_az_deg, &[0.0], 3600.0)
         .unwrap_or(0.0)
         .max(0.0);
-    let temp_c = sample_corridor_avg(fields.get("tmp2m"), lat, lon, sun_az_deg, &[0.0], 1.0)
-        .map(|k| k - 273.15);
-    let dew_c = sample_corridor_avg(fields.get("dpt2m"), lat, lon, sun_az_deg, &[0.0], 1.0)
-        .map(|k| k - 273.15);
+    let model_sfc_elev_m = sample_corridor_avg(fields.get("hgt"), lat, lon, sun_az_deg, &[0.0], 1.0);
+    let temp_c = lapse_adjust_temp(
+        sample_corridor_avg(fields.get("tmp2m"), lat, lon, sun_az_deg, &[0.0], 1.0)
+            .map(|k| k - 273.15),
+        model_sfc_elev_m,
+        target_elev_m,
+    );
+    let dew_c = lapse_adjust_temp(
+        sample_corridor_avg(fields.get("dpt2m"), lat, lon, sun_az_deg, &[0.0], 1.0)
+            .map(|k| k - 273.15),
+        model_sfc_elev_m,
+        target_elev_m,
+    );
     let vis_m = sample_corridor_avg(fields.get("vis"), lat, lon, sun_az_deg, &[0.0], 1.0)
         .map(|v| v.clamp(100.0, 40_000.0));
 
-    let inv_k = match (
-        sample_corridor_avg(fields.get("t925"), lat, lon, sun_az_deg, &[0.0], 1.0),
-        sample_corridor_avg(fields.get("t850"), lat, lon, sun_az_deg, &[0.0], 1.0),
-    ) {
-        (Some(t925), Some(t850)) if t850 > t925 => Some((t850 - t925).clamp(0.0, 15.0)),
-        _ => None,
+    // Guard subterranean 925/850 mb extrapolation over high-elevation mountain terrain!
+    let eff_sfc_elev_m = target_elev_m
+        .map(|e| e as f32)
+        .or(model_sfc_elev_m)
+        .unwrap_or(0.0);
+    let inv_k = if eff_sfc_elev_m < 1400.0 {
+        match (
+            sample_corridor_avg(fields.get("t925"), lat, lon, sun_az_deg, &[0.0], 1.0),
+            sample_corridor_avg(fields.get("t850"), lat, lon, sun_az_deg, &[0.0], 1.0),
+        ) {
+            (Some(t925), Some(t850)) if t850 > t925 => Some((t850 - t925).clamp(0.0, 15.0)),
+            _ => None,
+        }
+    } else {
+        None
     };
 
     let member = ModelCorridorMember {
@@ -518,8 +710,7 @@ pub fn fetch_noaa_nam_nest_member(
     Some(member)
 }
 
-/// Fetches **NOAA GFS 0.25°** (`noaa-gfs-bdp-pds`, global, Public Domain) + optional **GEFS-Aerosols**
-/// (`noaa-gefs-pds` `chem/` GOCART 550 nm AOD, Public Domain) for commercial-safe global clouds & smoke!
+/// Fetches **NOAA GFS 0.25°** (`noaa-gfs-bdp-pds`, global, Public Domain) for commercial-safe global clouds & ozone.
 pub fn fetch_noaa_gfs_member(
     lat: f64,
     lon: f64,
@@ -527,16 +718,29 @@ pub fn fetch_noaa_gfs_member(
     valid_utc: DateTime<Utc>,
     cache_dir: &Path,
 ) -> Option<ModelCorridorMember> {
+    fetch_noaa_gfs_member_at_elev(lat, lon, sun_az_deg, valid_utc, None, cache_dir)
+}
+
+pub fn fetch_noaa_gfs_member_at_elev(
+    lat: f64,
+    lon: f64,
+    sun_az_deg: f64,
+    valid_utc: DateTime<Utc>,
+    target_elev_m: Option<f64>,
+    cache_dir: &Path,
+) -> Option<ModelCorridorMember> {
     let now_utc = Utc::now();
     let lead_now = ((valid_utc - now_utc).num_minutes() as f64) / 60.0;
     if !(-6.0..=240.0).contains(&lead_now) {
         return None;
     }
+    let elev_tag = target_elev_m.map(|e| (e / 50.0).round() as i32).unwrap_or(-999);
     let cache_key = format!(
-        "prov_gfs_v1_{:.2}_{:.2}_{:.0}_{}",
+        "prov_gfs_v2_{:.2}_{:.2}_{:.0}_{}_{}",
         lat,
         lon,
         sun_az_deg,
+        elev_tag,
         valid_utc.format("%Y%m%d%H")
     );
     if let Some(cached) = cache::get_json::<ModelCorridorMember>(cache_dir, &cache_key, 3600) {
@@ -582,22 +786,62 @@ pub fn fetch_noaa_gfs_member(
 
     let (grib_url, idx_txt, lead_h) = chosen?;
     let entries = parse_noaa_idx(&idx_txt);
-    let wanted: &[(&str, &str, &str)] = &[
-        ("lcdc", "LCDC", "low cloud layer"),
-        ("mcdc", "MCDC", "middle cloud layer"),
-        ("hcdc", "HCDC", "high cloud layer"),
-        ("tcdc", "TCDC", "entire atmosphere"),
-        ("prate", "PRATE", "surface"),
-        ("tmp2m", "TMP", "2 m above ground"),
-        ("dpt2m", "DPT", "2 m above ground"),
-        ("tozne", "TOZNE", "entire atmosphere"),
-    ];
-    let mut specs = Vec::new();
-    for &(key, var, lvl) in wanted {
-        if let Some(e) = entries
+    // Modern NOAA GFS v16+ publishes `TCDC:low cloud layer`, `TCDC:middle cloud layer`,
+    // `TCDC:high cloud layer` (NOT `LCDC`/`MCDC`/`HCDC`, which silently missed and returned 0%!).
+    // Fall back to `LCDC`/`MCDC`/`HCDC` only if `TCDC:* cloud layer` is absent.
+    let find_cloud = |primary_var: &str, fallback_var: &str, lvl: &str| {
+        entries
             .iter()
-            .find(|e| e.var == var && e.level.to_ascii_lowercase().contains(lvl))
-        {
+            .find(|e| e.var == primary_var && e.level.to_ascii_lowercase().contains(lvl))
+            .or_else(|| {
+                entries
+                    .iter()
+                    .find(|e| e.var == fallback_var && e.level.to_ascii_lowercase().contains(lvl))
+            })
+    };
+    let mut specs = Vec::new();
+    for (key, e_opt) in [
+        ("lcdc", find_cloud("TCDC", "LCDC", "low cloud layer")),
+        ("mcdc", find_cloud("TCDC", "MCDC", "middle cloud layer")),
+        ("hcdc", find_cloud("TCDC", "HCDC", "high cloud layer")),
+        (
+            "tcdc",
+            entries.iter().find(|e| {
+                e.var == "TCDC" && e.level.to_ascii_lowercase().contains("entire atmosphere")
+            }),
+        ),
+        (
+            "prate",
+            entries
+                .iter()
+                .find(|e| e.var == "PRATE" && e.level.to_ascii_lowercase().contains("surface")),
+        ),
+        (
+            "tmp2m",
+            entries.iter().find(|e| {
+                e.var == "TMP" && e.level.to_ascii_lowercase().contains("2 m above ground")
+            }),
+        ),
+        (
+            "dpt2m",
+            entries.iter().find(|e| {
+                e.var == "DPT" && e.level.to_ascii_lowercase().contains("2 m above ground")
+            }),
+        ),
+        (
+            "hgt",
+            entries
+                .iter()
+                .find(|e| e.var == "HGT" && e.level.to_ascii_lowercase().contains("surface")),
+        ),
+        (
+            "tozne",
+            entries.iter().find(|e| {
+                e.var == "TOZNE" && e.level.to_ascii_lowercase().contains("entire atmosphere")
+            }),
+        ),
+    ] {
+        if let Some(e) = e_opt {
             specs.push(ByteRangeSpec {
                 key: key.to_string(),
                 start: e.start,
@@ -611,19 +855,21 @@ pub fn fetch_noaa_gfs_member(
     }
 
     let fields = fetch_grib2_ranges_parallel(&grib_url, &specs);
-    let low = sample_corridor_avg(fields.get("lcdc"), lat, lon, sun_az_deg, &[0.0], 1.0)
-        .unwrap_or(0.0)
-        .clamp(0.0, 100.0);
-    let mid = sample_corridor_avg(fields.get("mcdc"), lat, lon, sun_az_deg, &[0.0], 1.0)
-        .unwrap_or(0.0)
-        .clamp(0.0, 100.0);
-    let high = sample_corridor_avg(fields.get("hcdc"), lat, lon, sun_az_deg, &[0.0], 1.0)
-        .unwrap_or(0.0)
-        .clamp(0.0, 100.0);
-    let tot = sample_corridor_avg(fields.get("tcdc"), lat, lon, sun_az_deg, &[0.0], 1.0)
+    let low_opt = sample_corridor_avg(fields.get("lcdc"), lat, lon, sun_az_deg, &[0.0], 1.0);
+    let mid_opt = sample_corridor_avg(fields.get("mcdc"), lat, lon, sun_az_deg, &[0.0], 1.0);
+    let high_opt = sample_corridor_avg(fields.get("hcdc"), lat, lon, sun_az_deg, &[0.0], 1.0);
+    let tot_opt = sample_corridor_avg(fields.get("tcdc"), lat, lon, sun_az_deg, &[0.0], 1.0);
+    // Fail cleanly if no cloud field was decoded instead of caching fake 0% clear sky!
+    if low_opt.is_none() && mid_opt.is_none() && high_opt.is_none() && tot_opt.is_none() {
+        return None;
+    }
+    let low = low_opt.unwrap_or(0.0).clamp(0.0, 100.0);
+    let mid = mid_opt.unwrap_or(0.0).clamp(0.0, 100.0);
+    let high = high_opt.unwrap_or(0.0).clamp(0.0, 100.0);
+    let tot = tot_opt
         .unwrap_or_else(|| low.max(mid).max(high))
         .clamp(0.0, 100.0);
-    let g_dists = [40.0, 85.0, 130.0];
+    let g_dists = [40.0, 90.0, 150.0, 210.0];
     let g_low = sample_corridor_avg(fields.get("lcdc"), lat, lon, sun_az_deg, &g_dists, 1.0)
         .unwrap_or(low)
         .clamp(0.0, 100.0);
@@ -637,10 +883,19 @@ pub fn fetch_noaa_gfs_member(
     let prate_mm = sample_corridor_avg(fields.get("prate"), lat, lon, sun_az_deg, &[0.0], 3600.0)
         .unwrap_or(0.0)
         .max(0.0);
-    let temp_c = sample_corridor_avg(fields.get("tmp2m"), lat, lon, sun_az_deg, &[0.0], 1.0)
-        .map(|k| k - 273.15);
-    let dew_c = sample_corridor_avg(fields.get("dpt2m"), lat, lon, sun_az_deg, &[0.0], 1.0)
-        .map(|k| k - 273.15);
+    let model_sfc_elev_m = sample_corridor_avg(fields.get("hgt"), lat, lon, sun_az_deg, &[0.0], 1.0);
+    let temp_c = lapse_adjust_temp(
+        sample_corridor_avg(fields.get("tmp2m"), lat, lon, sun_az_deg, &[0.0], 1.0)
+            .map(|k| k - 273.15),
+        model_sfc_elev_m,
+        target_elev_m,
+    );
+    let dew_c = lapse_adjust_temp(
+        sample_corridor_avg(fields.get("dpt2m"), lat, lon, sun_az_deg, &[0.0], 1.0)
+            .map(|k| k - 273.15),
+        model_sfc_elev_m,
+        target_elev_m,
+    );
     let ozone_du = sample_corridor_avg(fields.get("tozne"), lat, lon, sun_az_deg, &[0.0], 1.0)
         .filter(|&o| (180.0..=520.0).contains(&o));
 
@@ -679,29 +934,48 @@ pub fn fetch_noaa_gfs_member(
     Some(member)
 }
 
-/// Fetches **NOAA GEFS-Aerosols** (`noaa-gefs-pds` `chem/` GOCART 550 nm AOD, Public Domain)
-/// — a 100% commercially permitted, zero-API-key global wildfire smoke & dust AOD source!
-pub fn fetch_gefs_aerosol_aod(
-    lat: f64,
-    lon: f64,
-    valid_utc: DateTime<Utc>,
-    cache_dir: &Path,
-) -> Option<f32> {
+/// Selects the Total Aerosol 550 nm `AOTK` entry from a NOAA GEFS-Aerosols `.idx` inventory,
+/// avoiding species-specific (dust-only / black-carbon) or non-550 nm wavelength records.
+fn find_gefs_total_aod_550_entry(entries: &[crate::grib2_common::IdxEntry]) -> Option<&crate::grib2_common::IdxEntry> {
+    let is_aotk = |e: &&crate::grib2_common::IdxEntry| {
+        e.var == "AOTK" && e.level.to_ascii_lowercase().contains("entire atmosphere")
+    };
+    // Priority 1: explicit Total Aerosol + 550 nm
+    if let Some(e) = entries.iter().filter(is_aotk).find(|e| {
+        let m = e.extra_meta.to_ascii_lowercase();
+        m.contains("total aerosol") && (m.contains("550") || m.contains("0.55"))
+    }) {
+        return Some(e);
+    }
+    // Priority 2: explicit Total Aerosol (any wavelength, typically 550 nm default)
+    if let Some(e) = entries
+        .iter()
+        .filter(is_aotk)
+        .find(|e| e.extra_meta.to_ascii_lowercase().contains("total aerosol"))
+    {
+        return Some(e);
+    }
+    // Priority 3: explicit 550 nm without single-species tag
+    if let Some(e) = entries.iter().filter(is_aotk).find(|e| {
+        let m = e.extra_meta.to_ascii_lowercase();
+        (m.contains("550") || m.contains("0.55"))
+            && !m.contains("dust")
+            && !m.contains("black carbon")
+            && !m.contains("sea salt")
+            && !m.contains("sulfate")
+    }) {
+        return Some(e);
+    }
+    // Fallback: first entire-atmosphere AOTK
+    entries.iter().find(is_aotk)
+}
+
+fn fetch_gefs_aerosol_field(valid_utc: DateTime<Utc>) -> Option<DecodedGrib2Field> {
     let now_utc = Utc::now();
     let lead_now = ((valid_utc - now_utc).num_minutes() as f64) / 60.0;
     if !(-6.0..=120.0).contains(&lead_now) {
         return None;
     }
-    let cache_key = format!(
-        "prov_gefs_chem_v1_{:.1}_{:.1}_{}",
-        lat,
-        lon,
-        valid_utc.format("%Y%m%d%H")
-    );
-    if let Some(cached) = cache::get_json::<f32>(cache_dir, &cache_key, 3600) {
-        return Some(cached);
-    }
-
     let cyc_base_h = (now_utc.hour() / 6) * 6;
     let base_cyc = Utc
         .with_ymd_and_hms(now_utc.year(), now_utc.month(), now_utc.day(), cyc_base_h, 0, 0)
@@ -732,10 +1006,7 @@ pub fn fetch_gefs_aerosol_aod(
             continue;
         };
         let entries = parse_noaa_idx(&txt);
-        let Some(e) = entries
-            .iter()
-            .find(|e| e.var == "AOTK" && e.level.to_ascii_lowercase().contains("entire atmosphere"))
-        else {
+        let Some(e) = find_gefs_total_aod_550_entry(&entries) else {
             continue;
         };
         let specs = vec![ByteRangeSpec {
@@ -744,18 +1015,81 @@ pub fn fetch_gefs_aerosol_aod(
             end: e.end,
             sub_index: e.sub_index,
         }];
-        let fields = fetch_grib2_ranges_parallel(&url, &specs);
-        if let Some(aod) = fields
-            .get("aotk")
-            .and_then(|f| f.sample_latlon(lat, lon))
-            .filter(|v| v.is_finite() && *v >= 0.0 && *v <= 5.0)
-        {
-            let aod_f32 = aod as f32;
-            cache::put_json(cache_dir, &cache_key, &aod_f32);
-            return Some(aod_f32);
+        let mut fields = fetch_grib2_ranges_parallel(&url, &specs);
+        if let Some(f) = fields.remove("aotk") {
+            return Some(f);
         }
     }
     None
+}
+
+/// Fetches **NOAA GEFS-Aerosols** (`noaa-gefs-pds` `chem/` GOCART Total Aerosol 550 nm AOD, Public Domain)
+/// — a 100% commercially permitted, zero-API-key global wildfire smoke & dust AOD source.
+pub fn fetch_gefs_aerosol_aod(
+    lat: f64,
+    lon: f64,
+    valid_utc: DateTime<Utc>,
+    cache_dir: &Path,
+) -> Option<f32> {
+    let now_utc = Utc::now();
+    let lead_now = ((valid_utc - now_utc).num_minutes() as f64) / 60.0;
+    if !(-6.0..=120.0).contains(&lead_now) {
+        return None;
+    }
+    let cache_key = format!(
+        "prov_gefs_chem_v2_{:.1}_{:.1}_{}",
+        lat,
+        lon,
+        valid_utc.format("%Y%m%d%H")
+    );
+    if let Some(cached) = cache::get_json::<f32>(cache_dir, &cache_key, 3600) {
+        return Some(cached);
+    }
+    let field = fetch_gefs_aerosol_field(valid_utc)?;
+    let aod = field
+        .sample_latlon(lat, lon)
+        .filter(|v| v.is_finite() && *v >= 0.0 && *v <= 5.0)?;
+    let aod_f32 = aod as f32;
+    cache::put_json(cache_dir, &cache_key, &aod_f32);
+    Some(aod_f32)
+}
+
+/// Samples **NOAA GEFS-Aerosols** 550 nm AOD along the solar corridor (`[0, 60, 130, 200] km`)
+/// so wildfire smoke walls upwind of the horizon are captured even when local air is clean!
+pub fn fetch_gefs_aerosol_corridor_aod(
+    lat: f64,
+    lon: f64,
+    sun_az_deg: f64,
+    valid_utc: DateTime<Utc>,
+    cache_dir: &Path,
+) -> Option<(f32, f32)> {
+    let cache_key = format!(
+        "prov_gefs_chem_corr_v2_{:.1}_{:.1}_{:.0}_{}",
+        lat,
+        lon,
+        sun_az_deg,
+        valid_utc.format("%Y%m%d%H")
+    );
+    if let Some(cached) = cache::get_json::<(f32, f32)>(cache_dir, &cache_key, 3600) {
+        return Some(cached);
+    }
+    let field = fetch_gefs_aerosol_field(valid_utc)?;
+    let local = field
+        .sample_latlon(lat, lon)
+        .filter(|v| v.is_finite() && *v >= 0.0 && *v <= 5.0)? as f32;
+    let corridor = sample_corridor_avg(
+        Some(&field),
+        lat,
+        lon,
+        sun_az_deg,
+        &[0.0, 60.0, 130.0, 200.0],
+        1.0,
+    )
+    .filter(|v| v.is_finite() && *v >= 0.0 && *v <= 5.0)
+    .unwrap_or(local);
+    let pair = (local, corridor);
+    cache::put_json(cache_dir, &cache_key, &pair);
+    Some(pair)
 }
 
 /// Fetches **ECMWF Open Data IFS (0.25°) or AIFS Single (0.25° AI)** directly from AWS S3
@@ -768,18 +1102,32 @@ pub fn fetch_ecmwf_open_data_member(
     is_aifs: bool,
     cache_dir: &Path,
 ) -> Option<ModelCorridorMember> {
+    fetch_ecmwf_open_data_member_at_elev(lat, lon, sun_az_deg, valid_utc, is_aifs, None, cache_dir)
+}
+
+pub fn fetch_ecmwf_open_data_member_at_elev(
+    lat: f64,
+    lon: f64,
+    sun_az_deg: f64,
+    valid_utc: DateTime<Utc>,
+    is_aifs: bool,
+    target_elev_m: Option<f64>,
+    cache_dir: &Path,
+) -> Option<ModelCorridorMember> {
     let now_utc = Utc::now();
     let lead_now = ((valid_utc - now_utc).num_minutes() as f64) / 60.0;
     if !(-6.0..=240.0).contains(&lead_now) {
         return None;
     }
     let tag = if is_aifs { "aifs" } else { "ifs" };
+    let elev_tag = target_elev_m.map(|e| (e / 50.0).round() as i32).unwrap_or(-999);
     let cache_key = format!(
-        "prov_ecmwf_{}_v1_{:.2}_{:.2}_{:.0}_{}",
+        "prov_ecmwf_{}_v2_{:.2}_{:.2}_{:.0}_{}_{}",
         tag,
         lat,
         lon,
         sun_az_deg,
+        elev_tag,
         valid_utc.format("%Y%m%d%H")
     );
     if let Some(cached) = cache::get_json::<ModelCorridorMember>(cache_dir, &cache_key, 3600) {
@@ -792,21 +1140,32 @@ pub fn fetch_ecmwf_open_data_member(
         .single()?;
     let agent = cache::http_client();
     let model_dir = if is_aifs { "aifs-single" } else { "ifs" };
-    let step_inc = if is_aifs { 6i64 } else { 3i64 };
 
-    let mut chosen: Option<(String, String, f32)> = None;
-    for back in 1i64..=3 {
+    let mut chosen: Option<(DateTime<Utc>, String, i64, &'static str, String, String)> = None;
+    for back in 1i64..=4 {
         let run = base_cyc - Duration::hours(back * 6);
         let raw_f = ((valid_utc - run).num_minutes() as f64 / 60.0).round() as i64;
         if !(0..=240).contains(&raw_f) {
             continue;
         }
-        let step_h = ((raw_f + step_inc / 2) / step_inc) * step_inc;
-        let stream = if run.hour() == 0 || run.hour() == 12 {
+        // ECMWF Open Data stream & step schedule:
+        // - `aifs-single`: ALWAYS stream `"oper"` on all 4 cycles (`00/06/12/18z`), 6-hourly steps!
+        // - `ifs`: `"oper"` on 00/12z (3-hourly <=144h, 6-hourly 150..=240h), `"scda"` on 06/18z (3-hourly <=90h ONLY!).
+        let stream: &'static str = if is_aifs {
+            "oper"
+        } else if run.hour() == 0 || run.hour() == 12 {
             "oper"
         } else {
             "scda"
         };
+        if !is_aifs && stream == "scda" && raw_f > 90 {
+            continue;
+        }
+        let step_inc = if is_aifs || raw_f > 144 { 6i64 } else { 3i64 };
+        let step_h = ((raw_f + step_inc / 2) / step_inc) * step_inc;
+        if !is_aifs && stream == "scda" && step_h > 90 {
+            continue;
+        }
         let fname = format!(
             "{}{:02}0000-{}h-{}-fc",
             run.format("%Y%m%d"),
@@ -827,7 +1186,14 @@ pub fn fetch_ecmwf_open_data_member(
             if let Ok(bytes) = cache::read_bounded(resp.into_reader(), 512 * 1024) {
                 if let Ok(txt) = String::from_utf8(bytes) {
                     if !txt.is_empty() {
-                        chosen = Some((format!("{}.grib2", base_url), txt, step_h as f32));
+                        chosen = Some((
+                            run,
+                            format!("{}.grib2", base_url),
+                            step_h,
+                            stream,
+                            txt,
+                            model_dir.to_string(),
+                        ));
                         break;
                     }
                 }
@@ -835,7 +1201,8 @@ pub fn fetch_ecmwf_open_data_member(
         }
     }
 
-    let (grib_url, idx_txt, lead_h) = chosen?;
+    let (run, grib_url, step_h, stream, idx_txt, mdir) = chosen?;
+    let lead_h = step_h as f32;
     let entries = parse_ecmwf_index(&idx_txt);
     let wanted: &[(&str, &str)] = &[
         ("lcc", "lcc"),
@@ -845,6 +1212,7 @@ pub fn fetch_ecmwf_open_data_member(
         ("t2m", "2t"),
         ("d2m", "2d"),
         ("tp", "tp"),
+        ("z", "z"),
     ];
     let mut specs = Vec::new();
     for &(key, param) in wanted {
@@ -865,44 +1233,115 @@ pub fn fetch_ecmwf_open_data_member(
     }
 
     let fields = fetch_grib2_ranges_parallel(&grib_url, &specs);
-    // ECMWF Open Data `lcc/mcc/hcc/tcc` may be encoded in 0..1 or 0..100 depending on cycle
-    let norm_pct = |v: f32| -> f32 {
-        if v <= 1.05 {
-            (v * 100.0).clamp(0.0, 100.0)
-        } else {
-            v.clamp(0.0, 100.0)
-        }
-    };
-    let tot = sample_corridor_avg(fields.get("tcc"), lat, lon, sun_az_deg, &[0.0], 1.0)
-        .map(norm_pct)?;
-    let low = sample_corridor_avg(fields.get("lcc"), lat, lon, sun_az_deg, &[0.0], 1.0)
-        .map(norm_pct)
+    // Determine 0..1 vs 0..100 from each decoded grid's global maximum (NOT the single point!)
+    let tcc_scale = field_pct_scale(fields.get("tcc"));
+    let lcc_scale = field_pct_scale(fields.get("lcc"));
+    let mcc_scale = field_pct_scale(fields.get("mcc"));
+    let hcc_scale = field_pct_scale(fields.get("hcc"));
+
+    let tot = sample_corridor_avg(fields.get("tcc"), lat, lon, sun_az_deg, &[0.0], tcc_scale)?
+        .clamp(0.0, 100.0);
+    let low = sample_corridor_avg(fields.get("lcc"), lat, lon, sun_az_deg, &[0.0], lcc_scale)
+        .map(|v| v.clamp(0.0, 100.0))
         .unwrap_or(tot * 0.45);
-    let mid = sample_corridor_avg(fields.get("mcc"), lat, lon, sun_az_deg, &[0.0], 1.0)
-        .map(norm_pct)
+    let mid = sample_corridor_avg(fields.get("mcc"), lat, lon, sun_az_deg, &[0.0], mcc_scale)
+        .map(|v| v.clamp(0.0, 100.0))
         .unwrap_or(tot * 0.45);
-    let high = sample_corridor_avg(fields.get("hcc"), lat, lon, sun_az_deg, &[0.0], 1.0)
-        .map(norm_pct)
+    let high = sample_corridor_avg(fields.get("hcc"), lat, lon, sun_az_deg, &[0.0], hcc_scale)
+        .map(|v| v.clamp(0.0, 100.0))
         .unwrap_or(tot * 0.55);
 
-    let g_dists = [40.0, 85.0, 130.0];
-    let g_tot = sample_corridor_avg(fields.get("tcc"), lat, lon, sun_az_deg, &g_dists, 1.0)
-        .map(norm_pct)
-        .unwrap_or(tot);
-    let g_low = sample_corridor_avg(fields.get("lcc"), lat, lon, sun_az_deg, &g_dists, 1.0)
-        .map(norm_pct)
-        .unwrap_or(g_tot * (low / tot.max(1.0)));
-    let g_mid = sample_corridor_avg(fields.get("mcc"), lat, lon, sun_az_deg, &g_dists, 1.0)
-        .map(norm_pct)
-        .unwrap_or(g_tot * (mid / tot.max(1.0)));
-    let g_high = sample_corridor_avg(fields.get("hcc"), lat, lon, sun_az_deg, &g_dists, 1.0)
-        .map(norm_pct)
-        .unwrap_or(g_tot * (high / tot.max(1.0)));
+    let g_dists = [40.0, 90.0, 150.0, 210.0];
+    let g_tot =
+        sample_corridor_avg(fields.get("tcc"), lat, lon, sun_az_deg, &g_dists, tcc_scale)
+            .map(|v| v.clamp(0.0, 100.0))
+            .unwrap_or(tot);
+    let (gr_low, gr_mid, gr_high) = if tot >= 10.0 {
+        (low / tot, mid / tot, high / tot)
+    } else {
+        (0.45, 0.45, 0.55)
+    };
+    let g_low = sample_corridor_avg(fields.get("lcc"), lat, lon, sun_az_deg, &g_dists, lcc_scale)
+        .map(|v| v.clamp(0.0, 100.0))
+        .unwrap_or((g_tot * gr_low).clamp(0.0, 100.0));
+    let g_mid = sample_corridor_avg(fields.get("mcc"), lat, lon, sun_az_deg, &g_dists, mcc_scale)
+        .map(|v| v.clamp(0.0, 100.0))
+        .unwrap_or((g_tot * gr_mid).clamp(0.0, 100.0));
+    let g_high =
+        sample_corridor_avg(fields.get("hcc"), lat, lon, sun_az_deg, &g_dists, hcc_scale)
+            .map(|v| v.clamp(0.0, 100.0))
+            .unwrap_or((g_tot * gr_high).clamp(0.0, 100.0));
 
-    let temp_c = sample_corridor_avg(fields.get("t2m"), lat, lon, sun_az_deg, &[0.0], 1.0)
-        .map(|k| k - 273.15);
-    let dew_c = sample_corridor_avg(fields.get("d2m"), lat, lon, sun_az_deg, &[0.0], 1.0)
-        .map(|k| k - 273.15);
+    let model_sfc_elev_m =
+        sample_corridor_avg(fields.get("z"), lat, lon, sun_az_deg, &[0.0], 1.0 / 9.80665);
+    let temp_c = lapse_adjust_temp(
+        sample_corridor_avg(fields.get("t2m"), lat, lon, sun_az_deg, &[0.0], 1.0)
+            .map(|k| k - 273.15),
+        model_sfc_elev_m,
+        target_elev_m,
+    );
+    let dew_c = lapse_adjust_temp(
+        sample_corridor_avg(fields.get("d2m"), lat, lon, sun_az_deg, &[0.0], 1.0)
+            .map(|k| k - 273.15),
+        model_sfc_elev_m,
+        target_elev_m,
+    );
+
+    // Extract `tp` (cumulative total precipitation in meters since cycle start).
+    // When wet (`tp > 0.2 mm`) and `step_h > step_inc`, fetch the single previous-step `tp`
+    // range to compute exact incremental mm/hr; for dry cycles (`tp <= 0.2 mm`) zero extra HTTP cost!
+    let tp_now_mm = sample_corridor_avg(fields.get("tp"), lat, lon, sun_az_deg, &[0.0], 1000.0)
+        .unwrap_or(0.0)
+        .max(0.0);
+    let step_inc = if is_aifs || step_h > 144 { 6i64 } else { 3i64 };
+    let precip_mm_hr = if tp_now_mm <= 0.15 || step_h <= 0 {
+        0.0
+    } else if step_h <= step_inc {
+        (tp_now_mm / (step_h as f32).max(1.0)).max(0.0)
+    } else {
+        let prev_step = step_h - step_inc;
+        let prev_fname = format!(
+            "{}{:02}0000-{}h-{}-fc",
+            run.format("%Y%m%d"),
+            run.hour(),
+            prev_step,
+            stream
+        );
+        let prev_base = format!(
+            "https://ecmwf-forecasts.s3.eu-central-1.amazonaws.com/{}/{:02}z/{}/0p25/{}/{}",
+            run.format("%Y%m%d"),
+            run.hour(),
+            mdir,
+            stream,
+            prev_fname
+        );
+        let prev_tp_mm = agent
+            .get(&format!("{}.index", prev_base))
+            .call()
+            .ok()
+            .and_then(|r| cache::read_bounded(r.into_reader(), 512 * 1024).ok())
+            .and_then(|b| String::from_utf8(b).ok())
+            .and_then(|txt| {
+                let pe = parse_ecmwf_index(&txt);
+                let e = pe
+                    .iter()
+                    .find(|e| e.param == "tp" && (e.levtype == "sfc" || e.levtype.is_empty()))?;
+                let pf = fetch_grib2_ranges_parallel(
+                    &format!("{}.grib2", prev_base),
+                    &[ByteRangeSpec {
+                        key: "tp".to_string(),
+                        start: e.offset,
+                        end: Some(e.offset + e.length.saturating_sub(1)),
+                        sub_index: 0,
+                    }],
+                );
+                sample_corridor_avg(pf.get("tp"), lat, lon, sun_az_deg, &[0.0], 1000.0)
+            });
+        match prev_tp_mm {
+            Some(p_mm) => ((tp_now_mm - p_mm).max(0.0)) / (step_inc as f32),
+            None => (tp_now_mm / (step_h as f32).max(3.0)).min(2.5),
+        }
+    };
 
     let member = ModelCorridorMember {
         family: if is_aifs {
@@ -924,9 +1363,13 @@ pub fn fetch_ecmwf_open_data_member(
         gate_low_pct: g_low,
         gate_mid_pct: g_mid,
         gate_high_pct: g_high,
-        precip_mm_hr: 0.0,
+        precip_mm_hr,
         precip_prob_pct: None,
-        snow_cm_hr: 0.0,
+        snow_cm_hr: if temp_c.unwrap_or(5.0) <= 0.5 && precip_mm_hr > 0.05 {
+            precip_mm_hr * 0.9
+        } else {
+            0.0
+        },
         temp_c,
         dewpoint_c: dew_c,
         wind_kmh: None,
@@ -952,20 +1395,42 @@ pub fn fetch_met_norway_member(
     valid_utc: DateTime<Utc>,
     cache_dir: &Path,
 ) -> Option<ModelCorridorMember> {
+    fetch_met_norway_member_at_elev(lat, lon, valid_utc, None, cache_dir)
+}
+
+pub fn fetch_met_norway_member_at_elev(
+    lat: f64,
+    lon: f64,
+    valid_utc: DateTime<Utc>,
+    target_elev_m: Option<f64>,
+    cache_dir: &Path,
+) -> Option<ModelCorridorMember> {
     let now_utc = Utc::now();
     let lead_h = ((valid_utc - now_utc).num_minutes() as f64) / 60.0;
     if !(-6.0..=216.0).contains(&lead_h) {
         return None;
     }
-    let cache_key = format!("prov_metno_v1_{:.3}_{:.3}", lat, lon);
+    let alt_m = target_elev_m
+        .filter(|e| e.is_finite() && *e >= -100.0 && *e <= 9000.0)
+        .map(|e| e.round() as i32);
+    let cache_key = match alt_m {
+        Some(a) => format!("prov_metno_v2_{:.3}_{:.3}_{}", lat, lon, (a / 50) * 50),
+        None => format!("prov_metno_v2_{:.3}_{:.3}", lat, lon),
+    };
     let doc: serde_json::Value =
         if let Some(cached) = cache::get_json::<serde_json::Value>(cache_dir, &cache_key, 2400) {
             cached
         } else {
-            let url = format!(
-                "https://api.met.no/weatherapi/locationforecast/2.0/complete?lat={:.4}&lon={:.4}",
-                lat, lon
-            );
+            let url = match alt_m {
+                Some(a) => format!(
+                    "https://api.met.no/weatherapi/locationforecast/2.0/complete?lat={:.4}&lon={:.4}&altitude={}",
+                    lat, lon, a
+                ),
+                None => format!(
+                    "https://api.met.no/weatherapi/locationforecast/2.0/complete?lat={:.4}&lon={:.4}",
+                    lat, lon
+                ),
+            };
             let resp = cache::http_client().get(&url).call().ok()?;
             let bytes = cache::read_bounded(resp.into_reader(), 2 * 1024 * 1024).ok()?;
             let parsed: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
@@ -1041,6 +1506,13 @@ pub fn fetch_met_norway_member(
         .and_then(|n| n.get("details"))
         .and_then(|d| d.get("probability_of_precipitation"))
         .and_then(|v| v.as_f64())
+        .or_else(|| {
+            best.get("data")
+                .and_then(|d| d.get("next_6_hours"))
+                .and_then(|n| n.get("details"))
+                .and_then(|d| d.get("probability_of_precipitation"))
+                .and_then(|v| v.as_f64())
+        })
         .map(|p| p as f32);
 
     Some(ModelCorridorMember {
@@ -1094,7 +1566,7 @@ pub fn fetch_eccc_hrdps_member(
         return None;
     }
     let cache_key = format!(
-        "prov_hrdps_v1_{:.2}_{:.2}_{:.0}_{}",
+        "prov_hrdps_v2_{:.2}_{:.2}_{:.0}_{}",
         lat,
         lon,
         sun_az_deg,
@@ -1135,11 +1607,19 @@ pub fn fetch_eccc_hrdps_member(
         let Some(f0) = fields.first() else {
             continue;
         };
-        let tot = sample_corridor_avg(Some(f0), lat, lon, sun_az_deg, &[0.0], 1.0)?
+        let scale = field_pct_scale(Some(f0));
+        let tot = sample_corridor_avg(Some(f0), lat, lon, sun_az_deg, &[0.0], scale)?
             .clamp(0.0, 100.0);
-        let gate_tot = sample_corridor_avg(Some(f0), lat, lon, sun_az_deg, &[35.0, 75.0, 115.0], 1.0)
-            .unwrap_or(tot)
-            .clamp(0.0, 100.0);
+        let gate_tot = sample_corridor_avg(
+            Some(f0),
+            lat,
+            lon,
+            sun_az_deg,
+            &[35.0, 75.0, 125.0, 175.0],
+            scale,
+        )
+        .unwrap_or(tot)
+        .clamp(0.0, 100.0);
         let member = ModelCorridorMember {
             family: ModelFamily::EcccHrdps,
             model_name: "ECCC HRDPS 2.5km".to_string(),
@@ -1174,7 +1654,7 @@ pub fn fetch_eccc_hrdps_member(
 }
 
 /// Fetches the region- and lead-time-appropriate orthogonal commercial-safe ensemble members
-/// concurrently (only when `include_cloud_grids` is true, e.g., Tier-2 or commercial-mode server).
+/// concurrently (only when `include_heavy_grids` is true, e.g., Tier-2 or commercial-mode server).
 pub fn fetch_commercial_ensemble_members(
     lat: f64,
     lon: f64,
@@ -1183,26 +1663,77 @@ pub fn fetch_commercial_ensemble_members(
     include_heavy_grids: bool,
     cache_dir: &Path,
 ) -> Vec<ModelCorridorMember> {
+    fetch_commercial_ensemble_members_at_elev(
+        lat,
+        lon,
+        sun_az_deg,
+        valid_utc,
+        None,
+        include_heavy_grids,
+        cache_dir,
+    )
+}
+
+pub fn fetch_commercial_ensemble_members_at_elev(
+    lat: f64,
+    lon: f64,
+    sun_az_deg: f64,
+    valid_utc: DateTime<Utc>,
+    target_elev_m: Option<f64>,
+    include_heavy_grids: bool,
+    cache_dir: &Path,
+) -> Vec<ModelCorridorMember> {
     let mut members = Vec::new();
     if !include_heavy_grids {
         // Fast Tier-1: MET Norway lightweight global JSON cross-check (commercial CC-BY-4.0)
-        if let Some(m) = fetch_met_norway_member(lat, lon, valid_utc, cache_dir) {
+        if let Some(m) = fetch_met_norway_member_at_elev(lat, lon, valid_utc, target_elev_m, cache_dir) {
             members.push(m);
         }
         return members;
     }
 
     let (m_nbm, m_nam, m_gfs, m_ifs, m_aifs, m_metno, m_hrdps) = std::thread::scope(|s| {
-        let h_nbm = s.spawn(|| fetch_noaa_nbm_member(lat, lon, sun_az_deg, valid_utc, cache_dir));
-        let h_nam = s.spawn(|| fetch_noaa_nam_nest_member(lat, lon, sun_az_deg, valid_utc, cache_dir));
-        let h_gfs = s.spawn(|| fetch_noaa_gfs_member(lat, lon, sun_az_deg, valid_utc, cache_dir));
+        let h_nbm = s.spawn(|| {
+            fetch_noaa_nbm_member_at_elev(lat, lon, sun_az_deg, valid_utc, target_elev_m, cache_dir)
+        });
+        let h_nam = s.spawn(|| {
+            fetch_noaa_nam_nest_member_at_elev(
+                lat,
+                lon,
+                sun_az_deg,
+                valid_utc,
+                target_elev_m,
+                cache_dir,
+            )
+        });
+        let h_gfs = s.spawn(|| {
+            fetch_noaa_gfs_member_at_elev(lat, lon, sun_az_deg, valid_utc, target_elev_m, cache_dir)
+        });
         let h_ifs = s.spawn(|| {
-            fetch_ecmwf_open_data_member(lat, lon, sun_az_deg, valid_utc, false, cache_dir)
+            fetch_ecmwf_open_data_member_at_elev(
+                lat,
+                lon,
+                sun_az_deg,
+                valid_utc,
+                false,
+                target_elev_m,
+                cache_dir,
+            )
         });
         let h_aifs = s.spawn(|| {
-            fetch_ecmwf_open_data_member(lat, lon, sun_az_deg, valid_utc, true, cache_dir)
+            fetch_ecmwf_open_data_member_at_elev(
+                lat,
+                lon,
+                sun_az_deg,
+                valid_utc,
+                true,
+                target_elev_m,
+                cache_dir,
+            )
         });
-        let h_metno = s.spawn(|| fetch_met_norway_member(lat, lon, valid_utc, cache_dir));
+        let h_metno = s.spawn(|| {
+            fetch_met_norway_member_at_elev(lat, lon, valid_utc, target_elev_m, cache_dir)
+        });
         let h_hrdps = s.spawn(|| fetch_eccc_hrdps_member(lat, lon, sun_az_deg, valid_utc, cache_dir));
         (
             h_nbm.join().ok().flatten(),
@@ -1223,6 +1754,236 @@ pub fn fetch_commercial_ensemble_members(
     members
 }
 
+/// Multi-point commercial-safe corridor sample returned by [`sample_commercial_hunt_batch`].
+#[derive(Debug, Clone)]
+pub struct CommercialHuntSample {
+    pub cloud_low_pct: f32,
+    pub cloud_mid_pct: f32,
+    pub cloud_high_pct: f32,
+    pub cloud_total_pct: f32,
+    /// Horizon corridor (`70 km` + `160 km` along `sun_az_deg`) low/mid/high averages.
+    pub gate_low_pct: f32,
+    pub gate_mid_pct: f32,
+    pub gate_high_pct: f32,
+    pub precip_mm_hr: f32,
+    pub precip_prob_pct: Option<f32>,
+    pub temp_c: f32,
+    pub wind_kmh: f32,
+    pub visibility_m: f32,
+    pub aod_550: f32,
+    pub source_label: &'static str,
+}
+
+/// Samples a batch of `(lat, lon, elev_m, sun_az_deg)` regional hunting spots from a **single**
+/// fetched commercial-safe global/CONUS GRIB2 snapshot (NOAA GFS 0.25° + GEFS-Aerosols 550 nm AOD)
+/// in O(N) bilinear lookups with zero per-spot HTTP overhead!
+pub fn sample_commercial_hunt_batch(
+    spots: &[(f64, f64, f64, f64)],
+    valid_utc: DateTime<Utc>,
+) -> Vec<Option<CommercialHuntSample>> {
+    if spots.is_empty() {
+        return Vec::new();
+    }
+    let now_utc = Utc::now();
+    let lead_now = ((valid_utc - now_utc).num_minutes() as f64) / 60.0;
+    if !(-6.0..=240.0).contains(&lead_now) {
+        return vec![None; spots.len()];
+    }
+
+    let (gfs_fields_opt, aod_field_opt) = std::thread::scope(|s| {
+        let h_gfs = s.spawn(|| {
+            let cyc_base_h = (now_utc.hour() / 6) * 6;
+            let base_cyc = Utc
+                .with_ymd_and_hms(now_utc.year(), now_utc.month(), now_utc.day(), cyc_base_h, 0, 0)
+                .single()?;
+            let agent = cache::http_client();
+            let mut chosen: Option<(String, String)> = None;
+            for step in 1i64..=3 {
+                let run = base_cyc - Duration::hours(step * 6);
+                let raw_f = ((valid_utc - run).num_minutes() as f64 / 60.0).round() as i64;
+                if !(1..=240).contains(&raw_f) {
+                    continue;
+                }
+                let fhr = if raw_f <= 120 {
+                    raw_f
+                } else {
+                    ((raw_f + 1) / 3) * 3
+                };
+                let url = format!(
+                    "https://noaa-gfs-bdp-pds.s3.amazonaws.com/gfs.{}/{:02}/atmos/gfs.t{:02}z.pgrb2.0p25.f{:03}",
+                    run.format("%Y%m%d"),
+                    run.hour(),
+                    run.hour(),
+                    fhr
+                );
+                if let Ok(resp) = agent.get(&format!("{}.idx", url)).call() {
+                    if let Ok(bytes) = cache::read_bounded(resp.into_reader(), 1024 * 1024) {
+                        if let Ok(txt) = String::from_utf8(bytes) {
+                            if !txt.is_empty() {
+                                chosen = Some((url, txt));
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+            let (grib_url, idx_txt) = chosen?;
+            let entries = parse_noaa_idx(&idx_txt);
+            let find_cloud = |primary_var: &str, fallback_var: &str, lvl: &str| {
+                entries
+                    .iter()
+                    .find(|e| e.var == primary_var && e.level.to_ascii_lowercase().contains(lvl))
+                    .or_else(|| {
+                        entries
+                            .iter()
+                            .find(|e| e.var == fallback_var && e.level.to_ascii_lowercase().contains(lvl))
+                    })
+            };
+            let mut specs = Vec::new();
+            for (key, e_opt) in [
+                ("lcdc", find_cloud("TCDC", "LCDC", "low cloud layer")),
+                ("mcdc", find_cloud("TCDC", "MCDC", "middle cloud layer")),
+                ("hcdc", find_cloud("TCDC", "HCDC", "high cloud layer")),
+                (
+                    "tcdc",
+                    entries.iter().find(|e| {
+                        e.var == "TCDC" && e.level.to_ascii_lowercase().contains("entire atmosphere")
+                    }),
+                ),
+                (
+                    "prate",
+                    entries
+                        .iter()
+                        .find(|e| e.var == "PRATE" && e.level.to_ascii_lowercase().contains("surface")),
+                ),
+                (
+                    "tmp2m",
+                    entries.iter().find(|e| {
+                        e.var == "TMP" && e.level.to_ascii_lowercase().contains("2 m above ground")
+                    }),
+                ),
+                (
+                    "u10",
+                    entries.iter().find(|e| {
+                        e.var == "UGRD" && e.level.to_ascii_lowercase().contains("10 m above ground")
+                    }),
+                ),
+                (
+                    "v10",
+                    entries.iter().find(|e| {
+                        e.var == "VGRD" && e.level.to_ascii_lowercase().contains("10 m above ground")
+                    }),
+                ),
+                (
+                    "vis",
+                    entries
+                        .iter()
+                        .find(|e| e.var == "VIS" && e.level.to_ascii_lowercase().contains("surface")),
+                ),
+                (
+                    "hgt",
+                    entries
+                        .iter()
+                        .find(|e| e.var == "HGT" && e.level.to_ascii_lowercase().contains("surface")),
+                ),
+            ] {
+                if let Some(e) = e_opt {
+                    specs.push(ByteRangeSpec {
+                        key: key.to_string(),
+                        start: e.start,
+                        end: e.end,
+                        sub_index: e.sub_index,
+                    });
+                }
+            }
+            if specs.is_empty() {
+                return None;
+            }
+            Some(fetch_grib2_ranges_parallel(&grib_url, &specs))
+        });
+        let h_aod = s.spawn(|| fetch_gefs_aerosol_field(valid_utc));
+        (h_gfs.join().ok().flatten(), h_aod.join().ok().flatten())
+    });
+
+    let Some(fields) = gfs_fields_opt else {
+        return vec![None; spots.len()];
+    };
+    let gate_dists = [70.0, 160.0];
+    let aod_dists = [0.0, 70.0, 160.0];
+
+    spots
+        .iter()
+        .map(|&(lat, lon, elev_m, sun_az_deg)| {
+            let low_opt = sample_corridor_avg(fields.get("lcdc"), lat, lon, sun_az_deg, &[0.0], 1.0);
+            let mid_opt = sample_corridor_avg(fields.get("mcdc"), lat, lon, sun_az_deg, &[0.0], 1.0);
+            let high_opt = sample_corridor_avg(fields.get("hcdc"), lat, lon, sun_az_deg, &[0.0], 1.0);
+            let tot_opt = sample_corridor_avg(fields.get("tcdc"), lat, lon, sun_az_deg, &[0.0], 1.0);
+            if low_opt.is_none() && mid_opt.is_none() && high_opt.is_none() && tot_opt.is_none() {
+                return None;
+            }
+            let low = low_opt.unwrap_or(0.0).clamp(0.0, 100.0);
+            let mid = mid_opt.unwrap_or(0.0).clamp(0.0, 100.0);
+            let high = high_opt.unwrap_or(0.0).clamp(0.0, 100.0);
+            let tot = tot_opt
+                .unwrap_or_else(|| low.max(mid).max(high))
+                .clamp(0.0, 100.0);
+            let g_low = sample_corridor_avg(fields.get("lcdc"), lat, lon, sun_az_deg, &gate_dists, 1.0)
+                .unwrap_or(low)
+                .clamp(0.0, 100.0);
+            let g_mid = sample_corridor_avg(fields.get("mcdc"), lat, lon, sun_az_deg, &gate_dists, 1.0)
+                .unwrap_or(mid)
+                .clamp(0.0, 100.0);
+            let g_high = sample_corridor_avg(fields.get("hcdc"), lat, lon, sun_az_deg, &gate_dists, 1.0)
+                .unwrap_or(high)
+                .clamp(0.0, 100.0);
+            let prate = sample_corridor_avg(fields.get("prate"), lat, lon, sun_az_deg, &[0.0], 3600.0)
+                .unwrap_or(0.0)
+                .max(0.0);
+            let msfc = sample_corridor_avg(fields.get("hgt"), lat, lon, sun_az_deg, &[0.0], 1.0);
+            let temp_c = lapse_adjust_temp(
+                sample_corridor_avg(fields.get("tmp2m"), lat, lon, sun_az_deg, &[0.0], 1.0)
+                    .map(|k| k - 273.15),
+                msfc,
+                Some(elev_m),
+            )
+            .unwrap_or(12.0);
+            let u10 = sample_corridor_avg(fields.get("u10"), lat, lon, sun_az_deg, &[0.0], 1.0).unwrap_or(0.0);
+            let v10 = sample_corridor_avg(fields.get("v10"), lat, lon, sun_az_deg, &[0.0], 1.0).unwrap_or(0.0);
+            let wind_kmh = (u10.hypot(v10) * 3.6).clamp(0.0, 180.0);
+            let vis_m = sample_corridor_avg(fields.get("vis"), lat, lon, sun_az_deg, &[0.0], 1.0)
+                .unwrap_or(24_000.0)
+                .clamp(100.0, 40_000.0);
+            let aod_550 = sample_corridor_avg(
+                aod_field_opt.as_ref(),
+                lat,
+                lon,
+                sun_az_deg,
+                &aod_dists,
+                1.0,
+            )
+            .filter(|v| v.is_finite() && *v >= 0.0 && *v <= 5.0)
+            .unwrap_or(0.10);
+
+            Some(CommercialHuntSample {
+                cloud_low_pct: low,
+                cloud_mid_pct: mid,
+                cloud_high_pct: high,
+                cloud_total_pct: tot,
+                gate_low_pct: g_low,
+                gate_mid_pct: g_mid,
+                gate_high_pct: g_high,
+                precip_mm_hr: prate,
+                precip_prob_pct: None,
+                temp_c,
+                wind_kmh,
+                visibility_m: vis_m,
+                aod_550,
+                source_label: "NOAA GFS + GEFS-Aerosols",
+            })
+        })
+        .collect()
+}
+
 use chrono::Datelike;
 
 #[cfg(test)]
@@ -1241,7 +2002,73 @@ mod tests {
     fn test_model_family_attributions_and_ic_groups() {
         assert_eq!(ModelFamily::NoaaGfs.ic_group(), ModelFamily::NoaaGefs.ic_group());
         assert_eq!(ModelFamily::EcmwfIfs.ic_group(), ModelFamily::EcmwfAifs.ic_group());
+        assert_eq!(ModelFamily::EcccHrdps.ic_group(), ModelFamily::EcccGemGlobal.ic_group());
+        assert_ne!(ModelFamily::EcccHrdps, ModelFamily::EcccGemGlobal);
         assert_ne!(ModelFamily::NoaaHrrr.ic_group(), ModelFamily::NoaaNamNest.ic_group());
         assert!(ModelFamily::EcmwfIfs.attribution().contains("CC BY 4.0"));
+    }
+
+    #[test]
+    fn test_parse_accum_hours_and_nbm_meta_filter() {
+        assert!((parse_accum_hours("0-1 hour acc fcst") - 1.0).abs() < 1e-4);
+        assert!((parse_accum_hours("1-7 hour acc fcst") - 6.0).abs() < 1e-4);
+        assert!((parse_accum_hours("6-18 hour acc fcst") - 12.0).abs() < 1e-4);
+        assert!(is_deterministic_nbm_meta(""));
+        assert!(!is_deterministic_nbm_meta("prob >0.254"));
+        assert!(!is_deterministic_nbm_meta("ens std dev"));
+    }
+
+    #[test]
+    fn test_field_pct_scale_avoids_clear_sky_100x_spike() {
+        use crate::grib2_common::GridProjection;
+        let proj = GridProjection::LatLon {
+            nx: 4,
+            ny: 1,
+            lat1_deg: 0.0,
+            lon1_deg: 0.0,
+            lat2_deg: 0.0,
+            lon2_deg: 3.0,
+            di_deg: 1.0,
+            dj_deg: 1.0,
+            scan_mode: 0x40,
+        };
+        // Percentage grid where target pixel is 0.8% but another grid cell has 85% cloud:
+        let pct_grid = DecodedGrib2Field {
+            nx: 4,
+            ny: 1,
+            discipline: 0,
+            param_cat: 6,
+            param_num: 1,
+            projection: proj.clone(),
+            values: vec![0.8, 0.0, 85.0, 12.0],
+        };
+        assert_eq!(field_pct_scale(Some(&pct_grid)), 1.0);
+        // Unit fraction grid where max across grid is 0.92:
+        let frac_grid = DecodedGrib2Field {
+            nx: 4,
+            ny: 1,
+            discipline: 0,
+            param_cat: 6,
+            param_num: 1,
+            projection: proj,
+            values: vec![0.008, 0.0, 0.92, 0.12],
+        };
+        assert_eq!(field_pct_scale(Some(&frac_grid)), 100.0);
+    }
+
+    #[test]
+    fn test_lapse_adjust_temp_and_gefs_aod_filter() {
+        // Peak at 3000m in 1000m model cell -> 2000m higher -> -13.0 °C
+        let t = lapse_adjust_temp(Some(15.0), Some(1000.0), Some(3000.0)).unwrap();
+        assert!((t - 2.0).abs() < 1e-3);
+
+        let idx = "\
+1:0:d=2026120900:AOTK:entire atmosphere:3 hour fcst:Dust Dry:550 nm:
+2:500:d=2026120900:AOTK:entire atmosphere:3 hour fcst:Total Aerosol:340 nm:
+3:1000:d=2026120900:AOTK:entire atmosphere:3 hour fcst:Total Aerosol:550 nm:
+";
+        let entries = parse_noaa_idx(idx);
+        let chosen = find_gefs_total_aod_550_entry(&entries).unwrap();
+        assert_eq!(chosen.start, 1000);
     }
 }

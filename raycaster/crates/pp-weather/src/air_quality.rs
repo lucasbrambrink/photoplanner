@@ -169,27 +169,50 @@ pub fn parse_air_quality_json(json: &serde_json::Value) -> Option<AirQualityBund
     }
     let mut out = Vec::with_capacity(n);
     let mut valid_count = 0usize;
+    let mut last_valid: Option<(f32, f32, f32, u16)> = None;
     for i in 0..n {
         let time_iso = times[i].as_str().unwrap_or("").to_string();
         let aod_opt = arr_f32_opt(hourly, "aerosol_optical_depth", i);
         let pm_opt = arr_f32_opt(hourly, "pm2_5", i);
+        let dust_opt = arr_f32_opt(hourly, "dust", i);
+        let aqi_opt = arr_f32_opt(hourly, "us_aqi", i);
         if aod_opt.is_some() || pm_opt.is_some() {
             valid_count += 1;
+            let aod = aod_opt
+                .or_else(|| last_valid.map(|v| v.0))
+                .unwrap_or(0.09)
+                .clamp(0.02, 2.5);
+            let pm25 = pm_opt
+                .or_else(|| last_valid.map(|v| v.1))
+                .unwrap_or(5.0)
+                .clamp(0.0, 600.0);
+            let dust = dust_opt
+                .or_else(|| last_valid.map(|v| v.2))
+                .unwrap_or(0.0)
+                .clamp(0.0, 600.0);
+            let aqi = aqi_opt
+                .map(|v| v.clamp(0.0, 500.0).round() as u16)
+                .or_else(|| last_valid.map(|v| v.3))
+                .unwrap_or(20);
+            last_valid = Some((aod, pm25, dust, aqi));
+            out.push(HourlyAirQuality {
+                time_iso,
+                aod_550: aod,
+                pm2_5_ugm3: pm25,
+                dust_ugm3: dust,
+                us_aqi: aqi,
+            });
+        } else if let Some((aod, pm25, dust, aqi)) = last_valid {
+            // Carry forward last valid CAMS observation across trailing partial-null hours
+            // instead of resetting a smoke event to fake clean AOD=0.09!
+            out.push(HourlyAirQuality {
+                time_iso,
+                aod_550: aod,
+                pm2_5_ugm3: pm25,
+                dust_ugm3: dust,
+                us_aqi: aqi,
+            });
         }
-        let aod = aod_opt.unwrap_or(0.09).clamp(0.02, 2.5);
-        let pm25 = pm_opt.unwrap_or(5.0).clamp(0.0, 600.0);
-        let dust = arr_f32_opt(hourly, "dust", i).unwrap_or(0.0).clamp(0.0, 600.0);
-        let aqi = arr_f32_opt(hourly, "us_aqi", i)
-            .unwrap_or(20.0)
-            .clamp(0.0, 500.0)
-            .round() as u16;
-        out.push(HourlyAirQuality {
-            time_iso,
-            aod_550: aod,
-            pm2_5_ugm3: pm25,
-            dust_ugm3: dust,
-            us_aqi: aqi,
-        });
     }
     // Reject all-null arrays (beyond CAMS's ~5-day forecast horizon) instead of caching fake clean air!
     if valid_count == 0 {
@@ -228,8 +251,25 @@ pub fn fetch_air_quality(
     date_str: &str,
     cache_dir: &Path,
 ) -> Option<AirQualityBundle> {
+    fetch_air_quality_for_target_utc(lat, lon, date_str, None, None, cache_dir)
+}
+
+/// Target-UTC and solar-corridor aware Air Quality fetcher so NOAA GEFS-Aerosols fallback queries
+/// the actual golden-hour UTC timestamp (not hardcoded 18Z!) and samples corridor smoke AOD
+/// without fabricating fake surface `PM2.5` that would hide aloft smoke plume badges.
+pub fn fetch_air_quality_for_target_utc(
+    lat: f64,
+    lon: f64,
+    date_str: &str,
+    target_utc: Option<chrono::DateTime<Utc>>,
+    sun_az_deg: Option<f64>,
+    cache_dir: &Path,
+) -> Option<AirQualityBundle> {
     let date = cache::validate_iso_date(date_str)?;
-    let key = format!("aq_v2_{:.2}_{:.2}_{}", lat, lon, date_str);
+    let utc_tag = target_utc
+        .map(|t| t.format("%Y%m%d%H").to_string())
+        .unwrap_or_else(|| date_str.to_string());
+    let key = format!("aq_v3_{:.2}_{:.2}_{}", lat, lon, utc_tag);
     if let Some(cached) = cache::get_json::<AirQualityBundle>(cache_dir, &key, 1800) {
         return Some(cached);
     }
@@ -251,16 +291,34 @@ pub fn fetch_air_quality(
         }
     }
 
-    // Commercial-safe public-domain fallback: NOAA GEFS-Aerosols (GOCART 550 nm AOD)
-    let midday_utc = Utc.from_utc_datetime(&date.and_hms_opt(18, 0, 0)?);
-    if let Some(aod) = fetch_gefs_aerosol_aod(lat, lon, midday_utc, cache_dir) {
+    // Commercial-safe public-domain fallback: NOAA GEFS-Aerosols (GOCART Total Aerosol 550 nm AOD)
+    // Query target UTC directly (falling back to approximate local solar noon UTC from longitude, not hardcoded 18Z!).
+    let query_utc = target_utc.unwrap_or_else(|| {
+        let approx_noon_utc_h = (12.0 - lon / 15.0).rem_euclid(24.0).round() as u32 % 24;
+        Utc.from_utc_datetime(
+            &date
+                .and_hms_opt(approx_noon_utc_h, 0, 0)
+                .unwrap_or_else(|| date.and_hms_opt(12, 0, 0).unwrap()),
+        )
+    });
+    let aod_opt = if let Some(az) = sun_az_deg {
+        crate::providers::fetch_gefs_aerosol_corridor_aod(lat, lon, az, query_utc, cache_dir)
+            .map(|(local, corr)| local.max(corr * 0.90))
+    } else {
+        fetch_gefs_aerosol_aod(lat, lon, query_utc, cache_dir)
+    };
+    if let Some(aod) = aod_opt {
+        let clamped_aod = aod.clamp(0.02, 2.5);
+        // Do NOT fabricate high surface PM2.5 (`aod * 22`) from column-integrated AOD —
+        // aloft wildfire plumes have high column AOD with clean surface air, and fabricating
+        // PM2.5 breaks `Aloft Smoke Plume` classification and double-penalizes `burn_score_delta`!
         let hourly = (0..24)
             .map(|h| HourlyAirQuality {
                 time_iso: format!("{}T{:02}:00", date_str, h),
-                aod_550: aod.clamp(0.02, 2.5),
-                pm2_5_ugm3: (aod * 22.0).clamp(2.0, 180.0),
+                aod_550: clamped_aod,
+                pm2_5_ugm3: 0.0,
                 dust_ugm3: 0.0,
-                us_aqi: ((aod * 70.0).clamp(10.0, 260.0)).round() as u16,
+                us_aqi: 0,
             })
             .collect();
         let bundle = AirQualityBundle {

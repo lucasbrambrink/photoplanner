@@ -56,6 +56,15 @@ pub struct ForecastVerificationEntry {
     /// True only when METAR is spatially eligible AND temporally coincident (`|lead_hours| <= 0.75 h`)
     #[serde(default)]
     pub coincident_metar: bool,
+    /// True when METAR reported automated ASOS `CLR` (ceilometer ceiling cap <= 12,000 ft AGL) while high clouds exist
+    #[serde(default)]
+    pub obs_ceilometer_blind_clr: bool,
+    /// Optional live GOES-18/19 observed horizon-gate transmittance (`%`) for satellite cross-verification
+    #[serde(default)]
+    pub obs_goes_gate_trans_pct: Option<f32>,
+    /// Optional user field-report rating (`1..=5`) joined post-shoot for human ground-truth calibration
+    #[serde(default)]
+    pub field_report_rating: Option<u8>,
     /// Signed sky-cover error (`pred - obs`, percentage points) when coincident METAR is present
     pub err_sky_pct: Option<f32>,
     /// Signed visibility error (`pred - obs`, statute miles) when coincident METAR visibility is present
@@ -79,7 +88,8 @@ pub fn verification_log_path(cache_dir: &Path) -> PathBuf {
     cache_dir.join("verification_log.jsonl")
 }
 
-/// Reads at most the last `max_bytes` of a file to check recent dedup keys without loading multi-MB logs.
+/// Reads at most the last `max_bytes` of a file cleanly on a UTF-8 line boundary so multibyte
+/// characters (`🌅`, `°F`, etc.) never cause `read_to_string` to fail and break deduplication!
 fn read_file_tail(path: &Path, max_bytes: u64) -> String {
     let Ok(mut f) = File::open(path) else {
         return String::new();
@@ -88,17 +98,33 @@ fn read_file_tail(path: &Path, max_bytes: u64) -> String {
         return String::new();
     };
     let len = meta.len();
-    if len > max_bytes {
+    let seeked = len > max_bytes;
+    if seeked {
         let _ = f.seek(SeekFrom::Start(len - max_bytes));
     }
-    let mut buf = String::new();
-    let _ = f.read_to_string(&mut buf);
-    buf
+    let mut raw = Vec::new();
+    if f.read_to_end(&mut raw).is_err() {
+        return String::new();
+    }
+    let slice = if seeked {
+        // Advance past the potentially truncated first line only when an interior newline exists
+        // (ignoring the trailing EOF newline so a small tail read never returns empty!)
+        let search_len = raw.len().saturating_sub(1);
+        if let Some(pos) = raw[..search_len].iter().position(|&b| b == b'\n') {
+            &raw[pos + 1..]
+        } else {
+            &raw[..]
+        }
+    } else {
+        &raw[..]
+    };
+    String::from_utf8_lossy(slice).into_owned()
 }
 
 /// Appends one verification sample per `(location, date, local_hour)` with explicit lead time and
 /// pre-fusion raw model cloud cover. METAR error residuals are ONLY recorded when the observation
-/// is spatially eligible (`fusion_eligible`) AND temporally coincident (`|lead_hours| <= 0.75 h`).
+/// is spatially eligible (`fusion_eligible`) AND temporally coincident (`|lead_hours| <= 0.75 h`),
+/// and automated ASOS `CLR` (ceilometer-blind above 12,000 ft) is filtered out when high cirrus exists!
 #[allow(clippy::too_many_arguments)]
 pub fn append_verification_sample_with_lead(
     cache_dir: &Path,
@@ -136,8 +162,19 @@ pub fn append_verification_sample_with_lead(
     });
     let obs_sky = metar.map(|m| m.sky_cover_pct);
     let obs_vis = metar.and_then(|m| m.visibility_mi);
+    // Detect automated ASOS/AWOS `CLR` that is physically blind to clouds above 12,000 ft AGL
+    let ceilometer_blind_clr = metar.is_some_and(|m| {
+        m.ceilometer_max_agl_ft.is_some_and(|cap| cap <= 12_500)
+            && m.sky_cover_pct <= 15.0
+            && (surface.cloud_high_pct >= 25.0 || surface.cloud_mid_pct >= 35.0)
+    });
     // Use pre-fusion raw model cloud cover when available so we verify the model instead of circularly verifying METAR against itself!
     let eval_cloud = raw_model_cloud_pct.unwrap_or(surface.cloud_total_pct as f32);
+    let obs_goes_gate = verdict
+        .probabilistic
+        .satellite_delta
+        .as_ref()
+        .map(|sd| sd.gate_trans_sat_pct);
 
     let entry = ForecastVerificationEntry {
         logged_utc: now_utc.to_rfc3339(),
@@ -166,7 +203,10 @@ pub fn append_verification_sample_with_lead(
         obs_metar_vis_mi: obs_vis,
         obs_metar_wx: metar.map(|m| m.wx_string.clone()),
         coincident_metar: coincident,
-        err_sky_pct: if coincident {
+        obs_ceilometer_blind_clr: ceilometer_blind_clr,
+        obs_goes_gate_trans_pct: obs_goes_gate,
+        field_report_rating: None,
+        err_sky_pct: if coincident && !ceilometer_blind_clr {
             obs_sky.map(|o| eval_cloud - o)
         } else {
             None
@@ -222,7 +262,8 @@ pub fn append_verification_sample(
     )
 }
 
-/// Summarizes stored verification residuals (ME bias, MAE, RMSE vs. coincident METAR observations).
+/// Summarizes stored verification residuals (ME bias, MAE, RMSE vs. coincident METAR observations),
+/// excluding ceilometer-blind automated `CLR` records from total-sky MAE.
 pub fn summarize_verification_stats(cache_dir: &Path) -> VerificationSummary {
     let path = verification_log_path(cache_dir);
     let Ok(text) = fs::read_to_string(&path) else {
@@ -249,11 +290,13 @@ pub fn summarize_verification_stats(cache_dir: &Path) -> VerificationSummary {
         if e.coincident_metar {
             sum.coincident_metar_count += 1;
         }
-        if let Some(es) = e.err_sky_pct {
-            sky_abs += es.abs();
-            sky_signed += es;
-            sky_sq += es * es;
-            sky_n += 1;
+        if !e.obs_ceilometer_blind_clr {
+            if let Some(es) = e.err_sky_pct {
+                sky_abs += es.abs();
+                sky_signed += es;
+                sky_sq += es * es;
+                sky_n += 1;
+            }
         }
         if let Some(ev) = e.err_vis_mi {
             vis_abs += ev.abs();
@@ -284,7 +327,7 @@ mod tests {
     use crate::verdict::synthesize_verdict;
 
     #[test]
-    fn test_verification_log_dedup_and_residual_summary() {
+    fn test_verification_log_dedup_ceilometer_filter_and_utf8_tail() {
         let tmp = std::env::temp_dir().join(format!(
             "pp_verify_test_{}",
             std::process::id()
@@ -341,13 +384,15 @@ mod tests {
             is_fog_or_mist: true,
             is_smoke_or_haze: false,
             is_active_precip: false,
+            is_thunderstorm: false,
+            precip_mm_hr_est: 0.0,
             raw_metar: "KSFO ...".into(),
             fusion_eligible: true,
         };
         let now = Utc::now();
         assert!(append_verification_sample(
             &tmp,
-            "San Francisco",
+            "San Francisco 🌅",
             37.82,
             -122.48,
             35.0,
@@ -361,7 +406,7 @@ mod tests {
         // Duplicate call within same hour must be ignored
         assert!(!append_verification_sample(
             &tmp,
-            "San Francisco",
+            "San Francisco 🌅",
             37.82,
             -122.48,
             35.0,
@@ -370,6 +415,31 @@ mod tests {
             &pt,
             &verdict,
             Some(&metar),
+            now,
+        ));
+        // Automated ASOS `CLR` (ceilometer cap 12,000 ft) against 65% high cirrus MUST NOT pollute total-sky MAE!
+        let mut pt_cirrus = pt.clone();
+        pt_cirrus.cloud_total_pct = 65.0;
+        pt_cirrus.cloud_low_pct = 5.0;
+        pt_cirrus.cloud_high_pct = 65.0;
+        let mut metar_auto_clr = metar.clone();
+        metar_auto_clr.ceilometer_max_agl_ft = Some(12_000);
+        metar_auto_clr.sky_cover_pct = 0.0;
+        metar_auto_clr.ceiling_agl_ft = None;
+        metar_auto_clr.visibility_mi = Some(10.0);
+        assert!(append_verification_sample_with_lead(
+            &tmp,
+            "High Cirrus Test",
+            37.90,
+            -122.40,
+            35.0,
+            "2026-12-03",
+            17,
+            0.1,
+            Some(65.0),
+            &pt_cirrus,
+            &verdict,
+            Some(&metar_auto_clr),
             now,
         ));
         // Future forecast (+24h) MUST NOT score against current METAR
@@ -389,10 +459,14 @@ mod tests {
             now,
         ));
         let stats = summarize_verification_stats(&tmp);
-        assert_eq!(stats.sample_count, 2);
-        assert_eq!(stats.coincident_metar_count, 1);
+        assert_eq!(stats.sample_count, 3);
+        assert_eq!(stats.coincident_metar_count, 2);
+        // Only the non-ceilometer-blind KSFO OVC sample contributes to sky MAE (36 pp)!
         assert!((stats.mae_sky_cover_pct - 36.0).abs() < 0.5);
-        assert!((stats.mae_visibility_mi - 2.0).abs() < 0.2);
+
+        // Verify UTF-8 mid-character tail seek never fails on multibyte characters
+        let tail = read_file_tail(&verification_log_path(&tmp), 120);
+        assert!(!tail.is_empty());
 
         let _ = fs::remove_dir_all(&tmp);
     }

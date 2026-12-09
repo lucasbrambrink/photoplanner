@@ -19,6 +19,7 @@ use std::path::Path;
 #[derive(Debug, Clone, Copy)]
 pub struct RaobStation {
     pub id: &'static str,
+    pub spc_id: &'static str,
     pub wmo_id: &'static str,
     pub name: &'static str,
     pub lat: f64,
@@ -27,50 +28,89 @@ pub struct RaobStation {
     pub is_coastal: bool,
 }
 
-/// Comprehensive CONUS + Alaska + Hawaii NWS radiosonde network.
+/// Comprehensive CONUS + Alaska + Hawaii active NWS radiosonde network (closed KCHH removed).
 pub const RAOB_STATIONS: &[RaobStation] = &[
     // Pacific Coast & West
-    RaobStation { id: "KOAK", wmo_id: "72493", name: "Oakland, CA", lat: 37.73, lon: -122.22, elev_m: 3.0, is_coastal: true },
-    RaobStation { id: "KVBG", wmo_id: "72393", name: "Vandenberg, CA", lat: 34.75, lon: -120.57, elev_m: 100.0, is_coastal: true },
-    RaobStation { id: "KNKX", wmo_id: "72293", name: "San Diego Miramar, CA", lat: 32.85, lon: -117.12, elev_m: 134.0, is_coastal: true },
-    RaobStation { id: "KMFR", wmo_id: "72597", name: "Medford, OR", lat: 42.37, lon: -122.87, elev_m: 405.0, is_coastal: false },
-    RaobStation { id: "KSLE", wmo_id: "72694", name: "Salem, OR", lat: 44.91, lon: -123.00, elev_m: 61.0, is_coastal: true },
-    RaobStation { id: "KUIL", wmo_id: "72797", name: "Quillayute, WA", lat: 47.95, lon: -124.55, elev_m: 62.0, is_coastal: true },
-    RaobStation { id: "KOTX", wmo_id: "72786", name: "Spokane, WA", lat: 47.68, lon: -117.63, elev_m: 728.0, is_coastal: false },
+    RaobStation { id: "KOAK", spc_id: "OAK", wmo_id: "72493", name: "Oakland, CA", lat: 37.73, lon: -122.22, elev_m: 3.0, is_coastal: true },
+    RaobStation { id: "KVBG", spc_id: "VBG", wmo_id: "72393", name: "Vandenberg, CA", lat: 34.75, lon: -120.57, elev_m: 100.0, is_coastal: true },
+    RaobStation { id: "KNKX", spc_id: "NKX", wmo_id: "72293", name: "San Diego Miramar, CA", lat: 32.85, lon: -117.12, elev_m: 134.0, is_coastal: true },
+    RaobStation { id: "KMFR", spc_id: "MFR", wmo_id: "72597", name: "Medford, OR", lat: 42.37, lon: -122.87, elev_m: 405.0, is_coastal: false },
+    RaobStation { id: "KSLE", spc_id: "SLE", wmo_id: "72694", name: "Salem, OR", lat: 44.91, lon: -123.00, elev_m: 61.0, is_coastal: true },
+    RaobStation { id: "KUIL", spc_id: "UIL", wmo_id: "72797", name: "Quillayute, WA", lat: 47.95, lon: -124.55, elev_m: 62.0, is_coastal: true },
+    RaobStation { id: "KOTX", spc_id: "OTX", wmo_id: "72786", name: "Spokane, WA", lat: 47.68, lon: -117.63, elev_m: 728.0, is_coastal: false },
     // Sierra / Intermountain / Rockies / Southwest
-    RaobStation { id: "KREV", wmo_id: "72489", name: "Reno, NV", lat: 39.57, lon: -119.80, elev_m: 1515.0, is_coastal: false },
-    RaobStation { id: "KVEF", wmo_id: "72388", name: "Las Vegas, NV", lat: 36.05, lon: -115.18, elev_m: 697.0, is_coastal: false },
-    RaobStation { id: "KLKN", wmo_id: "72582", name: "Elko, NV", lat: 40.87, lon: -115.73, elev_m: 1608.0, is_coastal: false },
-    RaobStation { id: "KBOI", wmo_id: "72681", name: "Boise, ID", lat: 43.57, lon: -116.22, elev_m: 874.0, is_coastal: false },
-    RaobStation { id: "KTFX", wmo_id: "72776", name: "Great Falls, MT", lat: 47.46, lon: -111.38, elev_m: 1130.0, is_coastal: false },
-    RaobStation { id: "KSLC", wmo_id: "72572", name: "Salt Lake City, UT", lat: 40.77, lon: -111.97, elev_m: 1289.0, is_coastal: false },
-    RaobStation { id: "KRIW", wmo_id: "72672", name: "Riverton, WY", lat: 43.06, lon: -108.48, elev_m: 1688.0, is_coastal: false },
-    RaobStation { id: "KGJT", wmo_id: "72476", name: "Grand Junction, CO", lat: 39.12, lon: -108.53, elev_m: 1472.0, is_coastal: false },
-    RaobStation { id: "KDNR", wmo_id: "72469", name: "Denver, CO", lat: 39.77, lon: -104.88, elev_m: 1611.0, is_coastal: false },
-    RaobStation { id: "KFGZ", wmo_id: "72376", name: "Flagstaff, AZ", lat: 35.23, lon: -111.82, elev_m: 2179.0, is_coastal: false },
-    RaobStation { id: "KTWC", wmo_id: "72274", name: "Tucson, AZ", lat: 32.23, lon: -110.95, elev_m: 751.0, is_coastal: false },
-    RaobStation { id: "KABQ", wmo_id: "72365", name: "Albuquerque, NM", lat: 35.04, lon: -106.62, elev_m: 1619.0, is_coastal: false },
-    // Plains / Midwest / East / Appalachia
-    RaobStation { id: "KRAP", wmo_id: "72662", name: "Rapid City, SD", lat: 44.07, lon: -103.21, elev_m: 1030.0, is_coastal: false },
-    RaobStation { id: "KMPX", wmo_id: "72649", name: "Chanhassen, MN", lat: 44.85, lon: -93.56, elev_m: 287.0, is_coastal: false },
-    RaobStation { id: "KDDC", wmo_id: "72451", name: "Dodge City, KS", lat: 37.77, lon: -99.97, elev_m: 790.0, is_coastal: false },
-    RaobStation { id: "KOUN", wmo_id: "72357", name: "Norman, OK", lat: 35.18, lon: -97.44, elev_m: 345.0, is_coastal: false },
-    RaobStation { id: "KBNA", wmo_id: "72327", name: "Nashville, TN", lat: 36.25, lon: -86.56, elev_m: 180.0, is_coastal: false },
-    RaobStation { id: "KRNK", wmo_id: "72318", name: "Blacksburg, VA", lat: 37.20, lon: -80.41, elev_m: 648.0, is_coastal: false },
-    RaobStation { id: "KGSO", wmo_id: "72317", name: "Greensboro, NC", lat: 36.08, lon: -79.95, elev_m: 277.0, is_coastal: false },
-    RaobStation { id: "KIAD", wmo_id: "72403", name: "Sterling, VA", lat: 38.98, lon: -77.49, elev_m: 85.0, is_coastal: false },
-    RaobStation { id: "KOKX", wmo_id: "72501", name: "Upton, NY", lat: 40.87, lon: -72.86, elev_m: 20.0, is_coastal: true },
-    RaobStation { id: "KALY", wmo_id: "72518", name: "Albany, NY", lat: 42.69, lon: -73.83, elev_m: 96.0, is_coastal: false },
-    RaobStation { id: "KGYX", wmo_id: "74389", name: "Gray, ME", lat: 43.89, lon: -70.26, elev_m: 125.0, is_coastal: true },
-    RaobStation { id: "KCAR", wmo_id: "72712", name: "Caribou, ME", lat: 46.87, lon: -68.01, elev_m: 191.0, is_coastal: false },
-    RaobStation { id: "KCHH", wmo_id: "74494", name: "Chatham, MA", lat: 41.66, lon: -69.96, elev_m: 16.0, is_coastal: true },
-    RaobStation { id: "KMFL", wmo_id: "72202", name: "Miami, FL", lat: 25.75, lon: -80.38, elev_m: 4.0, is_coastal: true },
-    // Alaska & Hawaii
-    RaobStation { id: "PANC", wmo_id: "70273", name: "Anchorage, AK", lat: 61.17, lon: -150.02, elev_m: 40.0, is_coastal: true },
-    RaobStation { id: "PAFA", wmo_id: "70261", name: "Fairbanks, AK", lat: 64.81, lon: -147.86, elev_m: 135.0, is_coastal: false },
-    RaobStation { id: "PANT", wmo_id: "70398", name: "Annette Island, AK", lat: 55.04, lon: -131.57, elev_m: 37.0, is_coastal: true },
-    RaobStation { id: "PHLI", wmo_id: "91165", name: "Lihue, HI", lat: 21.98, lon: -159.35, elev_m: 36.0, is_coastal: true },
-    RaobStation { id: "PHTO", wmo_id: "91285", name: "Hilo, HI", lat: 19.72, lon: -155.07, elev_m: 11.0, is_coastal: true },
+    RaobStation { id: "KREV", spc_id: "REV", wmo_id: "72489", name: "Reno, NV", lat: 39.57, lon: -119.80, elev_m: 1515.0, is_coastal: false },
+    RaobStation { id: "KVEF", spc_id: "VEF", wmo_id: "72388", name: "Las Vegas, NV", lat: 36.05, lon: -115.18, elev_m: 697.0, is_coastal: false },
+    RaobStation { id: "KLKN", spc_id: "LKN", wmo_id: "72582", name: "Elko, NV", lat: 40.87, lon: -115.73, elev_m: 1608.0, is_coastal: false },
+    RaobStation { id: "KBOI", spc_id: "BOI", wmo_id: "72681", name: "Boise, ID", lat: 43.57, lon: -116.22, elev_m: 874.0, is_coastal: false },
+    RaobStation { id: "KTFX", spc_id: "TFX", wmo_id: "72776", name: "Great Falls, MT", lat: 47.46, lon: -111.38, elev_m: 1130.0, is_coastal: false },
+    RaobStation { id: "KGGW", spc_id: "GGW", wmo_id: "72768", name: "Glasgow, MT", lat: 48.21, lon: -106.62, elev_m: 700.0, is_coastal: false },
+    RaobStation { id: "KSLC", spc_id: "SLC", wmo_id: "72572", name: "Salt Lake City, UT", lat: 40.77, lon: -111.97, elev_m: 1289.0, is_coastal: false },
+    RaobStation { id: "KRIW", spc_id: "RIW", wmo_id: "72672", name: "Riverton, WY", lat: 43.06, lon: -108.48, elev_m: 1688.0, is_coastal: false },
+    RaobStation { id: "KGJT", spc_id: "GJT", wmo_id: "72476", name: "Grand Junction, CO", lat: 39.12, lon: -108.53, elev_m: 1472.0, is_coastal: false },
+    RaobStation { id: "KDNR", spc_id: "DNR", wmo_id: "72469", name: "Denver, CO", lat: 39.77, lon: -104.88, elev_m: 1611.0, is_coastal: false },
+    RaobStation { id: "KFGZ", spc_id: "FGZ", wmo_id: "72376", name: "Flagstaff, AZ", lat: 35.23, lon: -111.82, elev_m: 2179.0, is_coastal: false },
+    RaobStation { id: "KTWC", spc_id: "TWC", wmo_id: "72274", name: "Tucson, AZ", lat: 32.23, lon: -110.95, elev_m: 751.0, is_coastal: false },
+    RaobStation { id: "KABQ", spc_id: "ABQ", wmo_id: "72365", name: "Albuquerque, NM", lat: 35.04, lon: -106.62, elev_m: 1619.0, is_coastal: false },
+    RaobStation { id: "KEPZ", spc_id: "EPZ", wmo_id: "72364", name: "Santa Teresa, NM", lat: 31.87, lon: -106.70, elev_m: 1252.0, is_coastal: false },
+    // Plains / Central / Gulf
+    RaobStation { id: "KBIS", spc_id: "BIS", wmo_id: "72764", name: "Bismarck, ND", lat: 46.77, lon: -100.76, elev_m: 506.0, is_coastal: false },
+    RaobStation { id: "KABR", spc_id: "ABR", wmo_id: "72659", name: "Aberdeen, SD", lat: 45.45, lon: -98.41, elev_m: 397.0, is_coastal: false },
+    RaobStation { id: "KUNR", spc_id: "UNR", wmo_id: "72662", name: "Rapid City, SD", lat: 44.07, lon: -103.21, elev_m: 1030.0, is_coastal: false },
+    RaobStation { id: "KLBF", spc_id: "LBF", wmo_id: "72562", name: "North Platte, NE", lat: 41.13, lon: -100.68, elev_m: 847.0, is_coastal: false },
+    RaobStation { id: "KOAX", spc_id: "OAX", wmo_id: "72558", name: "Omaha Valley, NE", lat: 41.32, lon: -96.37, elev_m: 350.0, is_coastal: false },
+    RaobStation { id: "KMPX", spc_id: "MPX", wmo_id: "72649", name: "Chanhassen, MN", lat: 44.85, lon: -93.56, elev_m: 287.0, is_coastal: false },
+    RaobStation { id: "KINL", spc_id: "INL", wmo_id: "72747", name: "International Falls, MN", lat: 48.57, lon: -93.38, elev_m: 361.0, is_coastal: false },
+    RaobStation { id: "KGRB", spc_id: "GRB", wmo_id: "72645", name: "Green Bay, WI", lat: 44.49, lon: -88.13, elev_m: 214.0, is_coastal: false },
+    RaobStation { id: "KDVN", spc_id: "DVN", wmo_id: "74455", name: "Davenport, IA", lat: 41.61, lon: -90.58, elev_m: 229.0, is_coastal: false },
+    RaobStation { id: "KILX", spc_id: "ILX", wmo_id: "74560", name: "Lincoln, IL", lat: 40.15, lon: -89.34, elev_m: 178.0, is_coastal: false },
+    RaobStation { id: "KDDC", spc_id: "DDC", wmo_id: "72451", name: "Dodge City, KS", lat: 37.77, lon: -99.97, elev_m: 790.0, is_coastal: false },
+    RaobStation { id: "KTOP", spc_id: "TOP", wmo_id: "72456", name: "Topeka, KS", lat: 39.07, lon: -95.63, elev_m: 268.0, is_coastal: false },
+    RaobStation { id: "KSGF", spc_id: "SGF", wmo_id: "72440", name: "Springfield, MO", lat: 37.23, lon: -93.40, elev_m: 390.0, is_coastal: false },
+    RaobStation { id: "KOUN", spc_id: "OUN", wmo_id: "72357", name: "Norman, OK", lat: 35.18, lon: -97.44, elev_m: 345.0, is_coastal: false },
+    RaobStation { id: "KAMA", spc_id: "AMA", wmo_id: "72363", name: "Amarillo, TX", lat: 35.23, lon: -101.70, elev_m: 1099.0, is_coastal: false },
+    RaobStation { id: "KMAF", spc_id: "MAF", wmo_id: "72265", name: "Midland, TX", lat: 31.94, lon: -102.19, elev_m: 873.0, is_coastal: false },
+    RaobStation { id: "KFWD", spc_id: "FWD", wmo_id: "72249", name: "Fort Worth, TX", lat: 32.83, lon: -97.30, elev_m: 196.0, is_coastal: false },
+    RaobStation { id: "KDRT", spc_id: "DRT", wmo_id: "72261", name: "Del Rio, TX", lat: 29.37, lon: -100.92, elev_m: 313.0, is_coastal: false },
+    RaobStation { id: "KCRP", spc_id: "CRP", wmo_id: "72251", name: "Corpus Christi, TX", lat: 27.77, lon: -97.50, elev_m: 14.0, is_coastal: true },
+    RaobStation { id: "KBRO", spc_id: "BRO", wmo_id: "72250", name: "Brownsville, TX", lat: 25.91, lon: -97.42, elev_m: 7.0, is_coastal: true },
+    RaobStation { id: "KLZK", spc_id: "LZK", wmo_id: "72340", name: "Little Rock, AR", lat: 34.84, lon: -92.26, elev_m: 172.0, is_coastal: false },
+    RaobStation { id: "KSHV", spc_id: "SHV", wmo_id: "72248", name: "Shreveport, LA", lat: 32.45, lon: -93.84, elev_m: 84.0, is_coastal: false },
+    RaobStation { id: "KLCH", spc_id: "LCH", wmo_id: "72240", name: "Lake Charles, LA", lat: 30.12, lon: -93.22, elev_m: 5.0, is_coastal: true },
+    RaobStation { id: "KLIX", spc_id: "LIX", wmo_id: "72233", name: "Slidell, LA", lat: 30.34, lon: -89.82, elev_m: 9.0, is_coastal: true },
+    // Midwest / Southeast / Appalachia / East Coast
+    RaobStation { id: "KDTX", spc_id: "DTX", wmo_id: "72632", name: "Detroit White Lake, MI", lat: 42.70, lon: -83.47, elev_m: 329.0, is_coastal: false },
+    RaobStation { id: "KAPX", spc_id: "APX", wmo_id: "72634", name: "Gaylord, MI", lat: 44.91, lon: -84.72, elev_m: 446.0, is_coastal: false },
+    RaobStation { id: "KILN", spc_id: "ILN", wmo_id: "72426", name: "Wilmington, OH", lat: 39.42, lon: -83.82, elev_m: 317.0, is_coastal: false },
+    RaobStation { id: "KPIT", spc_id: "PIT", wmo_id: "72520", name: "Pittsburgh, PA", lat: 40.53, lon: -80.22, elev_m: 359.0, is_coastal: false },
+    RaobStation { id: "KBUF", spc_id: "BUF", wmo_id: "72528", name: "Buffalo, NY", lat: 42.94, lon: -78.73, elev_m: 218.0, is_coastal: false },
+    RaobStation { id: "KBNA", spc_id: "BNA", wmo_id: "72327", name: "Nashville, TN", lat: 36.25, lon: -86.56, elev_m: 180.0, is_coastal: false },
+    RaobStation { id: "KBMX", spc_id: "BMX", wmo_id: "72230", name: "Birmingham, AL", lat: 33.17, lon: -86.77, elev_m: 178.0, is_coastal: false },
+    RaobStation { id: "KFFC", spc_id: "FFC", wmo_id: "72215", name: "Peachtree City, GA", lat: 33.36, lon: -84.57, elev_m: 246.0, is_coastal: false },
+    RaobStation { id: "KRNK", spc_id: "RNK", wmo_id: "72318", name: "Blacksburg, VA", lat: 37.20, lon: -80.41, elev_m: 648.0, is_coastal: false },
+    RaobStation { id: "KGSO", spc_id: "GSO", wmo_id: "72317", name: "Greensboro, NC", lat: 36.08, lon: -79.95, elev_m: 277.0, is_coastal: false },
+    RaobStation { id: "KMHX", spc_id: "MHX", wmo_id: "72305", name: "Morehead City, NC", lat: 34.78, lon: -76.88, elev_m: 11.0, is_coastal: true },
+    RaobStation { id: "KCHS", spc_id: "CHS", wmo_id: "72208", name: "Charleston, SC", lat: 32.90, lon: -80.04, elev_m: 15.0, is_coastal: true },
+    RaobStation { id: "KJAX", spc_id: "JAX", wmo_id: "72206", name: "Jacksonville, FL", lat: 30.48, lon: -81.70, elev_m: 10.0, is_coastal: true },
+    RaobStation { id: "KTBW", spc_id: "TBW", wmo_id: "72210", name: "Tampa Ruskin, FL", lat: 27.70, lon: -82.40, elev_m: 13.0, is_coastal: true },
+    RaobStation { id: "KMFL", spc_id: "MFL", wmo_id: "72202", name: "Miami, FL", lat: 25.75, lon: -80.38, elev_m: 4.0, is_coastal: true },
+    RaobStation { id: "KEYW", spc_id: "EYW", wmo_id: "72201", name: "Key West, FL", lat: 24.55, lon: -81.79, elev_m: 6.0, is_coastal: true },
+    RaobStation { id: "KIAD", spc_id: "IAD", wmo_id: "72403", name: "Sterling, VA", lat: 38.98, lon: -77.49, elev_m: 85.0, is_coastal: false },
+    RaobStation { id: "KWAL", spc_id: "WAL", wmo_id: "72402", name: "Wallops Island, VA", lat: 37.93, lon: -75.48, elev_m: 13.0, is_coastal: true },
+    RaobStation { id: "KOKX", spc_id: "OKX", wmo_id: "72501", name: "Upton, NY", lat: 40.87, lon: -72.86, elev_m: 20.0, is_coastal: true },
+    RaobStation { id: "KALY", spc_id: "ALY", wmo_id: "72518", name: "Albany, NY", lat: 42.69, lon: -73.83, elev_m: 96.0, is_coastal: false },
+    RaobStation { id: "KGYX", spc_id: "GYX", wmo_id: "74389", name: "Gray, ME", lat: 43.89, lon: -70.26, elev_m: 125.0, is_coastal: true },
+    RaobStation { id: "KCAR", spc_id: "CAR", wmo_id: "72712", name: "Caribou, ME", lat: 46.87, lon: -68.01, elev_m: 191.0, is_coastal: false },
+    // Alaska & Hawaii (exact SPC 4-letter/3-letter station codes)
+    RaobStation { id: "PANC", spc_id: "PANC", wmo_id: "70273", name: "Anchorage, AK", lat: 61.17, lon: -150.02, elev_m: 40.0, is_coastal: true },
+    RaobStation { id: "PAFA", spc_id: "PAFA", wmo_id: "70261", name: "Fairbanks, AK", lat: 64.81, lon: -147.86, elev_m: 135.0, is_coastal: false },
+    RaobStation { id: "PANT", spc_id: "PANT", wmo_id: "70398", name: "Annette Island, AK", lat: 55.04, lon: -131.57, elev_m: 37.0, is_coastal: true },
+    RaobStation { id: "PAYA", spc_id: "PAYA", wmo_id: "70361", name: "Yakutat, AK", lat: 59.51, lon: -139.67, elev_m: 12.0, is_coastal: true },
+    RaobStation { id: "PADQ", spc_id: "PADQ", wmo_id: "70350", name: "Kodiak, AK", lat: 57.75, lon: -152.49, elev_m: 24.0, is_coastal: true },
+    RaobStation { id: "PAOM", spc_id: "PAOM", wmo_id: "70200", name: "Nome, AK", lat: 64.51, lon: -165.44, elev_m: 6.0, is_coastal: true },
+    RaobStation { id: "PABR", spc_id: "PABR", wmo_id: "70026", name: "Utqiagvik, AK", lat: 71.29, lon: -156.78, elev_m: 12.0, is_coastal: true },
+    RaobStation { id: "PHLI", spc_id: "PHLI", wmo_id: "91165", name: "Lihue, HI", lat: 21.98, lon: -159.35, elev_m: 36.0, is_coastal: true },
+    RaobStation { id: "PHTO", spc_id: "PHTO", wmo_id: "91285", name: "Hilo, HI", lat: 19.72, lon: -155.07, elev_m: 11.0, is_coastal: true },
 ];
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -91,15 +131,23 @@ pub struct RaobSounding {
     pub station_elev_m: f32,
     pub valid_utc: String,
     pub age_hours: f32,
-    /// Measured marine / subsidence inversion base ASL (`m`), excluding shallow radiative skin layers.
+    /// Measured marine / subsidence inversion base ASL (`m`) — where coastal stratus actually tops out.
     pub inversion_base_asl_m: Option<f32>,
     /// Measured marine / subsidence inversion top ASL (`m`).
     pub inversion_top_asl_m: Option<f32>,
     /// Measured inversion temperature rise (`K`).
     pub inversion_strength_k: f32,
-    /// Measured 700 hPa / 500 hPa steering wind vector `(u_east_ms, v_north_ms)`.
+    /// `true` when the detected inversion shows a moist boundary layer (`T - Td <= 3.5 °C`) capped
+    /// by significantly drier free-tropospheric air aloft (true cloud-sea marine/valley lid, not dry subsidence).
+    #[serde(default)]
+    pub is_moist_capping_inversion: bool,
+    /// Measured 850 / 700 / 500 / 300 hPa steering wind vectors `(u_east_ms, v_north_ms)`.
+    #[serde(default)]
+    pub steering_wind_850_ms: Option<(f32, f32)>,
     pub steering_wind_700_ms: Option<(f32, f32)>,
     pub steering_wind_500_ms: Option<(f32, f32)>,
+    #[serde(default)]
+    pub steering_wind_300_ms: Option<(f32, f32)>,
     pub levels: Vec<RaobLevel>,
 }
 
@@ -169,17 +217,19 @@ pub fn latest_available_raob_cycle(reference_utc: DateTime<Utc>) -> DateTime<Utc
 use chrono::Datelike;
 
 /// Extracts the strongest real boundary-layer/subsidence thermal inversion (`<= 4200 m ASL`),
-/// filtering out shallow nighttime surface radiative skin inversions (`agl_base < 35 m && dT < 2.2 K`).
-pub fn detect_inversion_from_levels(
+/// filtering out shallow nighttime surface radiative skin inversions (`agl_base < 35 m && dT < 2.2 K`),
+/// and checks whether the inversion exhibits a moist capping signature (cloud-sea lid).
+pub fn detect_inversion_from_levels_detailed(
     levels: &[RaobLevel],
     station_elev_m: f32,
-) -> (Option<f32>, Option<f32>, f32) {
+) -> (Option<f32>, Option<f32>, f32, bool) {
     if levels.len() < 3 {
-        return (None, None, 0.0);
+        return (None, None, 0.0, false);
     }
     let mut best_base: Option<f32> = None;
     let mut best_top: Option<f32> = None;
     let mut best_dt = 0.0_f32;
+    let mut best_moist_cap = false;
 
     let mut i = 0usize;
     while i + 1 < levels.len() {
@@ -188,11 +238,13 @@ pub fn detect_inversion_from_levels(
             break;
         }
         if levels[i + 1].temp_c > levels[i].temp_c {
+            let base_idx = i;
             let base_z = z0;
             let base_t = levels[i].temp_c;
             let mut j = i + 1;
             let mut max_t = levels[j].temp_c;
             let mut top_z = levels[j].alt_asl_m;
+            let mut top_idx = j;
             while j + 1 < levels.len()
                 && levels[j + 1].alt_asl_m <= 4500.0
                 && levels[j + 1].temp_c >= levels[j].temp_c - 0.15
@@ -201,25 +253,70 @@ pub fn detect_inversion_from_levels(
                 if levels[j].temp_c > max_t {
                     max_t = levels[j].temp_c;
                     top_z = levels[j].alt_asl_m;
+                    top_idx = j;
                 }
             }
             let dt = max_t - base_t;
             let agl_base = (base_z - station_elev_m).max(0.0);
             let is_shallow_skin = agl_base < 35.0 && dt < 2.2;
-            if !is_shallow_skin && dt >= 0.8 && dt > best_dt {
-                best_dt = dt;
-                best_base = Some(base_z);
-                best_top = Some(top_z);
+            if !is_shallow_skin && dt >= 0.8 {
+                // Check for moist capping signature: high humidity (T - Td <= 3.5 C) at/just below
+                // inversion base AND drying jump across/above the lid (T - Td increases by >= 3 C or >= 5 C aloft)
+                let min_dd_below = levels[base_idx.saturating_sub(2)..=base_idx]
+                    .iter()
+                    .filter_map(|l| l.dewpoint_c.map(|td| (l.temp_c - td).max(0.0)))
+                    .fold(f32::INFINITY, f32::min);
+                let max_dd_above = levels[top_idx..=(top_idx + 2).min(levels.len() - 1)]
+                    .iter()
+                    .filter_map(|l| l.dewpoint_c.map(|td| (l.temp_c - td).max(0.0)))
+                    .fold(0.0_f32, f32::max);
+                let is_moist_cap = min_dd_below <= 3.5
+                    && (max_dd_above >= min_dd_below + 3.0 || max_dd_above >= 5.0);
+                // Prefer moist-capped inversions slightly over dry aloft subsidence inversions
+                let eff_score = dt + if is_moist_cap { 1.5 } else { 0.0 };
+                let best_score = best_dt + if best_moist_cap { 1.5 } else { 0.0 };
+                if eff_score > best_score {
+                    best_dt = dt;
+                    best_base = Some(base_z);
+                    best_top = Some(top_z);
+                    best_moist_cap = is_moist_cap;
+                }
             }
             i = j;
         } else {
             i += 1;
         }
     }
-    (best_base, best_top, best_dt)
+    (best_base, best_top, best_dt, best_moist_cap)
 }
 
-/// Parses IEM/NOAA RAOB JSON (`profiles[0].profile`) cleanly without fabricating missing dewpoints.
+/// Backward-compatible wrapper returning `(inversion_base_asl_m, inversion_top_asl_m, strength_k)`.
+pub fn detect_inversion_from_levels(
+    levels: &[RaobLevel],
+    station_elev_m: f32,
+) -> (Option<f32>, Option<f32>, f32) {
+    let (b, t, dt, _) = detect_inversion_from_levels_detailed(levels, station_elev_m);
+    (b, t, dt)
+}
+
+fn find_wind_near(levels: &[RaobLevel], target_hpa: f32) -> Option<(f32, f32)> {
+    levels
+        .iter()
+        .filter_map(|l| {
+            let (u, vw) = (l.wind_east_ms?, l.wind_north_ms?);
+            let dp = (l.pressure_hpa - target_hpa).abs();
+            if dp <= 35.0 {
+                Some((dp, (u, vw)))
+            } else {
+                None
+            }
+        })
+        .min_by(|a, b| a.0.total_cmp(&b.0))
+        .map(|(_, uv)| uv)
+}
+
+/// Parses IEM/NOAA RAOB JSON (`profiles[0].profile`) cleanly without fabricating missing dewpoints
+/// or aborting the entire sounding when an individual wind-only level has a `null` temperature!
 pub fn parse_raob_json(
     v: &serde_json::Value,
     st: RaobStation,
@@ -232,18 +329,27 @@ pub fn parse_raob_json(
     let rows = first.get("profile")?.as_array()?;
     let mut levels = Vec::with_capacity(rows.len());
     for row in rows {
-        let p = row.get("pres").and_then(|x| x.as_f64())? as f32;
-        let z = row.get("hght").and_then(|x| x.as_f64())? as f32;
-        let t = row.get("tmpc").and_then(|x| x.as_f64())? as f32;
-        if !p.is_finite() || !z.is_finite() || !t.is_finite() {
+        let (Some(p_f), Some(z_f), Some(t_f)) = (
+            row.get("pres").and_then(|x| x.as_f64()),
+            row.get("hght").and_then(|x| x.as_f64()),
+            row.get("tmpc").and_then(|x| x.as_f64()),
+        ) else {
+            continue;
+        };
+        let (p, z, t) = (p_f as f32, z_f as f32, t_f as f32);
+        if !p.is_finite() || !z.is_finite() || !t.is_finite() || p <= 0.0 || t < -120.0 || t > 70.0 {
             continue;
         }
-        let td = row.get("dwpc").and_then(|x| x.as_f64()).map(|x| x as f32);
+        let td = row
+            .get("dwpc")
+            .and_then(|x| x.as_f64())
+            .map(|x| x as f32)
+            .filter(|d| d.is_finite() && *d > -120.0 && *d <= t + 0.5);
         let (u, v_w) = match (
             row.get("sknt").and_then(|x| x.as_f64()),
             row.get("drct").and_then(|x| x.as_f64()),
         ) {
-            (Some(kts), Some(dir_deg)) if kts.is_finite() && dir_deg.is_finite() => {
+            (Some(kts), Some(dir_deg)) if kts.is_finite() && dir_deg.is_finite() && kts >= 0.0 => {
                 let spd = kts * 0.514444;
                 let rad = dir_deg.to_radians();
                 // Meteorological wind direction is "from": eastward = -spd * sin(dir), northward = -spd * cos(dir)
@@ -265,23 +371,8 @@ pub fn parse_raob_json(
     }
     levels.sort_by(|a, b| a.alt_asl_m.total_cmp(&b.alt_asl_m));
 
-    let (inv_base, inv_top, inv_dt) = detect_inversion_from_levels(&levels, st.elev_m);
-
-    let find_wind_near = |target_hpa: f32| -> Option<(f32, f32)> {
-        levels
-            .iter()
-            .filter_map(|l| {
-                let (u, vw) = (l.wind_east_ms?, l.wind_north_ms?);
-                let dp = (l.pressure_hpa - target_hpa).abs();
-                if dp <= 35.0 {
-                    Some((dp, (u, vw)))
-                } else {
-                    None
-                }
-            })
-            .min_by(|a, b| a.0.total_cmp(&b.0))
-            .map(|(_, uv)| uv)
-    };
+    let (inv_base, inv_top, inv_dt, is_moist_cap) =
+        detect_inversion_from_levels_detailed(&levels, st.elev_m);
 
     let age_h = ((ref_utc - valid_utc).num_minutes().max(0) as f32) / 60.0;
     Some(RaobSounding {
@@ -294,15 +385,18 @@ pub fn parse_raob_json(
         inversion_base_asl_m: inv_base,
         inversion_top_asl_m: inv_top,
         inversion_strength_k: inv_dt,
-        steering_wind_700_ms: find_wind_near(700.0),
-        steering_wind_500_ms: find_wind_near(500.0),
+        is_moist_capping_inversion: is_moist_cap,
+        steering_wind_850_ms: find_wind_near(&levels, 850.0),
+        steering_wind_700_ms: find_wind_near(&levels, 700.0),
+        steering_wind_500_ms: find_wind_near(&levels, 500.0),
+        steering_wind_300_ms: find_wind_near(&levels, 300.0),
         levels,
     })
 }
 
 /// Fetches the latest operationally available RAOB sounding for `(lat, lon)` (cached 3 hours).
-/// Uses NOAA-origin public-domain NWS radiosonde profiles (disabled automatically if >380 km away
-/// or outside the NWS network).
+/// Uses NOAA SPC observed upper-air text (US Public Domain) first so commercial mode & non-commercial
+/// mode share the same authoritative NOAA feed, with IEM JSON fallback in non-commercial mode.
 pub fn fetch_nearest_raob(
     lat: f64,
     lon: f64,
@@ -311,29 +405,37 @@ pub fn fetch_nearest_raob(
     cache_dir: &Path,
 ) -> Option<RaobSounding> {
     let (st, dist_km) = select_best_raob_station(lat, lon, is_coastal_query, 380.0)?;
-    let cycle_utc = latest_available_raob_cycle(reference_utc);
+    // Clamp reference_utc to Utc::now() so future-date forecasts still look up the latest real sounding
+    // (or callers should pass Utc::now() directly).
+    let obs_ref_utc = reference_utc.min(Utc::now());
+    let cycle_utc = latest_available_raob_cycle(obs_ref_utc);
     let ts_key = cycle_utc.format("%Y%m%d%H").to_string();
-    let cache_key = format!("raob_v1_{}_{}", st.id, ts_key);
+    let cache_key = format!("raob_v2_{}_{}", st.id, ts_key);
 
     if let Some(cached) = cache::get_json::<RaobSounding>(cache_dir, &cache_key, 10_800) {
         return Some(cached);
     }
 
-    // Try NOAA/IEM JSON endpoint (note: in strict commercial mode, skip IEM and try NOAA IGRA/SPC)
     let ts_iso = cycle_utc.format("%Y-%m-%dT%H:%M:%SZ").to_string();
-    let urls: Vec<String> = if cache::is_commercial_mode() {
-        // NOAA SPC observed upper-air text/JSON mirror is US public domain
-        vec![format!(
+    let mut urls: Vec<String> = vec![format!(
+        "https://www.spc.noaa.gov/exper/soundings/{}_OBS/{}.txt",
+        cycle_utc.format("%y%m%d%H"),
+        st.spc_id
+    )];
+    // Also try 3-letter suffix for AK/HI if 4-letter fails on SPC
+    if st.spc_id.len() == 4 {
+        urls.push(format!(
             "https://www.spc.noaa.gov/exper/soundings/{}_OBS/{}.txt",
             cycle_utc.format("%y%m%d%H"),
-            &st.id[1..] // 3-letter station ID (e.g. OAK)
-        )]
-    } else {
-        vec![format!(
+            &st.spc_id[1..]
+        ));
+    }
+    if !cache::is_commercial_mode() {
+        urls.push(format!(
             "https://mesonet.agron.iastate.edu/json/raob.py?station={}&ts={}",
             st.id, ts_iso
-        )]
-    };
+        ));
+    }
 
     let agent = cache::http_client();
     for url in urls {
@@ -346,14 +448,14 @@ pub fn fetch_nearest_raob(
         if url.ends_with(".txt") {
             if let Ok(text) = std::str::from_utf8(&bytes) {
                 if let Some(sounding) =
-                    parse_spc_raob_txt(text, st, dist_km, cycle_utc, reference_utc)
+                    parse_spc_raob_txt(text, st, dist_km, cycle_utc, obs_ref_utc)
                 {
                     cache::put_json(cache_dir, &cache_key, &sounding);
                     return Some(sounding);
                 }
             }
         } else if let Ok(v) = serde_json::from_slice::<serde_json::Value>(&bytes) {
-            if let Some(sounding) = parse_raob_json(&v, st, dist_km, cycle_utc, reference_utc) {
+            if let Some(sounding) = parse_raob_json(&v, st, dist_km, cycle_utc, obs_ref_utc) {
                 cache::put_json(cache_dir, &cache_key, &sounding);
                 return Some(sounding);
             }
@@ -362,7 +464,8 @@ pub fn fetch_nearest_raob(
     None
 }
 
-/// Parses NOAA SPC public-domain `%RAW%` upper-air sounding text (`PRES, HGHT, TEMP, DWPT, WDIR, WSPD`).
+/// Parses NOAA SPC public-domain `%RAW%` upper-air sounding text (`PRES, HGHT, TEMP, DWPT, WDIR, WSPD`),
+/// skipping individual malformed/missing rows rather than aborting the entire sounding.
 pub fn parse_spc_raob_txt(
     text: &str,
     st: RaobStation,
@@ -388,16 +491,27 @@ pub fn parse_spc_raob_txt(
         if cols.len() < 6 {
             continue;
         }
-        let p: f32 = cols[0].parse().ok()?;
-        let z: f32 = cols[1].parse().ok()?;
-        let tc: f32 = cols[2].parse().ok()?;
-        if p <= 0.0 || z < -500.0 || tc < -120.0 || tc > 70.0 {
+        let (Ok(p), Ok(z), Ok(tc)) = (
+            cols[0].parse::<f32>(),
+            cols[1].parse::<f32>(),
+            cols[2].parse::<f32>(),
+        ) else {
+            continue;
+        };
+        if !p.is_finite()
+            || !z.is_finite()
+            || !tc.is_finite()
+            || p <= 0.0
+            || z < -500.0
+            || tc < -120.0
+            || tc > 70.0
+        {
             continue;
         }
         let td: Option<f32> = cols[3]
             .parse::<f32>()
             .ok()
-            .filter(|&d| d > -120.0 && d <= tc + 0.5);
+            .filter(|&d| d.is_finite() && d > -120.0 && d <= tc + 0.5);
         let dir: Option<f64> = cols[4].parse::<f64>().ok().filter(|&d| (0.0..=360.0).contains(&d));
         let kts: Option<f64> = cols[5].parse::<f64>().ok().filter(|&k| (0.0..=300.0).contains(&k));
         let (u, vw) = match (kts, dir) {
@@ -421,22 +535,8 @@ pub fn parse_spc_raob_txt(
         return None;
     }
     levels.sort_by(|a, b| a.alt_asl_m.total_cmp(&b.alt_asl_m));
-    let (inv_base, inv_top, inv_dt) = detect_inversion_from_levels(&levels, st.elev_m);
-    let find_wind_near = |target_hpa: f32| -> Option<(f32, f32)> {
-        levels
-            .iter()
-            .filter_map(|l| {
-                let (u, vw) = (l.wind_east_ms?, l.wind_north_ms?);
-                let dp = (l.pressure_hpa - target_hpa).abs();
-                if dp <= 35.0 {
-                    Some((dp, (u, vw)))
-                } else {
-                    None
-                }
-            })
-            .min_by(|a, b| a.0.total_cmp(&b.0))
-            .map(|(_, uv)| uv)
-    };
+    let (inv_base, inv_top, inv_dt, is_moist_cap) =
+        detect_inversion_from_levels_detailed(&levels, st.elev_m);
     let age_h = ((ref_utc - valid_utc).num_minutes().max(0) as f32) / 60.0;
     Some(RaobSounding {
         station_id: st.id.to_string(),
@@ -448,8 +548,11 @@ pub fn parse_spc_raob_txt(
         inversion_base_asl_m: inv_base,
         inversion_top_asl_m: inv_top,
         inversion_strength_k: inv_dt,
-        steering_wind_700_ms: find_wind_near(700.0),
-        steering_wind_500_ms: find_wind_near(500.0),
+        is_moist_capping_inversion: is_moist_cap,
+        steering_wind_850_ms: find_wind_near(&levels, 850.0),
+        steering_wind_700_ms: find_wind_near(&levels, 700.0),
+        steering_wind_500_ms: find_wind_near(&levels, 500.0),
+        steering_wind_300_ms: find_wind_near(&levels, 300.0),
         levels,
     })
 }

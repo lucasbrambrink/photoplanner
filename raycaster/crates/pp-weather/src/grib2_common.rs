@@ -112,6 +112,7 @@ pub fn unpack_bits_u64(data: &[u8], bit_offset: usize, width: usize) -> u64 {
 #[derive(Debug, Clone)]
 pub enum GridProjection {
     /// Template 3.0 Regular Latitude/Longitude (GFS, GEFS, ECMWF IFS/AIFS, ICON-Global)
+    /// Template 3.0 Regular Lat/Lon (GFS, GEFS, ECMWF IFS/AIFS)
     LatLon {
         nx: usize,
         ny: usize,
@@ -123,7 +124,34 @@ pub enum GridProjection {
         dj_deg: f64,
         scan_mode: u8,
     },
-    /// Template 3.30 Lambert Conformal Conic (HRRR, NAM Nest, NBM)
+    /// Template 3.1 Rotated Lat/Lon (ECCC HRDPS 2.5 km)
+    RotatedLatLon {
+        nx: usize,
+        ny: usize,
+        lat1_deg: f64,
+        lon1_deg: f64,
+        lat2_deg: f64,
+        lon2_deg: f64,
+        di_deg: f64,
+        dj_deg: f64,
+        south_pole_lat_deg: f64,
+        south_pole_lon_deg: f64,
+        angle_rot_deg: f64,
+        scan_mode: u8,
+    },
+    /// Template 3.10 Mercator (NOAA NBM Hawaii / Puerto Rico)
+    Mercator {
+        nx: usize,
+        ny: usize,
+        lat1_deg: f64,
+        lon1_deg: f64,
+        lad_deg: f64,
+        dx_m: f64,
+        dy_m: f64,
+        earth_radius_m: f64,
+        scan_mode: u8,
+    },
+    /// Template 3.30 Lambert Conformal Conic (HRRR, NAM Nest, NBM CONUS)
     LambertConformal {
         nx: usize,
         ny: usize,
@@ -138,7 +166,7 @@ pub enum GridProjection {
         earth_radius_m: f64,
         scan_mode: u8,
     },
-    /// Template 3.20 Polar Stereographic (ECCC HRDPS / Alaska grids)
+    /// Template 3.20 Polar Stereographic (NOAA NBM Alaska / Arctic / Antarctic grids)
     PolarStereographic {
         nx: usize,
         ny: usize,
@@ -149,6 +177,7 @@ pub enum GridProjection {
         dx_m: f64,
         dy_m: f64,
         earth_radius_m: f64,
+        south_pole: bool,
         scan_mode: u8,
     },
     /// Fallback unknown projection (dimensions only)
@@ -159,9 +188,44 @@ impl GridProjection {
     pub fn shape(&self) -> (usize, usize) {
         match *self {
             Self::LatLon { nx, ny, .. }
+            | Self::RotatedLatLon { nx, ny, .. }
+            | Self::Mercator { nx, ny, .. }
             | Self::LambertConformal { nx, ny, .. }
             | Self::PolarStereographic { nx, ny, .. }
             | Self::Unknown { nx, ny } => (nx, ny),
+        }
+    }
+
+    pub fn scan_mode(&self) -> u8 {
+        match *self {
+            Self::LatLon { scan_mode, .. }
+            | Self::RotatedLatLon { scan_mode, .. }
+            | Self::Mercator { scan_mode, .. }
+            | Self::LambertConformal { scan_mode, .. }
+            | Self::PolarStereographic { scan_mode, .. } => scan_mode,
+            Self::Unknown { .. } => 0x40,
+        }
+    }
+
+    pub fn is_periodic_lon(&self) -> bool {
+        match *self {
+            Self::LatLon {
+                nx,
+                lon1_deg,
+                lon2_deg,
+                di_deg,
+                ..
+            } => {
+                let step = if di_deg > 0.0 {
+                    di_deg
+                } else if nx > 1 {
+                    ((lon2_deg - lon1_deg) / (nx - 1) as f64).abs()
+                } else {
+                    0.0
+                };
+                (nx as f64 * step) >= 359.0
+            }
+            _ => false,
         }
     }
 
@@ -182,9 +246,7 @@ impl GridProjection {
                 if nx < 2 || ny < 2 {
                     return None;
                 }
-                let lon_norm = if lon1_deg >= 0.0 && lon2_deg > 180.0 {
-                    lon_deg.rem_euclid(360.0)
-                } else if lon1_deg >= 0.0 && (lon2_deg - lon1_deg).abs() > 350.0 {
+                let lon_norm = if lon1_deg >= 0.0 && (lon2_deg > 180.0 || (lon2_deg - lon1_deg).abs() > 350.0) {
                     lon_deg.rem_euclid(360.0)
                 } else {
                     let mut l = lon_deg;
@@ -197,20 +259,12 @@ impl GridProjection {
                     l
                 };
                 let step_i = if di_deg > 0.0 {
-                    if (scan_mode & 0x80) != 0 {
-                        -di_deg
-                    } else {
-                        di_deg
-                    }
+                    if (scan_mode & 0x80) != 0 { -di_deg } else { di_deg }
                 } else {
                     (lon2_deg - lon1_deg) / (nx - 1) as f64
                 };
                 let step_j = if dj_deg > 0.0 {
-                    if (scan_mode & 0x40) != 0 {
-                        dj_deg
-                    } else {
-                        -dj_deg
-                    }
+                    if (scan_mode & 0x40) != 0 { dj_deg } else { -dj_deg }
                 } else {
                     (lat2_deg - lat1_deg) / (ny - 1) as f64
                 };
@@ -218,12 +272,94 @@ impl GridProjection {
                     return None;
                 }
                 let mut fi = (lon_norm - lon1_deg) / step_i;
-                // Wrap periodic global grids smoothly
                 if (nx as f64 * step_i.abs()) >= 359.0 {
                     fi = fi.rem_euclid(nx as f64);
                 }
                 let fj = (lat_deg - lat1_deg) / step_j;
                 Some((fi, fj))
+            }
+            Self::RotatedLatLon {
+                nx,
+                ny,
+                lat1_deg,
+                lon1_deg,
+                lat2_deg,
+                lon2_deg,
+                di_deg,
+                dj_deg,
+                south_pole_lat_deg,
+                south_pole_lon_deg,
+                angle_rot_deg,
+                scan_mode,
+            } => {
+                if nx < 2 || ny < 2 {
+                    return None;
+                }
+                // WMO Template 3.1 geographic -> rotated spherical transformation
+                let alpha = (90.0 + south_pole_lat_deg).to_radians();
+                let phi = lat_deg.to_radians();
+                let dlam = (lon_deg - south_pole_lon_deg).to_radians();
+                let sin_phi_r = (alpha.cos() * phi.sin() - alpha.sin() * phi.cos() * dlam.cos())
+                    .clamp(-1.0, 1.0);
+                let rlat = sin_phi_r.asin().to_degrees();
+                let y = phi.cos() * dlam.sin();
+                let x = alpha.sin() * phi.sin() + alpha.cos() * phi.cos() * dlam.cos();
+                let mut rlon = y.atan2(x).to_degrees() - angle_rot_deg;
+                if lon1_deg >= 0.0 && (lon2_deg > 180.0 || lon1_deg > 180.0) {
+                    rlon = rlon.rem_euclid(360.0);
+                } else {
+                    while rlon < lon1_deg - 180.0 {
+                        rlon += 360.0;
+                    }
+                    while rlon > lon1_deg + 180.0 {
+                        rlon -= 360.0;
+                    }
+                }
+                let step_i = if di_deg > 0.0 {
+                    if (scan_mode & 0x80) != 0 { -di_deg } else { di_deg }
+                } else {
+                    (lon2_deg - lon1_deg) / (nx - 1) as f64
+                };
+                let step_j = if dj_deg > 0.0 {
+                    if (scan_mode & 0x40) != 0 { dj_deg } else { -dj_deg }
+                } else {
+                    (lat2_deg - lat1_deg) / (ny - 1) as f64
+                };
+                if step_i.abs() < 1e-9 || step_j.abs() < 1e-9 {
+                    return None;
+                }
+                Some(((rlon - lon1_deg) / step_i, (rlat - lat1_deg) / step_j))
+            }
+            Self::Mercator {
+                lat1_deg,
+                lon1_deg,
+                lad_deg,
+                dx_m,
+                dy_m,
+                earth_radius_m,
+                scan_mode,
+                ..
+            } => {
+                if dx_m <= 0.0 || dy_m <= 0.0 {
+                    return None;
+                }
+                let r_l = earth_radius_m * lad_deg.to_radians().cos().max(1e-6);
+                let mut dlon = lon_deg - lon1_deg;
+                while dlon > 180.0 {
+                    dlon -= 360.0;
+                }
+                while dlon < -180.0 {
+                    dlon += 360.0;
+                }
+                let x = r_l * dlon.to_radians();
+                let merc_y = |lat_d: f64| -> f64 {
+                    let phi = lat_d.clamp(-85.0, 85.0).to_radians();
+                    r_l * (PI * 0.25 + 0.5 * phi).tan().max(1e-12).ln()
+                };
+                let y = merc_y(lat_deg) - merc_y(lat1_deg);
+                let sx = if (scan_mode & 0x80) != 0 { -dx_m } else { dx_m };
+                let sy = if (scan_mode & 0x40) != 0 { dy_m } else { -dy_m };
+                Some((x / sx, y / sy))
             }
             Self::LambertConformal {
                 lat1_deg,
@@ -234,6 +370,7 @@ impl GridProjection {
                 latin1_deg,
                 latin2_deg,
                 earth_radius_m,
+                scan_mode,
                 ..
             } => {
                 if dx_m <= 0.0 || dy_m <= 0.0 {
@@ -266,7 +403,9 @@ impl GridProjection {
 
                 let (x0, y0) = proj(lat1_deg, lon1_deg);
                 let (x, y) = proj(lat_deg, lon_deg);
-                Some(((x - x0) / dx_m, (y - y0) / dy_m))
+                let sx = if (scan_mode & 0x80) != 0 { -dx_m } else { dx_m };
+                let sy = if (scan_mode & 0x40) != 0 { dy_m } else { -dy_m };
+                Some(((x - x0) / sx, (y - y0) / sy))
             }
             Self::PolarStereographic {
                 lat1_deg,
@@ -276,15 +415,18 @@ impl GridProjection {
                 dx_m,
                 dy_m,
                 earth_radius_m,
+                south_pole,
+                scan_mode,
                 ..
             } => {
                 if dx_m <= 0.0 || dy_m <= 0.0 {
                     return None;
                 }
                 let r = earth_radius_m;
-                let k0 = 1.0 + lad_deg.to_radians().sin();
+                let sign = if south_pole { -1.0 } else { 1.0 };
+                let k0 = 1.0 + (sign * lad_deg).to_radians().sin();
                 let proj = |lat_d: f64, lon_d: f64| -> (f64, f64) {
-                    let phi = lat_d.to_radians();
+                    let phi = (sign * lat_d).to_radians();
                     let mut dlon = lon_d - lov_deg;
                     while dlon > 180.0 {
                         dlon -= 360.0;
@@ -294,11 +436,13 @@ impl GridProjection {
                     }
                     let lam = dlon.to_radians();
                     let rho = r * k0 * (PI * 0.25 - 0.5 * phi).tan();
-                    (rho * lam.sin(), -rho * lam.cos())
+                    (rho * lam.sin(), -sign * rho * lam.cos())
                 };
                 let (x0, y0) = proj(lat1_deg, lon1_deg);
                 let (x, y) = proj(lat_deg, lon_deg);
-                Some(((x - x0) / dx_m, (y - y0) / dy_m))
+                let sx = if (scan_mode & 0x80) != 0 { -dx_m } else { dx_m };
+                let sy = if (scan_mode & 0x40) != 0 { dy_m } else { -dy_m };
+                Some(((x - x0) / sx, (y - y0) / sy))
             }
             Self::Unknown { .. } => None,
         }
@@ -317,10 +461,55 @@ pub struct DecodedGrib2Field {
 }
 
 impl DecodedGrib2Field {
-    /// Bilinear interpolation at `(lat_deg, lon_deg)`, skipping NaN missing values cleanly.
+    /// Bilinear interpolation at `(lat_deg, lon_deg)`, handling periodic global longitude seams cleanly.
     pub fn sample_latlon(&self, lat_deg: f64, lon_deg: f64) -> Option<f64> {
         let (fi, fj) = self.projection.latlon_to_ij(lat_deg, lon_deg)?;
-        sample_grid_bilinear_opt(&self.values, self.nx, self.ny, fi, fj)
+        if self.projection.is_periodic_lon() {
+            sample_grid_bilinear_periodic_x(&self.values, self.nx, self.ny, fi, fj)
+        } else {
+            sample_grid_bilinear_opt(&self.values, self.nx, self.ny, fi, fj)
+        }
+    }
+}
+
+pub fn sample_grid_bilinear_periodic_x(
+    grid: &[f32],
+    nx: usize,
+    ny: usize,
+    fi: f64,
+    fj: f64,
+) -> Option<f64> {
+    if nx < 2 || ny < 2 || grid.len() < nx * ny {
+        return None;
+    }
+    if !fi.is_finite() || !fj.is_finite() || fj < -0.5 || fj > (ny as f64 - 0.5) {
+        return None;
+    }
+    let fi_w = fi.rem_euclid(nx as f64);
+    let i0 = (fi_w.floor() as usize) % nx;
+    let i1 = (i0 + 1) % nx;
+    let fx = (fi_w - fi_w.floor()).clamp(0.0, 1.0);
+    let j0 = (fj.floor() as isize).clamp(0, (ny - 2) as isize) as usize;
+    let fy = (fj - j0 as f64).clamp(0.0, 1.0);
+
+    let pts = [
+        (grid[j0 * nx + i0] as f64, (1.0 - fx) * (1.0 - fy)),
+        (grid[j0 * nx + i1] as f64, fx * (1.0 - fy)),
+        (grid[(j0 + 1) * nx + i0] as f64, (1.0 - fx) * fy),
+        (grid[(j0 + 1) * nx + i1] as f64, fx * fy),
+    ];
+    let mut wsum = 0.0;
+    let mut vsum = 0.0;
+    for (v, w) in pts {
+        if v.is_finite() && w > 0.0 {
+            vsum += v * w;
+            wsum += w;
+        }
+    }
+    if wsum > 1e-6 {
+        Some(vsum / wsum)
+    } else {
+        None
     }
 }
 
@@ -375,7 +564,8 @@ fn parse_section3(body: &[u8]) -> GridProjection {
     let earth_radius_m = match shape_code {
         0 => 6_367_470.0,
         1 if body.len() >= 16 => {
-            let sf = body[10] as i32;
+            // Section 3 Earth-radius scale factor is signed (octet 16 -> body[10])
+            let sf = (body[10] as i8) as i32;
             let sv = read_be_u32(body, 11) as f64;
             sv * 10.0_f64.powi(-sf)
         }
@@ -407,6 +597,57 @@ fn parse_section3(body: &[u8]) -> GridProjection {
                 scan_mode,
             }
         }
+        // Template 3.1 Rotated Lat/Lon (ECCC HRDPS 2.5 km)
+        1 if body.len() >= 79 => {
+            let nx = read_be_u32(body, 25) as usize;
+            let ny = read_be_u32(body, 29) as usize;
+            let lat1_deg = read_sign_mag_i32(body, 41) as f64 * 1e-6;
+            let lon1_deg = read_sign_mag_i32(body, 45) as f64 * 1e-6;
+            let lat2_deg = read_sign_mag_i32(body, 50) as f64 * 1e-6;
+            let lon2_deg = read_sign_mag_i32(body, 54) as f64 * 1e-6;
+            let di_deg = read_be_u32(body, 58) as f64 * 1e-6;
+            let dj_deg = read_be_u32(body, 62) as f64 * 1e-6;
+            let scan_mode = body[66];
+            let south_pole_lat_deg = read_sign_mag_i32(body, 67) as f64 * 1e-6;
+            let south_pole_lon_deg = read_sign_mag_i32(body, 71) as f64 * 1e-6;
+            let angle_rot_deg = read_be_f32(body, 75) as f64;
+            GridProjection::RotatedLatLon {
+                nx,
+                ny,
+                lat1_deg,
+                lon1_deg,
+                lat2_deg,
+                lon2_deg,
+                di_deg,
+                dj_deg,
+                south_pole_lat_deg,
+                south_pole_lon_deg,
+                angle_rot_deg,
+                scan_mode,
+            }
+        }
+        // Template 3.10 Mercator (NOAA NBM Hawaii / Puerto Rico)
+        10 if body.len() >= 67 => {
+            let nx = read_be_u32(body, 25) as usize;
+            let ny = read_be_u32(body, 29) as usize;
+            let lat1_deg = read_sign_mag_i32(body, 33) as f64 * 1e-6;
+            let lon1_deg = read_sign_mag_i32(body, 37) as f64 * 1e-6;
+            let lad_deg = read_sign_mag_i32(body, 42) as f64 * 1e-6;
+            let scan_mode = body[54];
+            let dx_m = read_be_u32(body, 59) as f64 * 1e-3;
+            let dy_m = read_be_u32(body, 63) as f64 * 1e-3;
+            GridProjection::Mercator {
+                nx,
+                ny,
+                lat1_deg,
+                lon1_deg,
+                lad_deg,
+                dx_m,
+                dy_m,
+                earth_radius_m,
+                scan_mode,
+            }
+        }
         // Template 3.20 Polar Stereographic
         20 if body.len() >= 60 => {
             let nx = read_be_u32(body, 25) as usize;
@@ -417,6 +658,7 @@ fn parse_section3(body: &[u8]) -> GridProjection {
             let lov_deg = read_sign_mag_i32(body, 46) as f64 * 1e-6;
             let dx_m = read_be_u32(body, 50) as f64 * 1e-3;
             let dy_m = read_be_u32(body, 54) as f64 * 1e-3;
+            let south_pole = (body[58] & 0x80) != 0;
             let scan_mode = body[59];
             GridProjection::PolarStereographic {
                 nx,
@@ -428,6 +670,7 @@ fn parse_section3(body: &[u8]) -> GridProjection {
                 dx_m,
                 dy_m,
                 earth_radius_m,
+                south_pole,
                 scan_mode,
             }
         }
@@ -476,8 +719,9 @@ fn parse_section3(body: &[u8]) -> GridProjection {
 }
 
 /// Pure-Rust CCSDS 121.0-B-3 Adaptive Entropy Decoder (GRIB2 Template 5.42, used by ECMWF Open Data).
-/// Supports standard `RSI`, `block_size` (8/16/32/64), `DATA_PREPROCESS`, `DATA_MSB`, and Rice `k` splitting.
-fn decode_ccsds_aec(
+/// Implements `AEC_DATA_PREPROCESS` (`0x08`), `AEC_RESTRICTED` (`0x10`), `AEC_PAD_RSI` (`0x20`),
+/// reference-sample ordering after `ext` on `id == 0`, 64-block ROS segments, and Second-Extension dummy zero.
+pub(crate) fn decode_ccsds_aec(
     src: &[u8],
     npts: usize,
     bits_per_sample: usize,
@@ -496,8 +740,14 @@ fn decode_ccsds_aec(
         ));
     }
 
-    let preprocessed = (flags & 0x04) != 0;
-    let id_len = if bits_per_sample <= 8 {
+    // WMO GRIB2 Table 5.42 / libaec flags:
+    // 0x01=SIGNED, 0x02=3BYTE, 0x04=MSB, 0x08=PREPROCESS, 0x10=RESTRICTED, 0x20=PAD_RSI
+    let preprocessed = (flags & 0x08) != 0;
+    let restricted = (flags & 0x10) != 0;
+    let pad_rsi = (flags & 0x20) != 0;
+    let id_len = if restricted && bits_per_sample <= 4 {
+        2
+    } else if bits_per_sample <= 8 {
         3
     } else if bits_per_sample <= 16 {
         4
@@ -532,48 +782,54 @@ fn decode_ccsds_aec(
     while out.len() < npts && bit_pos < total_bits {
         let rem = npts - out.len();
         let blk_n = rem.min(block_size);
-        let is_ref_block = preprocessed && (blocks_in_rsi % rsi_blocks == 0);
+        let blk_idx_in_rsi = blocks_in_rsi % rsi_blocks;
+        let is_ref_block = preprocessed && (blk_idx_in_rsi == 0);
         blocks_in_rsi += 1;
 
         let id = unpack_bits_u64(src, bit_pos, id_len);
         bit_pos += id_len;
 
         let mut raw_block = Vec::with_capacity(blk_n);
-        if is_ref_block {
-            let first = unpack_bits_u64(src, bit_pos, bits_per_sample) as u32;
-            bit_pos += bits_per_sample;
-            raw_block.push(first);
-        }
-
-        let coded_count = blk_n - raw_block.len();
         if id == 0 {
-            // Zero block or Second Extension
+            // CCSDS 121.0-B-3: on `id == 0`, the 1-bit `ext` option flag ALWAYS precedes the
+            // reference sample (if `is_ref_block`)!
             let ext = unpack_bits_u64(src, bit_pos, 1);
             bit_pos += 1;
+            if is_ref_block {
+                let first = unpack_bits_u64(src, bit_pos, bits_per_sample) as u32;
+                bit_pos += bits_per_sample;
+                raw_block.push(first);
+            }
+            let coded_count = blk_n - raw_block.len();
             if ext == 0 {
-                // Zero-block option: read 5-bit run length in ROS (number of zero blocks)
+                // Zero-block option (CCSDS 121.0-B-3 Table 5-3):
+                // zeros == 4 -> ROS (fills remainder of current 64-block segment, capped by RSI)
+                // zeros < 4  -> zeros + 1 blocks (1..=4)
+                // zeros >= 5 -> zeros blocks (5..=63, because 4 is reserved for ROS!)
                 let zeros = read_unary_zeros(&mut bit_pos);
+                let seg_rem = 64 - (blk_idx_in_rsi % 64);
+                let rsi_rem = rsi_blocks - blk_idx_in_rsi;
+                let max_run = seg_rem.min(rsi_rem);
                 let n_zero_blocks = if zeros == 4 {
-                    // Remaining blocks to end of RSI
-                    rsi_blocks.saturating_sub((blocks_in_rsi - 1) % rsi_blocks)
+                    max_run
+                } else if zeros < 4 {
+                    (zeros + 1).min(max_run)
                 } else {
-                    (zeros + 1).min(rsi_blocks)
+                    zeros.min(max_run)
                 };
-                for _ in 0..coded_count {
-                    raw_block.push(0);
-                }
-                // Apply preprocessing to first block, then push extra zero blocks
                 if is_ref_block {
                     prev_sample = raw_block[0] as i64;
                     out.push(raw_block[0]);
-                    for _ in 1..raw_block.len() {
+                    for _ in 0..coded_count {
                         out.push(prev_sample as u32);
                     }
                 } else {
-                    for _ in 0..raw_block.len() {
-                        out.push(if preprocessed { prev_sample as u32 } else { 0 });
+                    let fill = if preprocessed { prev_sample as u32 } else { 0 };
+                    for _ in 0..blk_n {
+                        out.push(fill);
                     }
                 }
+                let fill = if preprocessed { prev_sample as u32 } else { 0 };
                 for _ in 1..n_zero_blocks {
                     if out.len() >= npts {
                         break;
@@ -581,53 +837,72 @@ fn decode_ccsds_aec(
                     let extra = (npts - out.len()).min(block_size);
                     blocks_in_rsi += 1;
                     for _ in 0..extra {
-                        out.push(if preprocessed { prev_sample as u32 } else { 0 });
+                        out.push(fill);
                     }
+                }
+                if pad_rsi && (blocks_in_rsi % rsi_blocks == 0) {
+                    bit_pos = (bit_pos + 7) & !7;
                 }
                 continue;
             } else {
-                // Second extension option: pairs of mapped values
-                let mut pairs_decoded = 0usize;
-                while pairs_decoded < coded_count {
+                // Second-Extension option: pairs of mapped values (m1, m2).
+                // On a reference block (`coded_count` odd), CCSDS prepends a dummy 0 so pair 0 is `(0, delta_1)`.
+                let has_dummy_zero = is_ref_block && (coded_count % 2 == 1);
+                let mut pairs_emitted = 0usize;
+                let mut pair_idx = 0usize;
+                while pairs_emitted < coded_count {
                     let m = read_unary_zeros(&mut bit_pos);
-                    // Triangular inversion: find s such that s*(s+1)/2 <= m
                     let mut s = 0usize;
                     while (s + 1) * (s + 2) / 2 <= m {
                         s += 1;
                     }
                     let m2 = m - s * (s + 1) / 2;
                     let m1 = s - m2;
-                    raw_block.push(m1 as u32);
-                    pairs_decoded += 1;
-                    if pairs_decoded < coded_count {
+                    if pair_idx == 0 && has_dummy_zero {
+                        // Discard dummy leading zero `m1`; emit only `m2` as delta_1
                         raw_block.push(m2 as u32);
-                        pairs_decoded += 1;
+                        pairs_emitted += 1;
+                    } else {
+                        raw_block.push(m1 as u32);
+                        pairs_emitted += 1;
+                        if pairs_emitted < coded_count {
+                            raw_block.push(m2 as u32);
+                            pairs_emitted += 1;
+                        }
                     }
+                    pair_idx += 1;
                 }
             }
-        } else if id == uncomp_id {
-            // Uncompressed samples
-            for _ in 0..coded_count {
-                let v = unpack_bits_u64(src, bit_pos, bits_per_sample) as u32;
-                bit_pos += bits_per_sample;
-                raw_block.push(v);
-            }
         } else {
-            // Fundamental Sequence + k-bit split (k = id - 1)
-            let k = (id as usize).saturating_sub(1);
-            let mut fs_vals = Vec::with_capacity(coded_count);
-            for _ in 0..coded_count {
-                fs_vals.push(read_unary_zeros(&mut bit_pos) as u64);
+            if is_ref_block {
+                let first = unpack_bits_u64(src, bit_pos, bits_per_sample) as u32;
+                bit_pos += bits_per_sample;
+                raw_block.push(first);
             }
-            for fs in fs_vals {
-                let low = if k > 0 {
-                    let v = unpack_bits_u64(src, bit_pos, k);
-                    bit_pos += k;
-                    v
-                } else {
-                    0
-                };
-                raw_block.push(((fs << k) | low) as u32);
+            let coded_count = blk_n - raw_block.len();
+            if id == uncomp_id {
+                for _ in 0..coded_count {
+                    let v = unpack_bits_u64(src, bit_pos, bits_per_sample) as u32;
+                    bit_pos += bits_per_sample;
+                    raw_block.push(v);
+                }
+            } else {
+                // Fundamental Sequence + k-bit split (k = id - 1)
+                let k = (id as usize).saturating_sub(1);
+                let mut fs_vals = Vec::with_capacity(coded_count);
+                for _ in 0..coded_count {
+                    fs_vals.push(read_unary_zeros(&mut bit_pos) as u64);
+                }
+                for fs in fs_vals {
+                    let low = if k > 0 {
+                        let v = unpack_bits_u64(src, bit_pos, k);
+                        bit_pos += k;
+                        v
+                    } else {
+                        0
+                    };
+                    raw_block.push(((fs << k) | low) as u32);
+                }
             }
         }
 
@@ -654,6 +929,10 @@ fn decode_ccsds_aec(
                 prev_sample = (prev_sample + diff).clamp(0, x_max);
                 out.push(prev_sample as u32);
             }
+        }
+
+        if pad_rsi && (blocks_in_rsi % rsi_blocks == 0) {
+            bit_pos = (bit_pos + 7) & !7;
         }
     }
 
@@ -775,13 +1054,47 @@ pub fn decode_grib2_message(buf: &[u8]) -> Result<(usize, usize, Vec<f32>)> {
     Ok((f.nx, f.ny, f.values))
 }
 
+fn normalize_scan_layout(vals: Vec<f32>, nx: usize, ny: usize, scan_mode: u8) -> Vec<f32> {
+    let total = nx.saturating_mul(ny);
+    if vals.len() != total || total == 0 {
+        return vals;
+    }
+    let col_major = (scan_mode & 0x20) != 0;
+    let alternating = (scan_mode & 0x10) != 0;
+    if !col_major && !alternating {
+        return vals;
+    }
+    let mut out = vec![f32::NAN; total];
+    if col_major {
+        // Adjacent points in j direction are consecutive: storage index = i * ny + j_scan
+        for i in 0..nx {
+            let rev = alternating && (i & 1) == 1;
+            for j_scan in 0..ny {
+                let j = if rev { ny - 1 - j_scan } else { j_scan };
+                out[j * nx + i] = vals[i * ny + j_scan];
+            }
+        }
+    } else {
+        // Row-major with alternating (boustrophedonic) odd rows reversed
+        for j in 0..ny {
+            let rev = (j & 1) == 1;
+            let row_off = j * nx;
+            for i_scan in 0..nx {
+                let i = if rev { nx - 1 - i_scan } else { i_scan };
+                out[row_off + i] = vals[row_off + i_scan];
+            }
+        }
+    }
+    out
+}
+
 fn decode_section5_7(
     projection: &GridProjection,
     s5: &[u8],
     bitmap: Option<&[u8]>,
     s7: &[u8],
 ) -> Result<Vec<f32>> {
-    if s5.len() < 15 {
+    if s5.len() < 7 {
         return Err(anyhow!("Missing or truncated GRIB2 Section 5"));
     }
     let (nx, ny) = projection.shape();
@@ -797,292 +1110,351 @@ fn decode_section5_7(
     }
 
     let drt = read_be_u16(s5, 4);
-    let ref_f = read_be_f32(s5, 6) as f64;
-    let bscale = read_sign_mag_i16(s5, 10);
-    let dscale = read_sign_mag_i16(s5, 12);
-    let nbits = s5[14] as usize;
-    if nbits > 32 {
-        return Err(anyhow!("Unsupported GRIB2 nbits={}", nbits));
-    }
-    let dec_factor = 10.0_f64.powi(dscale);
-    let bin_factor = 2.0_f64.powi(bscale);
 
-    let vals: Vec<f32> = match drt {
-        // Template 5.0: Simple Packing
-        0 => {
-            if nbits == 0 || s7.is_empty() {
-                vec![(ref_f / dec_factor) as f32; npts_pack]
-            } else {
-                let mut out = Vec::with_capacity(npts_pack);
-                for i in 0..npts_pack {
-                    let raw = unpack_bits_u64(s7, i * nbits, nbits) as f64;
-                    out.push(((ref_f + raw * bin_factor) / dec_factor) as f32);
+    // Template 5.4: IEEE Floating Point (Section 5 body is only 7 bytes: npts(4) + drt(2) + precision(1))
+    let vals: Vec<f32> = if drt == 4 {
+        let prec = s5[6];
+        let mut out = Vec::with_capacity(npts_pack);
+        if prec == 1 {
+            for i in 0..npts_pack {
+                out.push(read_be_f32(s7, i * 4));
+            }
+        } else if prec == 2 {
+            for i in 0..npts_pack {
+                let off = i * 8;
+                if off + 8 <= s7.len() {
+                    let v = f64::from_be_bytes([
+                        s7[off],
+                        s7[off + 1],
+                        s7[off + 2],
+                        s7[off + 3],
+                        s7[off + 4],
+                        s7[off + 5],
+                        s7[off + 6],
+                        s7[off + 7],
+                    ]);
+                    out.push(v as f32);
                 }
-                out
             }
+        } else {
+            return Err(anyhow!("Unsupported GRIB2 DRT 5.4 IEEE precision={}", prec));
         }
-        // Template 5.2 & 5.3: Complex Packing (+ Spatial Differencing + Missing Value Management)
-        2 | 3 if s5.len() >= 42 => {
-            let mvm = s5[17]; // 0 = none, 1 = primary missing, 2 = primary + secondary missing
-            let ng = read_be_u32(s5, 26) as usize;
-            let ref_gw = s5[30] as usize;
-            let wid_bits = s5[31] as usize;
-            let ref_gl = read_be_u32(s5, 32) as usize;
-            let len_inc = s5[36] as usize;
-            let true_last_len = read_be_u32(s5, 37) as usize;
-            let len_bits = s5[41] as usize;
-            if wid_bits > 32 || len_bits > 32 || ng > MAX_GRID_POINTS {
-                return Err(anyhow!(
-                    "Invalid GRIB2 DRT {} header (ng={} wid_bits={} len_bits={})",
-                    drt,
-                    ng,
-                    wid_bits,
-                    len_bits
-                ));
+        out
+    } else {
+        if s5.len() < 15 {
+            return Err(anyhow!(
+                "Truncated GRIB2 Section 5 for DRT {} (len={})",
+                drt,
+                s5.len()
+            ));
+        }
+        let ref_f = read_be_f32(s5, 6) as f64;
+        let bscale = read_sign_mag_i16(s5, 10);
+        let dscale = read_sign_mag_i16(s5, 12);
+        let nbits = s5[14] as usize;
+        if nbits > 32 {
+            return Err(anyhow!("Unsupported GRIB2 nbits={}", nbits));
+        }
+        let dec_factor = 10.0_f64.powi(dscale);
+        let bin_factor = 2.0_f64.powi(bscale);
+
+        match drt {
+            // Template 5.0: Simple Packing
+            0 => {
+                if nbits == 0 || s7.is_empty() {
+                    vec![(ref_f / dec_factor) as f32; npts_pack]
+                } else {
+                    let mut out = Vec::with_capacity(npts_pack);
+                    for i in 0..npts_pack {
+                        let raw = unpack_bits_u64(s7, i * nbits, nbits) as f64;
+                        out.push(((ref_f + raw * bin_factor) / dec_factor) as f32);
+                    }
+                    out
+                }
             }
-            let order = if drt == 3 && s5.len() > 43 {
-                s5[42] as usize
-            } else {
-                0
-            };
-            let extra_oct = if drt == 3 && s5.len() > 43 {
-                s5[43] as usize
-            } else {
-                0
-            };
-
-            let mut pos_b = 0usize;
-            let mut init_vals: Vec<i64> = Vec::with_capacity(order);
-            let mut gmin: i64 = 0;
-
-            if drt == 3
-                && extra_oct > 0
-                && extra_oct <= 8
-                && order <= 2
-                && s7.len() >= (order + 1) * extra_oct
-            {
-                // WMO GRIB2 Template 7.3 FIX:
-                // Initial values h1 (and h2 for order=2) are UNSIGNED integers!
-                // ONLY gmin (minimum spatial difference) is sign-magnitude signed!
-                let read_unsigned = |chunk: &[u8]| -> i64 {
-                    let mut v = 0u64;
-                    for &byte in chunk {
-                        v = (v << 8) | (byte as u64);
-                    }
-                    v as i64
+            // Template 5.2 & 5.3: Complex Packing (+ Spatial Differencing + Missing Value Management)
+            2 | 3 if s5.len() >= 42 => {
+                let mvm = s5[17]; // 0 = none, 1 = primary missing, 2 = primary + secondary missing
+                let ng = read_be_u32(s5, 26) as usize;
+                let ref_gw = s5[30] as usize;
+                let wid_bits = s5[31] as usize;
+                let ref_gl = read_be_u32(s5, 32) as usize;
+                let len_inc = s5[36] as usize;
+                let true_last_len = read_be_u32(s5, 37) as usize;
+                let len_bits = s5[41] as usize;
+                if wid_bits > 32 || len_bits > 32 || ng > MAX_GRID_POINTS {
+                    return Err(anyhow!(
+                        "Invalid GRIB2 DRT {} header (ng={} wid_bits={} len_bits={})",
+                        drt,
+                        ng,
+                        wid_bits,
+                        len_bits
+                    ));
+                }
+                let order = if drt == 3 && s5.len() > 43 {
+                    s5[42] as usize
+                } else {
+                    0
                 };
-                let sign_bit = 1u64 << (8 * extra_oct - 1);
-                let mag_mask = sign_bit - 1;
-                let read_sign_mag = |chunk: &[u8]| -> i64 {
-                    let mut v = 0u64;
-                    for &byte in chunk {
-                        v = (v << 8) | (byte as u64);
-                    }
-                    if (v & sign_bit) != 0 {
-                        -((v & mag_mask) as i64)
-                    } else {
+                let extra_oct = if drt == 3 && s5.len() > 43 {
+                    s5[43] as usize
+                } else {
+                    0
+                };
+
+                let mut pos_b = 0usize;
+                let mut init_vals: Vec<i64> = Vec::with_capacity(order);
+                let mut gmin: i64 = 0;
+
+                if drt == 3
+                    && extra_oct > 0
+                    && extra_oct <= 8
+                    && order <= 2
+                    && s7.len() >= (order + 1) * extra_oct
+                {
+                    // WMO GRIB2 Template 7.3:
+                    // Initial values h1 (and h2 for order=2) are UNSIGNED integers;
+                    // ONLY gmin (minimum spatial difference) is sign-magnitude signed.
+                    let read_unsigned = |chunk: &[u8]| -> i64 {
+                        let mut v = 0u64;
+                        for &byte in chunk {
+                            v = (v << 8) | (byte as u64);
+                        }
                         v as i64
+                    };
+                    let sign_bit = 1u64 << (8 * extra_oct - 1);
+                    let mag_mask = sign_bit - 1;
+                    let read_sign_mag = |chunk: &[u8]| -> i64 {
+                        let mut v = 0u64;
+                        for &byte in chunk {
+                            v = (v << 8) | (byte as u64);
+                        }
+                        if (v & sign_bit) != 0 {
+                            -((v & mag_mask) as i64)
+                        } else {
+                            v as i64
+                        }
+                    };
+                    for _ in 0..order {
+                        init_vals.push(read_unsigned(&s7[pos_b..pos_b + extra_oct]));
+                        pos_b += extra_oct;
                     }
-                };
-                for _ in 0..order {
-                    init_vals.push(read_unsigned(&s7[pos_b..pos_b + extra_oct]));
+                    gmin = read_sign_mag(&s7[pos_b..pos_b + extra_oct]);
                     pos_b += extra_oct;
                 }
-                gmin = read_sign_mag(&s7[pos_b..pos_b + extra_oct]);
-                pos_b += extra_oct;
-            }
 
-            if ng == 0 || s7.len() <= pos_b {
-                vec![(ref_f / dec_factor) as f32; npts_pack]
-            } else {
-                let d7 = &s7[pos_b..];
-                let mut cur_bit = 0usize;
+                if ng == 0 || s7.len() <= pos_b {
+                    vec![(ref_f / dec_factor) as f32; npts_pack]
+                } else {
+                    let d7 = &s7[pos_b..];
+                    let mut cur_bit = 0usize;
 
-                // 1) Group reference values (nbits per group)
-                let mut grefs = Vec::with_capacity(ng);
-                let ref_miss1 = if nbits > 0 { (1u64 << nbits) - 1 } else { u64::MAX };
-                let ref_miss2 = if nbits > 1 { ref_miss1 - 1 } else { u64::MAX };
-                for _ in 0..ng {
-                    grefs.push(unpack_bits_u64(d7, cur_bit, nbits));
-                    cur_bit += nbits;
-                }
-                cur_bit = (cur_bit + 7) & !7;
-
-                // 2) Group widths
-                let mut gwids = Vec::with_capacity(ng);
-                for _ in 0..ng {
-                    let w = ref_gw + unpack_bits_u64(d7, cur_bit, wid_bits) as usize;
-                    if w > 32 {
-                        return Err(anyhow!("GRIB2 group width exceeds 32 bits: {}", w));
+                    // 1) Group reference values (nbits per group)
+                    let mut grefs = Vec::with_capacity(ng);
+                    let ref_miss1 = if nbits > 0 { (1u64 << nbits) - 1 } else { u64::MAX };
+                    let ref_miss2 = if nbits > 1 { ref_miss1 - 1 } else { u64::MAX };
+                    for _ in 0..ng {
+                        grefs.push(unpack_bits_u64(d7, cur_bit, nbits));
+                        cur_bit += nbits;
                     }
-                    gwids.push(w);
-                    cur_bit += wid_bits;
-                }
-                cur_bit = (cur_bit + 7) & !7;
+                    cur_bit = (cur_bit + 7) & !7;
 
-                // 3) Group lengths
-                let mut glens = Vec::with_capacity(ng);
-                for g in 0..ng {
-                    let raw = unpack_bits_u64(d7, cur_bit, len_bits) as usize;
-                    cur_bit += len_bits;
-                    let len = if g + 1 == ng {
-                        true_last_len
-                    } else {
-                        ref_gl + raw * len_inc
-                    };
-                    glens.push(len);
-                }
-                cur_bit = (cur_bit + 7) & !7;
+                    // 2) Group widths
+                    let mut gwids = Vec::with_capacity(ng);
+                    for _ in 0..ng {
+                        let w = ref_gw + unpack_bits_u64(d7, cur_bit, wid_bits) as usize;
+                        if w > 32 {
+                            return Err(anyhow!("GRIB2 group width exceeds 32 bits: {}", w));
+                        }
+                        gwids.push(w);
+                        cur_bit += wid_bits;
+                    }
+                    cur_bit = (cur_bit + 7) & !7;
 
-                // 4) Unpack group values with Missing Value Management (`mvm == 1 | 2`)
-                let mut unpacked: Vec<Option<i64>> = Vec::with_capacity(npts_pack);
-                for g in 0..ng {
-                    let gref = grefs[g];
-                    let w = gwids[g];
-                    let glen = glens[g];
-                    let group_all_missing = mvm > 0
-                        && nbits > 0
-                        && (gref == ref_miss1 || (mvm == 2 && gref == ref_miss2));
+                    // 3) Group lengths (with cumulative OOM safety guard)
+                    let mut glens = Vec::with_capacity(ng);
+                    let mut total_glen = 0usize;
+                    for g in 0..ng {
+                        let raw = unpack_bits_u64(d7, cur_bit, len_bits) as usize;
+                        cur_bit += len_bits;
+                        let len = if g + 1 == ng {
+                            true_last_len
+                        } else {
+                            ref_gl.saturating_add(raw.saturating_mul(len_inc))
+                        };
+                        total_glen = total_glen.saturating_add(len);
+                        if total_glen > MAX_GRID_POINTS {
+                            return Err(anyhow!(
+                                "GRIB2 DRT {} cumulative group length exceeds cap ({})",
+                                drt,
+                                total_glen
+                            ));
+                        }
+                        glens.push(len);
+                    }
+                    cur_bit = (cur_bit + 7) & !7;
 
-                    if w == 0 {
-                        if group_all_missing {
-                            for _ in 0..glen {
-                                unpacked.push(None);
+                    // 4) Unpack group values with Missing Value Management (`mvm == 1 | 2`)
+                    let mut unpacked: Vec<Option<i64>> = Vec::with_capacity(total_glen.max(npts_pack));
+                    for g in 0..ng {
+                        let gref = grefs[g];
+                        let w = gwids[g];
+                        let glen = glens[g];
+                        let group_all_missing = mvm > 0
+                            && nbits > 0
+                            && (gref == ref_miss1 || (mvm == 2 && gref == ref_miss2));
+
+                        if w == 0 {
+                            if group_all_missing {
+                                for _ in 0..glen {
+                                    unpacked.push(None);
+                                }
+                            } else {
+                                let val = gref as i64;
+                                for _ in 0..glen {
+                                    unpacked.push(Some(val));
+                                }
                             }
                         } else {
-                            let val = gref as i64;
+                            let miss1 = (1u64 << w) - 1;
+                            let miss2 = if w > 1 { miss1 - 1 } else { u64::MAX };
                             for _ in 0..glen {
-                                unpacked.push(Some(val));
-                            }
-                        }
-                    } else {
-                        let miss1 = (1u64 << w) - 1;
-                        let miss2 = if w > 1 { miss1 - 1 } else { u64::MAX };
-                        for _ in 0..glen {
-                            let diff = unpack_bits_u64(d7, cur_bit, w);
-                            cur_bit += w;
-                            if mvm > 0 && (diff == miss1 || (mvm == 2 && diff == miss2)) {
-                                unpacked.push(None);
-                            } else {
-                                unpacked.push(Some((gref + diff) as i64));
-                            }
-                        }
-                    }
-                }
-
-                // 5) Reconstruct spatial differencing (DRT 5.3) skipping missing values!
-                if drt == 3 && !init_vals.is_empty() {
-                    if order == 1 {
-                        let mut prev = init_vals[0];
-                        let mut valid_idx = 0usize;
-                        for slot in &mut unpacked {
-                            if let Some(v) = slot {
-                                if valid_idx == 0 {
-                                    *v = prev;
+                                let diff = unpack_bits_u64(d7, cur_bit, w);
+                                cur_bit += w;
+                                if mvm > 0 && (diff == miss1 || (mvm == 2 && diff == miss2)) {
+                                    unpacked.push(None);
                                 } else {
-                                    prev = prev.wrapping_add(*v + gmin);
-                                    *v = prev;
+                                    unpacked.push(Some((gref + diff) as i64));
                                 }
-                                valid_idx += 1;
-                            }
-                        }
-                    } else if order == 2 && init_vals.len() >= 2 {
-                        let mut p2 = init_vals[0];
-                        let mut p1 = init_vals[1];
-                        let mut valid_idx = 0usize;
-                        for slot in &mut unpacked {
-                            if let Some(v) = slot {
-                                if valid_idx == 0 {
-                                    *v = p2;
-                                } else if valid_idx == 1 {
-                                    *v = p1;
-                                } else {
-                                    let cur = (*v + gmin)
-                                        .wrapping_add(2i64.wrapping_mul(p1))
-                                        .wrapping_sub(p2);
-                                    p2 = p1;
-                                    p1 = cur;
-                                    *v = cur;
-                                }
-                                valid_idx += 1;
                             }
                         }
                     }
-                }
 
-                unpacked
-                    .into_iter()
-                    .map(|opt| match opt {
-                        Some(v) => ((ref_f + (v as f64) * bin_factor) / dec_factor) as f32,
-                        None => f32::NAN,
-                    })
-                    .collect()
-            }
-        }
-        // Template 5.4: IEEE Floating Point
-        4 => {
-            let prec = s5.get(6).copied().unwrap_or(1);
-            let mut out = Vec::with_capacity(npts_pack);
-            if prec == 1 {
-                for i in 0..npts_pack {
-                    out.push(read_be_f32(s7, i * 4));
-                }
-            } else if prec == 2 {
-                for i in 0..npts_pack {
-                    let off = i * 8;
-                    if off + 8 <= s7.len() {
-                        let v = f64::from_be_bytes([
-                            s7[off],
-                            s7[off + 1],
-                            s7[off + 2],
-                            s7[off + 3],
-                            s7[off + 4],
-                            s7[off + 5],
-                            s7[off + 6],
-                            s7[off + 7],
-                        ]);
-                        out.push(v as f32);
+                    // 5) Reconstruct spatial differencing (DRT 5.3) skipping missing values
+                    if drt == 3 && !init_vals.is_empty() {
+                        if order == 1 {
+                            let mut prev = init_vals[0];
+                            let mut valid_idx = 0usize;
+                            for slot in &mut unpacked {
+                                if let Some(v) = slot {
+                                    if valid_idx == 0 {
+                                        *v = prev;
+                                    } else {
+                                        prev = prev.wrapping_add(*v + gmin);
+                                        *v = prev;
+                                    }
+                                    valid_idx += 1;
+                                }
+                            }
+                        } else if order == 2 && init_vals.len() >= 2 {
+                            let mut p2 = init_vals[0];
+                            let mut p1 = init_vals[1];
+                            let mut valid_idx = 0usize;
+                            for slot in &mut unpacked {
+                                if let Some(v) = slot {
+                                    if valid_idx == 0 {
+                                        *v = p2;
+                                    } else if valid_idx == 1 {
+                                        *v = p1;
+                                    } else {
+                                        let cur = (*v + gmin)
+                                            .wrapping_add(2i64.wrapping_mul(p1))
+                                            .wrapping_sub(p2);
+                                        p2 = p1;
+                                        p1 = cur;
+                                        *v = cur;
+                                    }
+                                    valid_idx += 1;
+                                }
+                            }
+                        }
                     }
+
+                    unpacked
+                        .into_iter()
+                        .map(|opt| match opt {
+                            Some(v) => ((ref_f + (v as f64) * bin_factor) / dec_factor) as f32,
+                            None => f32::NAN,
+                        })
+                        .collect()
                 }
             }
-            out
-        }
-        // Template 5.41: PNG Data Packing (via `image` crate)
-        41 => {
-            if nbits == 0 || s7.is_empty() {
-                vec![(ref_f / dec_factor) as f32; npts_pack]
-            } else {
-                let img = image::load_from_memory_with_format(s7, image::ImageFormat::Png)
-                    .map_err(|e| anyhow!("GRIB2 PNG decode failed: {}", e))?;
-                let raw_bytes = img.as_bytes();
-                let mut out = Vec::with_capacity(npts_pack);
-                for i in 0..npts_pack {
-                    let raw = unpack_bits_u64(raw_bytes, i * nbits, nbits) as f64;
-                    out.push(((ref_f + raw * bin_factor) / dec_factor) as f32);
+            // Template 5.41: PNG Data Packing (via `image` crate with endian-safe pixel match)
+            41 => {
+                if nbits == 0 || s7.is_empty() {
+                    vec![(ref_f / dec_factor) as f32; npts_pack]
+                } else {
+                    let img = image::load_from_memory_with_format(s7, image::ImageFormat::Png)
+                        .map_err(|e| anyhow!("GRIB2 PNG decode failed: {}", e))?;
+                    let mut out = Vec::with_capacity(npts_pack);
+                    match img {
+                        image::DynamicImage::ImageLuma8(buf) => {
+                            let pixels = buf.as_raw();
+                            let shift = if nbits < 8 { 8 - nbits } else { 0 };
+                            for &px in pixels.iter().take(npts_pack) {
+                                let raw = (px >> shift) as f64;
+                                out.push(((ref_f + raw * bin_factor) / dec_factor) as f32);
+                            }
+                        }
+                        image::DynamicImage::ImageLuma16(buf) => {
+                            // `ImageLuma16` stores decoded 16-bit big-endian PNG samples in native u16!
+                            let pixels = buf.as_raw();
+                            for &px in pixels.iter().take(npts_pack) {
+                                let raw = px as f64;
+                                out.push(((ref_f + raw * bin_factor) / dec_factor) as f32);
+                            }
+                        }
+                        image::DynamicImage::ImageRgb8(buf) => {
+                            let raw_b = buf.as_raw();
+                            for chunk in raw_b.chunks_exact(3).take(npts_pack) {
+                                let v = ((chunk[0] as u64) << 16)
+                                    | ((chunk[1] as u64) << 8)
+                                    | (chunk[2] as u64);
+                                out.push(((ref_f + (v as f64) * bin_factor) / dec_factor) as f32);
+                            }
+                        }
+                        image::DynamicImage::ImageRgba8(buf) => {
+                            let raw_b = buf.as_raw();
+                            for chunk in raw_b.chunks_exact(4).take(npts_pack) {
+                                let v = ((chunk[0] as u64) << 24)
+                                    | ((chunk[1] as u64) << 16)
+                                    | ((chunk[2] as u64) << 8)
+                                    | (chunk[3] as u64);
+                                out.push(((ref_f + (v as f64) * bin_factor) / dec_factor) as f32);
+                            }
+                        }
+                        other => {
+                            let raw_bytes = other.as_bytes();
+                            for i in 0..npts_pack {
+                                let raw = unpack_bits_u64(raw_bytes, i * nbits, nbits) as f64;
+                                out.push(((ref_f + raw * bin_factor) / dec_factor) as f32);
+                            }
+                        }
+                    }
+                    out
                 }
-                out
             }
-        }
-        // Template 5.42: CCSDS / AEC (ECMWF Open Data IFS & AIFS)
-        42 if s5.len() >= 20 => {
-            if nbits == 0 || s7.is_empty() {
-                vec![(ref_f / dec_factor) as f32; npts_pack]
-            } else {
-                let flags = s5[16];
-                let block_size = s5[17] as usize;
-                let rsi = read_be_u16(s5, 18) as usize;
-                let samples = decode_ccsds_aec(s7, npts_pack, nbits, block_size, rsi, flags)?;
-                samples
-                    .into_iter()
-                    .map(|raw| ((ref_f + (raw as f64) * bin_factor) / dec_factor) as f32)
-                    .collect()
+            // Template 5.42: CCSDS / AEC (ECMWF Open Data IFS & AIFS)
+            42 if s5.len() >= 20 => {
+                if nbits == 0 || s7.is_empty() {
+                    vec![(ref_f / dec_factor) as f32; npts_pack]
+                } else {
+                    let flags = s5[16];
+                    let block_size = s5[17] as usize;
+                    let rsi = read_be_u16(s5, 18) as usize;
+                    let samples = decode_ccsds_aec(s7, npts_pack, nbits, block_size, rsi, flags)?;
+                    samples
+                        .into_iter()
+                        .map(|raw| ((ref_f + (raw as f64) * bin_factor) / dec_factor) as f32)
+                        .collect()
+                }
             }
+            _ => return Err(anyhow!("Unsupported GRIB2 DRT={}", drt)),
         }
-        _ => return Err(anyhow!("Unsupported GRIB2 DRT={}", drt)),
     };
 
     // Expand Section 6 bitmap if present
-    if let Some(bm) = bitmap {
+    let expanded = if let Some(bm) = bitmap {
         if total_grid > 0 {
             let mut full = vec![f32::NAN; total_grid];
             let mut vi = 0usize;
@@ -1096,11 +1468,20 @@ fn decode_section5_7(
                     }
                 }
             }
-            return Ok(full);
+            full
+        } else {
+            vals
         }
-    }
+    } else {
+        vals
+    };
 
-    Ok(vals)
+    Ok(normalize_scan_layout(
+        expanded,
+        nx,
+        ny,
+        projection.scan_mode(),
+    ))
 }
 
 #[derive(Debug, Clone)]
@@ -1110,22 +1491,36 @@ pub struct IdxEntry {
     pub var: String,
     pub level: String,
     pub fcst_info: String,
+    /// Trailing colon-delimited metadata fields (`parts[6..]`), e.g. `prob >0.254`, `ens std dev`, `Total Aerosol`, `550 nm`.
+    pub extra_meta: String,
     /// Sub-message ordinal when multiple `.idx` lines share the exact same byte offset (e.g., UGRD/VGRD).
     pub sub_index: usize,
 }
 
-/// Parses NOAA `.idx` inventory text, correctly preserving shared-offset multi-field GRIB2 sub-messages!
+/// Parses NOAA `.idx` inventory text, correctly preserving shared-offset multi-field GRIB2 sub-messages
+/// and trailing field metadata (`extra_meta`).
 pub fn parse_noaa_idx(text: &str) -> Vec<IdxEntry> {
-    let mut raw_rows: Vec<(u64, String, String, String)> = Vec::new();
+    let mut raw_rows: Vec<(u64, String, String, String, String)> = Vec::new();
     for line in text.lines() {
         let parts: Vec<&str> = line.split(':').collect();
         if parts.len() >= 5 {
             if let Ok(off) = parts[1].trim().parse::<u64>() {
+                let extra_meta = if parts.len() > 6 {
+                    parts[6..]
+                        .iter()
+                        .map(|s| s.trim())
+                        .filter(|s| !s.is_empty())
+                        .collect::<Vec<_>>()
+                        .join(":")
+                } else {
+                    String::new()
+                };
                 raw_rows.push((
                     off,
                     parts[3].trim().to_string(),
                     parts[4].trim().to_string(),
                     parts.get(5).copied().unwrap_or("").trim().to_string(),
+                    extra_meta,
                 ));
             }
         }
@@ -1155,6 +1550,7 @@ pub fn parse_noaa_idx(text: &str) -> Vec<IdxEntry> {
                 var: raw_rows[k].1.clone(),
                 level: raw_rows[k].2.clone(),
                 fcst_info: raw_rows[k].3.clone(),
+                extra_meta: raw_rows[k].4.clone(),
                 sub_index,
             });
         }
@@ -1454,5 +1850,138 @@ mod tests {
         assert_eq!(entries[0].param, "lcc");
         assert_eq!(entries[0].offset, 12000);
         assert_eq!(entries[1].levelist, "850");
+    }
+
+    #[test]
+    fn test_parse_noaa_idx_extra_meta() {
+        let idx = "\
+1:0:d=2026120900:APCP:surface:1-7 hour acc fcst:prob >0.254:
+2:500:d=2026120900:APCP:surface:0-1 hour acc fcst:
+3:1000:d=2026120900:AOTK:entire atmosphere:3 hour fcst:Total Aerosol:550 nm:
+";
+        let entries = parse_noaa_idx(idx);
+        assert_eq!(entries.len(), 3);
+        assert_eq!(entries[0].extra_meta, "prob >0.254");
+        assert_eq!(entries[1].extra_meta, "");
+        assert_eq!(entries[2].extra_meta, "Total Aerosol:550 nm");
+    }
+
+    #[test]
+    fn test_ccsds_aec_ros_5_blocks_and_ref_before_ext_and_se_dummy_zero() {
+        // Test 1: 8-bit preprocessed stream with RSI=8, block_size=8, flags=0x08 (DATA_PREPROCESS).
+        // First block is reference block with zero-block run of 5 blocks (zeros == 5 -> NOT ROS because ROS is 5 zeros + 1?
+        // Wait: in CCSDS 121.0-B-3, 1->1, 01->2, 001->3, 0001->4, 00001->ROS, 000001->5, 0000001->6!
+        // So 5 zeros + 1 (`000001`) MUST decode as 5 zero-blocks, NOT 6!
+        // And id_bits=3 for nbits=8 -> id=000 (zero/SE), ext=0 (zero-block), then ref_sample (8 bits) = 42,
+        // then unary code for 5 blocks = 5 zeros + 1 (`000001`).
+        // With preproc (flags=0x08), 5 zero blocks of 8 samples each = 40 samples all equal to ref_sample=42!
+        let mut bits: Vec<u8> = Vec::new();
+        let push_bits = |buf: &mut Vec<u8>, val: u64, n: usize| {
+            for k in (0..n).rev() {
+                buf.push(((val >> k) & 1) as u8);
+            }
+        };
+        push_bits(&mut bits, 0, 3); // id = 0
+        push_bits(&mut bits, 0, 1); // ext = 0 (zero-block) — comes BEFORE ref sample!
+        push_bits(&mut bits, 42, 8); // ref sample = 42
+        push_bits(&mut bits, 0b000001, 6); // 5 zeros + 1 => 5 zero-blocks
+        let mut bytes = vec![0u8; (bits.len() + 7) / 8];
+        for (i, b) in bits.iter().enumerate() {
+            bytes[i / 8] |= b << (7 - (i % 8));
+        }
+        let out = decode_ccsds_aec(&bytes, 40, 8, 8, 8, 0x08).expect("CCSDS zero-block decode");
+        assert_eq!(out.len(), 40);
+        assert!(out.iter().all(|&v| v == 42), "all 40 samples must be 42, got {:?}", &out[..8]);
+
+        // Test 2: Second-Extension on a 1-block RSI with block_size=8 and nbits=8, preproc=0x08.
+        // Remaining mapped deltas after ref sample = 7 (odd!), so CCSDS prepends a dummy 0 pair partner:
+        // pairs = [(0, d1), (d2, d3), (d4, d5), (d6, d7)].
+        // Choose d1=1, d2=0, d3=0, d4=0, d5=0, d6=0, d7=0:
+        //   pair 0 = (0, 1): s=1, m = 1*2/2 + 1 = 2 -> unary `001`
+        //   pairs 1..3 = (0, 0): s=0, m = 0 -> unary `1` each.
+        // Mapped delta 1 -> signed delta = -1 (unmap_delta(1) = -1), so sample[0]=10, sample[1..8]=9!
+        let mut bits2: Vec<u8> = Vec::new();
+        push_bits(&mut bits2, 0, 3); // id = 0
+        push_bits(&mut bits2, 1, 1); // ext = 1 (Second Extension) BEFORE ref sample
+        push_bits(&mut bits2, 10, 8); // ref sample = 10
+        push_bits(&mut bits2, 0b001, 3); // m=2 -> (0, 1) -> skip dummy 0, emit d1=1
+        push_bits(&mut bits2, 1, 1); // (0, 0)
+        push_bits(&mut bits2, 1, 1); // (0, 0)
+        push_bits(&mut bits2, 1, 1); // (0, 0)
+        let mut bytes2 = vec![0u8; (bits2.len() + 7) / 8];
+        for (i, b) in bits2.iter().enumerate() {
+            bytes2[i / 8] |= b << (7 - (i % 8));
+        }
+        let out2 = decode_ccsds_aec(&bytes2, 8, 8, 8, 1, 0x08).expect("CCSDS SE decode");
+        assert_eq!(out2, vec![10, 9, 9, 9, 9, 9, 9, 9]);
+    }
+
+    #[test]
+    fn test_rotated_latlon_mercator_and_periodic_seam_wrap() {
+        // Template 3.10 Mercator roundtrip
+        let merc = GridProjection::Mercator {
+            nx: 100,
+            ny: 100,
+            lat1_deg: 20.0,
+            lon1_deg: -130.0,
+            lad_deg: 30.0,
+            dx_m: 10_000.0,
+            dy_m: 10_000.0,
+            earth_radius_m: 6_371_229.0,
+            scan_mode: 0x40,
+        };
+        let (gi, gj) = merc.latlon_to_ij(20.0, -130.0).expect("merc origin");
+        assert!(gi.abs() < 1e-4 && gj.abs() < 1e-4);
+        let (gi2, gj2) = merc.latlon_to_ij(21.0, -129.0).expect("merc offset");
+        assert!(gi2 > 5.0 && gj2 > 5.0);
+
+        // Template 3.1 RotatedLatLon identity when south pole = (-90, 0)
+        let rot = GridProjection::RotatedLatLon {
+            nx: 36,
+            ny: 18,
+            lat1_deg: -45.0,
+            lon1_deg: -90.0,
+            lat2_deg: 40.0,
+            lon2_deg: 85.0,
+            di_deg: 5.0,
+            dj_deg: 5.0,
+            south_pole_lat_deg: -90.0,
+            south_pole_lon_deg: 0.0,
+            angle_rot_deg: 0.0,
+            scan_mode: 0x40,
+        };
+        let (ri, rj) = rot.latlon_to_ij(-40.0, -85.0).expect("rot identity");
+        assert!((ri - 1.0).abs() < 1e-3 && (rj - 1.0).abs() < 1e-3, "got ({}, {})", ri, rj);
+
+        // Periodic longitude seam wrap on global 0.25° grid (nx=1440, lon1=0.0, di=0.25)
+        let global = GridProjection::LatLon {
+            nx: 1440,
+            ny: 3,
+            lat1_deg: 1.0,
+            lon1_deg: 0.0,
+            lat2_deg: -1.0,
+            lon2_deg: 359.75,
+            di_deg: 0.25,
+            dj_deg: 1.0,
+            scan_mode: 0x00,
+        };
+        assert!(global.is_periodic_lon());
+        let mut grid = vec![0.0_f32; 1440 * 3];
+        // Set col 1439 (359.75°E) = 10.0 and col 0 (0.0°E) = 20.0 on row 1 (lat=0.0)
+        grid[1 * 1440 + 1439] = 10.0;
+        grid[1 * 1440 + 0] = 20.0;
+        let v = sample_grid_bilinear_periodic_x(&grid, 1440, 3, 1439.5, 1.0).unwrap();
+        assert!((v - 15.0).abs() < 1e-4, "expected 15.0 across 359.875°E seam, got {}", v);
+    }
+
+    #[test]
+    fn test_normalize_scan_layout_boustrophedonic_and_col_major() {
+        // 3x2 row-major alternating: row 0 = [1,2,3], row 1 stored reversed = [6,5,4] -> normalized [4,5,6]
+        let alt = normalize_scan_layout(vec![1.0, 2.0, 3.0, 6.0, 5.0, 4.0], 3, 2, 0x10);
+        assert_eq!(alt, vec![1.0, 2.0, 3.0, 4.0, 5.0, 6.0]);
+
+        // 3x2 column-major: col0=[1,4], col1=[2,5], col2=[3,6] -> row-major [1,2,3,4,5,6]
+        let col = normalize_scan_layout(vec![1.0, 4.0, 2.0, 5.0, 3.0, 6.0], 3, 2, 0x20);
+        assert_eq!(col, vec![1.0, 2.0, 3.0, 4.0, 5.0, 6.0]);
     }
 }

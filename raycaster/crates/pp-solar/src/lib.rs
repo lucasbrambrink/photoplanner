@@ -136,23 +136,18 @@ pub fn solar_position(lat_deg: f64, lon_deg: f64, dt: DateTime<Utc>) -> SolarPos
     let zenith_deg = zenith_rad.to_degrees();
     let geom_elev_deg = 90.0 - zenith_deg;
 
-    // Solar azimuth
-    let az_denom = lat_rad.cos() * zenith_rad.sin();
-    let azimuth_deg = if az_denom.abs() > 1e-9 {
-        let cos_az = ((lat_rad.sin() * cos_zenith - dec_rad.sin()) / az_denom).clamp(-1.0, 1.0);
-        let base_az = cos_az.acos().to_degrees();
-        if hour_angle_deg > 0.0 {
-            (base_az + 180.0).rem_euclid(360.0)
-        } else {
-            (540.0 - base_az).rem_euclid(360.0)
-        }
-    } else if lat_deg > 0.0 {
-        180.0
-    } else {
+    // Singularity-free horizontal azimuth via atan2(East, North) (accurate near zenith & poles)
+    let east = -dec_rad.cos() * ha_rad.sin();
+    let north = lat_rad.cos() * dec_rad.sin() - lat_rad.sin() * dec_rad.cos() * ha_rad.cos();
+    let azimuth_deg = if east.abs() > 1e-12 || north.abs() > 1e-12 {
+        east.atan2(north).to_degrees().rem_euclid(360.0)
+    } else if dec_rad > lat_rad {
         0.0
+    } else {
+        180.0
     };
 
-    // Atmospheric refraction correction (Bennett / NOAA formula)
+    // Atmospheric refraction correction (NOAA/Bennett standard sea-level formula)
     let refraction_deg = atmospheric_refraction_deg(geom_elev_deg);
     let apparent_elev_deg = geom_elev_deg + refraction_deg;
 
@@ -164,25 +159,47 @@ pub fn solar_position(lat_deg: f64, lon_deg: f64, dt: DateTime<Utc>) -> SolarPos
     }
 }
 
-/// Standard atmospheric refraction in degrees as a function of geometric elevation.
-pub fn atmospheric_refraction_deg(geom_elev_deg: f64) -> f64 {
+/// Atmospheric refraction in degrees as a function of geometric elevation, scaled by local
+/// atmospheric pressure (`hPa`) and temperature (`°C`) per Bennett / Saemundsson standard scaling.
+pub fn atmospheric_refraction_deg_with_atm(
+    geom_elev_deg: f64,
+    pressure_hpa: f64,
+    temp_c: f64,
+) -> f64 {
     if geom_elev_deg > 85.0 {
-        0.0
-    } else {
-        let te = geom_elev_deg.to_radians().tan();
-        let r_arcsec = if geom_elev_deg > 5.0 {
-            58.1 / te - 0.07 / te.powi(3) + 0.000086 / te.powi(5)
-        } else if geom_elev_deg > -0.575 {
-            1735.0
-                + geom_elev_deg
-                    * (-518.2
-                        + geom_elev_deg
-                            * (103.4 + geom_elev_deg * (-12.79 + geom_elev_deg * 0.711)))
-        } else {
-            -20.774 / te
-        };
-        r_arcsec / 3600.0
+        return 0.0;
     }
+    let te = geom_elev_deg.to_radians().tan();
+    let r_arcsec = if geom_elev_deg > 5.0 {
+        58.1 / te - 0.07 / te.powi(3) + 0.000086 / te.powi(5)
+    } else if geom_elev_deg > -0.575 {
+        1735.0
+            + geom_elev_deg
+                * (-518.2
+                    + geom_elev_deg
+                        * (103.4 + geom_elev_deg * (-12.79 + geom_elev_deg * 0.711)))
+    } else if geom_elev_deg > -5.0 {
+        // Smooth continuation into twilight without blowing up at tan(0)
+        (-20.774 / te).clamp(0.0, 2200.0)
+    } else {
+        0.0
+    };
+    let p_scale = (pressure_hpa.clamp(150.0, 1080.0) / 1013.25)
+        * (283.15 / (temp_c.clamp(-65.0, 55.0) + 273.15));
+    (r_arcsec / 3600.0) * p_scale
+}
+
+/// Atmospheric refraction in degrees at altitude `elev_m` (ASL) and temperature `temp_c` (°C),
+/// using barometric pressure scaling for high-altitude peaks.
+pub fn atmospheric_refraction_deg_at_elev(geom_elev_deg: f64, elev_m: f64, temp_c: f64) -> f64 {
+    let h = elev_m.clamp(-400.0, 12_000.0);
+    let pressure_hpa = 1013.25 * (1.0 - 2.25577e-5 * h).max(0.1).powf(5.25588);
+    atmospheric_refraction_deg_with_atm(geom_elev_deg, pressure_hpa, temp_c)
+}
+
+/// Standard sea-level atmospheric refraction in degrees as a function of geometric elevation.
+pub fn atmospheric_refraction_deg(geom_elev_deg: f64) -> f64 {
+    atmospheric_refraction_deg_with_atm(geom_elev_deg, 1013.25, 10.0)
 }
 
 fn julian_day(dt: DateTime<Utc>) -> f64 {
@@ -205,11 +222,15 @@ fn julian_day(dt: DateTime<Utc>) -> f64 {
 }
 
 /// Returns the annual (sunrise_min_az, sunrise_max_az, sunset_min_az, sunset_max_az)
-/// for a given latitude, expanded by 15 degrees to account for high terrain horizons.
+/// for a given latitude, expanded by 18 degrees to account for high terrain horizons.
+/// Above the Arctic/Antarctic circles (`|lat| >= 66.5°`), spans full 0..180° / 180..360° for midnight sun.
 pub fn annual_solar_azimuth_windows(lat_deg: f64) -> ((f64, f64), (f64, f64)) {
-    let lat_rad = lat_deg.clamp(-65.0, 65.0).to_radians();
+    if lat_deg.abs() >= 66.5 {
+        return ((0.0, 180.0), (180.0, 360.0));
+    }
+    let lat_rad = lat_deg.to_radians();
     let max_dec_rad = 23.44_f64.to_radians();
-    let cos_az = (max_dec_rad.sin() / lat_rad.cos()).clamp(-0.99, 0.99);
+    let cos_az = (max_dec_rad.sin() / lat_rad.cos().max(1e-6)).clamp(-1.0, 1.0);
     let solstice_offset = (90.0 - cos_az.acos().to_degrees()).abs() + 18.0; // +18° margin for high mountain horizons
     let sr_min = (90.0 - solstice_offset).max(0.0);
     let sr_max = (90.0 + solstice_offset).min(180.0);
@@ -238,14 +259,19 @@ pub fn find_notch_solar_alignments(
     // Approximate UTC offset in hours from longitude for search window centering
     let approx_tz_hours = (lon_deg / 15.0).round() as i64;
 
-    // Step every 2 days to find candidate days, then refine at 1-minute resolution
-    for day_of_year in 1..=365 {
+    // Include leap day 366 and full half-day search windows so high latitudes (Alaska/Norway) are covered
+    for day_of_year in 1..=366 {
         let Some(date) = NaiveDate::from_yo_opt(year, day_of_year) else {
             continue;
         };
 
-        // Search window in local solar hours: 04:30 to 10:30 for sunrise, 15:00 to 21:00 for sunset
-        let (start_local_hr, end_local_hr) = if is_sunrise { (4, 11) } else { (15, 21) };
+        let (start_local_hr, end_local_hr) = if lat_deg.abs() >= 52.0 {
+            if is_sunrise { (0, 13) } else { (11, 24) }
+        } else if is_sunrise {
+            (3, 12)
+        } else {
+            (13, 22)
+        };
 
         let base_dt = Utc.from_utc_datetime(&date.and_hms_opt(0, 0, 0).unwrap());
         let search_start =
@@ -449,25 +475,19 @@ pub fn lunar_position(lat_deg: f64, lon_deg: f64, dt: DateTime<Utc>) -> LunarPos
     let ha_rad = ha_deg.to_radians();
     let lat_rad = lat_deg.to_radians();
 
-    // Geocentric elevation & azimuth
+    // Geocentric elevation & singularity-free azimuth
     let sin_alt_geo =
         (lat_rad.sin() * dec_rad.sin() + lat_rad.cos() * dec_rad.cos() * ha_rad.cos()).clamp(-1.0, 1.0);
     let alt_geo_rad = sin_alt_geo.asin();
-    let zenith_rad = std::f64::consts::FRAC_PI_2 - alt_geo_rad;
 
-    let az_denom = lat_rad.cos() * zenith_rad.sin();
-    let azimuth_deg = if az_denom.abs() > 1e-9 {
-        let cos_az = ((lat_rad.sin() * sin_alt_geo - dec_rad.sin()) / az_denom).clamp(-1.0, 1.0);
-        let base_az = cos_az.acos().to_degrees();
-        if ha_deg > 0.0 {
-            (base_az + 180.0).rem_euclid(360.0)
-        } else {
-            (540.0 - base_az).rem_euclid(360.0)
-        }
-    } else if lat_deg > 0.0 {
-        180.0
-    } else {
+    let east_m = -dec_rad.cos() * ha_rad.sin();
+    let north_m = lat_rad.cos() * dec_rad.sin() - lat_rad.sin() * dec_rad.cos() * ha_rad.cos();
+    let azimuth_deg = if east_m.abs() > 1e-12 || north_m.abs() > 1e-12 {
+        east_m.atan2(north_m).to_degrees().rem_euclid(360.0)
+    } else if dec_rad > lat_rad {
         0.0
+    } else {
+        180.0
     };
 
     // Topocentric parallax correction in altitude: pi = asin(R_earth / distance_km)
@@ -547,21 +567,15 @@ pub fn galactic_core_position(lat_deg: f64, lon_deg: f64, dt: DateTime<Utc>) -> 
     let sin_alt =
         (lat_rad.sin() * dec_rad.sin() + lat_rad.cos() * dec_rad.cos() * ha_rad.cos()).clamp(-1.0, 1.0);
     let geom_elev_deg = sin_alt.asin().to_degrees();
-    let zenith_rad = (90.0 - geom_elev_deg).to_radians();
 
-    let az_denom = lat_rad.cos() * zenith_rad.sin();
-    let azimuth_deg = if az_denom.abs() > 1e-9 {
-        let cos_az = ((lat_rad.sin() * sin_alt - dec_rad.sin()) / az_denom).clamp(-1.0, 1.0);
-        let base_az = cos_az.acos().to_degrees();
-        if ha_deg > 0.0 {
-            (base_az + 180.0).rem_euclid(360.0)
-        } else {
-            (540.0 - base_az).rem_euclid(360.0)
-        }
-    } else if lat_deg > 0.0 {
-        180.0
-    } else {
+    let east_g = -dec_rad.cos() * ha_rad.sin();
+    let north_g = lat_rad.cos() * dec_rad.sin() - lat_rad.sin() * dec_rad.cos() * ha_rad.cos();
+    let azimuth_deg = if east_g.abs() > 1e-12 || north_g.abs() > 1e-12 {
+        east_g.atan2(north_g).to_degrees().rem_euclid(360.0)
+    } else if dec_rad > lat_rad {
         0.0
+    } else {
+        180.0
     };
 
     let apparent_elev_deg = geom_elev_deg + atmospheric_refraction_deg(geom_elev_deg);
@@ -660,15 +674,23 @@ pub fn best_milky_way_hour_for_date(
     let mut best_hr = 22.5_f32;
     let mut best_az = 180.0_f32;
     let mut best_el = 25.0_f32;
+    let mut found_dark = false;
+    let mut darkest_el = f64::INFINITY;
+    let mut darkest_hr = 0.0_f32;
 
     // Scan all 96 quarter-hours (00:00 .. 23:45)
     for q in 0..96 {
         let hr = q as f64 * 0.25;
         let dt = local_date_hour_to_utc(naive, hr, utc_offset_seconds);
         let sp = solar_position(lat_deg, lon_deg, dt);
+        if sp.apparent_elevation_deg < darkest_el {
+            darkest_el = sp.apparent_elevation_deg;
+            darkest_hr = hr as f32;
+        }
         if sp.apparent_elevation_deg > -11.0 {
             continue;
         }
+        found_dark = true;
         let mp = lunar_position(lat_deg, lon_deg, dt);
         let moon_penalty = if mp.apparent_elevation_deg > 0.0 {
             mp.illuminated_fraction * 22.0
@@ -710,6 +732,16 @@ pub fn best_milky_way_hour_for_date(
                 best_el = best_plane_el.clamp(16.0, 45.0);
             }
         }
+    }
+    if !found_dark {
+        // Polar summer white-night guard: return the darkest local hour rather than hardcoded 22:30
+        let dt = local_date_hour_to_utc(naive, darkest_hr as f64, utc_offset_seconds);
+        let gc = galactic_core_position(lat_deg, lon_deg, dt);
+        return (
+            darkest_hr,
+            gc.azimuth_deg as f32,
+            (gc.apparent_elevation_deg as f32).clamp(12.0, 45.0),
+        );
     }
     (best_hr, best_az, best_el)
 }
@@ -885,8 +917,9 @@ pub fn find_composition_alignments(
             }
 
             if let Some(center_min) = best_coarse_min {
-                let m_lo = (center_min - 32).max(0);
-                let m_hi = (center_min + 32).min(24 * 60 - 1);
+                // Allow midnight wrap (important for polar summer alignments around 23:45..00:15)
+                let m_lo = center_min - 32;
+                let m_hi = center_min + 32;
                 let mut best: Option<(i32, SolarPosition, f64)> = None;
                 for m in m_lo..=m_hi {
                     let dt = local_date_hour_to_utc(date, m as f64 / 60.0, utc_offset_seconds);
@@ -905,9 +938,13 @@ pub fn find_composition_alignments(
                     }
                 }
                 if let Some((best_m, sp, err)) = best {
-                    let local_hour = best_m as f32 / 60.0;
-                    let phase_label = if sp.apparent_elevation_deg <= 8.0 {
-                        if sp.azimuth_deg < 180.0 {
+                    let local_hour = (best_m as f32 / 60.0).rem_euclid(24.0);
+                    let dt_prev = local_date_hour_to_utc(date, (best_m - 5) as f64 / 60.0, utc_offset_seconds);
+                    let dt_next = local_date_hour_to_utc(date, (best_m + 5) as f64 / 60.0, utc_offset_seconds);
+                    let el_slope = solar_position(lat_deg, lon_deg, dt_next).apparent_elevation_deg
+                        - solar_position(lat_deg, lon_deg, dt_prev).apparent_elevation_deg;
+                    let phase_label = if sp.apparent_elevation_deg <= 8.0 && el_slope.abs() >= 0.08 {
+                        if el_slope > 0.0 {
                             "Sunrise".to_string()
                         } else {
                             "Sunset".to_string()

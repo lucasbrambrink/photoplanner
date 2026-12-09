@@ -73,6 +73,20 @@ impl GoesSatellite {
             Self::Goes19East => "g19e",
         }
     }
+
+    pub fn s3_bucket(self) -> &'static str {
+        match self {
+            Self::Goes18West => "noaa-goes18",
+            Self::Goes19East => "noaa-goes19",
+        }
+    }
+
+    pub fn subsat_lon_deg(self) -> f64 {
+        match self {
+            Self::Goes18West => -137.2,
+            Self::Goes19East => -75.2,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -94,15 +108,23 @@ pub struct GoesCorridorSample {
 
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]
 pub struct GoesMotionVector {
-    /// Eastward cloud velocity (`m/s`, positive = moving East)
+    /// Primary steering eastward cloud velocity (`m/s`, positive = moving East)
     pub east_ms: f32,
-    /// Northward cloud velocity (`m/s`, positive = moving North)
+    /// Primary steering northward cloud velocity (`m/s`, positive = moving North)
     pub north_ms: f32,
     pub speed_mph: f32,
     /// Meteorological direction clouds are coming FROM (`deg`, 270° = from West)
     pub direction_from_deg: f32,
     /// True when calibrated via 2-frame satellite block-matching optical flow
     pub used_optical_flow: bool,
+    /// Optional multi-level advection winds `(u_east_ms, v_north_ms)` for Low (925/850 hPa),
+    /// Mid (700/500 hPa), and High (300/250 hPa) decks so marine stratus & jet cirrus shear independently!
+    #[serde(default)]
+    pub low_wind_ms: Option<(f32, f32)>,
+    #[serde(default)]
+    pub mid_wind_ms: Option<(f32, f32)>,
+    #[serde(default)]
+    pub high_wind_ms: Option<(f32, f32)>,
 }
 
 /// Compact decoded `128 × 128` local satellite cloud field (`±180 km` around target)
@@ -117,14 +139,25 @@ pub struct GoesDecodedField {
     pub opacity: Vec<f32>,
     pub temp_c: Vec<f32>,
     pub alt_m: Vec<f32>,
+    /// True when decoded directly from NOAA GOES-18/19 ABI L2 NetCDF4 (`ACTPC`+`ACHAC`+`CODC`) with 3D parallax.
+    pub is_direct_abi_l2: bool,
+    /// Preserved raw Band-7 (`3.9 µm`) brightness temp (`°C`) for fallback re-classification.
+    pub raw_ch07_temp_c: Vec<f32>,
+    /// Preserved raw daytime Band-2 (`0.64 µm`) luma (`0..1`) for fallback re-classification.
+    pub raw_ch02_luma: Vec<f32>,
+    /// Scan-time solar elevation (`deg`) preserved for fallback re-classification.
+    pub scan_sun_el_deg: f32,
 }
 
 impl GoesDecodedField {
     /// Bilinearly samples `(low, mid, high, opacity, temp_c, alt_m)` at local offset `(east_km, north_km)`.
-    pub fn sample_en(&self, east_km: f32, north_km: f32) -> (f32, f32, f32, f32, f32, f32) {
+    /// Also returns `in_domain` (`false` when back-traced outside `±half_span_km`) so callers can
+    /// smoothly decay pinned edges instead of freezing a cloud wall indefinitely.
+    pub fn sample_en_checked(&self, east_km: f32, north_km: f32) -> ((f32, f32, f32, f32, f32, f32), bool) {
         if self.dim < 2 || self.low.len() < self.dim * self.dim {
-            return (0.0, 0.0, 0.0, 0.0, 15.0, 0.0);
+            return ((0.0, 0.0, 0.0, 0.0, 15.0, 0.0), false);
         }
+        let in_domain = east_km.abs() <= self.half_span_km && north_km.abs() <= self.half_span_km;
         let d = self.dim as f32;
         let u = ((east_km + self.half_span_km) / (2.0 * self.half_span_km)).clamp(0.0, 1.0);
         // Row 0 = +north_km (North top), row dim-1 = -north_km (South bottom)
@@ -149,13 +182,21 @@ impl GoesDecodedField {
         };
 
         (
-            bilerp(&self.low),
-            bilerp(&self.mid),
-            bilerp(&self.high),
-            bilerp(&self.opacity),
-            bilerp(&self.temp_c),
-            bilerp(&self.alt_m),
+            (
+                bilerp(&self.low),
+                bilerp(&self.mid),
+                bilerp(&self.high),
+                bilerp(&self.opacity),
+                bilerp(&self.temp_c),
+                bilerp(&self.alt_m),
+            ),
+            in_domain,
         )
+    }
+
+    /// Bilinearly samples `(low, mid, high, opacity, temp_c, alt_m)` at local offset `(east_km, north_km)`.
+    pub fn sample_en(&self, east_km: f32, north_km: f32) -> (f32, f32, f32, f32, f32, f32) {
+        self.sample_en_checked(east_km, north_km).0
     }
 }
 
@@ -192,6 +233,9 @@ pub struct GoesNowcastReport {
     pub fusion_weight: f32,
     /// Plain-English photographer callout summarizing what GOES sees offshore
     pub summary_line: String,
+    /// Data source tag (`"NOAA GOES ABI L2 S3"` or `"IEM GOES Tiles"`)
+    #[serde(default)]
+    pub data_source: String,
     /// Compact `128 × 128` RGBA8 live satellite radar map (`±180 km`) for HUD overlay
     #[serde(skip)]
     pub radar_rgba: Vec<u8>,
@@ -206,7 +250,7 @@ pub struct GoesNowcastReport {
 /// - `Δt = 1h`: `~0.64`
 /// - `Δt = 2h`: `~0.44`
 /// - `Δt = 3h`: `~0.25`
-/// - `|Δt| > 4.5h`: `0.00` (clean handoff to pure 4-model NWP ensemble)
+/// - `|Δt| > 4.5h`: `0.00` (clean handoff to pure multi-model NWP ensemble)
 pub fn satellite_fusion_weight(lead_hours: f32) -> f32 {
     let dt = lead_hours.abs();
     if dt > 4.5 {
@@ -224,9 +268,8 @@ pub fn satellite_fusion_weight(lead_hours: f32) -> f32 {
 
 /// Converts IEM Band-13 Clean Longwave IR (`10.3 µm`) RGBA pixel into cloud-top brightness temp (°C).
 ///
-/// IEM's `ch13` tile uses the standard NWS/AWIPS IR enhancement curve:
-/// - Warm/moderate range (`+40°C` down to `-30°C`): grayscale `0` (hot/black) → `255` (cold/white)
-/// - Cold convective/cirrus range (`-30°C` down to `-80°C`): color-enhanced blue → cyan → green → yellow → red → magenta
+/// Smoothly maps grayscale `[0..255]` to `[+40°C .. -31°C]` without the previous 47.4°C cliff
+/// at `luma = 250` (deep cold tops `-31°C .. -80°C` are color-enhanced in AWIPS/IEM LUTs).
 pub fn decode_iem_ch13_temp_c(rgb: [u8; 3]) -> f32 {
     let [r, g, b] = rgb;
     let max_c = r.max(g).max(b);
@@ -235,13 +278,11 @@ pub fn decode_iem_ch13_temp_c(rgb: [u8; 3]) -> f32 {
 
     if chroma <= 16 {
         let luma = (0.299 * r as f32 + 0.587 * g as f32 + 0.114 * b as f32).clamp(0.0, 255.0);
-        // Pure white [250..255] in AWIPS/IEM IR LUTs represents coldest overshooting cirrus/anvil tops (-76°C),
-        // not warm -30°C mid-clouds.
-        if luma >= 250.0 {
-            -76.0
-        } else {
-            40.0 - (luma / 255.0) * 70.0
-        }
+        // Smooth linear mapping across grayscale warm-to-cold cloud ramp (+40°C down to -31°C),
+        // with a gentle cold tail at pure white [248..255] (-31°C .. -36°C) eliminating any cliff.
+        let base_t = 40.0 - (luma / 255.0) * 71.0;
+        let white_tail = smoothstep(246.0, 255.0, luma) * 5.0;
+        base_t - white_tail
     } else if b >= r && b >= g {
         // Blue -> Cyan (-31°C .. -48°C): higher green = colder cyan
         let frac = (g as f32 / 255.0).clamp(0.0, 1.0);
@@ -624,42 +665,477 @@ fn prune_stale_goes_tiles(cache_dir: &Path, sat: GoesSatellite) {
     }
 }
 
-/// Computes steering wind vector `(east_ms, north_ms)` directly from the real 8-level NWP sounding
-/// (weighted 850/700/500 hPa cloud-steering layer), falling back to scaled 10m surface wind when
-/// upper-air levels are unavailable.
-pub(crate) fn steering_wind_ms(
+/// Computes multi-level steering wind vectors `(low_850_ms, mid_700_500_ms, high_300_ms)`
+/// directly from the real 8-level NWP/RAOB sounding so marine stratus, altocumulus, and jet-stream
+/// cirrus advect at their own vertical shear velocities!
+pub(crate) fn steering_winds_multilevel(
     surface_wind_kmh: f64,
     surface_wind_dir_deg: f64,
     sounding: &[TroposphericLevel],
-) -> (f32, f32) {
-    if !sounding.is_empty() {
-        let mut u_sum = 0.0_f32;
-        let mut v_sum = 0.0_f32;
-        let mut w_sum = 0.0_f32;
+) -> ((f32, f32), (f32, f32), (f32, f32)) {
+    let avg_band = |weights: &[(u16, f32)]| -> Option<(f32, f32)> {
+        let (mut u_s, mut v_s, mut w_s) = (0.0_f32, 0.0_f32, 0.0_f32);
         for lvl in sounding {
-            let w = match lvl.pressure_hpa {
-                850 => 0.30,
-                700 => 0.45,
-                600 => 0.15,
-                500 => 0.25,
-                _ => 0.0,
-            };
-            if w > 0.0 && lvl.wind_east_ms.is_finite() && lvl.wind_north_ms.is_finite() {
-                u_sum += lvl.wind_east_ms * w;
-                v_sum += lvl.wind_north_ms * w;
-                w_sum += w;
+            for &(p_hpa, w) in weights {
+                if lvl.pressure_hpa == p_hpa
+                    && lvl.wind_east_ms.is_finite()
+                    && lvl.wind_north_ms.is_finite()
+                {
+                    u_s += lvl.wind_east_ms * w;
+                    v_s += lvl.wind_north_ms * w;
+                    w_s += w;
+                }
             }
         }
-        if w_sum > 0.05 {
-            let e = (u_sum / w_sum).clamp(-35.0, 35.0);
-            let n = (v_sum / w_sum).clamp(-35.0, 35.0);
-            return (e, n);
+        if w_s > 0.05 {
+            Some(((u_s / w_s).clamp(-45.0, 45.0), (v_s / w_s).clamp(-45.0, 45.0)))
+        } else {
+            None
+        }
+    };
+
+    let sfc_ms = (surface_wind_kmh / 3.6).clamp(1.0, 22.0);
+    let to_rad = (surface_wind_dir_deg + 180.0).to_radians();
+    let sfc_u = (sfc_ms * to_rad.sin()) as f32;
+    let sfc_v = (sfc_ms * to_rad.cos()) as f32;
+
+    let mid = avg_band(&[(850, 0.25), (700, 0.45), (600, 0.15), (500, 0.25)])
+        .unwrap_or(((sfc_u * 1.35).clamp(-35.0, 35.0), (sfc_v * 1.35).clamp(-35.0, 35.0)));
+    let low = avg_band(&[(925, 0.50), (850, 0.50)])
+        .unwrap_or(((sfc_u * 1.15).clamp(-28.0, 28.0), (sfc_v * 1.15).clamp(-28.0, 28.0)));
+    let high = avg_band(&[(400, 0.20), (300, 0.50), (250, 0.30)])
+        .unwrap_or(((mid.0 * 1.45).clamp(-45.0, 45.0), (mid.1 * 1.45).clamp(-45.0, 45.0)));
+    (low, mid, high)
+}
+
+/// Exact WGS84 geodetic `(lat_deg, lon_deg, alt_m)` -> GOES-R ABI Fixed Grid scan angles `(x_rad, y_rad)`
+/// per GOES-R PUG Vol. 3 Section 5.1.2.8.1, including full 3D **cloud-top altitude parallax**!
+///
+/// A cloud at `alt_m = 10,000 m` over 45°N viewed from geostationary orbit (`35,786 km`) projects
+/// ~12–18 km poleward & away from the sub-satellite meridian on the ellipsoid; passing `alt_m`
+/// directly into the ECEF vector `(X_s, Y_s, Z_s)` recovers the exact ABI scan angle viewing that cloud!
+pub fn geodetic_to_goes_fixed_grid_rad(
+    lat_deg: f64,
+    lon_deg: f64,
+    alt_m: f64,
+    subsat_lon_deg: f64,
+    h_sat_m: f64,
+    r_eq_m: f64,
+    r_pol_m: f64,
+) -> Option<(f64, f64)> {
+    let phi = lat_deg.to_radians();
+    let lam = lon_deg.to_radians();
+    let lam0 = subsat_lon_deg.to_radians();
+    let e2 = (r_eq_m * r_eq_m - r_pol_m * r_pol_m) / (r_eq_m * r_eq_m);
+    let sin_p = phi.sin();
+    let cos_p = phi.cos();
+    let n_curv = r_eq_m / (1.0 - e2 * sin_p * sin_p).sqrt();
+    let dlam = lam - lam0;
+
+    // 3D ECEF coordinates in the satellite-centered frame (X toward satellite sub-point)
+    let x_ecef = (n_curv + alt_m) * cos_p * dlam.cos();
+    let y_ecef = (n_curv + alt_m) * cos_p * dlam.sin();
+    let z_ecef = (n_curv * (1.0 - e2) + alt_m) * sin_p;
+
+    let sat_r = r_eq_m + h_sat_m;
+    let sx = sat_r - x_ecef;
+    let sy = -y_ecef;
+    let sz = z_ecef;
+    // Visibility check (must lie on Earth's limb facing the satellite)
+    if sx <= 0.0 {
+        return None;
+    }
+    let y_rad = (sz / sx.hypot(sy)).atan();
+    let x_rad = (-sy / sx).atan();
+    if x_rad.is_finite() && y_rad.is_finite() {
+        Some((x_rad, y_rad))
+    } else {
+        None
+    }
+}
+
+/// Parses GOES-R ABI filename scan start timestamp `sYYYYDDDHHMMSS` (e.g. `s20263431801172`) into UTC.
+fn parse_goes_filename_utc(key: &str) -> Option<DateTime<Utc>> {
+    let fname = key.rsplit('/').next().unwrap_or(key);
+    for tok in fname.split('_') {
+        if let Some(rest) = tok.strip_prefix('s') {
+            if rest.len() >= 13 && rest.chars().take(13).all(|c| c.is_ascii_digit()) {
+                let year: i32 = rest[0..4].parse().ok()?;
+                let doy: u32 = rest[4..7].parse().ok()?;
+                let hh: u32 = rest[7..9].parse().ok()?;
+                let mm: u32 = rest[9..11].parse().ok()?;
+                let ss: u32 = rest[11..13].parse().ok()?;
+                let date = chrono::NaiveDate::from_yo_opt(year, doy)?;
+                let dt = date.and_hms_opt(hh, mm, ss)?;
+                return Some(DateTime::<Utc>::from_naive_utc_and_offset(dt, Utc));
+            }
         }
     }
-    // Fallback: cloud steering layer (~850–500 hPa) moves ~1.35x faster than surface 10m wind
-    let base_ms = ((surface_wind_kmh / 3.6) * 1.35).clamp(1.5, 24.0);
-    let to_rad = (surface_wind_dir_deg + 180.0).to_radians();
-    ((base_ms * to_rad.sin()) as f32, (base_ms * to_rad.cos()) as f32)
+    None
+}
+
+/// Lists the newest `.nc` key in a NOAA GOES-R S3 bucket for `product` (`ABI-L2-ACHAC`, `ABI-L2-ACTPC`, `ABI-L2-CODC`).
+fn find_latest_goes_s3_key(sat: GoesSatellite, product: &str, now_utc: DateTime<Utc>) -> Option<(String, DateTime<Utc>)> {
+    use chrono::{Datelike, Timelike};
+    let agent = crate::cache::http_client();
+    for back_h in 0i64..=1 {
+        let dt = now_utc - chrono::Duration::hours(back_h);
+        let prefix = format!("{}/{}/{:03}/{:02}/", product, dt.year(), dt.ordinal(), dt.hour());
+        let url = format!(
+            "https://{}.s3.amazonaws.com/?list-type=2&prefix={}",
+            sat.s3_bucket(),
+            prefix
+        );
+        let Ok(resp) = agent.get(&url).call() else {
+            continue;
+        };
+        if resp.status() != 200 {
+            continue;
+        }
+        let Ok(bytes) = crate::cache::read_bounded(resp.into_reader(), 1024 * 1024) else {
+            continue;
+        };
+        let Ok(xml) = std::str::from_utf8(&bytes) else {
+            continue;
+        };
+        let mut best: Option<(DateTime<Utc>, String)> = None;
+        let mut cursor = xml;
+        while let Some(s_idx) = cursor.find("<Key>") {
+            let after = &cursor[s_idx + 5..];
+            let Some(e_idx) = after.find("</Key>") else {
+                break;
+            };
+            let key = &after[..e_idx];
+            if key.ends_with(".nc") {
+                if let Some(scan_dt) = parse_goes_filename_utc(key) {
+                    if best.as_ref().is_none_or(|(bdt, _)| scan_dt > *bdt) {
+                        best = Some((scan_dt, key.to_string()));
+                    }
+                }
+            }
+            cursor = &after[e_idx + 6..];
+        }
+        if let Some((scan_dt, key)) = best {
+            return Some((key, scan_dt));
+        }
+    }
+    None
+}
+
+struct GoesAbiL2Grid {
+    ny: usize,
+    nx: usize,
+    x0: f64,
+    dx: f64,
+    y0: f64,
+    dy: f64,
+    subsat_lon_deg: f64,
+    h_sat_m: f64,
+    r_eq_m: f64,
+    r_pol_m: f64,
+    values: Vec<f32>,
+}
+
+impl GoesAbiL2Grid {
+    fn from_nc_bytes(bytes: &[u8], dataset_name: &str, fallback_subsat_lon: f64) -> Option<Self> {
+        let h5 = crate::hdf5_mini::Hdf5File::open(bytes).ok()?;
+        let x_arr = h5.read_dataset("x").ok()?.scaled_values();
+        let y_arr = h5.read_dataset("y").ok()?.scaled_values();
+        let ds = h5.read_dataset(dataset_name).ok()?;
+        let ds_vals: Vec<f32> = ds.scaled_values().into_iter().map(|v| v as f32).collect();
+        if ds.dims.len() != 2 || x_arr.len() < 2 || y_arr.len() < 2 {
+            return None;
+        }
+        let ny = ds.dims[0];
+        let nx = ds.dims[1];
+        if ny != y_arr.len() || nx != x_arr.len() || ds_vals.len() < ny * nx {
+            return None;
+        }
+        let x0 = x_arr[0];
+        let dx = (x_arr[nx - 1] - x0) / ((nx - 1) as f64);
+        let y0 = y_arr[0];
+        let dy = (y_arr[ny - 1] - y0) / ((ny - 1) as f64);
+        if dx.abs() < 1e-12 || dy.abs() < 1e-12 {
+            return None;
+        }
+        let proj_attrs = h5
+            .read_dataset_attrs("goes_imager_projection")
+            .unwrap_or_default();
+        let subsat_lon_deg = proj_attrs
+            .get("longitude_of_projection_origin")
+            .and_then(|v| v.as_f64())
+            .unwrap_or(fallback_subsat_lon);
+        let h_sat_m = proj_attrs
+            .get("perspective_point_height")
+            .and_then(|v| v.as_f64())
+            .unwrap_or(35_786_023.0);
+        let r_eq_m = proj_attrs
+            .get("semi_major_axis")
+            .and_then(|v| v.as_f64())
+            .unwrap_or(6_378_137.0);
+        let r_pol_m = proj_attrs
+            .get("semi_minor_axis")
+            .and_then(|v| v.as_f64())
+            .unwrap_or(6_356_752.31414);
+        Some(Self {
+            ny,
+            nx,
+            x0,
+            dx,
+            y0,
+            dy,
+            subsat_lon_deg,
+            h_sat_m,
+            r_eq_m,
+            r_pol_m,
+            values: ds_vals,
+        })
+    }
+
+    fn sample_latlon_alt(&self, lat_deg: f64, lon_deg: f64, alt_m: f64) -> Option<f32> {
+        let (x_rad, y_rad) = geodetic_to_goes_fixed_grid_rad(
+            lat_deg,
+            lon_deg,
+            alt_m,
+            self.subsat_lon_deg,
+            self.h_sat_m,
+            self.r_eq_m,
+            self.r_pol_m,
+        )?;
+        let fx = (x_rad - self.x0) / self.dx;
+        let fy = (y_rad - self.y0) / self.dy;
+        if !fx.is_finite()
+            || !fy.is_finite()
+            || fx < -0.5
+            || fy < -0.5
+            || fx > (self.nx as f64 - 0.5)
+            || fy > (self.ny as f64 - 0.5)
+        {
+            return None;
+        }
+        let col = fx.round().clamp(0.0, (self.nx - 1) as f64) as usize;
+        let row = fy.round().clamp(0.0, (self.ny - 1) as f64) as usize;
+        let v = self.values[row * self.nx + col];
+        if v.is_finite() { Some(v) } else { None }
+    }
+}
+
+/// Disk-cached compact ABI L2 field for 5-min dedup & 2-frame optical flow.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct CachedAbiL2Patch {
+    scan_unix_secs: i64,
+    low: Vec<f32>,
+    mid: Vec<f32>,
+    high: Vec<f32>,
+    opacity: Vec<f32>,
+    alt_m: Vec<f32>,
+}
+
+/// Fetches direct public-domain NOAA GOES-18/19 ABI L2 NetCDF4 products (`ABI-L2-ACHAC` Cloud Top
+/// Height + `ABI-L2-ACTPC` Cloud Top Phase + optional daytime `ABI-L2-CODC` Optical Depth) from
+/// AWS S3 using our pure-Rust `hdf5_mini` reader with 2-pass 3D cloud-top parallax correction!
+fn fetch_goes_abi_l2_field(
+    sat: GoesSatellite,
+    lat: f64,
+    lon: f64,
+    target_elev_m: f32,
+    surface_temp_c: f32,
+    sun_now_el: f32,
+    now_utc: DateTime<Utc>,
+    cache_dir: &Path,
+) -> Option<(GoesDecodedField, i64, Option<(i64, Vec<f32>)>)> {
+    let bucket_5m = now_utc.timestamp() / 300;
+    let patch_key = format!(
+        "goes_abil2_v1_{}_{:.1}_{:.1}_{}",
+        sat.cache_code(),
+        lat,
+        lon,
+        bucket_5m
+    );
+    // Check for a recent previous ABI L2 patch (10..45 min ago) for true 2-frame optical flow!
+    let load_prev_patch = |cur_scan_secs: i64| -> Option<(i64, Vec<f32>)> {
+        for back in 2..=9 {
+            let pk = format!(
+                "goes_abil2_v1_{}_{:.1}_{:.1}_{}",
+                sat.cache_code(),
+                lat,
+                lon,
+                bucket_5m - back
+            );
+            if let Some(prev) = crate::cache::get_json::<CachedAbiL2Patch>(cache_dir, &pk, 3600) {
+                let dt = cur_scan_secs - prev.scan_unix_secs;
+                if dt >= 300 && prev.opacity.len() == GOES_GRID_DIM * GOES_GRID_DIM {
+                    return Some((dt, prev.opacity));
+                }
+            }
+        }
+        None
+    };
+
+    if let Some(cached) = crate::cache::get_json::<CachedAbiL2Patch>(cache_dir, &patch_key, 420) {
+        if cached.opacity.len() == GOES_GRID_DIM * GOES_GRID_DIM {
+            let prev = load_prev_patch(cached.scan_unix_secs);
+            let field = GoesDecodedField {
+                dim: GOES_GRID_DIM,
+                half_span_km: GOES_HALF_SPAN_KM,
+                low: cached.low,
+                mid: cached.mid,
+                high: cached.high,
+                opacity: cached.opacity,
+                temp_c: vec![surface_temp_c; GOES_GRID_DIM * GOES_GRID_DIM],
+                alt_m: cached.alt_m,
+                is_direct_abi_l2: true,
+                raw_ch07_temp_c: Vec::new(),
+                raw_ch02_luma: Vec::new(),
+                scan_sun_el_deg: sun_now_el,
+            };
+            return Some((field, cached.scan_unix_secs, prev));
+        }
+    }
+
+    // Download ACHAC (Cloud Top Height, ~1.2 MB), ACTPC (Cloud Top Phase, ~0.8 MB),
+    // and daytime CODC (Optical Depth, ~1.5 MB) concurrently from public-domain NOAA S3!
+    let want_cod = sun_now_el > 5.0;
+    let fetch_product = |product: &str, ds: &str| -> Option<(GoesAbiL2Grid, DateTime<Utc>)> {
+        let (key, scan_dt) = find_latest_goes_s3_key(sat, product, now_utc)?;
+        let url = format!("https://{}.s3.amazonaws.com/{}", sat.s3_bucket(), key);
+        let resp = crate::cache::http_client_bulk().get(&url).call().ok()?;
+        if resp.status() != 200 {
+            return None;
+        }
+        let bytes = crate::cache::read_bounded(resp.into_reader(), 12 * 1024 * 1024).ok()?;
+        let grid = GoesAbiL2Grid::from_nc_bytes(&bytes, ds, sat.subsat_lon_deg())?;
+        Some((grid, scan_dt))
+    };
+
+    let (acha_opt, actp_opt, cod_opt) = std::thread::scope(|s| {
+        let h_ht = s.spawn(|| fetch_product("ABI-L2-ACHAC", "HT"));
+        let h_ph = s.spawn(|| fetch_product("ABI-L2-ACTPC", "Phase"));
+        let h_cod = s.spawn(|| {
+            if want_cod {
+                fetch_product("ABI-L2-CODC", "COD")
+            } else {
+                None
+            }
+        });
+        (
+            h_ht.join().ok().flatten(),
+            h_ph.join().ok().flatten(),
+            h_cod.join().ok().flatten(),
+        )
+    });
+
+    let (ht_grid, scan_dt) = acha_opt?;
+    let ph_grid = actp_opt.map(|(g, _)| g);
+    let cod_grid = cod_opt.map(|(g, _)| g);
+    let scan_unix_secs = scan_dt.timestamp();
+
+    let dim = GOES_GRID_DIM;
+    let mut low = vec![0.0_f32; dim * dim];
+    let mut mid = vec![0.0_f32; dim * dim];
+    let mut high = vec![0.0_f32; dim * dim];
+    let mut opacity = vec![0.0_f32; dim * dim];
+    let mut alt_m = vec![0.0_f32; dim * dim];
+    let mut temp_c = vec![surface_temp_c; dim * dim];
+    let base_elev = target_elev_m.clamp(0.0, 3500.0);
+
+    for row in 0..dim {
+        let north_km =
+            GOES_HALF_SPAN_KM as f64 * (1.0 - 2.0 * (row as f64 / (dim - 1) as f64));
+        for col in 0..dim {
+            let east_km =
+                GOES_HALF_SPAN_KM as f64 * (-1.0 + 2.0 * (col as f64 / (dim - 1) as f64));
+            let (gla, glo) = offset_km_to_latlon(lat, lon, east_km, north_km);
+            let idx = row * dim + col;
+
+            // 2-pass 3D cloud-top parallax correction:
+            // Pass 1: initial height at ellipsoid (h = 0), Pass 2: re-project true 3D cloud top!
+            let h0 = ht_grid
+                .sample_latlon_alt(gla, glo, 0.0)
+                .filter(|&h| h >= 50.0 && h <= 20_000.0);
+            let h_parallax = if let Some(h_est) = h0 {
+                ht_grid
+                    .sample_latlon_alt(gla, glo, h_est as f64)
+                    .filter(|&h| h >= 50.0 && h <= 20_000.0)
+                    .unwrap_or(h_est)
+            } else {
+                0.0
+            };
+            let phase_code = ph_grid
+                .as_ref()
+                .and_then(|g| g.sample_latlon_alt(gla, glo, h_parallax as f64))
+                .map(|v| v.round() as i32);
+            let cod_val = cod_grid
+                .as_ref()
+                .and_then(|g| g.sample_latlon_alt(gla, glo, h_parallax as f64))
+                .filter(|&c| c >= 0.0 && c <= 160.0);
+
+            // Clear sky if Phase==0 or neither HT nor COD sees cloud
+            let is_clear = matches!(phase_code, Some(0))
+                || (h_parallax <= 50.0 && cod_val.unwrap_or(0.0) < 0.25);
+            if is_clear {
+                continue;
+            }
+
+            let op = if let Some(tau) = cod_val {
+                // Beer-Lambert optical opacity from real GOES ABI-L2-CODC optical depth
+                (1.0 - (-tau * 0.42).exp()).clamp(0.08, 1.0)
+            } else {
+                // Nighttime / twilight opacity inferred from cloud phase (liquid/mixed opaque, thin ice softer)
+                match phase_code {
+                    Some(1) | Some(2) => 0.92, // liquid / supercooled stratus
+                    Some(3) => 0.88,           // mixed phase
+                    Some(4) => {
+                        if h_parallax > 9500.0 {
+                            0.62 // high cirrus
+                        } else {
+                            0.78
+                        }
+                    }
+                    _ => 0.72,
+                }
+            };
+
+            let agl_m = (h_parallax - base_elev).max(0.0);
+            let w_low = 1.0 - smoothstep(1800.0, 3100.0, agl_m);
+            let w_high = smoothstep(5400.0, 7600.0, h_parallax);
+            let w_mid = (1.0 - w_low - w_high).max(0.0);
+
+            low[idx] = (op * w_low).clamp(0.0, 1.0);
+            mid[idx] = (op * w_mid).clamp(0.0, 1.0);
+            high[idx] = (op * w_high).clamp(0.0, 1.0);
+            opacity[idx] = op;
+            alt_m[idx] = h_parallax;
+            temp_c[idx] = surface_temp_c - 0.0065 * (h_parallax - target_elev_m).max(0.0);
+        }
+    }
+
+    let prev = load_prev_patch(scan_unix_secs);
+    let cache_rec = CachedAbiL2Patch {
+        scan_unix_secs,
+        low: low.clone(),
+        mid: mid.clone(),
+        high: high.clone(),
+        opacity: opacity.clone(),
+        alt_m: alt_m.clone(),
+    };
+    crate::cache::put_json(cache_dir, &patch_key, &cache_rec);
+
+    let field = GoesDecodedField {
+        dim,
+        half_span_km: GOES_HALF_SPAN_KM,
+        low,
+        mid,
+        high,
+        opacity,
+        temp_c,
+        alt_m,
+        is_direct_abi_l2: true,
+        raw_ch07_temp_c: Vec::new(),
+        raw_ch02_luma: Vec::new(),
+        scan_sun_el_deg: sun_now_el,
+    };
+    Some((field, scan_unix_secs, prev))
 }
 
 struct ProjectedCorridor {
@@ -672,10 +1148,13 @@ struct ProjectedCorridor {
     clearing_approaching: Option<bool>,
     edge_eta_min: Option<i32>,
     summary_line: String,
+    /// Fraction of advected corridor points that stayed inside `±GOES_HALF_SPAN_KM` (`0..1`)
+    in_domain_fraction: f32,
 }
 
 /// Evaluates `GoesCorridorSample` array along `solar_azimuth_deg` (`0..140 km`) at `lead_hours`,
-/// plus horizon gate transmittance, cloud-edge distance, ETA, and plain-English callout.
+/// using **multi-level sheared advection** (925/850 low vs 700/500 mid vs 300/250 high winds),
+/// alpine-aware ASL/AGL ray intersection, and smooth boundary pinning decay!
 #[allow(clippy::too_many_arguments)]
 fn project_corridor_and_edge(
     field: &GoesDecodedField,
@@ -693,22 +1172,42 @@ fn project_corridor_and_edge(
     let dir_e = az_rad.sin() as f32;
     let dir_n = az_rad.cos() as f32;
 
-    // Advection shift in km over `lead_hours`
-    let shift_e_km = (motion.east_ms * lead_hours * 3.6).clamp(-155.0, 155.0);
-    let shift_n_km = (motion.north_ms * lead_hours * 3.6).clamp(-155.0, 155.0);
+    // Multi-level advection shifts (km) over `lead_hours`
+    let (low_u, low_v) = motion.low_wind_ms.unwrap_or((motion.east_ms, motion.north_ms));
+    let (mid_u, mid_v) = motion.mid_wind_ms.unwrap_or((motion.east_ms, motion.north_ms));
+    let (high_u, high_v) = motion.high_wind_ms.unwrap_or((motion.east_ms, motion.north_ms));
+
+    let shift_low_e = low_u * lead_hours * 3.6;
+    let shift_low_n = low_v * lead_hours * 3.6;
+    let shift_mid_e = mid_u * lead_hours * 3.6;
+    let shift_mid_n = mid_v * lead_hours * 3.6;
+    let shift_high_e = high_u * lead_hours * 3.6;
+    let shift_high_n = high_v * lead_hours * 3.6;
 
     // Sample 15 distances spanning 0..140 km (including all canonical light gates!)
     const DISTS_KM: [f32; 15] = [
         0.0, 1.0, 2.0, 5.0, 10.0, 18.0, 25.0, 38.0, 50.0, 68.0, 85.0, 100.0, 115.0, 128.0, 140.0,
     ];
     let mut samples = Vec::with_capacity(DISTS_KM.len());
+    let mut in_domain_cnt = 0usize;
     for &d_km in &DISTS_KM {
         let gate_e = dir_e * d_km;
         let gate_n = dir_n * d_km;
-        // Semi-Lagrangian back-trace: clouds arriving at `(gate_e, gate_n)` at `T + Δt`
-        // started at `(gate_e - shift_e, gate_n - shift_n)` at `T_now`!
-        let (low, mid, high, opac, t_c, alt_m) =
-            field.sample_en(gate_e - shift_e_km, gate_n - shift_n_km);
+        // Semi-Lagrangian back-trace independently for Low / Mid / High vertical layers!
+        let (s_low, in_l) = field.sample_en_checked(gate_e - shift_low_e, gate_n - shift_low_n);
+        let (s_mid, in_m) = field.sample_en_checked(gate_e - shift_mid_e, gate_n - shift_mid_n);
+        let (s_high, in_h) = field.sample_en_checked(gate_e - shift_high_e, gate_n - shift_high_n);
+        if in_l || in_m || in_h {
+            in_domain_cnt += 1;
+        }
+        let low = s_low.0;
+        let mid = s_mid.1;
+        let high = s_high.2;
+        let opac = (1.0 - (1.0 - low) * (1.0 - mid) * (1.0 - high))
+            .max(s_mid.3 * 0.5)
+            .clamp(0.0, 1.0);
+        let t_c = s_mid.4;
+        let alt_m = s_high.5.max(s_mid.5).max(s_low.5);
         let (slat, slon) = offset_km_to_latlon(origin_lat, origin_lon, gate_e as f64, gate_n as f64);
         samples.push(GoesCorridorSample {
             distance_km: d_km,
@@ -722,6 +1221,7 @@ fn project_corridor_and_edge(
             optical_opacity: opac,
         });
     }
+    let in_domain_fraction = (in_domain_cnt as f32 / DISTS_KM.len() as f32).clamp(0.0, 1.0);
 
     // Overhead (`0..10 km`) mean layer cloud fractions (%)
     let mut ov_l = 0.0_f32;
@@ -738,8 +1238,11 @@ fn project_corridor_and_edge(
     let overhead_high_pct = ((ov_h / ov_n as f32) * 100.0).clamp(0.0, 100.0);
 
     // Curved-Earth solar horizon beam transmittance through the advected corridor (1..140 km)
+    // With alpine-aware AGL low-cloud height band so 3 km summits don't erase low clouds!
     let eval_el = (solar_elevation_deg as f32).clamp(0.5, 45.0).to_radians();
     let tan_el = eval_el.tan();
+    let low_band_top_m = (target_elev_m.clamp(0.0, 3500.0) + 2400.0).max(2400.0);
+    let mid_band_top_m = (low_band_top_m + 3400.0).max(6200.0);
     let mut tau_total = 0.0_f32;
     for pair in samples.windows(2) {
         let a = &pair[0];
@@ -755,11 +1258,12 @@ fn project_corridor_and_edge(
         let mid = 0.5 * (a.mid_cloud_frac + b.mid_cloud_frac);
         let high = 0.5 * (a.high_cloud_frac + b.high_cloud_frac);
 
-        // Weight each cloud layer only where the curved solar ray actually intersects its altitude band!
-        let hit_low = 1.0 - smoothstep(1800.0, 3200.0, ray_z);
-        let hit_mid = smoothstep(1900.0, 3000.0, ray_z) * (1.0 - smoothstep(5500.0, 7200.0, ray_z));
-        let hit_high = smoothstep(5600.0, 7400.0, ray_z) * (1.0 - smoothstep(10_800.0, 12_600.0, ray_z));
-        // Weight per km along corridor (calibrated so solid low stratus over 40+ km gives tau ~ 2.5 -> ~8% trans)
+        // Weight each cloud layer where the curved solar ray intersects its terrain-aware altitude band
+        let hit_low = 1.0 - smoothstep(low_band_top_m - 600.0, low_band_top_m + 800.0, ray_z);
+        let hit_mid = smoothstep(low_band_top_m - 500.0, low_band_top_m + 600.0, ray_z)
+            * (1.0 - smoothstep(mid_band_top_m - 700.0, mid_band_top_m + 1000.0, ray_z));
+        let hit_high = smoothstep(5600.0, 7400.0, ray_z)
+            * (1.0 - smoothstep(10_800.0, 12_600.0, ray_z));
         let k_ext = low * hit_low * 0.068 + mid * hit_mid * 0.036 + high * hit_high * 0.011;
         tau_total += k_ext * ds_km;
     }
@@ -774,9 +1278,11 @@ fn project_corridor_and_edge(
     let mut prev_op = field.sample_en(shift_e_edge, shift_n_edge).3;
     for step in 1..=32 {
         let d_km = step as f32 * 5.0;
-        let op = field
-            .sample_en(dir_e * d_km + shift_e_edge, dir_n * d_km + shift_n_edge)
-            .3;
+        let (s_pt, in_dom) = field.sample_en_checked(dir_e * d_km + shift_e_edge, dir_n * d_km + shift_n_edge);
+        if !in_dom {
+            break;
+        }
+        let op = s_pt.3;
         let diff = op - prev_op;
         if diff.abs() > best_grad {
             best_grad = diff.abs();
@@ -897,6 +1403,7 @@ fn project_corridor_and_edge(
         clearing_approaching: clearing_app,
         edge_eta_min,
         summary_line,
+        in_domain_fraction,
     }
 }
 
@@ -952,11 +1459,11 @@ impl GoesNowcastReport {
         solar_elevation_deg: f64,
     ) -> Self {
         let lead_hours = (valid_utc.timestamp() - self.scan_unix_secs) as f32 / 3600.0;
-        let fusion_weight = satellite_fusion_weight(lead_hours);
+        let base_w = satellite_fusion_weight(lead_hours);
         let Some(ref field) = self.decoded_field else {
             let mut copy = self.clone();
             copy.lead_hours = lead_hours;
-            copy.fusion_weight = fusion_weight;
+            copy.fusion_weight = base_w;
             return copy;
         };
 
@@ -972,6 +1479,9 @@ impl GoesNowcastReport {
             self.satellite,
             self.scan_age_minutes,
         );
+        // Smoothly decay fusion weight when advected parcels exit the ±180 km domain
+        let domain_decay = (0.35 + 0.65 * proj.in_domain_fraction).clamp(0.25, 1.0);
+        let fusion_weight = (base_w * domain_decay).clamp(0.0, 0.80);
 
         let mut copy = self.clone();
         copy.solar_azimuth_deg = solar_azimuth_deg;
@@ -991,8 +1501,10 @@ impl GoesNowcastReport {
     }
 
     /// Refines a GOES snapshot fetched concurrently with Tier-1 using the REAL NWP/RAOB sounding
-    /// winds and surface temperature (`< 0.1 ms`, zero network!) — eliminating the previous dummy
-    /// wind and empty-sounding steering error.
+    /// winds (multi-level 925/850, 700/500, 300/250 hPa) and surface temperature (`< 0.1 ms`, zero network!):
+    /// - Preserves direct NOAA GOES ABI L2 (`ACHAC`/`ACTPC`/`CODC`) retrievals intact (never overwriting them with crude IR-only math!).
+    /// - Preserves raw Band-7 (`3.9 µm`) & Band-2 (`0.64 µm`) channels on IEM fallback.
+    /// - Re-computes BOTH `corridor_now` AND `corridor_advected` with the refined field and multi-level winds!
     #[allow(clippy::too_many_arguments)]
     pub fn refine_with_real_meteorology(
         &self,
@@ -1006,14 +1518,15 @@ impl GoesNowcastReport {
         sounding: &[TroposphericLevel],
     ) -> Self {
         let mut copy = self.clone();
-        let (real_e, real_n) = steering_wind_ms(surface_wind_kmh, surface_wind_dir_deg, sounding);
+        let (low_w, mid_w, high_w) =
+            steering_winds_multilevel(surface_wind_kmh, surface_wind_dir_deg, sounding);
         let (east_ms, north_ms) = if copy.motion.used_optical_flow {
             (
-                copy.motion.east_ms * 0.65 + real_e * 0.35,
-                copy.motion.north_ms * 0.65 + real_n * 0.35,
+                copy.motion.east_ms * 0.65 + mid_w.0 * 0.35,
+                copy.motion.north_ms * 0.65 + mid_w.1 * 0.35,
             )
         } else {
-            (real_e, real_n)
+            mid_w
         };
         let spd_ms = east_ms.hypot(north_ms);
         let to_deg = east_ms.atan2(north_ms).to_degrees().rem_euclid(360.0);
@@ -1023,38 +1536,94 @@ impl GoesNowcastReport {
             speed_mph: spd_ms * 2.23694,
             direction_from_deg: (to_deg + 180.0).rem_euclid(360.0),
             used_optical_flow: copy.motion.used_optical_flow,
+            low_wind_ms: Some(low_w),
+            mid_wind_ms: Some((east_ms, north_ms)),
+            high_wind_ms: Some(high_w),
         };
 
         if let Some(ref mut field) = copy.decoded_field {
-            let n = field.temp_c.len();
-            let base_elev = target_elev_m.clamp(0.0, 3500.0);
-            for i in 0..n {
-                let t13 = field.temp_c[i];
-                let alt_m = temp_to_altitude_m(t13, surface_temp_c, target_elev_m, sounding);
-                let cooling_c = (surface_temp_c - t13).max(0.0);
-                let ir_cloud = smoothstep(4.5, 16.5, cooling_c);
-                let op = if field.opacity[i] > 0.04 {
-                    ir_cloud.max(field.opacity[i] * 0.55).clamp(0.0, 1.0)
-                } else {
-                    ir_cloud
-                };
-                field.alt_m[i] = alt_m;
-                field.opacity[i] = op;
-                if op < 0.04 {
-                    field.low[i] = 0.0;
-                    field.mid[i] = 0.0;
-                    field.high[i] = 0.0;
-                } else {
-                    let agl_m = (alt_m - base_elev).max(0.0);
-                    let w_low = 1.0 - smoothstep(1800.0, 3100.0, agl_m);
-                    let w_high = smoothstep(5400.0, 7600.0, alt_m);
-                    let w_mid = (1.0 - w_low - w_high).max(0.0);
-                    field.low[i] = (op * w_low).clamp(0.0, 1.0);
-                    field.mid[i] = (op * w_mid).clamp(0.0, 1.0);
-                    field.high[i] = (op * w_high).clamp(0.0, 1.0);
+            if !field.is_direct_abi_l2 {
+                // Re-classify IEM fallback using preserved Band-7 & Band-2 channels + real sounding!
+                let n = field.temp_c.len();
+                let base_elev = target_elev_m.clamp(0.0, 3500.0);
+                let sun_el = field.scan_sun_el_deg;
+                let btd_night_w = 1.0 - smoothstep(-2.0, 4.5, sun_el);
+                let vis_day_w = smoothstep(3.0, 10.0, sun_el);
+                let likely_snowpack = target_elev_m > 1500.0 && surface_temp_c < 3.5;
+                let mu0 = sun_el.to_radians().sin().clamp(0.16, 1.0);
+                for i in 0..n {
+                    let t13 = field.temp_c[i];
+                    let alt_m = temp_to_altitude_m(t13, surface_temp_c, target_elev_m, sounding);
+                    let cooling_c = (surface_temp_c - t13).max(0.0);
+                    let ir_cloud = smoothstep(4.5, 16.5, cooling_c);
+
+                    let fog_btd_cloud = if btd_night_w > 0.02 && i < field.raw_ch07_temp_c.len() {
+                        let t07 = field.raw_ch07_temp_c[i];
+                        if t07.is_finite() {
+                            let btd = t13 - t07;
+                            smoothstep(1.8, 6.2, btd)
+                                * (1.0 - smoothstep(2600.0, 4200.0, alt_m))
+                                * btd_night_w
+                        } else {
+                            0.0
+                        }
+                    } else {
+                        0.0
+                    };
+                    let vis_cloud = if vis_day_w > 0.02
+                        && !(likely_snowpack && ir_cloud < 0.18)
+                        && i < field.raw_ch02_luma.len()
+                    {
+                        let luma = field.raw_ch02_luma[i];
+                        if luma.is_finite() && luma >= 0.0 {
+                            let norm_albedo = (luma / mu0.powf(0.45)).clamp(0.0, 1.0);
+                            let snow_guard = if likely_snowpack { 0.48 } else { 0.32 };
+                            smoothstep(snow_guard, 0.68, norm_albedo) * vis_day_w
+                        } else {
+                            0.0
+                        }
+                    } else {
+                        0.0
+                    };
+
+                    let op = ir_cloud
+                        .max(fog_btd_cloud * 0.92)
+                        .max(vis_cloud * 0.95)
+                        .clamp(0.0, 1.0);
+                    field.alt_m[i] = alt_m;
+                    field.opacity[i] = op;
+                    if op < 0.04 {
+                        field.low[i] = 0.0;
+                        field.mid[i] = 0.0;
+                        field.high[i] = 0.0;
+                    } else {
+                        let agl_m = (alt_m - base_elev).max(0.0);
+                        let w_low = 1.0 - smoothstep(1800.0, 3100.0, agl_m);
+                        let w_high = smoothstep(5400.0, 7600.0, alt_m);
+                        let w_mid = (1.0 - w_low - w_high).max(0.0);
+                        let low_boost =
+                            (fog_btd_cloud.max(vis_cloud * (1.0 - ir_cloud)) * 0.90).clamp(0.0, 1.0);
+                        field.low[i] = (op * w_low).max(low_boost).clamp(0.0, 1.0);
+                        field.mid[i] = (op * w_mid).clamp(0.0, 1.0);
+                        field.high[i] = (op * w_high).clamp(0.0, 1.0);
+                    }
                 }
+                copy.radar_rgba = build_radar_rgba(field);
             }
-            copy.radar_rgba = build_radar_rgba(field);
+            // Refresh `corridor_now` (`lead = 0`) with the refined field and solar azimuth too!
+            let proj_now = project_corridor_and_edge(
+                field,
+                copy.origin_lat,
+                copy.origin_lon,
+                target_elev_m,
+                solar_azimuth_deg,
+                solar_elevation_deg,
+                copy.motion,
+                0.0,
+                copy.satellite,
+                copy.scan_age_minutes,
+            );
+            copy.corridor_now = proj_now.samples;
         }
 
         copy.re_advect_for_time(valid_utc, target_elev_m, solar_azimuth_deg, solar_elevation_deg)
@@ -1094,10 +1663,12 @@ impl GoesNowcastReport {
     }
 }
 
-/// Fetches live NOAA GOES-18 (West) or GOES-19 (East) multi-channel satellite tiles (`ch13`, `ch07`,
-/// daytime `ch02`), classifies the `±180 km` cloud field using the real 8-level temperature sounding,
-/// estimates motion via 2-frame optical flow + steering winds, and advects the solar horizon corridor
-/// to `valid_utc` (`0..4.5 hr`). Returns `None` cleanly if outside CONUS, far in the future, or offline.
+/// Fetches live NOAA GOES-18 (West) or GOES-19 (East) nowcast:
+/// 1. **Primary (100% Commercial-Safe US Public Domain)**: Direct AWS S3 NOAA GOES-18/19 ABI L2
+///    NetCDF4 (`ABI-L2-ACHAC` Cloud Top Height + `ABI-L2-ACTPC` Cloud Top Phase + daytime
+///    `ABI-L2-CODC` Optical Depth) decoded in pure Rust via `hdf5_mini` with exact 3D cloud-top
+///    parallax correction and multi-level sheared advection!
+/// 2. **Fallback (Non-Commercial Dev / Opt-In)**: IEM GOES XYZ tiles (`ch13`/`ch07`/`ch02`).
 #[allow(clippy::too_many_arguments)]
 pub fn fetch_goes_nowcast(
     lat: f64,
@@ -1112,20 +1683,124 @@ pub fn fetch_goes_nowcast(
     sounding: &[TroposphericLevel],
     cache_dir: &Path,
 ) -> Option<GoesNowcastReport> {
-    // In strict commercial mode, disable un-SLA'd academic IEM tiles unless explicitly opted in.
-    if crate::cache::is_commercial_mode()
-        && !std::env::var("PHOTOPLANNER_ALLOW_IEM_GOES")
-            .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true"))
-            .unwrap_or(false)
-    {
-        return None;
-    }
-
     let sat = GoesSatellite::for_location(lat, lon)?;
     let now_utc = Utc::now();
     let lead_hours = (valid_utc.timestamp() - now_utc.timestamp()) as f32 / 3600.0;
     // Skip satellite fetches for dates > 18 hours away (pure NWP handles multi-day forecasts!)
     if lead_hours.abs() > 18.0 {
+        return None;
+    }
+
+    let sp_now = pp_solar::solar_position(lat, lon, now_utc);
+    let sun_now_el = sp_now.apparent_elevation_deg as f32;
+    let (low_w, mid_w, high_w) =
+        steering_winds_multilevel(surface_wind_kmh, surface_wind_dir_deg, sounding);
+
+    // 1. Primary: Direct public-domain NOAA GOES-18/19 ABI L2 S3 (commercial-safe everywhere!)
+    if let Some((field, scan_unix_secs, prev_opt)) = fetch_goes_abi_l2_field(
+        sat,
+        lat,
+        lon,
+        target_elev_m,
+        surface_temp_c,
+        sun_now_el,
+        now_utc,
+        cache_dir,
+    ) {
+        let scan_dt = DateTime::<Utc>::from_timestamp(scan_unix_secs, 0).unwrap_or(now_utc);
+        let scan_age_minutes = ((now_utc.timestamp() - scan_unix_secs).max(0) / 60) as u32;
+        let (mut east_ms, mut north_ms) = mid_w;
+        let mut used_optical_flow = false;
+        if let Some((dt_secs, prev_op)) = prev_opt {
+            if let Some((dx_cells, dy_cells, ncc)) =
+                estimate_optical_flow_shift(&prev_op, &field.opacity, field.dim, 10)
+            {
+                let km_per_cell = (2.0 * GOES_HALF_SPAN_KM) / (field.dim - 1) as f32;
+                let sat_e_ms = (dx_cells * km_per_cell * 1000.0) / dt_secs as f32;
+                let sat_n_ms = (dy_cells * km_per_cell * 1000.0) / dt_secs as f32;
+                if sat_e_ms.hypot(sat_n_ms) <= 38.0 {
+                    let w_flow = ((ncc - 0.50) * 1.8).clamp(0.35, 0.80);
+                    east_ms = east_ms * (1.0 - w_flow) + sat_e_ms * w_flow;
+                    north_ms = north_ms * (1.0 - w_flow) + sat_n_ms * w_flow;
+                    used_optical_flow = true;
+                }
+            }
+        }
+        let spd_ms = east_ms.hypot(north_ms);
+        let to_deg = east_ms.atan2(north_ms).to_degrees().rem_euclid(360.0);
+        let motion = GoesMotionVector {
+            east_ms,
+            north_ms,
+            speed_mph: spd_ms * 2.23694,
+            direction_from_deg: (to_deg + 180.0).rem_euclid(360.0),
+            used_optical_flow,
+            low_wind_ms: Some(low_w),
+            mid_wind_ms: Some((east_ms, north_ms)),
+            high_wind_ms: Some(high_w),
+        };
+        let proj_now = project_corridor_and_edge(
+            &field,
+            lat,
+            lon,
+            target_elev_m,
+            solar_azimuth_deg,
+            solar_elevation_deg,
+            motion,
+            0.0,
+            sat,
+            scan_age_minutes,
+        );
+        let eff_lead = (valid_utc.timestamp() - scan_unix_secs) as f32 / 3600.0;
+        let proj_adv = project_corridor_and_edge(
+            &field,
+            lat,
+            lon,
+            target_elev_m,
+            solar_azimuth_deg,
+            solar_elevation_deg,
+            motion,
+            eff_lead.clamp(-1.0, 4.5),
+            sat,
+            scan_age_minutes,
+        );
+        let domain_decay = (0.35 + 0.65 * proj_adv.in_domain_fraction).clamp(0.25, 1.0);
+        let fusion_weight = (satellite_fusion_weight(eff_lead) * domain_decay).clamp(0.0, 0.80);
+        let radar_rgba = build_radar_rgba(&field);
+        return Some(GoesNowcastReport {
+            satellite: sat,
+            scan_utc_iso: scan_dt.format("%Y-%m-%dT%H:%MZ").to_string(),
+            scan_unix_secs,
+            scan_age_minutes,
+            origin_lat: lat,
+            origin_lon: lon,
+            solar_azimuth_deg,
+            solar_elevation_deg,
+            overhead_low_pct: proj_adv.overhead_low_pct,
+            overhead_mid_pct: proj_adv.overhead_mid_pct,
+            overhead_high_pct: proj_adv.overhead_high_pct,
+            corridor_now: proj_now.samples,
+            corridor_advected: proj_adv.samples,
+            gate_transmittance_pct: proj_adv.gate_trans_pct,
+            cloud_edge_distance_km: proj_adv.edge_dist_km,
+            clearing_approaching: proj_adv.clearing_approaching,
+            edge_eta_minutes: proj_adv.edge_eta_min,
+            motion,
+            lead_hours: eff_lead,
+            fusion_weight,
+            summary_line: proj_adv.summary_line,
+            data_source: "NOAA GOES ABI L2 S3".to_string(),
+            radar_rgba,
+            radar_dim: field.dim as u32,
+            decoded_field: Some(field),
+        });
+    }
+
+    // 2. Fallback: IEM GOES tiles (disabled in strict commercial mode unless explicitly opted in)
+    if crate::cache::is_commercial_mode()
+        && !std::env::var("PHOTOPLANNER_ALLOW_IEM_GOES")
+            .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true"))
+            .unwrap_or(false)
+    {
         return None;
     }
 
@@ -1150,11 +1825,8 @@ pub fn fetch_goes_nowcast(
         return None;
     }
 
-    // Current real-time sun elevation at scan time determines whether daytime Band-2 visible is lit
-    let sp_now = pp_solar::solar_position(lat, lon, now_utc);
     let use_vis = sp_now.apparent_elevation_deg > 3.0;
 
-    // Fetch ch13, ch07, and daytime ch02 concurrently on scoped OS threads (never starves Rayon CPU pool)
     let mut jobs: Vec<(&'static str, u32, u32)> = Vec::with_capacity(tiles_needed.len() * 3);
     for &(tx, ty) in &tiles_needed {
         jobs.push(("ch13", tx, ty));
@@ -1212,7 +1884,6 @@ pub fn fetch_goes_nowcast(
         Some([p[0], p[1], p[2]])
     };
 
-    // Decode 128×128 local multi-channel cloud field (±180 km) + matched ch13-only IR field for optical flow
     let dim = GOES_GRID_DIM;
     let mut field = GoesDecodedField {
         dim,
@@ -1223,10 +1894,13 @@ pub fn fetch_goes_nowcast(
         opacity: vec![0.0; dim * dim],
         temp_c: vec![surface_temp_c; dim * dim],
         alt_m: vec![0.0; dim * dim],
+        is_direct_abi_l2: false,
+        raw_ch07_temp_c: vec![f32::NAN; dim * dim],
+        raw_ch02_luma: vec![f32::NAN; dim * dim],
+        scan_sun_el_deg: sun_now_el,
     };
     let mut curr_ir_op = vec![0.0_f32; dim * dim];
 
-    let sun_now_el = sp_now.apparent_elevation_deg as f32;
     for row in 0..dim {
         let north_km =
             GOES_HALF_SPAN_KM as f64 * (1.0 - 2.0 * (row as f64 / (dim - 1) as f64));
@@ -1242,6 +1916,13 @@ pub fn fetch_goes_nowcast(
                 } else {
                     None
                 };
+                if let Some(r7) = rgb07 {
+                    field.raw_ch07_temp_c[idx] = decode_iem_ch07_temp_c(r7);
+                }
+                if let Some(r2) = rgb02 {
+                    field.raw_ch02_luma[idx] =
+                        (0.299 * r2[0] as f32 + 0.587 * r2[1] as f32 + 0.114 * r2[2] as f32) / 255.0;
+                }
                 let (l, m, h, op, tc, am) = classify_goes_pixel(
                     rgb13,
                     rgb07,
@@ -1262,9 +1943,7 @@ pub fn fetch_goes_nowcast(
         }
     }
 
-    // Estimate cloud motion using MATCHED ch13-only IR fields AND guarding against frozen tiles
-    let (mut east_ms, mut north_ms) =
-        steering_wind_ms(surface_wind_kmh, surface_wind_dir_deg, sounding);
+    let (mut east_ms, mut north_ms) = mid_w;
     let mut used_optical_flow = false;
     if let Some((dt_secs, prev_ch13)) =
         load_previous_ch13_tiles(sat, &tiles_needed, bucket_5m, &cache_path)
@@ -1310,7 +1989,6 @@ pub fn fetch_goes_nowcast(
 
     let spd_ms = east_ms.hypot(north_ms);
     let speed_mph = spd_ms * 2.23694;
-    // Meteorological FROM direction = opposite of velocity vector
     let to_deg = east_ms.atan2(north_ms).to_degrees().rem_euclid(360.0);
     let direction_from_deg = (to_deg + 180.0).rem_euclid(360.0);
     let motion = GoesMotionVector {
@@ -1319,9 +1997,11 @@ pub fn fetch_goes_nowcast(
         speed_mph,
         direction_from_deg,
         used_optical_flow,
+        low_wind_ms: Some(low_w),
+        mid_wind_ms: Some((east_ms, north_ms)),
+        high_wind_ms: Some(high_w),
     };
 
-    // Compute T_now corridor and advected corridor for `valid_utc`
     let proj_now = project_corridor_and_edge(
         &field,
         lat,
@@ -1336,7 +2016,6 @@ pub fn fetch_goes_nowcast(
     );
 
     let eff_lead = (valid_utc.timestamp() - scan_unix_secs) as f32 / 3600.0;
-    let fusion_weight = satellite_fusion_weight(eff_lead);
     let proj_adv = project_corridor_and_edge(
         &field,
         lat,
@@ -1349,12 +2028,12 @@ pub fn fetch_goes_nowcast(
         sat,
         scan_age_minutes,
     );
+    let domain_decay = (0.35 + 0.65 * proj_adv.in_domain_fraction).clamp(0.25, 1.0);
+    let fusion_weight = (satellite_fusion_weight(eff_lead) * domain_decay).clamp(0.0, 0.80);
 
     let radar_rgba = build_radar_rgba(&field);
-    // Prune stale tiles occasionally without blocking
     prune_stale_goes_tiles(&cache_path, sat);
 
-    // Silence unused import warning if canonical gates are checked only in tests/diagnostics
     let _ = CANONICAL_LIGHT_GATES_KM[0];
 
     Some(GoesNowcastReport {
@@ -1379,6 +2058,7 @@ pub fn fetch_goes_nowcast(
         lead_hours: eff_lead,
         fusion_weight,
         summary_line: proj_adv.summary_line,
+        data_source: "IEM GOES Tiles".to_string(),
         radar_rgba,
         radar_dim: dim as u32,
         decoded_field: Some(field),
@@ -1483,6 +2163,7 @@ mod tests {
             opacity: vec![0.0; GOES_GRID_DIM * GOES_GRID_DIM],
             temp_c: vec![12.0; GOES_GRID_DIM * GOES_GRID_DIM],
             alt_m: vec![600.0; GOES_GRID_DIM * GOES_GRID_DIM],
+            ..Default::default()
         };
         // Cloudy over target (east_km > -40), completely CLEAR offshore west of -40 km!
         for row in 0..GOES_GRID_DIM {
@@ -1501,6 +2182,7 @@ mod tests {
             speed_mph: 22.4,
             direction_from_deg: 270.0,
             used_optical_flow: true,
+            ..Default::default()
         };
         let p_now = project_corridor_and_edge(
             &field,
@@ -1541,6 +2223,39 @@ mod tests {
         assert!(p_now.edge_dist_km.unwrap_or(0.0) > 25.0 && p_now.edge_dist_km.unwrap_or(999.0) < 60.0);
         assert_eq!(p_now.clearing_approaching, Some(true));
         assert!(p_now.edge_eta_min.unwrap_or(0) >= 45 && p_now.edge_eta_min.unwrap_or(999) <= 95);
+    }
+
+    #[test]
+    fn test_goes_3d_parallax_filename_and_ir_continuity() {
+        // 1. 3D GOES-R Fixed Grid parallax at 45°N, -122°W viewed from GOES-18 (-137.2°W):
+        // A 10 km high cirrus cloud projects higher in scan angle (larger y_rad & x_rad) than ground!
+        let (x0, y0) = geodetic_to_goes_fixed_grid_rad(
+            45.0, -122.0, 0.0, -137.2, 35_786_023.0, 6_378_137.0, 6_356_752.31414,
+        )
+        .unwrap();
+        let (x10, y10) = geodetic_to_goes_fixed_grid_rad(
+            45.0, -122.0, 10_000.0, -137.2, 35_786_023.0, 6_378_137.0, 6_356_752.31414,
+        )
+        .unwrap();
+        assert!(y10 > y0 + 1.5e-4, "10 km cloud at 45N must shift poleward in scan angle (y0={y0}, y10={y10})");
+        assert!(x10 > x0 + 5e-5, "10 km cloud east of sub-sat must shift eastward in scan angle (x0={x0}, x10={x10})");
+
+        // 2. GOES filename UTC parsing
+        let dt = parse_goes_filename_utc(
+            "ABI-L2-ACHAC/2026/343/18/OR_ABI-L2-ACHAC-M6_G18_s20263431801172_e20263431803545_c20263431806110.nc",
+        )
+        .expect("parse GOES scan timestamp");
+        assert_eq!(dt.format("%Y-%m-%dT%H:%M:%S").to_string(), "2026-12-09T18:01:17");
+
+        // 3. IR grayscale continuity across luma=249..251 (previously jumped 47.4°C!)
+        let t249 = decode_iem_ch13_temp_c([249, 249, 249]);
+        let t251 = decode_iem_ch13_temp_c([251, 251, 251]);
+        assert!(
+            (t249 - t251).abs() < 3.0,
+            "IR curve must be continuous across luma=250 (got {} vs {})",
+            t249,
+            t251
+        );
     }
 
     #[test]

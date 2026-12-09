@@ -156,7 +156,17 @@ fn encode_base64(bytes: &[u8]) -> String {
 }
 
 fn sample_grid_bilinear(grid: &[f32], nx: usize, ny: usize, fi: f64, fj: f64, fallback: f64) -> f64 {
-    if grid.len() < nx * ny {
+    if grid.len() < nx * ny || nx == 0 || ny == 0 {
+        return fallback;
+    }
+    // Reject coordinates outside the HRRR domain instead of smearing boundary edge pixels across 380 km!
+    if !fi.is_finite()
+        || !fj.is_finite()
+        || fi < -0.5
+        || fj < -0.5
+        || fi > (nx as f64 - 0.5)
+        || fj > (ny as f64 - 0.5)
+    {
         return fallback;
     }
     let i0 = (fi.floor() as isize).clamp(0, nx as isize - 1) as usize;
@@ -265,25 +275,36 @@ fn build_hybrid_grid_2d(
                 let tmp2 = sample_map(sfc_fields, "TMP:2 m above ground", fi, fj, 285.0);
                 let dpt2 = sample_map(sfc_fields, "DPT:2 m above ground", fi, fj, 280.0);
 
-                let bl_cf = tcdc_bl.max(lcdc * if sfc_h < 900.0 { 0.85 } else { 0.55 });
+                let raw_bl_cf = tcdc_bl.max(lcdc * if sfc_h < 900.0 { 0.85 } else { 0.55 });
+                let raw_bl_tau = (raw_bl_cf * (4.5 + tcolw * 14.0)).clamp(0.0, 30.0);
                 let lcl_est = sfc_h + 125.0 * (tmp2 - dpt2).max(0.5);
-                let bl_base = if cbase.is_finite() && cbase > sfc_h + 20.0 && cbase < 2950.0 {
-                    cbase.clamp(35.0, 2950.0)
+                let true_bl_base = if cbase.is_finite() && cbase > sfc_h + 20.0 && cbase < sfc_h + 3500.0 {
+                    cbase
                 } else {
-                    lcl_est.clamp(35.0, 2950.0)
+                    lcl_est
                 };
-                let bl_top = if ctop.is_finite() && ctop > bl_base + 120.0 && ctop < 3480.0 {
+                let true_bl_top = if ctop.is_finite() && ctop > true_bl_base + 120.0 && ctop < sfc_h + 4500.0 {
                     ctop
                 } else {
-                    (bl_base + 340.0 + bl_cf * 420.0)
+                    (true_bl_base + 340.0 + raw_bl_cf * 420.0)
                         .min(sfc_h + hpbl.min(1800.0))
-                        .max(bl_base + 140.0)
-                        .min(3480.0)
+                        .max(true_bl_base + 140.0)
                 };
-                let bl_tau = (bl_cf * (4.5 + tcolw * 14.0)).clamp(0.0, 30.0);
+
+                // `bl_rgba` encodes ASL altitudes up to 3000/3500 m (coastal/valley inversions).
+                // On high alpine terrain (`true_bl_base >= 2600 m` or `sfc_h >= 2400 m`), route BL
+                // cloud into the free-troposphere altitude slabs instead of clamping it underground!
+                let alpine_bl_routed = sfc_h >= 2400.0 || true_bl_base >= 2600.0;
+                let (bl_cf, bl_base, bl_top, bl_tau) = if alpine_bl_routed {
+                    (0.0, sfc_h.min(2950.0), sfc_h.min(3480.0), 0.0)
+                } else {
+                    let b = true_bl_base.clamp(35.0, 2950.0);
+                    let t = true_bl_top.clamp(b + 120.0, 3480.0);
+                    (raw_bl_cf, b, t, raw_bl_tau)
+                };
 
                 // Only use heuristic coastal inversion fallback when wrfprs sounding is absent!
-                let mut inv_k: f64 = if !has_prs && sfc_h < 900.0 && bl_cf > 0.25 && (tmp2 - dpt2) < 4.0 {
+                let mut inv_k: f64 = if !has_prs && sfc_h < 900.0 && raw_bl_cf > 0.25 && (tmp2 - dpt2) < 4.0 {
                     4.2
                 } else {
                     0.0
@@ -340,14 +361,21 @@ fn build_hybrid_grid_2d(
                 }
 
                 for l in 0..FREE_TROPO_LAYERS {
-                    let z_mid = 0.5 * (FREE_TROPO_LAYER_EDGES_M[l] + FREE_TROPO_LAYER_EDGES_M[l + 1]);
-                    let (col_cf, col_tau) = if z_mid < 2600.0 {
+                    let z0 = FREE_TROPO_LAYER_EDGES_M[l];
+                    let z1 = FREE_TROPO_LAYER_EDGES_M[l + 1];
+                    let z_mid = 0.5 * (z0 + z1);
+                    let (mut col_cf, mut col_tau) = if z_mid < 2600.0 {
                         (lcdc, lcdc * (3.2 + tcolw * 8.0))
                     } else if z_mid < 6000.0 {
                         (mcdc, mcdc * (2.6 + (tcolw * 5.0 + tcoli * 3.0)))
                     } else {
                         (hcdc, hcdc * (0.9 + tcoli * 4.5))
                     };
+                    // Inject alpine boundary-layer clouds into overlapping free-tropospheric slabs
+                    if alpine_bl_routed && raw_bl_cf > 0.02 && true_bl_top > z0 && true_bl_base < z1 {
+                        col_cf = col_cf.max(raw_bl_cf);
+                        col_tau = col_tau.max(raw_bl_tau * 0.75);
+                    }
                     let final_cf = if has_prs && slab_hit[l] {
                         (0.72 * slab_cf[l] + 0.28 * col_cf).max(slab_cf[l] * 0.90)
                     } else {
@@ -600,6 +628,27 @@ pub fn fetch_hrrr_s3_corridor(
     let crain = sample_origin("CRAIN:surface", 0.0) >= 0.5;
     let snow_depth_m = sample_origin("SNOD:surface", 0.0).clamp(0.0, 12.0);
 
+    let sfc_elev_m = sample_origin("HGT:surface", 0.0).clamp(-200.0, 6000.0);
+    let raw_cbase_asl = sample_origin("HGT:cloud base", f64::NAN);
+    let raw_ctop_asl = sample_origin("HGT:cloud top", f64::NAN);
+    // HRRR `HGT:cloud base` is meters ASL with negative/unphysical sentinels when sky is clear.
+    let valid_cbase_asl = if raw_cbase_asl.is_finite()
+        && raw_cbase_asl > sfc_elev_m + 15.0
+        && raw_cbase_asl < 15_000.0
+    {
+        raw_cbase_asl
+    } else {
+        -1.0
+    };
+    let valid_ctop_asl = if raw_ctop_asl.is_finite()
+        && raw_ctop_asl > sfc_elev_m + 40.0
+        && raw_ctop_asl < 18_000.0
+    {
+        raw_ctop_asl
+    } else {
+        -1.0
+    };
+
     let origin_surface = HrrrSurfaceSample {
         temp_c: tmp_k - 273.15,
         dewpoint_c: dpt_k - 273.15,
@@ -616,8 +665,16 @@ pub fn fetch_hrrr_s3_corridor(
         low_cloud_pct: sample_origin("LCDC:low cloud layer", 0.0).clamp(0.0, 100.0),
         mid_cloud_pct: sample_origin("MCDC:middle cloud layer", 0.0).clamp(0.0, 100.0),
         high_cloud_pct: sample_origin("HCDC:high cloud layer", 0.0).clamp(0.0, 100.0),
-        cloud_base_m: sample_origin("HGT:cloud base", 1200.0),
-        cloud_top_m: sample_origin("HGT:cloud top", 2400.0),
+        cloud_base_m: if valid_cbase_asl > 0.0 {
+            (valid_cbase_asl - sfc_elev_m).max(15.0)
+        } else {
+            -1.0
+        },
+        cloud_top_m: if valid_ctop_asl > 0.0 {
+            (valid_ctop_asl - sfc_elev_m).max(50.0)
+        } else {
+            -1.0
+        },
         pbl_agl_m: sample_origin("HPBL:surface", 950.0),
         has_wrfprs_sounding: !prs_fields.is_empty(),
     };
@@ -641,13 +698,103 @@ pub fn fetch_hrrr_s3_corridor(
 }
 
 impl HrrrCorridorResult {
-    /// Converts this 3 km HRRR result into a standardized `ModelCorridorMember` for BMA consensus.
-    pub fn to_corridor_member(&self, lead_hours: f32) -> crate::providers::ModelCorridorMember {
+    /// Converts this 3 km HRRR result into a standardized `ModelCorridorMember` for BMA consensus,
+    /// sampling the decoded 760 km `NestedAtmosphericGrid` along `sun_az_deg` (`35..220 km`) so
+    /// HRRR's true 3 km horizon cloud corridor and thermal inversion feed into ensemble consensus!
+    pub fn to_corridor_member_for_azimuth(
+        &self,
+        lead_hours: f32,
+        sun_az_deg: f64,
+    ) -> crate::providers::ModelCorridorMember {
         let s = &self.origin_surface;
         let low = s.low_cloud_pct.max(s.bl_cloud_pct) as f32;
         let mid = s.mid_cloud_pct as f32;
         let high = s.high_cloud_pct as f32;
         let wind_ms = (s.wind_u_east_ms.hypot(s.wind_v_north_ms)) as f32;
+
+        let mut gate_low = low;
+        let mut gate_mid = mid;
+        let mut gate_high = high;
+        let mut inv_strength_k: Option<f32> = None;
+        let mut inv_top_asl_m: Option<f32> = None;
+
+        // Decode `nested_grid.far` (760 km span) / `near` (120 km span) to sample solar corridor
+        let sample_hybrid = |grid: &HybridGrid2D, east_m: f64, north_m: f64| -> Option<(f32, f32, f32, f32, f32)> {
+            let n = grid.grid_size;
+            if n == 0 || grid.span_m <= 0.0 {
+                return None;
+            }
+            let fx = (east_m + grid.span_m * 0.5) / grid.span_m * (n as f64) - 0.5;
+            let fy = (north_m + grid.span_m * 0.5) / grid.span_m * (n as f64) - 0.5;
+            if fx < 0.0 || fy < 0.0 || fx > (n - 1) as f64 || fy > (n - 1) as f64 {
+                return None;
+            }
+            let bl = pp_raycast::decode_base64_bytes(&grid.bl_rgba_b64);
+            let sfc = pp_raycast::decode_base64_bytes(&grid.sfc_rgba_b64);
+            let cf = pp_raycast::decode_base64_bytes(&grid.layers_cf_b64);
+            let n2 = n * n;
+            if bl.len() != n2 * 4 || sfc.len() != n2 * 4 || cf.len() != FREE_TROPO_LAYERS * n2 {
+                return None;
+            }
+            let col = fx.round().clamp(0.0, (n - 1) as f64) as usize;
+            let row = fy.round().clamp(0.0, (n - 1) as f64) as usize;
+            let p = row * n + col;
+            let bl_cf = (bl[p * 4] as f32 / 255.0) * 100.0;
+            let bl_top_m = (bl[p * 4 + 2] as f32 / 255.0) * 3500.0;
+            let inv_k = (sfc[p * 4 + 2] as f32 / 255.0) * 15.0;
+
+            let mut lo = bl_cf;
+            let mut mi = 0.0_f32;
+            let mut hi = 0.0_f32;
+            for l in 0..FREE_TROPO_LAYERS {
+                let z_mid = 0.5 * (FREE_TROPO_LAYER_EDGES_M[l] + FREE_TROPO_LAYER_EDGES_M[l + 1]);
+                let v = (cf[l * n2 + p] as f32 / 255.0) * 100.0;
+                if z_mid < 2600.0 {
+                    lo = lo.max(v);
+                } else if z_mid < 6000.0 {
+                    mi = mi.max(v);
+                } else {
+                    hi = hi.max(v);
+                }
+            }
+            Some((lo, mi, hi, inv_k, bl_top_m))
+        };
+
+        if let Some(ref near_g) = self.nested_grid.near {
+            if let Some((_, _, _, inv_k, bl_top_m)) = sample_hybrid(near_g, 0.0, 0.0) {
+                if inv_k > 0.3 {
+                    inv_strength_k = Some(inv_k);
+                    inv_top_asl_m = Some(bl_top_m.max(300.0));
+                }
+            }
+        }
+        if let Some(ref far_g) = self.nested_grid.far {
+            let az_rad = sun_az_deg.to_radians();
+            let (mut s_lo, mut s_mi, mut s_hi, mut cnt) = (0.0_f32, 0.0_f32, 0.0_f32, 0usize);
+            for d_km in [35.0_f64, 75.0, 125.0, 175.0, 220.0] {
+                let east_m = d_km * 1000.0 * az_rad.sin();
+                let north_m = d_km * 1000.0 * az_rad.cos();
+                if let Some((lo, mi, hi, _, _)) = sample_hybrid(far_g, east_m, north_m) {
+                    s_lo += lo;
+                    s_mi += mi;
+                    s_hi += hi;
+                    cnt += 1;
+                }
+            }
+            if cnt > 0 {
+                let n = cnt as f32;
+                gate_low = (s_lo / n).clamp(0.0, 100.0);
+                gate_mid = (s_mi / n).clamp(0.0, 100.0);
+                gate_high = (s_hi / n).clamp(0.0, 100.0);
+            }
+        }
+
+        let ceiling_agl_m = if s.cloud_base_m > 10.0 && s.cloud_base_m < 14_000.0 {
+            Some(s.cloud_base_m as f32)
+        } else {
+            None
+        };
+
         crate::providers::ModelCorridorMember {
             family: crate::providers::ModelFamily::NoaaHrrr,
             model_name: format!("NOAA HRRR 3km ({})", self.cycle_tag),
@@ -657,9 +804,9 @@ impl HrrrCorridorResult {
             cloud_mid_pct: mid.clamp(0.0, 100.0),
             cloud_high_pct: high.clamp(0.0, 100.0),
             cloud_total_pct: low.max(mid).max(high).clamp(0.0, 100.0),
-            gate_low_pct: low.clamp(0.0, 100.0),
-            gate_mid_pct: mid.clamp(0.0, 100.0),
-            gate_high_pct: high.clamp(0.0, 100.0),
+            gate_low_pct: gate_low,
+            gate_mid_pct: gate_mid,
+            gate_high_pct: gate_high,
             precip_mm_hr: s.precip_rate_mm_hr.max(0.0) as f32,
             precip_prob_pct: None,
             snow_cm_hr: if s.is_snow {
@@ -671,14 +818,19 @@ impl HrrrCorridorResult {
             dewpoint_c: Some(s.dewpoint_c as f32),
             wind_kmh: Some(wind_ms * 3.6),
             visibility_m: None,
-            ceiling_agl_m: Some(s.cloud_base_m as f32),
-            inversion_top_asl_m: None,
-            inversion_strength_k: None,
+            ceiling_agl_m,
+            inversion_top_asl_m: inv_top_asl_m,
+            inversion_strength_k: inv_strength_k,
             aod_550: Some(s.aod_550 as f32),
             dust_ugm3: None,
             ozone_du: None,
             internal_cloud_spread_pct: None,
         }
+    }
+
+    /// Back-compatible helper converting this 3 km HRRR result into a `ModelCorridorMember`.
+    pub fn to_corridor_member(&self, lead_hours: f32) -> crate::providers::ModelCorridorMember {
+        self.to_corridor_member_for_azimuth(lead_hours, 270.0)
     }
 }
 

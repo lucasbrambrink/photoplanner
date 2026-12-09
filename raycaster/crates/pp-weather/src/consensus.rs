@@ -138,8 +138,9 @@ pub fn prior_crps_skill(
         }
         (ModelFamily::EcmwfIfs, _) => 9.2 + 0.05 * h,
         (ModelFamily::EcmwfAifs, _) => 9.6 + 0.048 * h,
-        // DWD ICON & MET Norway strong mid-range global cross-checks
+        // DWD ICON, ECCC GEM Global & MET Norway strong mid-range global cross-checks
         (ModelFamily::DwdIcon, _) => 9.8 + 0.055 * h,
+        (ModelFamily::EcccGemGlobal, _) => 10.1 + 0.058 * h,
         (ModelFamily::MetNorway, _) => 10.2 + 0.06 * h,
         // NOAA GFS & GEFS
         (ModelFamily::NoaaGfs, _) => 10.4 + 0.062 * h,
@@ -168,8 +169,10 @@ pub fn prior_crps_skill(
 }
 
 /// Computes normalized, correlation-discounted BMA weights for `members` on a given variable domain.
-/// Models sharing the same initial-condition family (`ic_group()`) split their family's correlation
-/// budget by `1 / sqrt(group_count)` so no single weather center gets double-counted.
+/// Models sharing the same initial-condition family (`ic_group()`) split their correlation budget
+/// via the equicorrelated effective-sample-size factor `1 / (1 + rho * (k - 1))` (`rho = 0.65`),
+/// and NOAA NBM (which blends HRRR/NAM/GFS/IFS/GEM) is gently discounted (`0.82`) when >= 3 other
+/// independent families are present so constituent models aren't double-counted.
 pub fn compute_bma_weights(
     members: &[ModelCorridorMember],
     domain: VariableDomain,
@@ -182,8 +185,10 @@ pub fn compute_bma_weights(
     for m in members {
         *group_counts.entry(m.family.ic_group()).or_insert(0) += 1;
     }
+    let n_distinct_groups = group_counts.len();
 
     let lambda = 0.28_f64;
+    let rho_ic = 0.65_f64;
     let raw_scores: Vec<f64> = members
         .iter()
         .map(|m| prior_crps_skill(m.family, domain, regime, m.lead_hours))
@@ -198,8 +203,15 @@ pub fn compute_bma_weights(
         .zip(raw_scores.iter())
         .map(|(m, &err)| {
             let base = (-lambda * (err - min_err)).exp();
-            let g_cnt = *group_counts.get(m.family.ic_group()).unwrap_or(&1) as f64;
-            base / g_cnt.sqrt()
+            let k = *group_counts.get(m.family.ic_group()).unwrap_or(&1) as f64;
+            let ic_discount = 1.0 / (1.0 + rho_ic * (k - 1.0).max(0.0));
+            let super_member_discount =
+                if m.family == ModelFamily::NoaaNbm && n_distinct_groups >= 4 {
+                    0.82
+                } else {
+                    1.0
+                };
+            base * ic_discount * super_member_discount
         })
         .collect();
 
@@ -215,7 +227,9 @@ pub fn compute_bma_weights(
     weights
 }
 
-/// Weighted empirical quantile (`q in 0..=1`) over `(value, weight)` pairs with linear interpolation.
+/// Symmetric midpoint-CDF weighted empirical quantile (`q in 0..=1`) over `(value, weight)` pairs.
+/// Places each sample's empirical probability at its weight midpoint `(acc + 0.5 * w) / total_w`
+/// and linearly interpolates between adjacent midpoints, eliminating the asymmetric step bias!
 pub fn weighted_quantile(samples: &[(f64, f64)], q: f64) -> f64 {
     if samples.is_empty() {
         return 0.0;
@@ -234,19 +248,22 @@ pub fn weighted_quantile(samples: &[(f64, f64)], q: f64) -> f64 {
         return pairs[0].0;
     }
     let target = q.clamp(0.0, 1.0) * total_w;
+    let mut prev_mid = 0.0;
+    let mut prev_v = pairs[0].0;
     let mut acc = 0.0;
-    for i in 0..pairs.len() {
-        let (v, w) = pairs[i];
-        let next_acc = acc + w;
-        if target <= next_acc || i + 1 == pairs.len() {
-            if i == 0 || w <= 1e-12 {
-                return v;
-            }
-            let prev_v = pairs[i - 1].0;
-            let t = ((target - acc) / w).clamp(0.0, 1.0);
+    for (i, &(v, w)) in pairs.iter().enumerate() {
+        let mid = acc + 0.5 * w;
+        if i == 0 && target <= mid {
+            return v;
+        }
+        if target <= mid {
+            let span = (mid - prev_mid).max(1e-12);
+            let t = ((target - prev_mid) / span).clamp(0.0, 1.0);
             return prev_v + t * (v - prev_v);
         }
-        acc = next_acc;
+        prev_mid = mid;
+        prev_v = v;
+        acc += w;
     }
     pairs.last().unwrap().0
 }
@@ -282,6 +299,71 @@ pub struct ModelWeightSummary {
     pub member_transmittance_pct: f32,
 }
 
+/// Detected bimodal regime split across the multi-model ensemble (e.g., 58% open-horizon burn
+/// vs. 42% marine/frontal cloud wall), surfaced so photographers see BOTH modes instead of a
+/// misleading average in the middle!
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BimodalRegimeSplit {
+    /// Probability weight (`%`, `25..75`) backing the open/favorable regime.
+    pub high_regime_prob_pct: u8,
+    /// Weighted mean horizon transmittance (`%`) in the favorable regime.
+    pub high_regime_trans_pct: f32,
+    /// Probability weight (`%`, `25..75`) backing the blocked/overcast regime.
+    pub low_regime_prob_pct: u8,
+    /// Weighted mean horizon transmittance (`%`) in the blocked regime.
+    pub low_regime_trans_pct: f32,
+    /// Concise plain-English summary (e.g. `"Split models: 58% open burn (~76%) vs 42% cloud wall (~22%)"`).
+    pub headline: String,
+}
+
+/// Detects a genuine bimodal split in weighted member transmittances `(trans_pct, weight)`.
+pub fn detect_bimodal_regime_split(trans_pairs: &[(f64, f64)]) -> Option<BimodalRegimeSplit> {
+    if trans_pairs.len() < 3 {
+        return None;
+    }
+    let total_w: f64 = trans_pairs.iter().map(|(_, w)| *w).sum();
+    if total_w <= 1e-9 {
+        return None;
+    }
+    // Split around the physical horizon-gate threshold (open >= 58% vs blocked <= 38%)
+    let mut hi_w = 0.0;
+    let mut hi_sum = 0.0;
+    let mut lo_w = 0.0;
+    let mut lo_sum = 0.0;
+    for &(t, w) in trans_pairs {
+        if t >= 58.0 {
+            hi_w += w;
+            hi_sum += t * w;
+        } else if t <= 38.0 {
+            lo_w += w;
+            lo_sum += t * w;
+        }
+    }
+    let hi_frac = hi_w / total_w;
+    let lo_frac = lo_w / total_w;
+    if hi_frac >= 0.25 && lo_frac >= 0.25 {
+        let hi_mean = hi_sum / hi_w.max(1e-9);
+        let lo_mean = lo_sum / lo_w.max(1e-9);
+        if (hi_mean - lo_mean) >= 28.0 {
+            // Normalize displayed split probabilities to sum to 100% across the two competing modes
+            let mode_sum = hi_frac + lo_frac;
+            let hi_pct = ((hi_frac / mode_sum) * 100.0).round().clamp(25.0, 75.0) as u8;
+            let lo_pct = 100u8.saturating_sub(hi_pct);
+            return Some(BimodalRegimeSplit {
+                high_regime_prob_pct: hi_pct,
+                high_regime_trans_pct: hi_mean as f32,
+                low_regime_prob_pct: lo_pct,
+                low_regime_trans_pct: lo_mean as f32,
+                headline: format!(
+                    "Split forecast: {}% open horizon (~{:.0}%) vs {}% cloud wall (~{:.0}%)",
+                    hi_pct, hi_mean, lo_pct, lo_mean
+                ),
+            });
+        }
+    }
+    None
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ConsensusDiagnostics {
     pub regime: ForecastRegime,
@@ -294,13 +376,15 @@ pub struct ConsensusDiagnostics {
     pub calibrated_transmittance: CalibratedTransmittance,
     pub innovation_z: f32,
     pub regime_shift_detected: bool,
+    #[serde(default)]
+    pub bimodal_split: Option<BimodalRegimeSplit>,
     pub source_attributions: Vec<String>,
 }
 
 /// Evaluates all `ModelCorridorMember`s **jointly** (preserving per-member correlation between
 /// low/mid/high clouds, horizon gate, and precipitation), computes BMA skill-weighted consensus,
-/// assimilates optional live satellite/METAR observations symmetrically via innovation-aware Kalman
-/// updating, and applies embedded OOS conformal calibration (`calibration_model_v1.json`).
+/// assimilates optional live METAR & GOES observations symmetrically via innovation-aware Kalman
+/// updating, detects bimodal regime splits, and applies embedded OOS conformal calibration.
 #[allow(clippy::too_many_arguments)]
 pub fn evaluate_consensus_ensemble(
     members: &[ModelCorridorMember],
@@ -342,34 +426,61 @@ pub fn evaluate_consensus_ensemble(
         .map(|(m, &w)| (m.precip_mm_hr as f64, w))
         .collect();
 
-    let (mut mu_low, sigma_low_ens) = weighted_mean_std(&low_pairs);
+    let (mu_low_nwp, sigma_low_ens) = weighted_mean_std(&low_pairs);
     let (mu_mid, _) = weighted_mean_std(&mid_pairs);
     let (mu_high, _) = weighted_mean_std(&high_pairs);
     let (mu_prec, _) = weighted_mean_std(&prec_pairs);
 
-    // Joint per-member horizon transmittance evaluation (no comonotonic worst-tail stacking!)
+    // Stage 1: Assimilate live METAR local low-cloud FIRST so the local low-cloud innovation
+    // propagates cleanly into per-member local transmittance without touching >12k ft cirrus or 100 km gates!
+    let mut mu_low = mu_low_nwp;
+    let mut metar_low_delta = 0.0_f64;
+    let mut max_innov_z = 0.0_f32;
+    let mut regime_shift = false;
+    let mut obs_shrink = 1.0_f64;
+    let mut attributions: BTreeSet<String> = BTreeSet::new();
+
+    if let Some((obs_low, obs_sigma)) = metar_obs_low_pct {
+        let sigma_low_prior = sigma_low_ens.max(12.0);
+        let upd = kalman_assimilate_scalar(
+            mu_low_nwp,
+            sigma_low_prior,
+            obs_low,
+            obs_sigma,
+            0.0,
+            100.0,
+        );
+        mu_low = upd.mean as f64;
+        metar_low_delta = mu_low - mu_low_nwp;
+        // Modest local precision gain (or inflation if METAR contradicts NWP)
+        let local_ratio = (upd.std_dev as f64 / sigma_low_prior).clamp(0.75, 1.30);
+        obs_shrink = (obs_shrink * (0.70 + 0.30 * local_ratio)).clamp(0.50, 1.45);
+        max_innov_z = max_innov_z.max(upd.innovation_z);
+        regime_shift |= upd.regime_shift_detected;
+        attributions.insert("NOAA AWC METAR/ASOS (Public Domain)".to_string());
+    }
+
+    // Stage 2: Joint per-member horizon transmittance evaluation (no comonotonic worst-tail stacking!)
     let mut trans_pairs: Vec<(f64, f64)> = Vec::with_capacity(members.len());
     let mut weight_summaries: Vec<ModelWeightSummary> = Vec::with_capacity(members.len());
     let mut ic_groups: BTreeSet<&'static str> = BTreeSet::new();
-    let mut attributions: BTreeSet<String> = BTreeSet::new();
 
     for (i, m) in members.iter().enumerate() {
         ic_groups.insert(m.family.ic_group());
         attributions.insert(m.family.attribution().to_string());
 
-        // Joint Beer-Lambert horizon-corridor transmittance for THIS member's own correlated clouds + precip
+        let adj_local_low = (m.cloud_low_pct as f64 + metar_low_delta).clamp(0.0, 100.0);
         let g_tau = (m.gate_low_pct as f64 / 100.0) * 2.25
             + (m.gate_mid_pct as f64 / 100.0) * 1.15
             + (m.gate_high_pct as f64 / 100.0) * 0.26
             + (m.precip_mm_hr as f64 / (m.precip_mm_hr as f64 + 1.8)) * 2.2;
-        let l_tau = (m.cloud_low_pct as f64 / 100.0) * 1.75
+        let l_tau = (adj_local_low / 100.0) * 1.75
             + (m.cloud_mid_pct as f64 / 100.0) * 0.95
             + (m.cloud_high_pct as f64 / 100.0) * 0.22;
         let mem_trans_pct =
             ((0.64 * (-g_tau * 0.72).exp() + 0.36 * (-l_tau * 0.58).exp()) * 100.0)
                 .clamp(1.0, 99.0);
 
-        // Composite weight for transmittance (low + mid dominate horizon beam blocking)
         let w_comp = 0.45 * w_low[i] + 0.30 * w_mid[i] + 0.15 * w_high[i] + 0.10 * w_prec[i];
         trans_pairs.push((mem_trans_pct, w_comp));
         weight_summaries.push(ModelWeightSummary {
@@ -381,7 +492,8 @@ pub fn evaluate_consensus_ensemble(
         });
     }
 
-    let (mu_trans, sigma_trans_ens) = weighted_mean_std(&trans_pairs);
+    let bimodal_split = detect_bimodal_regime_split(&trans_pairs);
+    let (_mu_trans, sigma_trans_ens) = weighted_mean_std(&trans_pairs);
     let mut raw_p10 = weighted_quantile(&trans_pairs, 0.10);
     let mut raw_p50 = weighted_quantile(&trans_pairs, 0.50);
     let mut raw_p90 = weighted_quantile(&trans_pairs, 0.90);
@@ -396,31 +508,13 @@ pub fn evaluate_consensus_ensemble(
         raw_p90 = (raw_p50 + min_ens_half).clamp(raw_p50, 100.0);
     }
 
-    // Innovation-aware symmetric Kalman assimilation for live sensors (domain-isolated!)
-    let mut max_innov_z = 0.0_f32;
-    let mut regime_shift = false;
-    let mut obs_shrink = 1.0_f64;
-
-    if let Some((obs_low, obs_sigma)) = metar_obs_low_pct {
-        // METAR/ASOS updates local low cloud ONLY (never >12k ft cirrus or 100 km horizon gate!)
-        let upd = kalman_assimilate_scalar(
-            mu_low,
-            sigma_low_ens.max(12.0),
-            obs_low,
-            obs_sigma,
-            0.0,
-            100.0,
-        );
-        mu_low = upd.mean as f64;
-        max_innov_z = max_innov_z.max(upd.innovation_z);
-        regime_shift |= upd.regime_shift_detected;
-        attributions.insert("NOAA AWC METAR/ASOS (Public Domain)".to_string());
-    }
-
+    // Stage 3: Innovation-aware symmetric Kalman assimilation for live GOES horizon transmittance.
+    // Shift the ensemble median cleanly (preserving skewness!) and pass `width_ratio` ONCE into
+    // `obs_precision_shrink` (avoiding the previous double-shrinking of both `raw_p10/p90` AND `sigma`!).
     if let Some((obs_gate_trans, obs_sigma)) = goes_obs_gate_trans_pct {
         let sigma_prior = sigma_trans_ens.max((raw_p90 - raw_p10) * 0.39).max(10.0);
         let upd = kalman_assimilate_scalar(
-            mu_trans,
+            raw_p50,
             sigma_prior,
             obs_gate_trans,
             obs_sigma,
@@ -429,10 +523,10 @@ pub fn evaluate_consensus_ensemble(
         );
         let shift = upd.mean as f64 - raw_p50;
         raw_p50 = upd.mean as f64;
+        raw_p10 = (raw_p10 + shift).clamp(0.0, raw_p50);
+        raw_p90 = (raw_p90 + shift).clamp(raw_p50, 100.0);
         let width_ratio = (upd.std_dev as f64 / sigma_prior.max(1.0)).clamp(0.50, 1.45);
-        raw_p10 = (raw_p50 - (raw_p50 - (raw_p10 + shift)).abs() * width_ratio).clamp(0.0, raw_p50);
-        raw_p90 = (raw_p50 + ((raw_p90 + shift) - raw_p50).abs() * width_ratio).clamp(raw_p50, 100.0);
-        obs_shrink = width_ratio;
+        obs_shrink = (obs_shrink * width_ratio).clamp(0.45, 1.45);
         max_innov_z = max_innov_z.max(upd.innovation_z);
         regime_shift |= upd.regime_shift_detected;
         attributions.insert("NOAA GOES-18/19 NODD (Public Domain)".to_string());
@@ -442,7 +536,7 @@ pub fn evaluate_consensus_ensemble(
         attributions.insert("NOAA NWS RAOB Upper-Air (Public Domain)".to_string());
     }
 
-    // Apply embedded OOS empirical Huber-logit + conformal calibration (`calibration_model_v1.json`)
+    // Apply embedded OOS conformal calibration (single precision-shrink application!)
     let calibrated = calibrate_transmittance(
         raw_p10,
         raw_p50,
@@ -466,6 +560,7 @@ pub fn evaluate_consensus_ensemble(
         calibrated_transmittance: calibrated,
         innovation_z: max_innov_z,
         regime_shift_detected: regime_shift,
+        bimodal_split,
         source_attributions: attributions.into_iter().collect(),
     })
 }

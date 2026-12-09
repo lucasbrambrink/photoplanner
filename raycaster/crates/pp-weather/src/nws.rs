@@ -142,7 +142,7 @@ fn severity_rank(sev: &str) -> u8 {
     }
 }
 
-/// Parses an ISO-8601 duration suffix like `PT1H`, `PT6H`, `P1D` into hours (`>= 1`).
+/// Parses an ISO-8601 duration suffix like `PT1H`, `PT6H`, `P1D`, `P3D` into hours (`1..=168`).
 fn parse_iso_duration_hours(dur: &str) -> i64 {
     let mut hours = 0i64;
     let s = dur.trim_start_matches('P');
@@ -157,23 +157,90 @@ fn parse_iso_duration_hours(dur: &str) -> i64 {
             hours += h;
         }
     }
-    hours.clamp(1, 24)
+    hours.clamp(1, 168)
+}
+
+/// Maps NWS WMO `uom` strings to our canonical output units:
+/// - `target = "mm"`: returns multiplier to millimeters
+/// - `target = "cm"`: returns multiplier to centimeters
+/// - `target = "kmh"`: returns multiplier to km/h
+/// - `target = "m"`: returns multiplier to meters
+fn nws_uom_scale(uom: Option<&str>, target: &str, default_scale: f32) -> f32 {
+    let Some(u) = uom else {
+        return default_scale;
+    };
+    let lower = u.to_ascii_lowercase();
+    match target {
+        "mm" => {
+            if lower.ends_with(":mm") || lower.contains("millimet") {
+                1.0
+            } else if lower.ends_with(":cm") {
+                10.0
+            } else if lower.ends_with(":m") {
+                1000.0
+            } else if lower.contains("in") {
+                25.4
+            } else {
+                default_scale
+            }
+        }
+        "cm" => {
+            if lower.ends_with(":mm") || lower.contains("millimet") {
+                0.1
+            } else if lower.ends_with(":cm") {
+                1.0
+            } else if lower.ends_with(":m") {
+                100.0
+            } else if lower.contains("in") {
+                2.54
+            } else {
+                default_scale
+            }
+        }
+        "kmh" => {
+            if lower.contains("km_h") || lower.contains("km/h") {
+                1.0
+            } else if lower.contains("m_s") || lower.contains("m/s") {
+                3.6
+            } else if lower.contains("kt") || lower.contains("kn") {
+                1.852
+            } else if lower.contains("mi_h") || lower.contains("mph") {
+                1.60934
+            } else {
+                default_scale
+            }
+        }
+        "m" => {
+            if lower.ends_with(":km") {
+                1000.0
+            } else if lower.ends_with(":m") {
+                1.0
+            } else if lower.contains("mi") {
+                1609.34
+            } else {
+                default_scale
+            }
+        }
+        _ => default_scale,
+    }
 }
 
 /// Expands a numeric NWS `forecastGridData` layer (`properties.<field>.values[]`) into an hourly
-/// UTC map `"YYYY-MM-DDTHH" -> value`.
+/// UTC map `"YYYY-MM-DDTHH" -> value`, honoring the field's `uom` unit descriptor.
 fn expand_grid_series(
     props: &serde_json::Value,
     field: &str,
     divide_by_duration: bool,
-    scale: f32,
+    target_unit: &str,
+    default_scale: f32,
 ) -> std::collections::HashMap<String, f32> {
     let mut out = std::collections::HashMap::new();
-    let Some(values) = props
-        .get(field)
-        .and_then(|f| f.get("values"))
-        .and_then(|v| v.as_array())
-    else {
+    let Some(layer) = props.get(field) else {
+        return out;
+    };
+    let uom = layer.get("uom").and_then(|u| u.as_str());
+    let scale = nws_uom_scale(uom, target_unit, default_scale);
+    let Some(values) = layer.get("values").and_then(|v| v.as_array()) else {
         return out;
     };
     for item in values {
@@ -206,13 +273,12 @@ pub fn parse_grid_data_hourly(json: &serde_json::Value) -> Vec<NwsGridHour> {
     let Some(props) = json.get("properties") else {
         return Vec::new();
     };
-    let sky = expand_grid_series(props, "skyCover", false, 1.0);
-    let pop = expand_grid_series(props, "probabilityOfPrecipitation", false, 1.0);
-    let qpf = expand_grid_series(props, "quantitativePrecipitation", true, 1.0);
-    // NWS snowfallAmount is in mm -> convert to cm/hr (* 0.1)
-    let snow = expand_grid_series(props, "snowfallAmount", true, 0.1);
-    let gust = expand_grid_series(props, "windGust", false, 1.0);
-    let vis = expand_grid_series(props, "visibility", false, 1.0);
+    let sky = expand_grid_series(props, "skyCover", false, "pct", 1.0);
+    let pop = expand_grid_series(props, "probabilityOfPrecipitation", false, "pct", 1.0);
+    let qpf = expand_grid_series(props, "quantitativePrecipitation", true, "mm", 1.0);
+    let snow = expand_grid_series(props, "snowfallAmount", true, "cm", 0.1);
+    let gust = expand_grid_series(props, "windGust", false, "kmh", 1.0);
+    let vis = expand_grid_series(props, "visibility", false, "m", 1.0);
 
     let mut keys: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
     for k in sky.keys().chain(pop.keys()).chain(qpf.keys()).chain(snow.keys()) {
@@ -230,6 +296,67 @@ pub fn parse_grid_data_hourly(json: &serde_json::Value) -> Vec<NwsGridHour> {
             valid_utc_hour: k,
         })
         .collect()
+}
+
+/// Lightweight public-domain NWS active alerts fetch for regional spot hunting (`hunt.rs`).
+pub fn fetch_nws_active_alerts(lat: f64, lon: f64, cache_dir: &Path) -> Vec<NwsAlert> {
+    if !is_us_nws_territory(lat, lon) {
+        return Vec::new();
+    }
+    let key = format!("nws_alerts_v1_{:.2}_{:.2}", lat, lon);
+    if let Some(cached) = cache::get_json::<Vec<NwsAlert>>(cache_dir, &key, 900) {
+        return cached;
+    }
+    let alerts_url = format!(
+        "https://api.weather.gov/alerts/active?point={:.4},{:.4}",
+        lat, lon
+    );
+    let Some(al) = fetch_nws_json_with_retry(&alerts_url) else {
+        return Vec::new();
+    };
+    let mut alerts = Vec::new();
+    if let Some(feats) = al.get("features").and_then(|v| v.as_array()) {
+        for feat in feats {
+            let Some(p) = feat.get("properties") else {
+                continue;
+            };
+            let status = p.get("status").and_then(|v| v.as_str()).unwrap_or("Actual");
+            if !status.eq_ignore_ascii_case("Actual") {
+                continue;
+            }
+            alerts.push(NwsAlert {
+                event: p
+                    .get("event")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("Weather Advisory")
+                    .to_string(),
+                severity: p
+                    .get("severity")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("Moderate")
+                    .to_string(),
+                headline: p
+                    .get("headline")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string(),
+                onset_iso: p
+                    .get("onset")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string(),
+                expires_iso: p
+                    .get("expires")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string(),
+            });
+        }
+    }
+    alerts.sort_by(|a, b| severity_rank(&b.severity).cmp(&severity_rank(&a.severity)));
+    alerts.truncate(4);
+    cache::put_json(cache_dir, &key, &alerts);
+    alerts
 }
 
 fn fetch_nws_json_with_retry(url: &str) -> Option<serde_json::Value> {

@@ -1376,15 +1376,21 @@ impl FluidAtmosphere {
             }
         }
 
-        // 5 Red-Black Gauss-Seidel SOR sweeps (`omega = 1.55`) accounting for anisotropic `dx` vs `dz`
+        // 5 Red-Black Gauss-Seidel SOR sweeps (`omega = 1.55`) with stretched-grid vertical Laplacian
+        // and Neumann zero-gradient boundary conditions (`dp/dn = 0`) at terrain surfaces.
         let dx2 = dx * dx;
         let omega = 1.55_f32;
         for _iter in 0..5 {
             for color in 0..2usize {
                 for k in 1..(GRID_NZ - 1) {
-                    let dz = self.dz_levels_m[k];
-                    let ratio_z = (dx2 / (dz * dz)).clamp(0.25, 16.0);
-                    let denom = 4.0 + 2.0 * ratio_z;
+                    let dz_dn = (self.z_levels_m[k] - self.z_levels_m[k - 1]).max(15.0);
+                    let dz_up = (self.z_levels_m[k + 1] - self.z_levels_m[k]).max(15.0);
+                    let dz_avg = 0.5 * (dz_dn + dz_up);
+                    let rho_k = self.rho_bar[k].max(0.05);
+                    let rho_dn_f = 0.5 * (self.rho_bar[k] + self.rho_bar[k - 1]) / rho_k;
+                    let rho_up_f = 0.5 * (self.rho_bar[k] + self.rho_bar[k + 1]) / rho_k;
+                    let wz_dn = (dx2 * rho_dn_f / (dz_avg * dz_dn)).clamp(0.15, 64.0);
+                    let wz_up = (dx2 * rho_up_f / (dz_avg * dz_up)).clamp(0.15, 64.0);
                     for j in 0..GRID_NY {
                         let jm = (j + GRID_NY - 1) % GRID_NY;
                         let jp = (j + 1) % GRID_NY;
@@ -1399,26 +1405,51 @@ impl FluidAtmosphere {
                             let im = (i + GRID_NX - 1) % GRID_NX;
                             let ip = (i + 1) % GRID_NX;
 
-                            let pxm = self.scratch_p[idx3(im, j, k)];
-                            let pxp = self.scratch_p[idx3(ip, j, k)];
-                            let pym = self.scratch_p[idx3(i, jm, k)];
-                            let pyp = self.scratch_p[idx3(i, jp, k)];
-                            let pzm = self.scratch_p[idx3(i, j, k - 1)];
-                            let pzp = self.scratch_p[idx3(i, j, k + 1)];
-
-                            let p_gs = (pxm + pxp + pym + pyp + ratio_z * (pzm + pzp)
-                                - dx2 * self.scratch_div[c])
-                                / denom;
-                            self.scratch_p[c] += omega * (p_gs - self.scratch_p[c]);
+                            let mut sum_nb = 0.0_f32;
+                            let mut denom = 0.0_f32;
+                            let c_xm = idx3(im, j, k);
+                            if self.solid_mask[c_xm] == 0 {
+                                sum_nb += self.scratch_p[c_xm];
+                                denom += 1.0;
+                            }
+                            let c_xp = idx3(ip, j, k);
+                            if self.solid_mask[c_xp] == 0 {
+                                sum_nb += self.scratch_p[c_xp];
+                                denom += 1.0;
+                            }
+                            let c_ym = idx3(i, jm, k);
+                            if self.solid_mask[c_ym] == 0 {
+                                sum_nb += self.scratch_p[c_ym];
+                                denom += 1.0;
+                            }
+                            let c_yp = idx3(i, jp, k);
+                            if self.solid_mask[c_yp] == 0 {
+                                sum_nb += self.scratch_p[c_yp];
+                                denom += 1.0;
+                            }
+                            let c_zm = idx3(i, j, k - 1);
+                            if self.solid_mask[c_zm] == 0 {
+                                sum_nb += wz_dn * self.scratch_p[c_zm];
+                                denom += wz_dn;
+                            }
+                            let c_zp = idx3(i, j, k + 1);
+                            if self.solid_mask[c_zp] == 0 {
+                                sum_nb += wz_up * self.scratch_p[c_zp];
+                                denom += wz_up;
+                            }
+                            if denom > 1e-4 {
+                                let p_gs = (sum_nb - dx2 * self.scratch_div[c]) / denom;
+                                self.scratch_p[c] += omega * (p_gs - self.scratch_p[c]);
+                            }
                         }
                     }
                 }
             }
         }
 
-        // Subtract pressure gradient from velocity perturbations
+        // Subtract pressure gradient isotropically from velocity perturbations
         for k in 1..(GRID_NZ - 1) {
-            let inv_2dz = 0.5 / self.dz_levels_m[k];
+            let inv_dz_span = 1.0 / (self.z_levels_m[k + 1] - self.z_levels_m[k - 1]).max(30.0);
             for j in 0..GRID_NY {
                 let jm = (j + GRID_NY - 1) % GRID_NY;
                 let jp = (j + 1) % GRID_NY;
@@ -1443,16 +1474,18 @@ impl FluidAtmosphere {
                     } else {
                         0.0
                     };
-                    let dpz = if self.solid_mask[idx3(i, j, k - 1)] == 0 {
+                    let dpz = if self.solid_mask[idx3(i, j, k - 1)] == 0
+                        && self.solid_mask[idx3(i, j, k + 1)] == 0
+                    {
                         (self.scratch_p[idx3(i, j, k + 1)] - self.scratch_p[idx3(i, j, k - 1)])
-                            * inv_2dz
+                            * inv_dz_span
                     } else {
                         0.0
                     };
 
-                    self.u_pert[c] = (self.u_pert[c] - 0.65 * dpx).clamp(-18.0, 18.0);
-                    self.v_pert[c] = (self.v_pert[c] - 0.65 * dpy).clamp(-18.0, 18.0);
-                    self.w_vel[c] = (self.w_vel[c] - 0.45 * dpz).clamp(-14.0, 14.0);
+                    self.u_pert[c] = (self.u_pert[c] - 0.60 * dpx).clamp(-18.0, 18.0);
+                    self.v_pert[c] = (self.v_pert[c] - 0.60 * dpy).clamp(-18.0, 18.0);
+                    self.w_vel[c] = (self.w_vel[c] - 0.60 * dpz).clamp(-14.0, 14.0);
                 }
             }
         }
@@ -1662,15 +1695,11 @@ impl FluidAtmosphere {
             }
         }
 
-        // Copy advected velocity/theta back so `scratch_a..d` are free for MacCormack corrector!
-        self.u_pert.copy_from_slice(&self.scratch_a);
-        self.v_pert.copy_from_slice(&self.scratch_b);
-        self.w_vel.copy_from_slice(&self.scratch_c);
-        self.theta_pert.copy_from_slice(&self.scratch_d);
-
-        // 1B. Clamped 2nd-Order MacCormack Corrector on `qt` & `qc`!
-        //     Forward-advect `qt_hat` (`scratch_e`) & `qc_hat` (`scratch_f`) by `+dt * u`, subtract half
+        // 1B. Clamped 2nd-Order MacCormack Corrector on `qt` & `qc` using PRE-ADVECTED velocity!
+        //     Forward-advect `qt_hat` (`scratch_e`) & `qc_hat` (`scratch_f`) by `+dt * u_old`, subtract half
         //     round-trip error, and clamp strictly to the 8-corner departure stencil `[min8, max8]`.
+        //     Write corrected `qt`/`qc` into `scratch_div`/`scratch_p` (unused during advection) so
+        //     `self.u_pert..self.w_vel` stay unmutated until Pass 1B completes!
         for k in 0..GRID_NZ {
             let z = self.z_levels_m[k];
             let u0 = self.u_bar[k];
@@ -1683,8 +1712,8 @@ impl FluidAtmosphere {
                 for i in 0..GRID_NX {
                     let c = idx3(i, j, k);
                     if self.solid_mask[c] != 0 {
-                        self.scratch_a[c] = qv0 * 0.7;
-                        self.scratch_b[c] = 0.0;
+                        self.scratch_div[c] = qv0 * 0.7;
+                        self.scratch_p[c] = 0.0;
                         continue;
                     }
 
@@ -1731,26 +1760,45 @@ impl FluidAtmosphere {
                         let w_edge = (4 - edge_dist) as f32 * 0.14;
                         qt_mc = qt_mc * (1.0 - w_edge) + inflow_qt * w_edge;
                     }
-                    self.scratch_a[c] = qt_mc;
-                    self.scratch_b[c] = qc_mc;
+                    self.scratch_div[c] = qt_mc;
+                    self.scratch_p[c] = qc_mc;
                 }
             }
         }
-        self.qt.copy_from_slice(&self.scratch_a);
-        self.qc.copy_from_slice(&self.scratch_b);
 
-        // 2. Upper-tropospheric 3D Cirrus ice-crystal MacCormack sedimentation (`z >= 5,600 m` only!)
+        // Now commit advected velocity, theta, qt, and qc cleanly
+        self.u_pert.copy_from_slice(&self.scratch_a);
+        self.v_pert.copy_from_slice(&self.scratch_b);
+        self.w_vel.copy_from_slice(&self.scratch_c);
+        self.theta_pert.copy_from_slice(&self.scratch_d);
+        self.qt.copy_from_slice(&self.scratch_div);
+        self.qc.copy_from_slice(&self.scratch_p);
+
+        // 2. 3D Ice-Crystal MacCormack Sedimentation:
+        //    Upper-tropospheric cirrus (`z >= 5,600 m`) ALWAYS advects, and during active snowstorms
+        //    (`snow_intensity > 0.05`) mixed-phase snow-bearing ice also advects down to `ns_ice_floor`
+        //    instead of being wiped to zero below 5,600 m!
         let gen_rate = (dt * 0.022).clamp(0.0, 0.25);
         let jet_u = self.params.wind_250_u;
         let jet_v = self.params.wind_250_v;
         let jet_spd = (jet_u * jet_u + jet_v * jet_v).sqrt().max(1.0);
         let jx = jet_u / jet_spd;
         let jy = jet_v / jet_spd;
+        let snow_active = self.params.snow_intensity > 0.05;
+        let ice_advect_floor_m = if snow_active {
+            if self.params.cloud_base_m > 50.0 {
+                (self.params.cloud_base_m - 250.0).max(self.params.z_base_m)
+            } else {
+                self.params.z_base_m
+            }
+        } else {
+            5600.0
+        };
 
         for k in 0..GRID_NZ {
             let z = self.z_levels_m[k];
             let slice_start = k * GRID_NX * GRID_NY;
-            if z < 5600.0 {
+            if z < ice_advect_floor_m {
                 self.scratch_a[slice_start..slice_start + GRID_NX * GRID_NY].fill(0.0);
                 self.scratch_b[slice_start..slice_start + GRID_NX * GRID_NY].fill(0.0);
                 self.scratch_c[slice_start..slice_start + GRID_NX * GRID_NY].fill(0.0);
@@ -1779,11 +1827,18 @@ impl FluidAtmosphere {
                     let along = sx * jx + sy * jy;
                     let cross = -sx * jy + sy * jx;
                     // Store jet-streak moisture lane (`0..1`) in `scratch_b` so dry subsidence lanes sublimate ice!
-                    self.scratch_b[c] =
-                        Self::sample_lut2d_periodic(&self.synoptic_lut_ci_band, along, cross);
+                    self.scratch_b[c] = if z >= 5600.0 {
+                        Self::sample_lut2d_periodic(&self.synoptic_lut_ci_band, along, cross)
+                    } else {
+                        1.0
+                    };
 
                     let qi_here = self.qi[c];
-                    let v_fall = 0.62 + (qi_here * 2000.0).clamp(0.0, 0.80);
+                    let v_fall = if z >= 5600.0 {
+                        0.62 + (qi_here * 2000.0).clamp(0.0, 0.80)
+                    } else {
+                        0.35 + (qi_here * 1400.0).clamp(0.0, 0.55)
+                    };
                     let u_tot = u0 + self.u_pert[c];
                     let v_tot = v0 + self.v_pert[c];
                     let w_tot = self.w_vel[c] - v_fall;
@@ -1802,11 +1857,11 @@ impl FluidAtmosphere {
             }
         }
 
-        // Cirrus MacCormack Corrector + upper-tropospheric generating-tuft seeding
+        // Ice MacCormack Corrector + upper-tropospheric generating-tuft seeding
         for k in 0..GRID_NZ {
             let z = self.z_levels_m[k];
             let slice_start = k * GRID_NX * GRID_NY;
-            if z < 5600.0 {
+            if z < ice_advect_floor_m {
                 self.scratch_e[slice_start..slice_start + GRID_NX * GRID_NY].fill(0.0);
                 continue;
             }
@@ -1821,7 +1876,11 @@ impl FluidAtmosphere {
                         continue;
                     }
                     let qi_here = self.qi[c];
-                    let v_fall = 0.62 + (qi_here * 2000.0).clamp(0.0, 0.80);
+                    let v_fall = if z >= 5600.0 {
+                        0.62 + (qi_here * 2000.0).clamp(0.0, 0.80)
+                    } else {
+                        0.35 + (qi_here * 1400.0).clamp(0.0, 0.55)
+                    };
                     let u_tot = u0 + self.u_pert[c];
                     let v_tot = v0 + self.v_pert[c];
                     let w_tot = self.w_vel[c] - v_fall;
@@ -1922,7 +1981,10 @@ impl FluidAtmosphere {
                                     (self.theta_pert[c] + latent_theta_gain * d_qc).clamp(-6.5, 6.5);
                             }
                         } else {
-                            self.qi[c] = (self.qi[c] + self.qc[c] * 0.5).min(0.65e-3);
+                            // Homogeneous glaciation: conserve condensed mass into ice and adjust qt
+                            let frozen = self.qc[c];
+                            self.qi[c] = (self.qi[c] + frozen).min(0.65e-3);
+                            self.qt[c] = (self.qt[c] - frozen).max(1.0e-6);
                             self.qc[c] = 0.0;
                         }
 
@@ -2125,7 +2187,7 @@ impl FluidAtmosphere {
             mid_cloud_coverage: ((mid_col as f32 / cols) * 1000.0).round() / 10.0,
             high_cirrus_coverage: ((high_col as f32 / cols) * 1000.0).round() / 10.0,
             froude_number: (froude * 100.0).round() / 100.0,
-            jet_shear_ms_km: (jet_shear * 100.0).round() / 10.0,
+            jet_shear_ms_km: (jet_shear * 10.0).round() / 10.0,
         }
     }
 }

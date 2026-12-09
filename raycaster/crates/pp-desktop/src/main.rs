@@ -58,8 +58,9 @@ use pp_weather::{
     webcams::{
         fetch_live_webcam_frame, find_nearest_webcams, LoadedWebcamFrame, WebcamCandidate,
     },
-    append_verification_sample, compute_five_minute_light_curve, ForecastQuantile, LightPhase,
-    PeakCurvePoint, TroposphericCorridorSlab, WeatherEngine, WeatherReport, WeatherVisualState,
+    append_verification_sample_with_lead, compute_five_minute_light_curve_with_optics,
+    ForecastQuantile, LightPhase, PeakCurvePoint, TroposphericCorridorSlab, WeatherEngine,
+    WeatherReport, WeatherVisualState,
 };
 use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver};
@@ -3232,7 +3233,30 @@ impl PhotoPlannerApp {
                     if final_weather {
                         self.weather_loading = false;
                         self.load_tracker.mark_weather_done(Instant::now());
-                        let _ = append_verification_sample(
+                        let now_utc = Utc::now();
+                        let lead_hours =
+                            chrono::NaiveDate::parse_from_str(&report.date_str, "%Y-%m-%d")
+                                .ok()
+                                .and_then(|d| d.and_hms_opt(report.local_hour.min(23) as u32, 0, 0))
+                                .map(|ndt| {
+                                    let valid_utc =
+                                        chrono::TimeZone::from_utc_datetime(&Utc, &ndt)
+                                            - chrono::Duration::seconds(
+                                                report.utc_offset_seconds as i64,
+                                            );
+                                    (valid_utc - now_utc).num_minutes() as f32 / 60.0
+                                })
+                                .unwrap_or(0.0);
+                        let raw_model_cloud_pct = if !report.consensus.cloud_total_pcts.is_empty() {
+                            Some(
+                                (report.consensus.cloud_total_pcts.iter().sum::<f64>()
+                                    / report.consensus.cloud_total_pcts.len() as f64)
+                                    as f32,
+                            )
+                        } else {
+                            Some(report.surface.cloud_total_pct as f32)
+                        };
+                        let _ = append_verification_sample_with_lead(
                             &default_cache_dir(),
                             &self.active_name,
                             report.lat,
@@ -3240,10 +3264,12 @@ impl PhotoPlannerApp {
                             report.target_elev_m,
                             &report.date_str,
                             report.local_hour,
+                            lead_hours,
+                            raw_model_cloud_pct,
                             &report.surface,
                             &report.verdict,
                             report.metar.as_ref(),
-                            Utc::now(),
+                            now_utc,
                         );
                     }
                     if !self.user_scrubbed_time {
@@ -4252,7 +4278,14 @@ impl eframe::App for PhotoPlannerApp {
                 ),
             };
             let pf = &v.probabilistic;
-            compute_five_minute_light_curve(
+            let curve_utc_off = self
+                .weather_report
+                .as_ref()
+                .map(|r| r.utc_offset_seconds)
+                .unwrap_or_else(|| ((self.lon / 15.0).round() as i32) * 3600);
+            let mid_cloud_alt_m = (v.visual_state.cloud_base_m + 1800.0).clamp(3800.0, 6200.0);
+            let high_cloud_alt_m = v.visual_state.cloud_top_m.max(9200.0).clamp(8000.0, 12_000.0);
+            compute_five_minute_light_curve_with_optics(
                 peak_curve_phase,
                 official_h,
                 true_terrain_h,
@@ -4262,6 +4295,10 @@ impl eframe::App for PhotoPlannerApp {
                 pf.cloud_high_p10_50_90[1],
                 pf.precip_mm_p10_50_90[1],
                 v.visual_state.aod_550,
+                self.center_elev_m,
+                mid_cloud_alt_m,
+                high_cloud_alt_m,
+                Some((self.lat, self.lon, self.date_str.as_str(), curve_utc_off)),
             )
         } else {
             Vec::new()

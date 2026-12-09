@@ -44,12 +44,18 @@ pub struct MetarObservation {
     pub is_fog_or_mist: bool,
     pub is_smoke_or_haze: bool,
     pub is_active_precip: bool,
+    /// `true` when lightning/thunderstorm (`TS`) is reported at the station (even if dry).
+    #[serde(default)]
+    pub is_thunderstorm: bool,
+    /// Calibrated hourly precipitation rate estimate (`mm/hr`) derived from METAR intensity prefix (`-`/mod/`+`).
+    #[serde(default)]
+    pub precip_mm_hr_est: f32,
     pub raw_metar: String,
-    /// `true` when station is close enough horizontally (`<= 55 km`) AND vertically (`|dz| <= 700 m`)
-    /// to actively fuse into the 0–3 hr nowcast without corrupting high alpine summits from valley airports.
+    /// `true` when station is close enough horizontally (`<= 55 km`) AND vertically (`|dz| <= 700 m`,
+    /// or `<= 350 m` in coastal marine zones) to actively fuse into the 0–3 hr nowcast.
     pub fusion_eligible: bool,
     /// Upper altitude limit of the automated ASOS/AWOS laser ceilometer (`Some(12000)` ft AGL when
-    /// automated `CLR` is reported — clouds above 12,000 ft AGL such as cirrus are invisible to ASOS!).
+    /// automated `CLR` or `AUTO`/`AO1`/`AO2` reports no cloud layer above 12,000 ft AGL).
     #[serde(default)]
     pub ceilometer_max_agl_ft: Option<u32>,
 }
@@ -210,6 +216,7 @@ pub fn parse_best_metar_from_json(
 ) -> Option<MetarObservation> {
     let arr = json.as_array()?;
     let mut best: Option<(f64, MetarObservation)> = None;
+    let coastal_zone = crate::calibration::is_coastal_marine_zone(lat, lon, target_elev_m);
 
     for item in arr {
         let Some(id) = item.get("icaoId").and_then(|v| v.as_str()) else {
@@ -225,8 +232,14 @@ pub fn parse_best_metar_from_json(
         if dist_km > 95.0 {
             continue;
         }
-        let station_elev_m = item.get("elev").and_then(|v| v.as_f64()).unwrap_or(0.0);
-        let elev_diff_m = target_elev_m - station_elev_m;
+        let elev_opt = item.get("elev").and_then(|v| v.as_f64()).filter(|v| v.is_finite());
+        let has_known_elev = elev_opt.is_some();
+        let station_elev_m = elev_opt.unwrap_or(0.0);
+        let elev_diff_m = if has_known_elev {
+            target_elev_m - station_elev_m
+        } else {
+            0.0
+        };
 
         // Parse observation timestamp (`obsTime` unix seconds or `reportTime` ISO/AWC string).
         // Skip records with completely unparseable timestamps rather than faking `obs_age_min = 0`.
@@ -252,6 +265,7 @@ pub fn parse_best_metar_from_json(
 
         let mut clouds = Vec::new();
         let mut ceiling_agl_ft: Option<u32> = None;
+        let mut max_reported_base_ft: u32 = 0;
         let mut sky_cover_pct = 0.0f32;
         let mut has_explicit_cloud_report = false;
         let mut reported_automated_clr = false;
@@ -277,6 +291,9 @@ pub fn parse_best_metar_from_json(
                     .get("base")
                     .and_then(|v| v.as_f64())
                     .map(|f| f.max(0.0).round() as u32);
+                if let Some(ft) = base_ft {
+                    max_reported_base_ft = max_reported_base_ft.max(ft);
+                }
                 let base_asl_m = base_ft.map(|ft| station_elev_m as f32 + (ft as f32) * 0.3048);
                 sky_cover_pct = sky_cover_pct.max(cover_to_pct(&cov));
                 if matches!(cov.as_str(), "BKN" | "OVC" | "VV" | "OVX") {
@@ -305,7 +322,21 @@ pub fn parse_best_metar_from_json(
             // Do not pretend missing cloud array means 4% clear sky; treat as unknown (neutral)
             sky_cover_pct = 25.0;
         }
-        let ceilometer_max_agl_ft = if reported_automated_clr && !reported_full_skc {
+        let raw_metar = item
+            .get("rawOb")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        // Detect automated ASOS/AWOS ceilometer (`CLR` or `AUTO`/`AO1`/`AO2` in raw METAR):
+        // laser ceilometers cannot see clouds above 12,000 ft AGL unless a human augmented it!
+        let is_auto_station = raw_metar
+            .split_whitespace()
+            .any(|t| matches!(t, "AUTO" | "AO1" | "AO2" | "AO1A" | "AO2A"));
+        let ceilometer_max_agl_ft = if (reported_automated_clr
+            || (is_auto_station && max_reported_base_ft <= 12_000))
+            && !reported_full_skc
+        {
             Some(12_000)
         } else {
             None
@@ -323,48 +354,71 @@ pub fn parse_best_metar_from_json(
             .trim()
             .to_string();
 
-        // Parse weather tokens individually so vicinity codes (`VCFG`, `VCSH`, `VCTS`) do NOT trigger
-        // overhead fog/precip flags, while real ASOS precip (`UP`, `PL`, `GR`, `GS`, `SG`) is caught!
+        // Parse weather tokens individually:
+        // - Ignore vicinity (`VC*`), blowing/drifting snow (`BLSN`/`DRSN`) for precip, and patchy ground fog (`MIFG`/`BCFG`/`PRFG`) for dense sky-obscuring fog.
+        // - Separate dry thunderstorm (`TS` without precip) from active rainfall/snowfall, and calibrate `precip_mm_hr_est` by `-`/mod/`+` intensity!
         let mut is_fog_or_mist = false;
         let mut is_smoke_or_haze = false;
         let mut is_active_precip = false;
+        let mut is_thunderstorm = false;
+        let mut precip_mm_hr_est = 0.0_f32;
         for raw_tok in wx_string.split_whitespace() {
             let tok = raw_tok.to_ascii_uppercase();
             if tok.starts_with("VC") {
                 continue;
             }
-            if tok.contains("FG") || tok.contains("BR") {
+            let (intensity_mult, core) = if let Some(rest) = tok.strip_prefix('-') {
+                (0.25_f32, rest)
+            } else if let Some(rest) = tok.strip_prefix('+') {
+                (2.6_f32, rest)
+            } else {
+                (1.0_f32, tok.as_str())
+            };
+            // Dense overhead fog/mist (exclude shallow/patchy ground fog `MIFG`/`BCFG`/`PRFG`)
+            if (core.contains("FG")
+                && !core.starts_with("MI")
+                && !core.starts_with("BC")
+                && !core.starts_with("PR"))
+                || core.contains("BR")
+            {
                 is_fog_or_mist = true;
             }
-            if tok.contains("FU")
-                || tok.contains("HZ")
-                || tok.contains("DU")
-                || tok.contains("VA")
-                || tok.contains("SA")
+            if core.contains("FU")
+                || core.contains("HZ")
+                || core.contains("DU")
+                || core.contains("VA")
+                || core.contains("SA")
             {
                 is_smoke_or_haze = true;
             }
-            if tok.contains("RA")
-                || tok.contains("SN")
-                || tok.contains("DZ")
-                || tok.contains("TS")
-                || tok.contains("SH")
-                || tok.contains("UP")
-                || tok.contains("PL")
-                || tok.contains("GR")
-                || tok.contains("GS")
-                || tok.contains("SG")
-            {
+            if core.contains("TS") {
+                is_thunderstorm = true;
+            }
+            // Exclude wind-blown surface snow (`BLSN`, `DRSN`) from falling precipitation!
+            let is_blowing_snow = core.starts_with("BL") || core.starts_with("DR");
+            let has_falling_precip = !is_blowing_snow
+                && (core.contains("RA")
+                    || core.contains("SN")
+                    || core.contains("DZ")
+                    || core.contains("SH")
+                    || core.contains("UP")
+                    || core.contains("PL")
+                    || core.contains("GR")
+                    || core.contains("GS")
+                    || core.contains("SG"));
+            if has_falling_precip {
                 is_active_precip = true;
+                let base_rate = if core.contains("DZ") || core.contains("SG") {
+                    0.8
+                } else if core.contains("SN") {
+                    1.8
+                } else {
+                    3.2
+                };
+                precip_mm_hr_est = precip_mm_hr_est.max((base_rate * intensity_mult).clamp(0.2, 20.0));
             }
         }
 
-        let raw_metar = item
-            .get("rawOb")
-            .and_then(|v| v.as_str())
-            .unwrap_or("")
-            .trim()
-            .to_string();
         let station_name = item
             .get("name")
             .and_then(|v| v.as_str())
@@ -372,10 +426,19 @@ pub fn parse_best_metar_from_json(
             .trim()
             .to_string();
 
-        // Elevation-aware station ranking: prefer stations at similar altitude + with cloud reports
+        // Elevation-aware station ranking: prefer stations at similar altitude + with cloud reports & known elev
         let missing_cld_pen = if has_explicit_cloud_report { 0.0 } else { 28.0 };
-        let score = dist_km + elev_diff_m.abs() / 42.0 + (obs_age_min as f64) * 0.12 + missing_cld_pen;
-        let fusion_eligible = dist_km <= 55.0 && elev_diff_m.abs() <= 700.0 && has_explicit_cloud_report;
+        let missing_elev_pen = if has_known_elev { 0.0 } else { 35.0 };
+        let score = dist_km
+            + elev_diff_m.abs() / 42.0
+            + (obs_age_min as f64) * 0.12
+            + missing_cld_pen
+            + missing_elev_pen;
+        let max_elev_diff_m = if coastal_zone { 350.0 } else { 700.0 };
+        let fusion_eligible = dist_km <= 55.0
+            && has_known_elev
+            && elev_diff_m.abs() <= max_elev_diff_m
+            && has_explicit_cloud_report;
 
         let obs = MetarObservation {
             station_id: id.to_string(),
@@ -398,6 +461,8 @@ pub fn parse_best_metar_from_json(
             is_fog_or_mist,
             is_smoke_or_haze,
             is_active_precip,
+            is_thunderstorm,
+            precip_mm_hr_est,
             raw_metar,
             fusion_eligible,
             ceilometer_max_agl_ft,
@@ -418,14 +483,14 @@ pub fn fetch_nearest_metar(
     target_elev_m: f64,
     cache_dir: &Path,
 ) -> Option<MetarObservation> {
-    let key = format!("metar_v2_{:.2}_{:.2}_{:.0}", lat, lon, target_elev_m / 100.0);
+    let key = format!("metar_v3_{:.2}_{:.2}_{:.0}", lat, lon, target_elev_m / 100.0);
     if let Some(mut cached) = cache::get_json::<MetarObservation>(cache_dir, &key, 900) {
         cached.refresh_age(Utc::now());
         return Some(cached);
     }
 
     let dlat = 0.78;
-    let dlon = (0.78 / lat.to_radians().cos().abs().max(0.25)).min(1.6);
+    let dlon = (0.78 / lat.to_radians().cos().abs().max(0.15)).min(3.5);
     let lat0 = (lat - dlat).clamp(-89.9, 89.9);
     let lat1 = (lat + dlat).clamp(-89.9, 89.9);
     let lon0 = (lon - dlon).clamp(-179.9, 179.9);
