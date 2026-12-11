@@ -29,7 +29,7 @@ import numpy as np
 
 ROOT_DIR = Path(__file__).resolve().parents[2]
 DEFAULT_CALIBRATION_MODEL_PATH = (
-    ROOT_DIR / "data" / "weather_benchmarks" / "calibration_model_v1.json"
+    ROOT_DIR / "data" / "weather_benchmarks" / "calibration_model_v2.json"
 )
 
 

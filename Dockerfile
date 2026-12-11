@@ -41,6 +41,7 @@ COPY planner ./planner
 COPY web ./web
 COPY scripts ./scripts
 COPY data/weather_benchmarks/calibration_model_v1.json ./data/weather_benchmarks/calibration_model_v1.json
+COPY data/weather_benchmarks/calibration_model_v2.json ./data/weather_benchmarks/calibration_model_v2.json
 COPY data/weather_benchmarks/verification_report.html ./data/weather_benchmarks/verification_report.html
 
 # Non-root user with writable persistent /app/data directory (SRTM tiles, caches, SQLite watchlists/reports)

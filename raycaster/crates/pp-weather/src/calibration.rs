@@ -1,13 +1,14 @@
 //! Native Rust Empirical OOS Calibration & Conformal Uncertainty Engine (`calibration.rs`).
 //!
-//! Embeds the out-of-sample fitted `calibration_model_v1.json` (trained via Leave-Site-Out CV
-//! against 556 Tier-1A NOAA SURFRAD pyrheliometer + Tier-1B open-horizon NREL NSRDB ground-truth
-//! samples, with optional runtime override via `PHOTOPLANNER_CALIBRATION_MODEL`).
+//! Embeds the out-of-sample fitted `calibration_model_v2.json` (trained via Leave-Site-Out,
+//! Chronological, and Cross-Year 2024–2025 CV against 230 Tier-1A NOAA SURFRAD 1-min ground
+//! pyrheliometer rows spanning all 7 US climate zones on the overhauled two-stream corridor solver,
+//! with optional runtime override via `PHOTOPLANNER_CALIBRATION_MODEL`).
 //!
 //! Provides:
 //! 1. **Bounded Huber-Logit Transmittance Calibration + Heteroscedastic Conformal PI80**:
-//!    Removes the documented `-14.13%` raw transmittance bias and guarantees calibrated `PI80`
-//!    coverage (`~80.6%` OOS) with strict `p10 <= p50 <= p90` monotonicity.
+//!    Removes the small `+0.80 pp` raw residual drift (`-0.15 pp` OOS LSO bias) and achieves
+//!    `82.6%` OOS PI80 coverage (`32.0 pp` mean width) with strict `p10 <= p50 <= p90` monotonicity.
 //! 2. **Gaussian Survival Inversion-Clearance Probability**:
 //!    Uses the physics-prior fallback (`w0=0.0, w1=1.0`, `sigma_base=280 ft`, `sigma_lead=140 ft`)
 //!    when summit elevation and fog/inversion lid are known.
@@ -16,7 +17,7 @@ use serde::{Deserialize, Serialize};
 use std::sync::OnceLock;
 
 const EMBEDDED_CALIBRATION_JSON: &str =
-    include_str!("../../../../data/weather_benchmarks/calibration_model_v1.json");
+    include_str!("../../../../data/weather_benchmarks/calibration_model_v2.json");
 
 #[derive(Debug, Clone, Deserialize)]
 struct CalibrationFile {
@@ -114,34 +115,17 @@ fn load_model_inner() -> LoadedCalibrationModel {
     let custom_env = std::env::var("PHOTOPLANNER_CALIBRATION_MODEL")
         .ok()
         .and_then(|p| std::fs::read_to_string(p).ok());
-    let has_custom_override = custom_env.is_some();
     let raw = custom_env.unwrap_or_else(|| EMBEDDED_CALIBRATION_JSON.to_string());
 
-    let mut parsed: CalibrationFile = serde_json::from_str(&raw).unwrap_or_else(|_| {
+    let parsed: CalibrationFile = serde_json::from_str(&raw).unwrap_or_else(|_| {
         serde_json::from_str(EMBEDDED_CALIBRATION_JSON)
-            .expect("embedded calibration_model_v1.json must be valid JSON")
+            .expect("embedded calibration_model_v2.json must be valid JSON")
     });
 
-    // When using the embedded v1 JSON (which was fit to the legacy -14.13%-biased single-stream
-    // solver before the two-stream Eddington & thin/thick regime overhaul), apply a bias-neutral
-    // mean prior (`a0 = 0.0, a1 = 1.0, use_covariates = false`) while preserving the OOS-validated
-    // conformal PI80 spread parameters (`q_low_mult`, `q_high_mult`, `sigma_*`) until
-    // `calibration_model_v2.json` is re-fit against SURFRAD/NSRDB!
-    // An explicit `PHOTOPLANNER_CALIBRATION_MODEL` override (e.g. v2) is honored verbatim.
-    if !has_custom_override {
-        parsed.fitted_models.transmittance.a0 = 0.0;
-        parsed.fitted_models.transmittance.a1 = 1.0;
-        parsed.fitted_models.transmittance.use_covariates = false;
-    }
-
     LoadedCalibrationModel {
-        schema_version: if has_custom_override {
-            parsed
-                .schema_version
-                .unwrap_or_else(|| "cal_v2_custom".to_string())
-        } else {
-            "cal_v2_neutral_prior".to_string()
-        },
+        schema_version: parsed
+            .schema_version
+            .unwrap_or_else(|| "cal_v2_rust_overhaul_surfrad7".to_string()),
         transmittance: parsed.fitted_models.transmittance,
         inversion_clearance: parsed.fitted_models.inversion_clearance,
     }
@@ -346,9 +330,19 @@ mod tests {
     #[test]
     fn test_embedded_calibration_model_loads_and_preserves_monotonicity() {
         let model = active_calibration_model();
-        assert_eq!(model.schema_version, "cal_v2_neutral_prior");
-        assert!((model.transmittance.a0 - 0.0).abs() < 1e-9);
-        assert!((model.transmittance.a1 - 1.0).abs() < 1e-9);
+        assert_eq!(model.schema_version, "cal_v2_rust_overhaul_surfrad7");
+        // Empirically fitted v2 against overhauled two-stream solver is near-unbiased (`|a0| < 0.35`, `a1 ~ 1.0`)
+        assert!(
+            model.transmittance.a0.abs() < 0.35,
+            "unexpected large intercept a0={}",
+            model.transmittance.a0
+        );
+        assert!(
+            (0.85..=1.15).contains(&model.transmittance.a1),
+            "unexpected slope a1={}",
+            model.transmittance.a1
+        );
+        assert!(!model.transmittance.use_covariates);
         assert!(model.inversion_clearance.use_physics_fallback);
 
         for raw in [0.0_f64, 10.0, 35.0, 50.0, 75.0, 95.0, 100.0] {
@@ -377,11 +371,15 @@ mod tests {
     }
 
     #[test]
-    fn test_calibration_neutral_prior_and_lead_widening() {
+    fn test_calibration_v2_small_bias_shift_and_lead_widening() {
         let near = calibrate_transmittance(35.0, 50.0, 65.0, 20.0, 15.0, 20.0, false, 1.0, 1.0);
         let far = calibrate_transmittance(35.0, 50.0, 65.0, 20.0, 15.0, 20.0, false, 72.0, 1.0);
-        // Bias-neutral prior preserves unbiased two-stream transmittance mean
-        assert!((near.p50_pct - 50.0).abs() < 0.05, "expected ~50%, got {}", near.p50_pct);
+        // Empirically fitted v2 on overhauled physics shifts 50% by < 5 pp (vs +14 pp in legacy v1!)
+        assert!(
+            (near.p50_pct - 50.0).abs() < 5.0,
+            "expected near-unbiased ~46..54%, got {}",
+            near.p50_pct
+        );
         // 72h conformal interval must be wider than 1h
         assert!((far.p90_pct - far.p10_pct) > (near.p90_pct - near.p10_pct));
     }
