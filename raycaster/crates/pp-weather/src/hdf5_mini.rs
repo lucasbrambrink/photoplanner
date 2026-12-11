@@ -723,8 +723,8 @@ impl<'a> Hdf5File<'a> {
         // After flags(10): max_managed(4), next_huge_id(len), huge_bt2(off), free_space(len),
         // free_mgr(off), managed_space(len), alloc_managed(len), dblock_iter(len), managed_objs(len),
         // huge_size(len), huge_objs(len), tiny_size(len), tiny_objs(len)
-        // = 10 + 4 + 2*off + 11*len
-        let p_tbl = off + 14 + 2 * self.offset_size + 11 * self.length_size;
+        // = 10 + 4 + 2*off + 10*len
+        let p_tbl = off + 14 + 2 * self.offset_size + 10 * self.length_size;
         if p_tbl + 2 + self.length_size * 2 + 2 + 2 + self.offset_size + 2 > self.data.len() {
             return;
         }

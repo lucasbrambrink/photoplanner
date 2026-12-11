@@ -1287,10 +1287,29 @@ pub fn fetch_ecmwf_open_data_member_at_elev(
         target_elev_m,
     );
 
-    // Extract `tp` (cumulative total precipitation in meters since cycle start).
-    // When wet (`tp > 0.2 mm`) and `step_h > step_inc`, fetch the single previous-step `tp`
-    // range to compute exact incremental mm/hr; for dry cycles (`tp <= 0.2 mm`) zero extra HTTP cost!
-    let tp_now_mm = sample_corridor_avg(fields.get("tp"), lat, lon, sun_az_deg, &[0.0], 1000.0)
+    // Extract `tp` (cumulative total precipitation since cycle start).
+    // ECMWF IFS encodes `tp` in meters (`m`, global max typically 0.01..1.2 m -> scale 1000.0),
+    // whereas ECMWF AIFS (`aifs-single`) encodes `tp` in `kg m^-2` (= `mm`, global max typically 10..400 mm -> scale 1.0).
+    let tp_scale_for = |field: Option<&DecodedGrib2Field>| -> f64 {
+        let gmax = field
+            .map(|f| {
+                f.values
+                    .iter()
+                    .copied()
+                    .filter(|v| v.is_finite() && *v > 0.0)
+                    .fold(0.0_f32, f32::max) as f64
+            })
+            .unwrap_or(0.0);
+        if gmax > 2.0 {
+            1.0
+        } else if is_aifs && gmax > 0.5 {
+            1.0
+        } else {
+            1000.0
+        }
+    };
+    let tp_scale = tp_scale_for(fields.get("tp"));
+    let tp_now_mm = sample_corridor_avg(fields.get("tp"), lat, lon, sun_az_deg, &[0.0], tp_scale)
         .unwrap_or(0.0)
         .max(0.0);
     let step_inc = if is_aifs || step_h > 144 { 6i64 } else { 3i64 };
@@ -1335,7 +1354,8 @@ pub fn fetch_ecmwf_open_data_member_at_elev(
                         sub_index: 0,
                     }],
                 );
-                sample_corridor_avg(pf.get("tp"), lat, lon, sun_az_deg, &[0.0], 1000.0)
+                let prev_scale = tp_scale_for(pf.get("tp"));
+                sample_corridor_avg(pf.get("tp"), lat, lon, sun_az_deg, &[0.0], prev_scale)
             });
         match prev_tp_mm {
             Some(p_mm) => ((tp_now_mm - p_mm).max(0.0)) / (step_inc as f32),
@@ -1582,7 +1602,7 @@ pub fn fetch_eccc_hrdps_member(
         .single()?;
     let agent = cache::http_client_bulk();
 
-    for step in 1i64..=2 {
+    for step in 0i64..=2 {
         let run = base_cyc - Duration::hours(step * 6);
         let fhr = ((valid_utc - run).num_minutes() as f64 / 60.0).round() as i64;
         if !(1..=48).contains(&fhr) {
@@ -1592,8 +1612,8 @@ pub fn fetch_eccc_hrdps_member(
         let hh = format!("{:02}", run.hour());
         let fff = format!("{:03}", fhr);
         let tcdc_url = format!(
-            "https://dd.weather.gc.ca/model_hrdps/continental/2.5km/{}/{}/{}T{}Z_MSC_HRDPS_TCDC_Sfc_RLatLon0.0225_PT{:03}H.grib2",
-            hh, fff, date_str, hh, fhr
+            "https://dd.weather.gc.ca/{}/WXO-DD/model_hrdps/continental/2.5km/{}/{}/{}T{}Z_MSC_HRDPS_TCDC_Sfc_RLatLon0.0225_PT{:03}H.grib2",
+            date_str, hh, fff, date_str, hh, fhr
         );
         let Ok(resp) = agent.get(&tcdc_url).call() else {
             continue;
