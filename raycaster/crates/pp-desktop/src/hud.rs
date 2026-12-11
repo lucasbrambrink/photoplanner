@@ -36,7 +36,7 @@ use pp_weather::{
     hunt::{HuntPhase, HuntRegion, HuntScope, RegionalHuntReport},
     webcams::{LoadedWebcamFrame, WebcamCandidate},
     ActionableVerdict, ConfidenceTier, ForecastQuantile, GoesNowcastReport, HazardSeverity,
-    LightPhase, PeakCurvePoint, PeakMomentKind, PrecipKind, SunsetQualityGrade,
+    LightPhase, LightPhaseMode, PeakCurvePoint, PeakMomentKind, PrecipKind, SunsetQualityGrade,
     TroposphericCorridorSlab, WeatherReport, WeatherVisualState, GOES_HALF_SPAN_KM,
 };
 
@@ -4307,21 +4307,40 @@ fn draw_brief_tab(
                 .corner_radius(CornerRadius::same(8))
                 .inner_margin(Margin::symmetric(8, 6))
                 .show(ui, |ui| {
+                    let (phase_title, phase_accent) = match v.light_phase_mode {
+                        LightPhaseMode::SunriseGolden => ("SUNRISE BURN", grade_fg),
+                        LightPhaseMode::SunsetGolden => ("SUNSET BURN", grade_fg),
+                        LightPhaseMode::DaytimeLight => (
+                            "DAYTIME LIGHT",
+                            Color32::from_rgb(125, 211, 252),
+                        ),
+                        LightPhaseMode::NightAstro => (
+                            "ASTRO SKY",
+                            Color32::from_rgb(165, 180, 252),
+                        ),
+                    };
+                    let is_astro = v.light_phase_mode == LightPhaseMode::NightAstro;
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = 6.0;
                         ui.label(
                             egui::RichText::new(format!(
-                                "BURN INDEX: {}/100 · {}",
+                                "{}: {}/100 · {}",
+                                phase_title,
                                 v.light_quality_score,
                                 v.light_quality_grade.label().to_uppercase(),
                             ))
                             .strong()
                             .size(11.4)
-                            .color(grade_fg),
+                            .color(phase_accent),
                         );
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            let right_tag = if is_astro {
+                                "Night / Astro"
+                            } else {
+                                shadow_style
+                            };
                             ui.label(
-                                egui::RichText::new(shadow_style)
+                                egui::RichText::new(right_tag)
                                     .size(9.3)
                                     .color(Color32::from_rgb(186, 204, 224)),
                             );
@@ -4332,15 +4351,25 @@ fn draw_brief_tab(
                             .size(10.2)
                             .color(Color32::from_rgb(241, 245, 249)),
                     );
-                    if let Some(cutoff) = hc.target_light_cutoff {
-                        ui.add_space(2.5);
-                        draw_light_cutoff_strip(ui, cutoff, subject_name, actions);
+                    if !is_astro {
+                        if let Some(cutoff) = hc.target_light_cutoff {
+                            ui.add_space(2.5);
+                            draw_light_cutoff_strip(ui, cutoff, subject_name, actions);
+                        }
                     }
                     ui.label(
-                        egui::RichText::new(format!(
-                            "{:.0}% Direct / {:.0}% Cloud-Diffuse",
-                            direct_pct, v.diffuse_fraction_pct
-                        ))
+                        egui::RichText::new(if is_astro {
+                            format!(
+                                "Night Transparency · Cloud Cover {:.0}% · Clarity {}%",
+                                100.0 - v.why_score.horizon_gate_pct as f32,
+                                v.why_score.clarity_pct
+                            )
+                        } else {
+                            format!(
+                                "{:.0}% Direct / {:.0}% Cloud-Diffuse",
+                                direct_pct, v.diffuse_fraction_pct
+                            )
+                        })
                         .size(9.3)
                         .color(Color32::from_rgb(148, 163, 184)),
                     );
@@ -4398,10 +4427,58 @@ fn draw_brief_tab(
                         } else {
                             Color32::from_rgb(248, 113, 113)
                         };
-                        draw_factor(ui, "Gate", why.horizon_gate_pct, gate_col);
-                        draw_factor(ui, "Canvas", why.cloud_canvas_pct, canvas_col);
+                        let (l1, l2) = if is_astro {
+                            ("Sky Open", "Seeing")
+                        } else {
+                            ("Gate", "Canvas")
+                        };
+                        draw_factor(ui, l1, why.horizon_gate_pct, gate_col);
+                        draw_factor(ui, l2, why.cloud_canvas_pct, canvas_col);
                         draw_factor(ui, "Clarity", why.clarity_pct, clarity_col);
                     });
+                    // Directional Sunrise (E) vs Sunset (W) corridor gate comparison when they diverge
+                    let scrub_h = (*hc.local_hour).floor().clamp(0.0, 23.0) as usize;
+                    if let (Some(&sr_g), Some(&ss_g)) = (
+                        rep.hourly_sunrise_gate_trans_pct.get(scrub_h),
+                        rep.hourly_sunset_gate_trans_pct.get(scrub_h),
+                    ) {
+                        if (sr_g - ss_g).abs() >= 6.0 {
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 6.0;
+                                let dir_col = |g: f32| {
+                                    if g >= 60.0 {
+                                        Color32::from_rgb(52, 211, 153)
+                                    } else if g >= 35.0 {
+                                        Color32::from_rgb(251, 191, 36)
+                                    } else {
+                                        Color32::from_rgb(248, 113, 113)
+                                    }
+                                };
+                                ui.label(
+                                    egui::RichText::new("Horizons:")
+                                        .size(8.8)
+                                        .color(Color32::from_rgb(148, 163, 184)),
+                                );
+                                ui.label(
+                                    egui::RichText::new(format!("E Sunrise {:.0}%", sr_g))
+                                        .strong()
+                                        .size(8.9)
+                                        .color(dir_col(sr_g)),
+                                );
+                                ui.label(
+                                    egui::RichText::new("·")
+                                        .size(8.8)
+                                        .color(Color32::from_rgb(100, 116, 139)),
+                                );
+                                ui.label(
+                                    egui::RichText::new(format!("W Sunset {:.0}%", ss_g))
+                                        .strong()
+                                        .size(8.9)
+                                        .color(dir_col(ss_g)),
+                                );
+                            });
+                        }
+                    }
                     if !why.primary_driver.is_empty() {
                         ui.label(
                             egui::RichText::new(&why.primary_driver)
@@ -4533,13 +4610,19 @@ fn draw_brief_tab(
                             }
                         }
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            let src_line = if !rep.source_attributions.is_empty() {
+                                format!("Multi-source BMA ({} feeds)", rep.source_attributions.len())
+                            } else {
+                                "Multi-model NWP consensus".to_string()
+                            };
                             ui.label(
                                 egui::RichText::new(format!("{}% agree", pf.model_agreement_pct))
                                     .size(9.4)
                                     .color(Color32::from_rgb(186, 204, 224)),
                             )
                             .on_hover_text(format!(
-                                "4-model NWP consensus (HRRR/Best, ECMWF IFS, NOAA GFS, DWD ICON)\nLow cld p10/p50/p90: {:.0}/{:.0}/{:.0}%\nHigh cld p10/p50/p90: {:.0}/{:.0}/{:.0}%\nHorizon gate: {:.0}–{:.0}%",
+                                "{}\nLow cld p10/p50/p90: {:.0}/{:.0}/{:.0}%\nHigh cld p10/p50/p90: {:.0}/{:.0}/{:.0}%\nHorizon gate: {:.0}–{:.0}%",
+                                src_line,
                                 pf.cloud_low_p10_50_90[0],
                                 pf.cloud_low_p10_50_90[1],
                                 pf.cloud_low_p10_50_90[2],
@@ -4562,6 +4645,71 @@ fn draw_brief_tab(
                         .size(9.3)
                         .color(Color32::from_rgb(148, 163, 184)),
                     );
+
+                    // Bimodal Boom-or-Bust Regime Split Bar (surfaces bifurcated model consensus)
+                    if let Some(ref split) = v.bimodal_split {
+                        ui.add_space(3.0);
+                        Frame::NONE
+                            .fill(Color32::from_rgba_unmultiplied(15, 23, 42, 170))
+                            .stroke(Stroke::new(
+                                0.8,
+                                Color32::from_rgba_unmultiplied(251, 191, 36, 150),
+                            ))
+                            .corner_radius(CornerRadius::same(6))
+                            .inner_margin(Margin::symmetric(6, 4))
+                            .show(ui, |ui| {
+                                ui.horizontal(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 5.0;
+                                    ui.label(
+                                        egui::RichText::new("BIMODAL SPLIT")
+                                            .strong()
+                                            .size(8.6)
+                                            .color(Color32::from_rgb(251, 191, 36)),
+                                    );
+                                    ui.label(
+                                        egui::RichText::new(format!(
+                                            "{}% Open ({:.0}%) vs {}% Blocked ({:.0}%)",
+                                            split.high_regime_prob_pct,
+                                            split.high_regime_trans_pct,
+                                            split.low_regime_prob_pct,
+                                            split.low_regime_trans_pct,
+                                        ))
+                                        .strong()
+                                        .size(8.8)
+                                        .color(Color32::from_rgb(241, 245, 249)),
+                                    );
+                                });
+                                let sw = ui.available_width().clamp(190.0, 326.0);
+                                let (sr, _) = ui.allocate_exact_size(
+                                    Vec2::new(sw, 5.5),
+                                    egui::Sense::hover(),
+                                );
+                                let sp_p = ui.painter_at(sr);
+                                let hi_frac =
+                                    (split.high_regime_prob_pct as f32 / 100.0).clamp(0.1, 0.9);
+                                let hi_w = (sr.width() * hi_frac).max(4.0);
+                                sp_p.rect_filled(
+                                    Rect::from_min_size(sr.min, Vec2::new(hi_w, sr.height())),
+                                    CornerRadius::same(2),
+                                    Color32::from_rgb(251, 191, 36),
+                                );
+                                sp_p.rect_filled(
+                                    Rect::from_min_size(
+                                        Pos2::new(sr.min.x + hi_w + 1.5, sr.min.y),
+                                        Vec2::new((sr.width() - hi_w - 1.5).max(2.0), sr.height()),
+                                    ),
+                                    CornerRadius::same(2),
+                                    Color32::from_rgb(148, 163, 184),
+                                );
+                                if !split.headline.is_empty() {
+                                    ui.label(
+                                        egui::RichText::new(&split.headline)
+                                            .size(8.7)
+                                            .color(Color32::from_rgb(203, 213, 225)),
+                                    );
+                                }
+                            });
+                    }
 
                     // Live Ground Truth Strip: NOAA METAR/ASOS Airport Sensor + Wildfire Smoke/AQI
                     if rep.metar.is_some() || why.smoke_badge.is_some() {
@@ -6583,6 +6731,86 @@ fn draw_hunt_tab(
                                 .size(10.3)
                                 .color(score_col),
                             );
+                            if spot.corridor_gate_open_pct > 0.0
+                                || spot.aod_550 >= 0.22
+                                || spot.active_alert.is_some()
+                            {
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.spacing_mut().item_spacing = Vec2::new(5.0, 2.0);
+                                    if spot.corridor_gate_open_pct > 0.0 {
+                                        let g_col = if spot.corridor_gate_open_pct >= 62.0 {
+                                            Color32::from_rgb(52, 211, 153)
+                                        } else if spot.corridor_gate_open_pct >= 35.0 {
+                                            Color32::from_rgb(251, 191, 36)
+                                        } else {
+                                            Color32::from_rgb(148, 163, 184)
+                                        };
+                                        Frame::NONE
+                                            .fill(Color32::from_rgba_unmultiplied(15, 23, 42, 175))
+                                            .stroke(Stroke::new(0.6, g_col.gamma_multiply(0.6)))
+                                            .corner_radius(CornerRadius::same(4))
+                                            .inner_margin(Margin::symmetric(5, 1))
+                                            .show(ui, |ui| {
+                                                ui.label(
+                                                    egui::RichText::new(format!(
+                                                        "Gate {:.0}%",
+                                                        spot.corridor_gate_open_pct
+                                                    ))
+                                                    .strong()
+                                                    .size(8.8)
+                                                    .color(g_col),
+                                                );
+                                            });
+                                    }
+                                    if spot.aod_550 >= 0.22 {
+                                        let is_heavy = spot.aod_550 >= 0.55;
+                                        let (bg, fg, lbl) = if is_heavy {
+                                            (
+                                                Color32::from_rgba_unmultiplied(185, 28, 28, 110),
+                                                Color32::from_rgb(254, 202, 202),
+                                                format!("Heavy Smoke AOD {:.2}", spot.aod_550),
+                                            )
+                                        } else {
+                                            (
+                                                Color32::from_rgba_unmultiplied(180, 83, 9, 100),
+                                                Color32::from_rgb(253, 230, 138),
+                                                format!("Smoke/Haze AOD {:.2}", spot.aod_550),
+                                            )
+                                        };
+                                        Frame::NONE
+                                            .fill(bg)
+                                            .stroke(Stroke::new(0.6, fg.gamma_multiply(0.6)))
+                                            .corner_radius(CornerRadius::same(4))
+                                            .inner_margin(Margin::symmetric(5, 1))
+                                            .show(ui, |ui| {
+                                                ui.label(
+                                                    egui::RichText::new(lbl)
+                                                        .strong()
+                                                        .size(8.8)
+                                                        .color(fg),
+                                                );
+                                            });
+                                    }
+                                    if let Some(ref alert) = spot.active_alert {
+                                        Frame::NONE
+                                            .fill(Color32::from_rgba_unmultiplied(185, 28, 28, 125))
+                                            .stroke(Stroke::new(
+                                                0.7,
+                                                Color32::from_rgb(248, 113, 113),
+                                            ))
+                                            .corner_radius(CornerRadius::same(4))
+                                            .inner_margin(Margin::symmetric(5, 1))
+                                            .show(ui, |ui| {
+                                                ui.label(
+                                                    egui::RichText::new(format!("NWS: {}", alert))
+                                                        .strong()
+                                                        .size(8.8)
+                                                        .color(Color32::from_rgb(254, 226, 226)),
+                                                );
+                                            });
+                                    }
+                                });
+                            }
                             if !spot.signature_hike_name.is_empty()
                                 && spot.signature_hike_rt_mi > 0.05
                             {

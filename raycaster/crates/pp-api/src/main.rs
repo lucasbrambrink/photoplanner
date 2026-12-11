@@ -1033,4 +1033,71 @@ mod tests {
         assert!(!validate_tile_coords(12, 4096, 0));
         assert!(!validate_tile_coords(17, 0, 0));
     }
+
+    #[test]
+    fn test_make_compact_report_preserves_new_forecast_signals() {
+        let mut pt = pp_weather::HourlySurfacePoint::default();
+        pt.time_iso = "2026-12-11T17:00".into();
+        pt.cloud_high_pct = 45.0;
+        let consensus = pp_weather::ModelConsensus::default();
+        let mut verdict = pp_weather::synthesize_verdict(
+            &pt, 1500.0, None, None, &consensus, None, None, None, None, None,
+        );
+        verdict.light_phase_mode = pp_weather::LightPhaseMode::SunriseGolden;
+        verdict.bimodal_split = Some(pp_weather::BimodalRegimeSplit {
+            high_regime_prob_pct: 60,
+            high_regime_trans_pct: 78.0,
+            low_regime_prob_pct: 40,
+            low_regime_trans_pct: 22.0,
+            headline: "Split models: 60% open (~78%) vs 40% blocked (~22%)".into(),
+        });
+        let rep = WeatherReport {
+            lat: 37.82,
+            lon: -122.48,
+            target_elev_m: 280.0,
+            date_str: "2026-12-11".into(),
+            local_hour: 17,
+            utc_offset_seconds: -8 * 3600,
+            sun_azimuth_deg: 242.0,
+            sun_elevation_deg: 3.5,
+            tier: 1,
+            fetch_ms: 150,
+            used_nested_grid: false,
+            hrrr_cycle: None,
+            hrrr_bracket_count: 0,
+            surface: pt,
+            hourly: Vec::new(),
+            daily_outlook: Vec::new(),
+            seven_day_light_windows: Vec::new(),
+            consensus,
+            nws: None,
+            corridor_ray: None,
+            sky_dome_fire: None,
+            corridor_lut: None,
+            corridor_stations: Vec::new(),
+            tropospheric_hourly: Vec::new(),
+            corridor_slab: None,
+            goes_nowcast: None,
+            metar: None,
+            hrrr_surface: None,
+            hrrr_valid_hour: None,
+            hourly_gate_trans_pct: vec![75.0; 24],
+            hourly_sunrise_gate_trans_pct: vec![88.0; 24],
+            hourly_sunset_gate_trans_pct: vec![32.0; 24],
+            hourly_corridor_blocker_km: Vec::new(),
+            raob: None,
+            consensus_diagnostics: None,
+            source_attributions: vec!["NOAA GFS (Public Domain)".into()],
+            verdict,
+        };
+        let compact = make_compact_report(&rep);
+        let json = serde_json::to_string(&compact).expect("serialize compact report");
+        let parsed: WeatherReport = serde_json::from_str(&json).expect("deserialize compact report");
+        assert_eq!(parsed.verdict.light_phase_mode, pp_weather::LightPhaseMode::SunriseGolden);
+        assert!(parsed.verdict.bimodal_split.is_some());
+        assert_eq!(parsed.verdict.bimodal_split.as_ref().unwrap().high_regime_prob_pct, 60);
+        assert_eq!(parsed.hourly_sunrise_gate_trans_pct[17], 88.0);
+        assert_eq!(parsed.hourly_sunset_gate_trans_pct[17], 32.0);
+        assert_eq!(parsed.source_attributions.len(), 1);
+    }
 }
