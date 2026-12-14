@@ -286,6 +286,7 @@ pub struct HudActions {
     pub switch_date: Option<String>,
     pub jump_date_hour: Option<(String, f32)>,
     pub preview_hidden_gem: Option<HiddenGemRecommendation>,
+    pub save_hidden_gem_shot: Option<HiddenGemRecommendation>,
     pub step_day: i32,
     pub refresh_weather: bool,
     pub jump_hour: Option<f32>,
@@ -5729,18 +5730,30 @@ fn draw_hidden_gems_section(
                             .color(Color32::from_rgb(248, 250, 252)),
                     );
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if pill_button(ui, "Preview", true)
+                        if pill_button(ui, "Stand Here", true)
                             .on_hover_text(format!(
-                                "Jump to {} at {} and preview {} from {} ({})",
+                                "Drop tripod + 3D Composition Cone & Viewfinder at {} ({}, {}) aimed at {} ({})",
+                                gem.trail_name,
                                 gem.best_date_str,
                                 fmt_hour_hhmm(gem.peak_hour),
                                 gem.target_name,
-                                gem.trail_name,
                                 gem.recommended_focal_mm
                             ))
                             .clicked()
                         {
                             actions.preview_hidden_gem = Some(gem.clone());
+                        }
+                        if pill_button(ui, "Save", false)
+                            .on_hover_text(format!(
+                                "Save {} -> {} ({}, {}) to Saved Shots & drop Composition Cone",
+                                gem.trail_name,
+                                gem.target_name,
+                                gem.matched_archetype.label(),
+                                gem.recommended_focal_mm
+                            ))
+                            .clicked()
+                        {
+                            actions.save_hidden_gem_shot = Some(gem.clone());
                         }
                         ui.label(
                             egui::RichText::new(format!("{}/100", gem.overall_score))

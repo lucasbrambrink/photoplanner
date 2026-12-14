@@ -2237,6 +2237,122 @@ impl PhotoPlannerApp {
         );
     }
 
+    /// Drops the virtual tripod + 3D `CompositionCone` onto a solved 3D vantage (`Trail` or `3D Ridge`),
+    /// switches the date/time to its optimal light window, and enters eye-level Viewfinder POV aimed at the subject.
+    fn stand_at_hidden_gem(&mut self, gem: &HiddenGemRecommendation) {
+        self.local_hour = gem.peak_hour;
+        self.user_scrubbed_time = true;
+        let date_changed = gem.best_date_str != self.date_str;
+        if date_changed {
+            self.date_str = gem.best_date_str.clone();
+            self.astro_report = None;
+            self.start_weather_only_load();
+        }
+        if let Some(sc) = self.scene_arc.clone() {
+            let (t_lat, t_lon, _) = self.active_target_coords();
+            let m_per_lon = meters_per_deg_lon(sc.origin_lat).max(100.0);
+            let o_east = ((gem.lon - sc.origin_lon) * m_per_lon) as f32;
+            let o_north = ((gem.lat - sc.origin_lat) * METERS_PER_DEG_LAT) as f32;
+            let o_elev = sc.sample_elev_m(o_east as f64, o_north as f64);
+            let t_east = ((t_lon - sc.origin_lon) * m_per_lon) as f32;
+            let t_north = ((t_lat - sc.origin_lat) * METERS_PER_DEG_LAT) as f32;
+            let t_elev = sc.sample_elev_m(t_east as f64, t_north as f64);
+            let (_, slope_deg) = sc.sample_normal_and_slope(o_east as f64, o_north as f64);
+
+            let origin = TerrainHit {
+                east_m: o_east,
+                north_m: o_north,
+                elev_m: o_elev,
+                lat: gem.lat,
+                lon: gem.lon,
+                slope_deg,
+            };
+            let target = TerrainHit {
+                east_m: t_east,
+                north_m: t_north,
+                elev_m: t_elev,
+                lat: t_lat,
+                lon: t_lon,
+                slope_deg: 10.0,
+            };
+            self.comp_focal_mm = gem.focal_mm_numeric.clamp(14.0, 600.0);
+            self.clicked_hit = Some(origin);
+            self.set_composition_from_hits(origin, target);
+            stand_camera_at_latlon(
+                &mut self.camera,
+                &sc,
+                gem.lat,
+                gem.lon,
+                t_lat,
+                t_lon,
+                self.comp_focal_mm,
+            );
+            let snap = snap_click_to_nearest_trail(&self.trails, gem.lat, gem.lon, 150.0, &sc);
+            self.refresh_spot_inspection(snap);
+        }
+        if !self.trails.is_empty() {
+            self.last_trail_recolor_hour = gem.peak_hour;
+            self.rebuild_shaded_trails(false);
+        }
+    }
+
+    /// Creates a `CompositionCone` for a ranked 3D vantage and persists it into `SavedShots`.
+    fn save_hidden_gem_as_shot(&mut self, gem: &HiddenGemRecommendation) {
+        let Some(sc) = self.scene_arc.clone() else {
+            return;
+        };
+        let (t_lat, t_lon, _) = self.active_target_coords();
+        let m_per_lon = meters_per_deg_lon(sc.origin_lat).max(100.0);
+        let o_east = ((gem.lon - sc.origin_lon) * m_per_lon) as f32;
+        let o_north = ((gem.lat - sc.origin_lat) * METERS_PER_DEG_LAT) as f32;
+        let o_elev = sc.sample_elev_m(o_east as f64, o_north as f64);
+        let t_east = ((t_lon - sc.origin_lon) * m_per_lon) as f32;
+        let t_north = ((t_lat - sc.origin_lat) * METERS_PER_DEG_LAT) as f32;
+        let t_elev = sc.sample_elev_m(t_east as f64, t_north as f64);
+        let (_, slope_deg) = sc.sample_normal_and_slope(o_east as f64, o_north as f64);
+
+        let origin = TerrainHit {
+            east_m: o_east,
+            north_m: o_north,
+            elev_m: o_elev,
+            lat: gem.lat,
+            lon: gem.lon,
+            slope_deg,
+        };
+        let target = TerrainHit {
+            east_m: t_east,
+            north_m: t_north,
+            elev_m: t_elev,
+            lat: t_lat,
+            lon: t_lon,
+            slope_deg: 10.0,
+        };
+        self.comp_focal_mm = gem.focal_mm_numeric.clamp(14.0, 600.0);
+        self.clicked_hit = Some(origin);
+        self.set_composition_from_hits(origin, target);
+        if let Some(cone) = self.composition_cone {
+            let shot_name = format!(
+                "#{} {} · {}",
+                gem.rank,
+                gem.trail_name,
+                gem.matched_archetype.label()
+            );
+            let shot = SavedShot::from_cone(
+                shot_name,
+                self.active_name.clone(),
+                gem.best_date_str.clone(),
+                gem.peak_hour,
+                &cone,
+            );
+            self.saved_shots.insert(0, shot);
+            let _ = save_saved_shots(&self.saved_shots);
+            self.hud.field_card_status = Some(format!(
+                "Saved shot: {} ({:.0}mm)",
+                gem.trail_name, self.comp_focal_mm
+            ));
+        }
+    }
+
     /// Rebuilds & uploads 3D architectural landmarks (Golden Gate Bridge, SF skyline icons,
     /// and any cached/fetched real OSM buildings) onto the GPU.
     fn rebuild_city_landmarks(&mut self) {
@@ -4079,7 +4195,8 @@ impl eframe::App for PhotoPlannerApp {
                         }
                     }
 
-                    // Project Top-3 Hidden Gem badges (#1, #2, #3) & clicked spot sightline onto 3D viewport!
+                    // Project Top-3 3D Light-Matched Vantage Pins (#1, #2, #3) & clicked spot sightline onto 3D viewport!
+                    let mut clicked_vantage_pin: Option<HiddenGemRecommendation> = None;
                     if let Some(ref sc) = self.scene_arc {
                         let vp = self.camera.view_proj(aspect);
                         let project_latlon = |la: f64, lo: f64, lift_m: f32| -> Option<egui::Pos2> {
@@ -4102,37 +4219,123 @@ impl eframe::App for PhotoPlannerApp {
                         };
                         let painter = ui.painter_at(rect);
 
-                        // Subtle golden #1 / #2 / #3 Hidden Gem pins on the 3D terrain (Orbit & 2D Map)
-                        if self.show_trails && is_map_or_orbit && !self.hidden_gems.is_empty() {
+                        // Interactive archetype-colored #1 / #2 / #3 3D Vantage Pins (works even with 0 trails!)
+                        if is_map_or_orbit && !self.hidden_gems.is_empty() {
                             for gem in self.hidden_gems.iter().take(3) {
-                                if let Some(p_gem) = project_latlon(gem.lat, gem.lon, 30.0) {
-                                    let badge_bg = egui::Color32::from_rgba_unmultiplied(15, 23, 42, 220);
-                                    let gold = egui::Color32::from_rgb(253, 224, 71);
-                                    painter.circle_filled(p_gem, 10.0, badge_bg);
-                                    painter.circle_stroke(p_gem, 10.0, egui::Stroke::new(1.6, gold));
+                                if let Some(p_gem) = project_latlon(gem.lat, gem.lon, 32.0) {
+                                    let [ar, ag, ab] = gem.matched_archetype.rgb_accent();
+                                    let accent = egui::Color32::from_rgb(ar, ag, ab);
+                                    let tag = if gem
+                                        .fog_clearance_note
+                                        .as_deref()
+                                        .is_some_and(|n| n.contains("Above"))
+                                    {
+                                        " · Above Fog".to_string()
+                                    } else if gem.vantage_source == "3D Ridge" {
+                                        " · 3D Ridge".to_string()
+                                    } else if gem.raking_light_pct >= 50 {
+                                        format!(" · {}% Rake", gem.raking_light_pct)
+                                    } else {
+                                        String::new()
+                                    };
+                                    let lbl = format!(
+                                        "#{} {}{} ({})",
+                                        gem.rank, gem.trail_name, tag, gem.overall_score
+                                    );
+                                    let galley = painter.layout_no_wrap(
+                                        lbl,
+                                        egui::FontId::proportional(10.0),
+                                        egui::Color32::from_rgb(248, 250, 252),
+                                    );
+                                    let bpos = egui::Pos2::new(p_gem.x + 14.0, p_gem.y - 7.5);
+                                    let brect = egui::Rect::from_min_size(
+                                        egui::Pos2::new(bpos.x - 4.5, bpos.y - 2.0),
+                                        egui::Vec2::new(galley.size().x + 9.0, galley.size().y + 4.0),
+                                    );
+                                    let pin_rect = egui::Rect::from_center_size(
+                                        p_gem,
+                                        egui::Vec2::splat(24.0),
+                                    )
+                                    .union(brect);
+                                    let pin_resp = ui
+                                        .interact(
+                                            pin_rect,
+                                            ui.scope_id().with(("vantage_pin_3d", gem.rank)),
+                                            egui::Sense::click(),
+                                        )
+                                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                        .on_hover_text(format!(
+                                            "Click to Stand Here ({}, {})\n{}",
+                                            gem.matched_archetype.label(),
+                                            gem.recommended_focal_mm,
+                                            gem.light_match_reason
+                                        ));
+                                    let hovered = pin_resp.hovered();
+                                    if pin_resp.clicked() {
+                                        clicked_vantage_pin = Some(gem.clone());
+                                    }
+
+                                    // Subtle vertical stem down to terrain anchor
+                                    if let Some(p_ground) = project_latlon(gem.lat, gem.lon, 2.0) {
+                                        painter.line_segment(
+                                            [p_ground, p_gem],
+                                            egui::Stroke::new(
+                                                if hovered { 1.8 } else { 1.2 },
+                                                egui::Color32::from_rgba_unmultiplied(ar, ag, ab, 170),
+                                            ),
+                                        );
+                                    }
+                                    let badge_bg = if hovered {
+                                        egui::Color32::from_rgba_unmultiplied(ar, ag, ab, 230)
+                                    } else {
+                                        egui::Color32::from_rgba_unmultiplied(15, 23, 42, 230)
+                                    };
+                                    let num_col = if hovered {
+                                        egui::Color32::from_rgb(15, 23, 42)
+                                    } else {
+                                        accent
+                                    };
+                                    painter.circle_filled(
+                                        p_gem,
+                                        if hovered { 14.5 } else { 13.0 },
+                                        egui::Color32::from_rgba_unmultiplied(
+                                            ar,
+                                            ag,
+                                            ab,
+                                            if hovered { 85 } else { 38 },
+                                        ),
+                                    );
+                                    painter.circle_filled(p_gem, 10.5, badge_bg);
+                                    painter.circle_stroke(
+                                        p_gem,
+                                        10.5,
+                                        egui::Stroke::new(if hovered { 2.0 } else { 1.6 }, accent),
+                                    );
                                     painter.text(
                                         p_gem,
                                         egui::Align2::CENTER_CENTER,
                                         format!("{}", gem.rank),
                                         egui::FontId::proportional(10.5),
-                                        gold,
-                                    );
-                                    let lbl = format!("#{} {}", gem.rank, gem.trail_name);
-                                    let galley = painter.layout_no_wrap(
-                                        lbl,
-                                        egui::FontId::proportional(10.0),
-                                        egui::Color32::from_rgb(254, 249, 195),
-                                    );
-                                    let bpos = egui::Pos2::new(p_gem.x + 13.0, p_gem.y - 7.0);
-                                    let brect = egui::Rect::from_min_size(
-                                        egui::Pos2::new(bpos.x - 4.0, bpos.y - 1.5),
-                                        egui::Vec2::new(galley.size().x + 8.0, galley.size().y + 3.0),
+                                        num_col,
                                     );
                                     painter.rect(
                                         brect,
                                         egui::CornerRadius::same(5),
-                                        egui::Color32::from_rgba_unmultiplied(11, 17, 29, 195),
-                                        egui::Stroke::new(0.8, egui::Color32::from_rgba_unmultiplied(253, 224, 71, 140)),
+                                        egui::Color32::from_rgba_unmultiplied(
+                                            11,
+                                            17,
+                                            29,
+                                            if hovered { 235 } else { 205 },
+                                        ),
+                                        egui::Stroke::new(
+                                            if hovered { 1.25 } else { 0.85 },
+                                            egui::Color32::from_rgba_unmultiplied(
+                                                ar,
+                                                ag,
+                                                ab,
+                                                if hovered { 230 } else { 155 },
+                                            ),
+                                        ),
                                         egui::StrokeKind::Inside,
                                     );
                                     painter.galley(bpos, galley, egui::Color32::WHITE);
@@ -4198,6 +4401,9 @@ impl eframe::App for PhotoPlannerApp {
                                 painter.galley(box_pos, galley, egui::Color32::WHITE);
                             }
                         }
+                    }
+                    if let Some(gem) = clicked_vantage_pin {
+                        self.stand_at_hidden_gem(&gem);
                     }
 
                     // True 1-to-1 ground-locked grab-and-hold navigation (Orbit & 2D Map!)
@@ -4524,43 +4730,9 @@ impl eframe::App for PhotoPlannerApp {
         } else if actions.sync_weather_here {
             self.start_location_load(self.lat, self.lon, None, None, Some("Panned Area".to_string()));
         } else if let Some(gem) = actions.preview_hidden_gem {
-            self.local_hour = gem.peak_hour;
-            self.user_scrubbed_time = true;
-            let date_changed = gem.best_date_str != self.date_str;
-            if date_changed {
-                self.date_str = gem.best_date_str.clone();
-                self.astro_report = None;
-                self.start_weather_only_load();
-            }
-            if let Some(sc) = self.scene_arc.clone() {
-                let (t_lat, t_lon, _) = self.active_target_coords();
-                stand_camera_at_latlon(
-                    &mut self.camera,
-                    &sc,
-                    gem.lat,
-                    gem.lon,
-                    t_lat,
-                    t_lon,
-                    gem.focal_mm_numeric,
-                );
-                let m_per_lon = meters_per_deg_lon(sc.origin_lat).max(100.0);
-                let east = ((gem.lon - sc.origin_lon) * m_per_lon) as f32;
-                let north = ((gem.lat - sc.origin_lat) * METERS_PER_DEG_LAT) as f32;
-                let snap = snap_click_to_nearest_trail(&self.trails, gem.lat, gem.lon, 150.0, &sc);
-                self.clicked_hit = Some(TerrainHit {
-                    east_m: east,
-                    north_m: north,
-                    elev_m: gem.elev_m,
-                    lat: gem.lat,
-                    lon: gem.lon,
-                    slope_deg: 12.0,
-                });
-                self.refresh_spot_inspection(snap);
-            }
-            if !self.trails.is_empty() {
-                self.last_trail_recolor_hour = gem.peak_hour;
-                self.rebuild_shaded_trails(false);
-            }
+            self.stand_at_hidden_gem(&gem);
+        } else if let Some(gem) = actions.save_hidden_gem_shot {
+            self.save_hidden_gem_as_shot(&gem);
         } else if let Some((new_date, target_h)) = actions.jump_date_hour {
             self.local_hour = target_h;
             self.user_scrubbed_time = true;
