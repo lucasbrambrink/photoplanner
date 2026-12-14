@@ -29,6 +29,49 @@ struct CalibrationFile {
 struct FittedModels {
     transmittance: TransmittanceCalibratorParams,
     inversion_clearance: InversionClearanceParams,
+    #[serde(default)]
+    archetype_calibration: ArchetypeCalibratorParams,
+}
+
+/// `cal_v3` per-archetype probability calibrator (fitted from live webcam chromaticity +
+/// METAR ceiling/visibility + geostationary satellite truth via multi-class Brier minimization).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ArchetypeCalibratorParams {
+    /// Power/temperature exponent applied to positive raw archetype scores (`1.0` = neutral).
+    #[serde(default = "default_one")]
+    pub temperature: f64,
+    /// Per-archetype multiplicative calibration weights in canonical `ARCHETYPE_ORDER`:
+    /// `[FilteredGold, ClearingStorm, AtmosphericDiffusion, HighThinVeil, GiantSoftbox, BlueHour, HarshSun]`.
+    #[serde(default = "default_archetype_multipliers")]
+    pub class_multipliers: [f64; 7],
+    /// Number of verified ground-truth samples used to fit this calibrator.
+    #[serde(default)]
+    pub fit_samples: usize,
+    /// Multi-class Brier score before calibration.
+    #[serde(default)]
+    pub oos_brier_before: f64,
+    /// Multi-class Brier score after calibration.
+    #[serde(default)]
+    pub oos_brier_after: f64,
+}
+
+impl Default for ArchetypeCalibratorParams {
+    fn default() -> Self {
+        Self {
+            temperature: 1.0,
+            class_multipliers: [1.0; 7],
+            fit_samples: 0,
+            oos_brier_before: 0.0,
+            oos_brier_after: 0.0,
+        }
+    }
+}
+
+fn default_one() -> f64 {
+    1.0
+}
+fn default_archetype_multipliers() -> [f64; 7] {
+    [1.0; 7]
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -99,6 +142,7 @@ pub struct LoadedCalibrationModel {
     pub schema_version: String,
     pub transmittance: TransmittanceCalibratorParams,
     pub inversion_clearance: InversionClearanceParams,
+    pub archetype_calibration: ArchetypeCalibratorParams,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
@@ -128,12 +172,49 @@ fn load_model_inner() -> LoadedCalibrationModel {
             .unwrap_or_else(|| "cal_v2_rust_overhaul_surfrad7".to_string()),
         transmittance: parsed.fitted_models.transmittance,
         inversion_clearance: parsed.fitted_models.inversion_clearance,
+        archetype_calibration: parsed.fitted_models.archetype_calibration,
     }
 }
 
 pub fn active_calibration_model() -> &'static LoadedCalibrationModel {
     static MODEL: OnceLock<LoadedCalibrationModel> = OnceLock::new();
     MODEL.get_or_init(load_model_inner)
+}
+
+/// Applies bounded `cal_v3` per-archetype calibration (`class_multipliers` + power `temperature`)
+/// to raw positive affinity scores in canonical `ARCHETYPE_ORDER`.
+pub fn apply_archetype_calibrator(raw: [f64; 7], params: &ArchetypeCalibratorParams) -> [f64; 7] {
+    let temp = if params.temperature.is_finite() {
+        params.temperature.clamp(0.65, 1.50)
+    } else {
+        1.0
+    };
+    let mut out = [0.0_f64; 7];
+    for i in 0..7 {
+        let base = raw[i].max(0.0);
+        let mult = if params.class_multipliers[i].is_finite() {
+            params.class_multipliers[i].clamp(0.55, 1.65)
+        } else {
+            1.0
+        };
+        let scaled = base * mult;
+        out[i] = if (temp - 1.0).abs() < 1e-6 || scaled <= 0.0 {
+            scaled
+        } else {
+            scaled.powf(temp)
+        };
+    }
+    out
+}
+
+/// Applies the active embedded (or `PHOTOPLANNER_CALIBRATION_MODEL` override) `cal_v3`
+/// archetype calibrator. When uncalibrated (`fit_samples == 0`), acts as an exact identity.
+pub fn calibrate_archetype_raw_scores(raw: [f64; 7]) -> [f64; 7] {
+    let cal = &active_calibration_model().archetype_calibration;
+    if cal.fit_samples == 0 {
+        return raw;
+    }
+    apply_archetype_calibrator(raw, cal)
 }
 
 fn logit_clamped(p: f64) -> f64 {

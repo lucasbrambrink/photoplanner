@@ -580,7 +580,7 @@ pub fn compute_light_archetypes(inp: &LightArchetypeInputs) -> LightArchetypePro
     let raw_atmospheric_diffusion =
         (diff_solar_gate * diffusion_combo.powf(1.05) * 1.50) as f64;
 
-    let raw_scores = [
+    let raw_scores = crate::calibration::calibrate_archetype_raw_scores([
         raw_filtered_gold,
         raw_clearing_storm,
         raw_atmospheric_diffusion,
@@ -588,7 +588,7 @@ pub fn compute_light_archetypes(inp: &LightArchetypeInputs) -> LightArchetypePro
         raw_giant_softbox,
         raw_blue_hour,
         raw_harsh_sun,
-    ];
+    ]);
     let (probs_int, probs_exact) = largest_remainder_100(raw_scores);
 
     let mut ranked_indices: [usize; 7] = [0, 1, 2, 3, 4, 5, 6];

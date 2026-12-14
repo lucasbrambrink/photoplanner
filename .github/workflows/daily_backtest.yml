@@ -85,6 +85,14 @@ jobs:
             $SAVE_FLAG \
             --run-name "gha_daily_${GITHUB_RUN_NUMBER}"
 
+      - name: Refresh cal_v3 per-archetype calibration (when live verification log has >= 12 samples)
+        run: |
+          python scripts/fit_archetype_cal_v3.py \
+            --log data/weather_cache/verification_log.jsonl \
+            --model data/weather_benchmarks/calibration_model_v2.json \
+            --min-samples 12 \
+            --write
+
       - name: Upload verification scoreboard HTML artifact
         uses: actions/upload-artifact@v4
         with:
@@ -96,10 +104,10 @@ jobs:
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add data/weather_benchmarks/calibration_model_v1.json data/weather_benchmarks/verification_report.html
+          git add data/weather_benchmarks/calibration_model_v1.json data/weather_benchmarks/calibration_model_v2.json data/weather_benchmarks/verification_report.html
           if git diff --cached --quiet; then
             echo "No calibration or scoreboard changes to commit."
           else
-            git commit -m "chore(backtest): daily verification & cal_v2 calibration refresh [skip ci]"
+            git commit -m "chore(backtest): daily verification & cal_v2/cal_v3 calibration refresh [skip ci]"
             git push origin HEAD:main
           fi
