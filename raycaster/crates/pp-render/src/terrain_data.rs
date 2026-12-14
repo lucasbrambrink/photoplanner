@@ -45,6 +45,75 @@ pub struct TerrainSceneData {
 }
 
 impl TerrainSceneData {
+    /// Builds a lightweight headless DEM-only `TerrainSceneData` (zero imagery downloads, zero trees)
+    /// for fast server-side 3D horizon rings, vantage scanning, and per-minute light scripts (`< 15 ms`).
+    pub fn from_elevation_fn<F>(
+        origin_lat: f64,
+        origin_lon: f64,
+        span_m: f64,
+        height_res: u32,
+        elev_fn: F,
+    ) -> Self
+    where
+        F: Fn(f64, f64) -> f64 + Sync,
+    {
+        let res = height_res.max(32) as usize;
+        let half = span_m * 0.5;
+        let m_per_lon = meters_per_deg_lon(origin_lat).max(100.0);
+        let mut heights_m = vec![0.0f32; res * res];
+        heights_m
+            .par_chunks_mut(res)
+            .enumerate()
+            .for_each(|(row, row_slice)| {
+                let v = row as f64 / (res - 1) as f64;
+                let north_m = -half + v * span_m;
+                let lat = origin_lat + north_m / METERS_PER_DEG_LAT;
+                for (col, cell) in row_slice.iter_mut().enumerate().take(res) {
+                    let u = col as f64 / (res - 1) as f64;
+                    let east_m = -half + u * span_m;
+                    let lon = origin_lon + east_m / m_per_lon;
+                    let z = elev_fn(lat, lon);
+                    *cell = if z.is_finite() { z as f32 } else { 0.0 };
+                }
+            });
+        let mut min_elev_m = f32::INFINITY;
+        let mut max_elev_m = f32::NEG_INFINITY;
+        for &z in &heights_m {
+            if z < min_elev_m {
+                min_elev_m = z;
+            }
+            if z > max_elev_m {
+                max_elev_m = z;
+            }
+        }
+        if !min_elev_m.is_finite() {
+            min_elev_m = 0.0;
+            max_elev_m = 0.0;
+        }
+        let center_elev_m = heights_m[(res / 2) * res + (res / 2)];
+        Self {
+            origin_lat,
+            origin_lon,
+            span_m,
+            height_res: res as u32,
+            heights_m,
+            detail_rgba: Vec::new(),
+            min_elev_m,
+            max_elev_m,
+            center_elev_m,
+            imagery: NestedImageryAtlases {
+                near_rgba: vec![0u8; 4],
+                wide_rgba: vec![0u8; 4],
+                near_res: 1,
+                wide_res: 1,
+                near_span_m: 4000.0,
+                wide_span_m: span_m,
+                has_live_imagery: false,
+            },
+            trees: Vec::new(),
+        }
+    }
+
     /// Bilinearly samples elevation (m ASL) at scene local `(east_m, north_m)`.
     pub fn sample_elev_m(&self, east_m: f64, north_m: f64) -> f32 {
         let half = self.span_m * 0.5;
