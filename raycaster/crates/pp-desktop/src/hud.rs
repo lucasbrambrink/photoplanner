@@ -18,7 +18,7 @@ use crate::trails::{
     compute_hike_transit_plan, HiddenGemRecommendation, HikeDistanceRange, HikingPace, PhotoTrail,
     SpotInspectionReport, TrailHikeProfile,
 };
-use crate::trip_packs::SavedShot;
+use crate::trip_packs::{CalendarShootExport, SavedShot, TripMatrixSnapshot, TripStop};
 use egui::{Align2, Color32, CornerRadius, Frame, Margin, Pos2, Rect, Stroke, Vec2};
 use pp_atmosphere::AtmosphereTelemetry;
 use pp_raycast::{CorridorCrossSectionSample, SkyDomeFireReport};
@@ -167,6 +167,7 @@ pub enum HudDrawer {
     Trails,
     Shots,
     Hunt,
+    Trip,
     Astro,
     Webcams,
     RayLab,
@@ -234,6 +235,9 @@ pub struct HudState {
     pub hunt_target_archetype: Option<LightArchetypeId>,
     /// Optional photographic light-archetype override for the 3D Vantage Solver (`None` = Auto from forecast)
     pub vantage_archetype_override: Option<LightArchetypeId>,
+    pub trip_target_archetype: Option<LightArchetypeId>,
+    pub trip_alert_threshold: u8,
+    pub ics_export_status: Option<String>,
     pub field_report_outcome: &'static str,
     pub field_report_crowd: &'static str,
     pub field_card_status: Option<String>,
@@ -268,6 +272,9 @@ impl Default for HudState {
             hunt_scope: HuntScope::RadiusMiles(150),
             hunt_target_archetype: None,
             vantage_archetype_override: None,
+            trip_target_archetype: None,
+            trip_alert_threshold: 72,
+            ics_export_status: None,
             field_report_outcome: "epic",
             field_report_crowd: "empty",
             field_card_status: None,
@@ -327,6 +334,14 @@ pub struct HudActions {
     pub export_trail_gpx: Option<String>,
     pub toggle_timelapse: bool,
     pub cycle_timelapse_speed: bool,
+    pub add_current_to_trip: bool,
+    pub import_shots_to_trip: bool,
+    pub seed_classic_trip: bool,
+    pub remove_trip_stop_id: Option<String>,
+    pub run_trip_matrix_scan: bool,
+    pub refresh_trip_matrix_filter: bool,
+    pub jump_to_trip_window: Option<(String, f64, f64, String, f32)>,
+    pub export_ics_shoot: Option<CalendarShootExport>,
 }
 
 pub struct HudContext<'a> {
@@ -380,6 +395,9 @@ pub struct HudContext<'a> {
     pub target_light_cutoff: Option<&'a TerrainLightCutoff>,
     pub subject_light_script: Option<&'a SubjectLightScript>,
     pub saved_shots: &'a [SavedShot],
+    pub trip_stops: &'a [TripStop],
+    pub trip_matrix: Option<&'a TripMatrixSnapshot>,
+    pub trip_scanning: bool,
     pub loaded_offline_pack_note: Option<&'a str>,
     pub clicked_hit: Option<TerrainHit>,
     pub composition_cone: Option<&'a CompositionCone>,
@@ -2031,9 +2049,15 @@ pub fn draw_hud(ctx: &egui::Context, hud: &mut HudState, hc: &mut HudContext<'_>
                     } else {
                         format!("Shots {}", hc.saved_shots.len())
                     };
+                    let trip_lbl = if hc.trip_stops.is_empty() {
+                        "Trip".to_string()
+                    } else {
+                        format!("Trip {}", hc.trip_stops.len())
+                    };
                     for (d, lbl) in [
                         (HudDrawer::Brief, "Brief".to_string()),
                         (HudDrawer::Trails, trails_lbl),
+                        (HudDrawer::Trip, trip_lbl),
                         (HudDrawer::Shots, shots_lbl),
                         (HudDrawer::Hunt, "Hunt".to_string()),
                         (HudDrawer::Webcams, "Cams".to_string()),
@@ -2045,6 +2069,13 @@ pub fn draw_hud(ctx: &egui::Context, hud: &mut HudState, hc: &mut HudContext<'_>
                                 && !hc.hunt_loading
                             {
                                 actions.run_hunt = true;
+                            }
+                            if d == HudDrawer::Trip
+                                && hc.trip_matrix.is_none()
+                                && !hc.trip_stops.is_empty()
+                                && !hc.trip_scanning
+                            {
+                                actions.run_trip_matrix_scan = true;
                             }
                             if d == HudDrawer::Webcams
                                 && hc.webcams.is_empty()
@@ -2102,6 +2133,7 @@ pub fn draw_hud(ctx: &egui::Context, hud: &mut HudState, hc: &mut HudContext<'_>
                 match hud.active_drawer.unwrap_or(HudDrawer::Brief) {
                     HudDrawer::Brief => draw_brief_tab(ui, hud, hc, active_v, &mut actions),
                     HudDrawer::Trails => draw_trails_tab(ui, hud, hc, &mut actions),
+                    HudDrawer::Trip => draw_trip_tab(ui, hud, hc, &mut actions),
                     HudDrawer::Shots => draw_shots_and_packs_tab(ui, hud, hc, &mut actions),
                     HudDrawer::Hunt => draw_hunt_tab(ui, hud, hc, &mut actions),
                     HudDrawer::Astro => draw_astro_tab(ui, hc, &mut actions),
@@ -5907,6 +5939,23 @@ fn draw_hidden_gems_section(
                         {
                             actions.save_hidden_gem_shot = Some(gem.clone());
                         }
+                        if pill_button(ui, "Cal", false)
+                            .on_hover_text(
+                                "Export shoot invite (.ics) with GPS, focal length & 45m alarm directly to Apple Calendar",
+                            )
+                            .clicked()
+                        {
+                            actions.export_ics_shoot = Some(CalendarShootExport {
+                                title: format!("{} -> {}", gem.trail_name, gem.target_name),
+                                lat: gem.lat,
+                                lon: gem.lon,
+                                date_str: gem.best_date_str.clone(),
+                                local_hour: gem.peak_hour,
+                                archetype_label: gem.matched_archetype.label().to_string(),
+                                focal_mm: gem.focal_mm_numeric.round().clamp(14.0, 600.0) as u16,
+                                note: gem.light_match_reason.clone(),
+                            });
+                        }
                         ui.label(
                             egui::RichText::new(format!("{}/100", gem.overall_score))
                                 .strong()
@@ -8643,6 +8692,442 @@ pub fn draw_loading_checklist_overlay(
         });
 
     skipped
+}
+
+fn draw_trip_tab(
+    ui: &mut egui::Ui,
+    hud: &mut HudState,
+    hc: &HudContext<'_>,
+    actions: &mut HudActions,
+) {
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 5.0;
+        draw_icon(ui, UiIcon::Sparkle, 12.5);
+        ui.label(
+            egui::RichText::new("MULTI-SPOT 7-DAY TRIP PLANNER & ALERTS")
+                .strong()
+                .size(10.5)
+                .color(Color32::from_rgb(253, 224, 71)),
+        );
+    });
+    ui.label(
+        egui::RichText::new(
+            "Compare 7-day sunrise & sunset light archetypes across all your trip stops and export top windows to Apple Calendar (.ics).",
+        )
+        .size(9.4)
+        .color(Color32::from_rgb(148, 163, 184)),
+    );
+    ui.add_space(4.0);
+
+    // 1. Stop Management Action Bar
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = Vec2::new(4.0, 3.0);
+        if pill_button(ui, "+ Current Spot", false)
+            .on_hover_text(format!(
+                "Add {} ({:.3}, {:.3}) to your Trip Planner",
+                hc.active_name, hc.lat, hc.lon
+            ))
+            .clicked()
+        {
+            actions.add_current_to_trip = true;
+        }
+        if !hc.saved_shots.is_empty()
+            && pill_button(ui, "+ From Shots", false)
+                .on_hover_text("Import unique locations from your Saved Shots")
+                .clicked()
+        {
+            actions.import_shots_to_trip = true;
+        }
+        if hc.trip_stops.is_empty()
+            && pill_button(ui, "+ Classic West Trio", false)
+                .on_hover_text("Seed Yosemite (Half Dome), Marin Headlands (SF), and Grand Teton")
+                .clicked()
+        {
+            actions.seed_classic_trip = true;
+        }
+        if !hc.trip_stops.is_empty() {
+            if hc.trip_scanning {
+                ui.spinner();
+                ui.label(
+                    egui::RichText::new("Scanning 7-day models...")
+                        .size(9.5)
+                        .color(Color32::from_rgb(56, 189, 248)),
+                );
+            } else if pill_button(ui, "Scan 7-Day Matrix", true)
+                .on_hover_text("Fetch 7-day multi-model light windows concurrently for every stop")
+                .clicked()
+            {
+                actions.run_trip_matrix_scan = true;
+            }
+        }
+    });
+
+    if let Some(ref st) = hud.ics_export_status {
+        ui.add_space(3.0);
+        ui.label(
+            egui::RichText::new(st)
+                .size(9.3)
+                .color(Color32::from_rgb(52, 211, 153)),
+        );
+    }
+
+    // 2. Active Stops Chips
+    if !hc.trip_stops.is_empty() {
+        ui.add_space(4.0);
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = Vec2::new(4.0, 3.0);
+            for stop in hc.trip_stops {
+                Frame::NONE
+                    .fill(Color32::from_rgba_unmultiplied(30, 41, 59, 210))
+                    .stroke(Stroke::new(
+                        0.7,
+                        Color32::from_rgba_unmultiplied(148, 163, 184, 110),
+                    ))
+                    .corner_radius(CornerRadius::same(6))
+                    .inner_margin(Margin::symmetric(6, 2))
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 4.0;
+                            ui.label(
+                                egui::RichText::new(&stop.name)
+                                    .strong()
+                                    .size(9.5)
+                                    .color(Color32::from_rgb(241, 245, 249)),
+                            );
+                            if ui
+                                .add(
+                                    egui::Button::new(
+                                        egui::RichText::new("×")
+                                            .size(9.5)
+                                            .color(Color32::from_rgb(248, 113, 113)),
+                                    )
+                                    .frame(false),
+                                )
+                                .on_hover_text("Remove stop from trip")
+                                .clicked()
+                            {
+                                actions.remove_trip_stop_id = Some(stop.id.clone());
+                            }
+                        });
+                    });
+            }
+        });
+    } else {
+        ui.add_space(6.0);
+        ui.label(
+            egui::RichText::new(
+                "No trip stops yet. Click '+ Current Spot' or '+ Classic West Trio' to compare 7-day light windows across multiple locations.",
+            )
+            .size(9.8)
+            .color(Color32::from_rgb(148, 163, 184)),
+        );
+        return;
+    }
+
+    // 3. Target Light Archetype Filter + Alert Threshold
+    ui.add_space(5.0);
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = Vec2::new(3.5, 2.5);
+        ui.label(
+            egui::RichText::new("Target Light:")
+                .strong()
+                .size(9.2)
+                .color(Color32::from_rgb(148, 163, 184)),
+        );
+        for (opt, lbl) in [
+            (None, "Any"),
+            (Some(LightArchetypeId::FilteredGold), "Gold"),
+            (Some(LightArchetypeId::ClearingStorm), "Storm"),
+            (Some(LightArchetypeId::GiantSoftbox), "Softbox"),
+            (Some(LightArchetypeId::AtmosphericDiffusion), "Mist"),
+            (Some(LightArchetypeId::HighThinVeil), "Scrim"),
+        ] {
+            let active = hud.trip_target_archetype == opt;
+            if pill_button(ui, lbl, active).clicked() {
+                hud.trip_target_archetype = opt;
+                actions.refresh_trip_matrix_filter = true;
+            }
+        }
+    });
+    ui.horizontal(|ui| {
+        ui.label(
+            egui::RichText::new("Alert Threshold:")
+                .size(9.2)
+                .color(Color32::from_rgb(148, 163, 184)),
+        );
+        let prev = hud.trip_alert_threshold;
+        ui.add(
+            egui::Slider::new(&mut hud.trip_alert_threshold, 55..=92)
+                .suffix("/100")
+                .show_value(true),
+        );
+        if hud.trip_alert_threshold != prev {
+            actions.refresh_trip_matrix_filter = true;
+        }
+    });
+
+    // 4. Matrix Results & Proactive Alerts
+    let Some(mat) = hc.trip_matrix else {
+        ui.add_space(6.0);
+        ui.label(
+            egui::RichText::new("Click 'Scan 7-Day Matrix' to evaluate sunrise & sunset light across all stops.")
+                .size(9.8)
+                .color(Color32::from_rgb(148, 163, 184)),
+        );
+        return;
+    };
+
+    ui.add_space(5.0);
+    // Compact Color-Coded 7-Day × Stop Matrix Grid
+    if !mat.dates.is_empty() && !mat.stop_names.is_empty() {
+        Frame::NONE
+            .fill(Color32::from_rgba_unmultiplied(15, 23, 42, 200))
+            .stroke(Stroke::new(0.8, Color32::from_rgba_unmultiplied(56, 189, 248, 95)))
+            .corner_radius(CornerRadius::same(7))
+            .inner_margin(Margin::symmetric(6, 5))
+            .show(ui, |ui| {
+                ui.label(
+                    egui::RichText::new(format!(
+                        "7-DAY LIGHT MATRIX ({} stops · {} alerts) — click any cell to jump",
+                        mat.stops_scanned, mat.alert_count
+                    ))
+                    .strong()
+                    .size(9.2)
+                    .color(Color32::from_rgb(125, 211, 252)),
+                );
+                ui.add_space(3.0);
+                egui::Grid::new("pp_trip_matrix_grid")
+                    .spacing(Vec2::new(3.0, 3.0))
+                    .show(ui, |ui| {
+                        ui.label(
+                            egui::RichText::new("Stop")
+                                .strong()
+                                .size(8.8)
+                                .color(Color32::from_rgb(148, 163, 184)),
+                        );
+                        for (_, dlbl) in mat.dates.iter().take(5) {
+                            let short_d: String = dlbl.chars().take(6).collect();
+                            ui.label(
+                                egui::RichText::new(short_d)
+                                    .strong()
+                                    .size(8.5)
+                                    .color(Color32::from_rgb(203, 213, 225)),
+                            );
+                        }
+                        ui.end_row();
+
+                        for sname in &mat.stop_names {
+                            let short_name: String = sname.chars().take(13).collect();
+                            ui.label(
+                                egui::RichText::new(short_name)
+                                    .strong()
+                                    .size(8.8)
+                                    .color(Color32::from_rgb(241, 245, 249)),
+                            );
+                            for (dstr, _) in mat.dates.iter().take(5) {
+                                let am = mat.cell_scores.get(&(sname.clone(), dstr.clone(), false));
+                                let pm = mat.cell_scores.get(&(sname.clone(), dstr.clone(), true));
+                                // Pick the stronger phase for the compact cell chip
+                                let best = match (am, pm) {
+                                    (Some(a), Some(p)) => {
+                                        if p.0 >= a.0 {
+                                            Some((p, "PM"))
+                                        } else {
+                                            Some((a, "AM"))
+                                        }
+                                    }
+                                    (Some(a), None) => Some((a, "AM")),
+                                    (None, Some(p)) => Some((p, "PM")),
+                                    (None, None) => None,
+                                };
+                                if let Some(((sc, arch_opt, pk_h, la, lo), tag)) = best {
+                                    let bg = if *sc >= 82 {
+                                        Color32::from_rgba_unmultiplied(16, 185, 129, 85)
+                                    } else if *sc >= hud.trip_alert_threshold {
+                                        Color32::from_rgba_unmultiplied(245, 158, 11, 75)
+                                    } else {
+                                        Color32::from_rgba_unmultiplied(30, 41, 59, 180)
+                                    };
+                                    let border = arch_opt
+                                        .map(|a| {
+                                            let [r, g, b] = a.rgb_accent();
+                                            Color32::from_rgb(r, g, b)
+                                        })
+                                        .unwrap_or(Color32::from_rgb(100, 116, 139));
+                                    let btn = egui::Button::new(
+                                        egui::RichText::new(format!("{sc} {tag}"))
+                                            .strong()
+                                            .size(8.4)
+                                            .color(Color32::WHITE),
+                                    )
+                                    .fill(bg)
+                                    .stroke(Stroke::new(0.75, border))
+                                    .corner_radius(CornerRadius::same(4));
+                                    if ui
+                                        .add(btn)
+                                        .on_hover_text(format!(
+                                            "{sname} · {dstr} {tag}\nScore: {sc}/100 · {}\nClick to jump in 3D",
+                                            arch_opt.map(|a| a.label()).unwrap_or("Light Window")
+                                        ))
+                                        .clicked()
+                                    {
+                                        actions.jump_to_trip_window = Some((
+                                            sname.clone(),
+                                            *la,
+                                            *lo,
+                                            dstr.clone(),
+                                            *pk_h,
+                                        ));
+                                    }
+                                } else {
+                                    ui.label(
+                                        egui::RichText::new("—")
+                                            .size(8.5)
+                                            .color(Color32::from_rgb(100, 116, 139)),
+                                    );
+                                }
+                            }
+                            ui.end_row();
+                        }
+                    });
+            });
+    }
+
+    // 5. Top Ranked Shoot Windows & Alerts (with Jump + 1-Click Apple Calendar .ics!)
+    ui.add_space(6.0);
+    ui.label(
+        egui::RichText::new("TOP SHOOT WINDOWS ACROSS YOUR TRIP")
+            .strong()
+            .size(9.8)
+            .color(Color32::from_rgb(253, 224, 71)),
+    );
+    ui.add_space(2.5);
+    for row in mat.ranked_windows.iter().take(8) {
+        let [ar, ag, ab] = row
+            .dominant_archetype
+            .map(|a| a.rgb_accent())
+            .unwrap_or([251, 191, 36]);
+        let arch_col = Color32::from_rgb(ar, ag, ab);
+        let phase_str = match row.phase {
+            LightPhase::Sunrise => "Sunrise",
+            LightPhase::Sunset => "Sunset",
+        };
+        Frame::NONE
+            .fill(Color32::from_rgba_unmultiplied(18, 28, 46, 210))
+            .stroke(Stroke::new(
+                if row.high_priority { 1.1 } else { 0.75 },
+                if row.is_alert {
+                    arch_col.gamma_multiply(0.85)
+                } else {
+                    Color32::from_rgba_unmultiplied(100, 116, 139, 90)
+                },
+            ))
+            .corner_radius(CornerRadius::same(7))
+            .inner_margin(Margin::symmetric(7, 5))
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 4.5;
+                    if row.is_alert {
+                        let tag = if row.high_priority { "ALERT" } else { "MATCH" };
+                        let tcol = if row.high_priority {
+                            Color32::from_rgb(52, 211, 153)
+                        } else {
+                            Color32::from_rgb(251, 191, 36)
+                        };
+                        ui.label(egui::RichText::new(tag).strong().size(8.4).color(tcol));
+                    }
+                    ui.label(
+                        egui::RichText::new(&row.stop_name)
+                            .strong()
+                            .size(10.5)
+                            .color(Color32::from_rgb(248, 250, 252)),
+                    );
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if pill_button(ui, "Jump", true)
+                            .on_hover_text(format!(
+                                "Load {} on {} at {} in 3D",
+                                row.stop_name,
+                                row.date_str,
+                                fmt_hour_hhmm(row.peak_hour_local)
+                            ))
+                            .clicked()
+                        {
+                            actions.jump_to_trip_window = Some((
+                                row.stop_name.clone(),
+                                row.lat,
+                                row.lon,
+                                row.date_str.clone(),
+                                row.peak_hour_local,
+                            ));
+                        }
+                        if pill_button(ui, "Cal", false)
+                            .on_hover_text(
+                                "Export shoot invite (.ics) with GPS & 45m alarm to Apple Calendar",
+                            )
+                            .clicked()
+                        {
+                            actions.export_ics_shoot = Some(CalendarShootExport {
+                                title: format!("{} ({})", row.stop_name, phase_str),
+                                lat: row.lat,
+                                lon: row.lon,
+                                date_str: row.date_str.clone(),
+                                local_hour: row.peak_hour_local,
+                                archetype_label: row
+                                    .dominant_archetype
+                                    .map(|a| a.label().to_string())
+                                    .unwrap_or_else(|| "Prime Light".to_string()),
+                                focal_mm: 50,
+                                note: format!(
+                                    "{}/100 · {}",
+                                    row.light_score, row.phenomenon
+                                ),
+                            });
+                        }
+                        ui.label(
+                            egui::RichText::new(format!("{}/100", row.light_score))
+                                .strong()
+                                .size(10.0)
+                                .color(if row.light_score >= 80 {
+                                    Color32::from_rgb(52, 211, 153)
+                                } else {
+                                    Color32::from_rgb(251, 191, 36)
+                                }),
+                        );
+                    });
+                });
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = Vec2::new(5.0, 2.0);
+                    ui.label(
+                        egui::RichText::new(format!(
+                            "{} {} ({})",
+                            row.day_label,
+                            phase_str,
+                            fmt_hour_hhmm(row.peak_hour_local)
+                        ))
+                        .size(9.0)
+                        .color(Color32::from_rgb(203, 213, 225)),
+                    );
+                    if let Some(a) = row.dominant_archetype {
+                        ui.label(
+                            egui::RichText::new(format!(
+                                "{} {}%",
+                                a.label(),
+                                row.dominant_archetype_pct
+                            ))
+                            .strong()
+                            .size(8.8)
+                            .color(arch_col),
+                        );
+                    }
+                    ui.label(
+                        egui::RichText::new(&row.phenomenon)
+                            .size(8.8)
+                            .color(Color32::from_rgb(148, 163, 184)),
+                    );
+                });
+            });
+        ui.add_space(2.5);
+    }
 }
 
 #[cfg(test)]

@@ -16,7 +16,7 @@ use chrono::{Duration as ChronoDuration, Local, NaiveDate, TimeZone, Utc};
 use clap::Parser;
 use glam::Vec3;
 use hud::{
-    draw_hud, draw_loading_checklist_overlay, ClickInspectMode, HudContext, HudState,
+    draw_hud, draw_loading_checklist_overlay, ClickInspectMode, HudContext, HudDrawer, HudState,
     LoadingChecklistView, LoadingStageRow, LoadingStageState, SpotVizMode, WeatherOverride,
 };
 use landmarks::{find_preset, LandmarkPreset, PRESET_LANDMARKS};
@@ -74,8 +74,9 @@ use trails::{
     TrailHikeProfile,
 };
 use trip_packs::{
-    load_saved_shots, load_trip_bundle, save_saved_shots, write_trip_bundle, OfflineTripBundle,
-    SavedShot,
+    build_desktop_trip_matrix, export_shoot_ics_to_downloads, load_saved_shots, load_trip_bundle,
+    load_trip_stops, save_saved_shots, save_trip_stops, write_trip_bundle, OfflineTripBundle,
+    SavedShot, TripMatrixSnapshot, TripStop,
 };
 
 #[derive(Parser, Debug)]
@@ -1211,6 +1212,10 @@ enum BgMessage {
         req_id: u64,
         buildings: Vec<OsmBuildingFootprint>,
     },
+    TripMatrixReady {
+        req_id: u64,
+        raw: Vec<(TripStop, Vec<pp_weather::DayLightWindow>)>,
+    },
 }
 
 /// When clicking an aim point right over the Golden Gate Bridge strait (sea level < 6 m),
@@ -1493,6 +1498,11 @@ struct PhotoPlannerApp {
     webcam_texture: Option<egui::TextureHandle>,
     webcam_error: Option<String>,
     field_report_summary: Option<FieldReportSummary>,
+    trip_stops: Vec<TripStop>,
+    trip_raw_windows: Vec<(TripStop, Vec<pp_weather::DayLightWindow>)>,
+    trip_matrix: Option<TripMatrixSnapshot>,
+    trip_scanning: bool,
+    trip_req_seq: u64,
 
     bg_tx: mpsc::Sender<BgMessage>,
     bg_rx: Receiver<BgMessage>,
@@ -1675,6 +1685,11 @@ impl PhotoPlannerApp {
             webcam_texture: None,
             webcam_error: None,
             field_report_summary: summary,
+            trip_stops: load_trip_stops(),
+            trip_raw_windows: Vec::new(),
+            trip_matrix: None,
+            trip_scanning: false,
+            trip_req_seq: 0,
             bg_tx,
             bg_rx,
         };
@@ -3275,6 +3290,61 @@ impl PhotoPlannerApp {
         });
     }
 
+    fn rebuild_trip_matrix_view(&mut self) {
+        if self.trip_raw_windows.is_empty() {
+            self.trip_matrix = None;
+        } else {
+            self.trip_matrix = Some(build_desktop_trip_matrix(
+                &self.trip_raw_windows,
+                self.hud.trip_target_archetype,
+                self.hud.trip_alert_threshold,
+            ));
+        }
+    }
+
+    fn start_trip_matrix_scan(&mut self) {
+        self.trip_req_seq += 1;
+        let tid = self.trip_req_seq;
+        if self.trip_stops.is_empty() {
+            self.trip_scanning = false;
+            self.trip_raw_windows.clear();
+            self.trip_matrix = None;
+            return;
+        }
+        self.trip_scanning = true;
+        let stops: Vec<TripStop> = self.trip_stops.iter().take(12).cloned().collect();
+        let today_str = Local::now().format("%Y-%m-%d").to_string();
+        let tx = self.bg_tx.clone();
+        let ctx_bg = self.egui_ctx.clone();
+        std::thread::spawn(move || {
+            let results: Vec<(TripStop, Vec<pp_weather::DayLightWindow>)> = std::thread::scope(|s| {
+                let handles: Vec<_> = stops
+                    .into_iter()
+                    .map(|stop| {
+                        let day_ref = &today_str;
+                        s.spawn(move || {
+                            let engine = WeatherEngine::default();
+                            let wins = engine
+                                .fetch_tier1_fast(stop.lat, stop.lon, stop.elev_m, day_ref, 17, None)
+                                .map(|r| r.seven_day_light_windows)
+                                .unwrap_or_default();
+                            (stop, wins)
+                        })
+                    })
+                    .collect();
+                handles
+                    .into_iter()
+                    .filter_map(|h| h.join().ok())
+                    .collect()
+            });
+            let _ = tx.send(BgMessage::TripMatrixReady {
+                req_id: tid,
+                raw: results,
+            });
+            ctx_bg.request_repaint();
+        });
+    }
+
     fn start_astro_calendar(&mut self) {
         let Some(terrain) = self.terrain_arc.clone() else {
             return;
@@ -3737,6 +3807,11 @@ impl PhotoPlannerApp {
                             self.hunt_error = Some(e);
                         }
                     }
+                }
+                BgMessage::TripMatrixReady { req_id, raw } if req_id == self.trip_req_seq => {
+                    self.trip_scanning = false;
+                    self.trip_raw_windows = raw;
+                    self.rebuild_trip_matrix_view();
                 }
                 BgMessage::AstroCalendarReady { req_id, report }
                     if req_id == self.astro_req_seq =>
@@ -4825,6 +4900,9 @@ impl eframe::App for PhotoPlannerApp {
             offline_pack_saving: self.offline_pack_saving,
             offline_pack_status: self.offline_pack_status.as_deref(),
             hourly_archetypes: &self.cached_hourly_archetypes,
+            trip_stops: &self.trip_stops,
+            trip_matrix: self.trip_matrix.as_ref(),
+            trip_scanning: self.trip_scanning,
         };
         let prev_pov_pan_tilt = (self.hud.pov_yaw_offset_deg, self.hud.pov_sky_tilt_deg);
         let actions = draw_hud(&ctx, &mut self.hud, &mut hc);
@@ -4974,6 +5052,123 @@ impl eframe::App for PhotoPlannerApp {
         }
         if actions.run_hunt {
             self.start_regional_hunt();
+        }
+        if actions.add_current_to_trip {
+            let exists = self
+                .trip_stops
+                .iter()
+                .any(|s| (s.lat - self.lat).abs() < 0.01 && (s.lon - self.lon).abs() < 0.01);
+            if !exists && self.trip_stops.len() < 12 {
+                let elev = self
+                    .scene_arc
+                    .as_ref()
+                    .map(|s| s.center_elev_m as f64)
+                    .unwrap_or(self.center_elev_m as f64);
+                self.trip_stops.push(TripStop::new(
+                    self.active_name.clone(),
+                    self.active_region.clone(),
+                    self.lat,
+                    self.lon,
+                    elev,
+                ));
+                let _ = save_trip_stops(&self.trip_stops);
+                self.start_trip_matrix_scan();
+            }
+        }
+        if actions.import_shots_to_trip {
+            let mut added = false;
+            for shot in &self.saved_shots {
+                if self.trip_stops.len() >= 12 {
+                    break;
+                }
+                let dup = self.trip_stops.iter().any(|s| {
+                    s.name.eq_ignore_ascii_case(&shot.location_name)
+                        || ((s.lat - shot.target_lat).abs() < 0.02
+                            && (s.lon - shot.target_lon).abs() < 0.02)
+                });
+                if !dup {
+                    self.trip_stops.push(TripStop::new(
+                        shot.location_name.clone(),
+                        "Saved Shot".to_string(),
+                        shot.target_lat,
+                        shot.target_lon,
+                        shot.target_elev_m as f64,
+                    ));
+                    added = true;
+                }
+            }
+            if added {
+                let _ = save_trip_stops(&self.trip_stops);
+                self.start_trip_matrix_scan();
+            }
+        }
+        if actions.seed_classic_trip {
+            let classics = [
+                ("Half Dome", "Yosemite, CA", 37.7459, -119.5332, 2694.0),
+                ("Marin Headlands", "San Francisco, CA", 37.8266, -122.4995, 281.0),
+                ("Grand Teton", "Jackson Hole, WY", 43.7412, -110.8024, 2100.0),
+            ];
+            for (nm, reg, la, lo, el) in classics {
+                if !self
+                    .trip_stops
+                    .iter()
+                    .any(|s| (s.lat - la).abs() < 0.02 && (s.lon - lo).abs() < 0.02)
+                {
+                    self.trip_stops.push(TripStop::new(
+                        nm.to_string(),
+                        reg.to_string(),
+                        la,
+                        lo,
+                        el,
+                    ));
+                }
+            }
+            let _ = save_trip_stops(&self.trip_stops);
+            self.start_trip_matrix_scan();
+        }
+        if let Some(rm_id) = actions.remove_trip_stop_id {
+            self.trip_stops.retain(|s| s.id != rm_id);
+            self.trip_raw_windows.retain(|(s, _)| s.id != rm_id);
+            let _ = save_trip_stops(&self.trip_stops);
+            self.rebuild_trip_matrix_view();
+        }
+        if actions.run_trip_matrix_scan {
+            self.start_trip_matrix_scan();
+        }
+        if actions.refresh_trip_matrix_filter {
+            self.rebuild_trip_matrix_view();
+        }
+        if let Some((stop_name, la, lo, dstr, pk_h)) = actions.jump_to_trip_window {
+            self.date_str = dstr;
+            self.local_hour = pk_h;
+            self.user_scrubbed_time = true;
+            self.astro_report = None;
+            self.hud.active_drawer = Some(HudDrawer::Brief);
+            self.start_location_load(
+                la,
+                lo,
+                None,
+                Some(stop_name),
+                Some("Trip Stop".to_string()),
+            );
+        }
+        if let Some(ev) = actions.export_ics_shoot {
+            match export_shoot_ics_to_downloads(&ev) {
+                Ok(path) => {
+                    let fname = path
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or("shoot.ics");
+                    let msg = format!("Calendar (.ics) saved: {}", fname);
+                    self.hud.ics_export_status = Some(msg.clone());
+                    self.hud.field_card_status = Some(msg);
+                }
+                Err(e) => {
+                    let msg = format!("Calendar export err: {}", e);
+                    self.hud.ics_export_status = Some(msg.clone());
+                    self.hud.field_card_status = Some(msg);
+                }
+            }
         }
         if actions.request_astro_calendar {
             self.start_astro_calendar();
@@ -5437,7 +5632,8 @@ impl eframe::App for PhotoPlannerApp {
             || self.hunt_loading
             || self.astro_loading
             || self.webcams_loading
-            || self.offline_pack_saving;
+            || self.offline_pack_saving
+            || self.trip_scanning;
 
         let now_sched = Instant::now();
         let loading_overlay_visible = self.load_tracker.is_visible_at(now_sched);
