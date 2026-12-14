@@ -34,36 +34,84 @@ const EFFECTIVE_EARTH_RADIUS_M: f32 = 6_371_000.0 / (1.0 - 0.13);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum GoesSatellite {
-    /// Operational GOES-West (`137.2° W`, covers Pacific + Western US, `lon < -104°`)
+    /// Operational GOES-West CONUS (`137.2° W`, covers Pacific + Western US, `lon < -104°`)
     Goes18West,
-    /// Operational GOES-East (`75.2° W`, covers Central + Eastern US + Atlantic, `lon >= -104°`)
+    /// Operational GOES-East CONUS (`75.2° W`, covers Central + Eastern US + Atlantic, `lon >= -104°`)
     Goes19East,
+    /// Operational GOES-West Full-Disk (`137.2° W`, covers Alaska, Hawaii, Western Pacific, Central America)
+    Goes18FullDisk,
+    /// Operational GOES-East Full-Disk (`75.2° W`, covers Patagonia/Andes, South America, Canada, Caribbean, Atlantic)
+    Goes19FullDisk,
+    /// Global Geostationary 10.8 µm IR Mosaic (Meteosat Europe/Africa + Himawari-9 Asia/Oceania + GOES)
+    GlobalGeoIr,
 }
 
 impl GoesSatellite {
-    /// Selects the optimal CONUS GOES satellite, returning `None` outside CONUS coverage.
+    /// Selects the optimal geostationary satellite worldwide (`-65°..+65°` lat, all longitudes).
     pub fn for_location(lat: f64, lon: f64) -> Option<Self> {
-        if !(18.0..=56.0).contains(&lat) || !(-136.0..=-60.0).contains(&lon) {
+        if !(-65.0..=65.0).contains(&lat) {
             return None;
         }
-        if lon < -104.0 {
-            Some(Self::Goes18West)
-        } else {
-            Some(Self::Goes19East)
+        // 1. High-cadence 5-min CONUS sectors (18..56°N, -136..-60°W)
+        if (18.0..=56.0).contains(&lat) && (-136.0..=-60.0).contains(&lon) {
+            return if lon < -104.0 {
+                Some(Self::Goes18West)
+            } else {
+                Some(Self::Goes19East)
+            };
         }
+        // 2. NOAA GOES-18 / GOES-19 Full-Disk direct ABI L2 S3 sectors (10-min, 3D parallax!)
+        //    Use true great-circle angle from sub-satellite point (0°, subsat_lon) so mid-latitude
+        //    limb regions like New Zealand route cleanly to overhead Himawari-9 / GlobalGeoIr.
+        if (-62.0..=62.0).contains(&lat) && (lon <= -15.0 || lon >= 175.0) {
+            let lat_r = lat.to_radians();
+            let d_g18 = ((lon - (-137.2) + 540.0).rem_euclid(360.0) - 180.0).abs();
+            let d_g19 = ((lon - (-75.2) + 540.0).rem_euclid(360.0) - 180.0).abs();
+            let cos_g18 = lat_r.cos() * d_g18.to_radians().cos();
+            let cos_g19 = lat_r.cos() * d_g19.to_radians().cos();
+            // cos(60°) = 0.50 keeps satellite viewing angle crisp (< 60° nadir-to-limb)
+            if cos_g19 >= 0.45 && cos_g19 >= cos_g18 {
+                return Some(Self::Goes19FullDisk);
+            }
+            if cos_g18 >= 0.45 {
+                return Some(Self::Goes18FullDisk);
+            }
+        }
+        // 3. Europe, Africa (Masai Mara), Asia, Japan, Australia, New Zealand -> Global Geo IR mosaic
+        Some(Self::GlobalGeoIr)
     }
 
     pub fn short_name(self) -> &'static str {
         match self {
             Self::Goes18West => "GOES-18",
             Self::Goes19East => "GOES-19",
+            Self::Goes18FullDisk => "GOES-18 FD",
+            Self::Goes19FullDisk => "GOES-19 FD",
+            Self::GlobalGeoIr => "Global IR",
+        }
+    }
+
+    pub fn is_noaa_abi(self) -> bool {
+        matches!(
+            self,
+            Self::Goes18West | Self::Goes19East | Self::Goes18FullDisk | Self::Goes19FullDisk
+        )
+    }
+
+    pub fn abi_products(self) -> (&'static str, &'static str, &'static str) {
+        match self {
+            Self::Goes18FullDisk | Self::Goes19FullDisk => {
+                ("ABI-L2-ACHAF", "ABI-L2-ACTPF", "ABI-L2-CODF")
+            }
+            _ => ("ABI-L2-ACHAC", "ABI-L2-ACTPC", "ABI-L2-CODC"),
         }
     }
 
     pub fn iem_layer_prefix(self) -> &'static str {
         match self {
-            Self::Goes18West => "goes_west_conus",
-            Self::Goes19East => "goes_east_conus",
+            Self::Goes18West | Self::Goes18FullDisk => "goes_west_conus",
+            Self::Goes19East | Self::Goes19FullDisk => "goes_east_conus",
+            Self::GlobalGeoIr => "globalir",
         }
     }
 
@@ -71,20 +119,25 @@ impl GoesSatellite {
         match self {
             Self::Goes18West => "g18w",
             Self::Goes19East => "g19e",
+            Self::Goes18FullDisk => "g18f",
+            Self::Goes19FullDisk => "g19f",
+            Self::GlobalGeoIr => "ggeo",
         }
     }
 
     pub fn s3_bucket(self) -> &'static str {
         match self {
-            Self::Goes18West => "noaa-goes18",
-            Self::Goes19East => "noaa-goes19",
+            Self::Goes18West | Self::Goes18FullDisk => "noaa-goes18",
+            Self::Goes19East | Self::Goes19FullDisk => "noaa-goes19",
+            Self::GlobalGeoIr => "",
         }
     }
 
     pub fn subsat_lon_deg(self) -> f64 {
         match self {
-            Self::Goes18West => -137.2,
-            Self::Goes19East => -75.2,
+            Self::Goes18West | Self::Goes18FullDisk => -137.2,
+            Self::Goes19East | Self::Goes19FullDisk => -75.2,
+            Self::GlobalGeoIr => 0.0,
         }
     }
 }
@@ -993,8 +1046,20 @@ fn fetch_goes_abi_l2_field(
         }
     }
 
-    // Download ACHAC (Cloud Top Height, ~1.2 MB), ACTPC (Cloud Top Phase, ~0.8 MB),
-    // and daytime CODC (Optical Depth, ~1.5 MB) concurrently from public-domain NOAA S3!
+    if !sat.is_noaa_abi() {
+        return None;
+    }
+    let (prod_ht, prod_ph, prod_cod) = sat.abi_products();
+    let max_nc_bytes = if matches!(
+        sat,
+        GoesSatellite::Goes18FullDisk | GoesSatellite::Goes19FullDisk
+    ) {
+        28 * 1024 * 1024
+    } else {
+        12 * 1024 * 1024
+    };
+    // Download ACHA (Cloud Top Height), ACTP (Cloud Top Phase), and daytime COD (Optical Depth)
+    // concurrently from public-domain NOAA S3 (CONUS or Full-Disk)!
     let want_cod = sun_now_el > 5.0;
     let fetch_product = |product: &str, ds: &str| -> Option<(GoesAbiL2Grid, DateTime<Utc>)> {
         let (key, scan_dt) = find_latest_goes_s3_key(sat, product, now_utc)?;
@@ -1003,17 +1068,17 @@ fn fetch_goes_abi_l2_field(
         if resp.status() != 200 {
             return None;
         }
-        let bytes = crate::cache::read_bounded(resp.into_reader(), 12 * 1024 * 1024).ok()?;
+        let bytes = crate::cache::read_bounded(resp.into_reader(), max_nc_bytes).ok()?;
         let grid = GoesAbiL2Grid::from_nc_bytes(&bytes, ds, sat.subsat_lon_deg())?;
         Some((grid, scan_dt))
     };
 
     let (acha_opt, actp_opt, cod_opt) = std::thread::scope(|s| {
-        let h_ht = s.spawn(|| fetch_product("ABI-L2-ACHAC", "HT"));
-        let h_ph = s.spawn(|| fetch_product("ABI-L2-ACTPC", "Phase"));
+        let h_ht = s.spawn(|| fetch_product(prod_ht, "HT"));
+        let h_ph = s.spawn(|| fetch_product(prod_ph, "Phase"));
         let h_cod = s.spawn(|| {
             if want_cod {
-                fetch_product("ABI-L2-CODC", "COD")
+                fetch_product(prod_cod, "COD")
             } else {
                 None
             }
@@ -1795,7 +1860,116 @@ pub fn fetch_goes_nowcast(
         });
     }
 
-    // 2. Fallback: IEM GOES tiles (disabled in strict commercial mode unless explicitly opted in)
+    // 1b. Worldwide Geostationary 10.8 µm IR Mosaic (Meteosat Europe/Africa, Himawari-9 Asia/NZ,
+    //     and GOES Full-Disk fallback via UW-Madison SSEC RealEarth globalir) with 2-frame optical flow!
+    if sat == GoesSatellite::GlobalGeoIr
+        || matches!(
+            sat,
+            GoesSatellite::Goes18FullDisk | GoesSatellite::Goes19FullDisk
+        )
+    {
+        if let Some((field, scan_unix_secs, prev_opt, source_label)) = fetch_global_geo_ir_field(
+            lat,
+            lon,
+            target_elev_m,
+            surface_temp_c,
+            sun_now_el,
+            sounding,
+            cache_dir,
+        ) {
+            let scan_dt = DateTime::<Utc>::from_timestamp(scan_unix_secs, 0).unwrap_or(now_utc);
+            let scan_age_minutes = ((now_utc.timestamp() - scan_unix_secs).max(0) / 60) as u32;
+            let (mut east_ms, mut north_ms) = mid_w;
+            let mut used_optical_flow = false;
+            if let Some((dt_secs, prev_op)) = prev_opt {
+                if let Some((dx_cells, dy_cells, ncc)) =
+                    estimate_optical_flow_shift(&prev_op, &field.opacity, field.dim, 12)
+                {
+                    let km_per_cell = (2.0 * GOES_HALF_SPAN_KM) / (field.dim - 1) as f32;
+                    let sat_e_ms = (dx_cells * km_per_cell * 1000.0) / dt_secs as f32;
+                    let sat_n_ms = (dy_cells * km_per_cell * 1000.0) / dt_secs as f32;
+                    if sat_e_ms.hypot(sat_n_ms) <= 38.0 {
+                        let w_flow = ((ncc - 0.50) * 1.8).clamp(0.30, 0.72);
+                        east_ms = east_ms * (1.0 - w_flow) + sat_e_ms * w_flow;
+                        north_ms = north_ms * (1.0 - w_flow) + sat_n_ms * w_flow;
+                        used_optical_flow = true;
+                    }
+                }
+            }
+            let spd_ms = east_ms.hypot(north_ms);
+            let to_deg = east_ms.atan2(north_ms).to_degrees().rem_euclid(360.0);
+            let motion = GoesMotionVector {
+                east_ms,
+                north_ms,
+                speed_mph: spd_ms * 2.23694,
+                direction_from_deg: (to_deg + 180.0).rem_euclid(360.0),
+                used_optical_flow,
+                low_wind_ms: Some(low_w),
+                mid_wind_ms: Some((east_ms, north_ms)),
+                high_wind_ms: Some(high_w),
+            };
+            let proj_now = project_corridor_and_edge(
+                &field,
+                lat,
+                lon,
+                target_elev_m,
+                solar_azimuth_deg,
+                solar_elevation_deg,
+                motion,
+                0.0,
+                GoesSatellite::GlobalGeoIr,
+                scan_age_minutes,
+            );
+            let eff_lead = (valid_utc.timestamp() - scan_unix_secs) as f32 / 3600.0;
+            let proj_adv = project_corridor_and_edge(
+                &field,
+                lat,
+                lon,
+                target_elev_m,
+                solar_azimuth_deg,
+                solar_elevation_deg,
+                motion,
+                eff_lead.clamp(-1.0, 4.5),
+                GoesSatellite::GlobalGeoIr,
+                scan_age_minutes,
+            );
+            let domain_decay = (0.35 + 0.65 * proj_adv.in_domain_fraction).clamp(0.25, 1.0);
+            // Hourly mosaic carries a slightly softer max weight (0.68) than 5-min ABI L2 (0.80)
+            let fusion_weight =
+                (satellite_fusion_weight(eff_lead) * 0.85 * domain_decay).clamp(0.0, 0.68);
+            let radar_rgba = build_radar_rgba(&field);
+            return Some(GoesNowcastReport {
+                satellite: GoesSatellite::GlobalGeoIr,
+                scan_utc_iso: scan_dt.format("%Y-%m-%dT%H:%MZ").to_string(),
+                scan_unix_secs,
+                scan_age_minutes,
+                origin_lat: lat,
+                origin_lon: lon,
+                solar_azimuth_deg,
+                solar_elevation_deg,
+                overhead_low_pct: proj_adv.overhead_low_pct,
+                overhead_mid_pct: proj_adv.overhead_mid_pct,
+                overhead_high_pct: proj_adv.overhead_high_pct,
+                corridor_now: proj_now.samples,
+                corridor_advected: proj_adv.samples,
+                gate_transmittance_pct: proj_adv.gate_trans_pct,
+                cloud_edge_distance_km: proj_adv.edge_dist_km,
+                clearing_approaching: proj_adv.clearing_approaching,
+                edge_eta_minutes: proj_adv.edge_eta_min,
+                motion,
+                lead_hours: eff_lead,
+                fusion_weight,
+                summary_line: proj_adv.summary_line,
+                data_source: source_label,
+                radar_rgba,
+                radar_dim: field.dim as u32,
+                decoded_field: Some(field),
+            });
+        }
+        return None;
+    }
+
+    // 2. Fallback: IEM GOES CONUS tiles (disabled in strict commercial mode unless explicitly opted in)
     if crate::cache::is_commercial_mode()
         && !std::env::var("PHOTOPLANNER_ALLOW_IEM_GOES")
             .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true"))
@@ -2065,9 +2239,284 @@ pub fn fetch_goes_nowcast(
     })
 }
 
+/// Parses a UW-Madison SSEC RealEarth timestamp like `"20261214.030000"` into UTC.
+fn parse_realearth_ts(ts: &str) -> Option<DateTime<Utc>> {
+    let (dpart, tpart) = ts.split_once('.')?;
+    if dpart.len() != 8 || tpart.len() != 6 {
+        return None;
+    }
+    let y: i32 = dpart[0..4].parse().ok()?;
+    let m: u32 = dpart[4..6].parse().ok()?;
+    let d: u32 = dpart[6..8].parse().ok()?;
+    let hh: u32 = tpart[0..2].parse().ok()?;
+    let mm: u32 = tpart[2..4].parse().ok()?;
+    let ss: u32 = tpart[4..6].parse().ok()?;
+    let nd = chrono::NaiveDate::from_ymd_opt(y, m, d)?;
+    let nt = chrono::NaiveTime::from_hms_opt(hh, mm, ss)?;
+    Some(DateTime::<Utc>::from_naive_utc_and_offset(
+        chrono::NaiveDateTime::new(nd, nt),
+        Utc,
+    ))
+}
+
+fn global_geo_ir_source_label(lon: f64) -> String {
+    if (-25.0..=68.0).contains(&lon) {
+        "Global Geo IR (Meteosat / SSEC)".to_string()
+    } else if (80.0..=178.0).contains(&lon) {
+        "Global Geo IR (Himawari-9 / SSEC)".to_string()
+    } else {
+        "Global Geo IR (SSEC Mosaic)".to_string()
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct CachedRealEarthTimes {
+    times: Vec<String>,
+}
+
+/// Fetches global 4 km geostationary 10.8 µm IR mosaic tiles (`z=5`, Meteosat + Himawari-9 + GOES)
+/// from UW-Madison SSEC RealEarth for both the newest scan and the preceding scan (for 2-frame
+/// satellite optical flow anywhere on Earth between -65° and +65° latitude!).
+fn fetch_global_geo_ir_field(
+    lat: f64,
+    lon: f64,
+    target_elev_m: f32,
+    surface_temp_c: f32,
+    sun_now_el: f32,
+    sounding: &[TroposphericLevel],
+    cache_dir: &Path,
+) -> Option<(GoesDecodedField, i64, Option<(i64, Vec<f32>)>, String)> {
+    const GLOBAL_IR_ZOOM: u32 = 5;
+
+    // 1. Fetch & cache available globalir scan timestamps (15-min TTL)
+    let times = if let Some(cached) =
+        crate::cache::get_json::<CachedRealEarthTimes>(cache_dir, "realearth_globalir_times_v1", 900)
+    {
+        cached.times
+    } else {
+        let resp = crate::cache::http_client_bulk()
+            .get("https://realearth.ssec.wisc.edu/api/times?products=globalir")
+            .call()
+            .ok()?;
+        if resp.status() != 200 {
+            return None;
+        }
+        let body = crate::cache::read_bounded(resp.into_reader(), 512 * 1024).ok()?;
+        let val: serde_json::Value = serde_json::from_slice(&body).ok()?;
+        let arr = val.get("globalir")?.as_array()?;
+        let parsed: Vec<String> = arr
+            .iter()
+            .filter_map(|v| v.as_str().map(|s| s.to_string()))
+            .collect();
+        if parsed.is_empty() {
+            return None;
+        }
+        let _ = crate::cache::put_json(
+            cache_dir,
+            "realearth_globalir_times_v1",
+            &CachedRealEarthTimes {
+                times: parsed.clone(),
+            },
+        );
+        parsed
+    };
+
+    let latest_ts = times.last()?.clone();
+    let latest_dt = parse_realearth_ts(&latest_ts)?;
+    let scan_unix_secs = latest_dt.timestamp();
+    // Reject stale mosaic frames older than 4 hours
+    if (Utc::now().timestamp() - scan_unix_secs).abs() > 4 * 3600 {
+        return None;
+    }
+    let prev_ts_opt = if times.len() >= 2 {
+        let p = &times[times.len() - 2];
+        parse_realearth_ts(p).and_then(|pdt| {
+            let dt = scan_unix_secs - pdt.timestamp();
+            if (900..=7200).contains(&dt) {
+                Some((p.clone(), dt))
+            } else {
+                None
+            }
+        })
+    } else {
+        None
+    };
+
+    // 2. Determine z=5 Web Mercator tiles covering ±180 km box (usually 1-2 tiles)
+    let (lat_min, lon_min) = offset_km_to_latlon(
+        lat,
+        lon,
+        -(GOES_HALF_SPAN_KM as f64),
+        -(GOES_HALF_SPAN_KM as f64),
+    );
+    let (lat_max, lon_max) =
+        offset_km_to_latlon(lat, lon, GOES_HALF_SPAN_KM as f64, GOES_HALF_SPAN_KM as f64);
+    let (tx0, ty0, _, _) = latlon_to_mercator_tile_px(lat_max, lon_min, GLOBAL_IR_ZOOM);
+    let (tx1, ty1, _, _) = latlon_to_mercator_tile_px(lat_min, lon_max, GLOBAL_IR_ZOOM);
+    let mut tiles_needed = Vec::new();
+    for ty in ty0..=ty1 {
+        for tx in tx0..=tx1 {
+            tiles_needed.push((tx, ty));
+        }
+    }
+    if tiles_needed.is_empty() || tiles_needed.len() > 4 {
+        return None;
+    }
+
+    let fetch_tile = |ts: &str, tx: u32, ty: u32| -> Option<RgbaImage> {
+        let (dp, tp) = ts.split_once('.')?;
+        let dir = cache_dir.join("goes_tiles");
+        let _ = fs::create_dir_all(&dir);
+        let path = dir.join(format!("globalir_{}_{}_z{}_{}_{}.png", dp, tp, GLOBAL_IR_ZOOM, tx, ty));
+        if let Ok(bytes) = fs::read(&path) {
+            if let Ok(im) = image::load_from_memory(&bytes) {
+                return Some(im.to_rgba8());
+            }
+        }
+        let url = format!(
+            "https://realearth.ssec.wisc.edu/tiles/globalir/{}/{}/{}/{}/{}.png",
+            dp, tp, GLOBAL_IR_ZOOM, tx, ty
+        );
+        let resp = crate::cache::http_client_bulk().get(&url).call().ok()?;
+        if resp.status() != 200 {
+            return None;
+        }
+        let bytes = crate::cache::read_bounded(resp.into_reader(), 1024 * 1024).ok()?;
+        let _ = fs::write(&path, &bytes);
+        image::load_from_memory(&bytes).ok().map(|im| im.to_rgba8())
+    };
+
+    let prev_ts_str = prev_ts_opt.as_ref().map(|(s, _)| s.clone());
+    let (curr_map, prev_map) = std::thread::scope(|s| {
+        let mut curr_h = Vec::new();
+        let mut prev_h = Vec::new();
+        for &(tx, ty) in &tiles_needed {
+            let lt = latest_ts.clone();
+            curr_h.push(s.spawn(move || ((tx, ty), fetch_tile(&lt, tx, ty))));
+            if let Some(ref pt) = prev_ts_str {
+                let ptc = pt.clone();
+                prev_h.push(s.spawn(move || ((tx, ty), fetch_tile(&ptc, tx, ty))));
+            }
+        }
+        let mut cm = HashMap::new();
+        for h in curr_h {
+            if let Ok((k, Some(im))) = h.join() {
+                cm.insert(k, im);
+            }
+        }
+        let mut pm = HashMap::new();
+        for h in prev_h {
+            if let Ok((k, Some(im))) = h.join() {
+                pm.insert(k, im);
+            }
+        }
+        (cm, pm)
+    });
+
+    if curr_map.is_empty() {
+        return None;
+    }
+
+    let sample_tile = |map: &HashMap<(u32, u32), RgbaImage>, la: f64, lo: f64| -> Option<[u8; 3]> {
+        let (tx, ty, px, py) = latlon_to_mercator_tile_px(la, lo, GLOBAL_IR_ZOOM);
+        let im = map.get(&(tx, ty))?;
+        let p = im.get_pixel(px.min(im.width() - 1), py.min(im.height() - 1));
+        if p[3] < 16 {
+            return None;
+        }
+        Some([p[0], p[1], p[2]])
+    };
+
+    let dim = GOES_GRID_DIM;
+    let mut field = GoesDecodedField {
+        dim,
+        half_span_km: GOES_HALF_SPAN_KM,
+        low: vec![0.0; dim * dim],
+        mid: vec![0.0; dim * dim],
+        high: vec![0.0; dim * dim],
+        opacity: vec![0.0; dim * dim],
+        temp_c: vec![surface_temp_c; dim * dim],
+        alt_m: vec![0.0; dim * dim],
+        is_direct_abi_l2: false,
+        raw_ch07_temp_c: vec![f32::NAN; dim * dim],
+        raw_ch02_luma: vec![f32::NAN; dim * dim],
+        scan_sun_el_deg: sun_now_el,
+    };
+    let mut prev_op = if prev_map.is_empty() {
+        Vec::new()
+    } else {
+        vec![0.0_f32; dim * dim]
+    };
+
+    for row in 0..dim {
+        let north_km =
+            GOES_HALF_SPAN_KM as f64 * (1.0 - 2.0 * (row as f64 / (dim - 1) as f64));
+        for col in 0..dim {
+            let east_km =
+                GOES_HALF_SPAN_KM as f64 * (-1.0 + 2.0 * (col as f64 / (dim - 1) as f64));
+            let (gla, glo) = offset_km_to_latlon(lat, lon, east_km, north_km);
+            let idx = row * dim + col;
+            if let Some(rgb) = sample_tile(&curr_map, gla, glo) {
+                let (l, m, h, op, t13, alt_m) = classify_goes_pixel(
+                    rgb,
+                    None,
+                    None,
+                    sun_now_el,
+                    surface_temp_c,
+                    target_elev_m,
+                    sounding,
+                );
+                field.low[idx] = l;
+                field.mid[idx] = m;
+                field.high[idx] = h;
+                field.opacity[idx] = op;
+                field.temp_c[idx] = t13;
+                field.alt_m[idx] = alt_m;
+            }
+            if !prev_op.is_empty() {
+                if let Some(rgb_p) = sample_tile(&prev_map, gla, glo) {
+                    let (_, _, _, op_p, _, _) = classify_goes_pixel(
+                        rgb_p,
+                        None,
+                        None,
+                        sun_now_el,
+                        surface_temp_c,
+                        target_elev_m,
+                        sounding,
+                    );
+                    prev_op[idx] = op_p;
+                }
+            }
+        }
+    }
+
+    let prev_opt = match (prev_ts_opt, prev_op.is_empty()) {
+        (Some((_, dt)), false) => Some((dt, prev_op)),
+        _ => None,
+    };
+    Some((field, scan_unix_secs, prev_opt, global_geo_ir_source_label(lon)))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_global_satellite_selection_and_realearth_timestamp_parse() {
+        assert_eq!(GoesSatellite::for_location(37.7456, -119.5383), Some(GoesSatellite::Goes18West));
+        assert_eq!(GoesSatellite::for_location(40.7128, -74.0060), Some(GoesSatellite::Goes19East));
+        assert_eq!(GoesSatellite::for_location(-50.9423, -73.4068), Some(GoesSatellite::Goes19FullDisk));
+        assert_eq!(GoesSatellite::for_location(20.7097, -156.2533), Some(GoesSatellite::Goes18FullDisk));
+        assert_eq!(GoesSatellite::for_location(-1.4061, 35.1019), Some(GoesSatellite::GlobalGeoIr));
+        assert_eq!(GoesSatellite::for_location(46.6003, 11.7244), Some(GoesSatellite::GlobalGeoIr));
+        assert_eq!(GoesSatellite::for_location(-45.0312, 168.6626), Some(GoesSatellite::GlobalGeoIr));
+        assert_eq!(GoesSatellite::for_location(78.22, 15.65), None);
+
+        let dt = parse_realearth_ts("20261214.030000").expect("valid realearth ts");
+        assert_eq!(dt.format("%Y-%m-%dT%H:%M:%S").to_string(), "2026-12-14T03:00:00");
+        assert!(global_geo_ir_source_label(35.1).contains("Meteosat"));
+        assert!(global_geo_ir_source_label(138.7).contains("Himawari-9"));
+    }
 
     #[test]
     fn test_channel_ir_and_fog_classification() {
