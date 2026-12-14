@@ -579,6 +579,61 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         color = mix(color, ocean_col, is_ocean);
     }
 
+    // 6b. Inland Alpine Lake, Tarn & River Basin Specular Reflections (Jenny Lake, Tenaya, Tahoe, Mirror Lake!)
+    // Detects dead-flat water surfaces from DEM slope (<2.2 deg) + cool water spectral signature in NAIP/Ortho
+    // and adds calm wind-damped Fresnel alpenglow, golden sun shimmer, and night starlight/Moonlight reflections!
+    if (is_ocean < 0.45 && has_img > 0.5 && style < 1.5 && slope_deg < 2.6 && snow_mask < 0.35) {
+        let sat_sum = sat_srgb.r + sat_srgb.g + sat_srgb.b;
+        let blue_dom = sat_srgb.b - max(sat_srgb.r * 1.07, sat_srgb.g * 0.98);
+        let flat_w = 1.0 - smoothstep(0.65, 2.4, slope_deg);
+        let hue_w = smoothstep(0.015, 0.075, blue_dom)
+            * smoothstep(0.06, 0.14, sat_srgb.b)
+            * (1.0 - smoothstep(0.85, 1.25, sat_sum));
+        let is_lake = clamp(flat_w * hue_w * (1.0 - is_ocean * 2.0), 0.0, 1.0);
+        if (is_lake > 0.02) {
+            let wt = u.camera_pos.w;
+            let wp = in.world_pos.xz;
+            let wind_calm = clamp(length(u.wind_storm.xy) * 0.055, 0.12, 1.15);
+            let p_l1 = wp * 0.035 + vec2<f32>(wt * 0.12, -wt * 0.08);
+            let p_l2 = mat2x2<f32>(0.8, -0.6, 0.6, 0.8) * (wp * 0.095) + vec2<f32>(-wt * 0.18, wt * 0.14);
+            let e_l = 0.20;
+            let ldx = ((noise2(p_l1 + vec2<f32>(e_l, 0.0)) - noise2(p_l1)) * 0.14
+                + (noise2(p_l2 + vec2<f32>(e_l, 0.0)) - noise2(p_l2)) * 0.09) * wind_calm;
+            let ldz = ((noise2(p_l1 + vec2<f32>(0.0, e_l)) - noise2(p_l1)) * 0.14
+                + (noise2(p_l2 + vec2<f32>(0.0, e_l)) - noise2(p_l2)) * 0.09) * wind_calm;
+            let lake_n = normalize(vec3<f32>(ldx, 1.0, ldz));
+            let l_ndotv = max(dot(lake_n, view_dir), 0.0);
+            let l_fresnel = 0.04 + 0.96 * pow(1.0 - l_ndotv, 5.0);
+            let l_refl = reflect(-view_dir, lake_n);
+            let l_sun_az = clamp(dot(normalize(l_refl.xz + vec2<f32>(1e-5)), normalize(sun_dir.xz + vec2<f32>(1e-5))) * 0.5 + 0.5, 0.0, 1.0);
+            let l_fire = max(u.wind_storm.w, u.sky_fire_color.w);
+            let l_warm_sky = mix(
+                mix(vec3<f32>(0.96, 0.54, 0.24), vec3<f32>(1.00, 0.36, 0.20), l_fire * 0.72),
+                peak_fire_rgb * 1.12,
+                clamp(u.sky_fire_color.w * 0.58, 0.0, 0.58),
+            );
+            let l_sky_clear = mix(vec3<f32>(0.10, 0.22, 0.46), l_warm_sky, warm_beam_fac * (0.28 + 0.72 * pow(l_sun_az, 1.5)));
+            let l_sky_storm = vec3<f32>(0.14, 0.17, 0.22);
+            var l_sky = mix(l_sky_clear, l_sky_storm, overcast_scatter * 0.90) * (0.14 + 0.86 * day_fac);
+            // Night starlight & Moonlight mirror shimmer on alpine lakes!
+            if (night_f > 0.01) {
+                let moon_v = normalize(u.moon_dir.xyz + vec3<f32>(0.0, 1e-6, 0.0));
+                let mh = normalize(moon_v + view_dir);
+                let moon_glint = pow(max(dot(lake_n, mh), 0.0), 180.0)
+                    * smoothstep(0.0, 0.15, moon_v.y)
+                    * clamp(u.moon_dir.w, 0.0, 1.0)
+                    * (1.0 - overcast_scatter * 0.85);
+                l_sky += (vec3<f32>(0.018, 0.028, 0.056) + vec3<f32>(0.55, 0.68, 0.90) * moon_glint * 2.2) * night_f;
+            }
+            let l_ndoth = max(dot(lake_n, half_vec), 0.0);
+            let l_spec = (pow(l_ndoth, 420.0) * 6.0 + pow(l_ndoth, 42.0) * 0.36)
+                * sun_color_base * beam_tint * direct_vis * collimated_beam * day_fac;
+            let lake_deep = vec3<f32>(0.010, 0.032, 0.058) * (0.20 + 0.80 * day_fac) * (0.55 + 0.45 * direct_vis);
+            let lake_col = mix(lake_deep, l_sky, clamp(0.18 + 0.80 * l_fresnel, 0.0, 0.96)) + l_spec;
+            color = mix(color, lake_col, is_lake * 0.88);
+        }
+    }
+
     // 7. Optional Crisp Engraved Topographic Contours (Topo mode)
     if (style > 0.5 && style < 1.5 && is_ocean < 0.5) {
         let fw = max(fwidth(z), 0.8);
@@ -587,44 +642,123 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         color = mix(color, vec3<f32>(0.92, 0.84, 0.64), c40 * 0.22 + c200 * 0.48);
     }
 
-    // 8. Valley-Hugging Marine Fog / Inversion Sea (billowing LCL wave-tops + golden ridge-breakout rim!)
+    // 8. 6-Step Raymarched Inversion-Coupled Valley Fog / Cloud Sea (billowing LCL wave-tops + backlit golden rim!)
+    // Marches along camera->terrain so sightlines skimming across fog-filled basins genuinely see cloud sea
+    // pooled below the RAOB/NWP inversion height while peaks above `fog_top_m` rise crisply into open sun!
+    let ray_dir = normalize(in.world_pos - u.camera_pos.xyz);
+    let cos_sun_h = max(dot(ray_dir, sun_dir), 0.0);
     let fog_dens = u.fog_params.z;
     if (fog_dens > 0.02) {
         let fog_base = u.fog_params.x;
         let fog_top = u.fog_params.y;
         let fog_drift = vec2<f32>(u.wind_storm.x, -u.wind_storm.y) * (u.camera_pos.w * 0.015);
-        let billow_macro = fbm3(in.world_pos.xz * 0.00028 + fog_drift);
-        let billow_fine = fbm3(in.world_pos.xz * 0.00088 - fog_drift * 1.4);
-        let fog_top_wavy = fog_top + (billow_macro - 0.5) * 140.0 + (billow_fine - 0.5) * 48.0;
-        let in_fog = smoothstep(fog_top_wavy + 65.0, fog_top_wavy - 75.0, z)
-            * smoothstep(fog_base - 180.0, fog_base + 35.0, z);
-        // Slant optical depth thickens across broad valleys while keeping emergent ridges crisp
-        let depth_below_top = max(fog_top_wavy - z, 0.0);
-        let slant_od = 1.0 - exp(-depth_below_top * (0.0042 + fog_dens * 0.0068) * (0.65 + 0.35 * cam_dist / 6000.0));
-        let fog_wisp = 0.70 + 0.30 * billow_fine;
-        let fog_amt = clamp(in_fog * max(fog_dens * fog_wisp * 0.86, slant_od * fog_dens * 0.94), 0.0, 0.94);
+        let max_f_dist = min(cam_dist, 18000.0);
+        let step_f = max_f_dist / 6.0;
+        var tau_fog = 0.0;
+        var crest_acc = 0.0;
+        var w_acc = 0.0001;
+        for (var fi = 0; fi < 6; fi = fi + 1) {
+            let tf = (f32(fi) + 0.55) * step_f;
+            let fp = u.camera_pos.xyz + ray_dir * tf;
+            let b_macro = fbm3(fp.xz * 0.00028 + fog_drift);
+            let b_fine = noise2(fp.xz * 0.00095 - fog_drift * 1.4);
+            let top_wavy = fog_top + (b_macro - 0.5) * 135.0 + (b_fine - 0.5) * 42.0;
+            let in_layer = smoothstep(top_wavy + 70.0, top_wavy - 65.0, fp.y)
+                * smoothstep(fog_base - 180.0, fog_base + 30.0, fp.y);
+            let local_d = in_layer * fog_dens * (0.68 + 0.32 * b_fine);
+            let seg_od = local_d * step_f * (0.00028 + fog_dens * 0.00046);
+            tau_fog += seg_od;
+            let near_crest = smoothstep(top_wavy - 150.0, top_wavy + 20.0, fp.y);
+            crest_acc += seg_od * (near_crest * 0.78 + b_macro * 0.22);
+            w_acc += seg_od;
+        }
+        // Preserve endpoint ground-immersion guarantee for low valleys right inside the inversion lid
+        let end_macro = fbm3(in.world_pos.xz * 0.00028 + fog_drift);
+        let end_top = fog_top + (end_macro - 0.5) * 135.0;
+        let end_immersed = smoothstep(end_top + 55.0, end_top - 70.0, z)
+            * smoothstep(fog_base - 180.0, fog_base + 30.0, z)
+            * fog_dens * 0.78;
+        let fog_amt = clamp(max(1.0 - exp(-tau_fog), end_immersed), 0.0, 0.94);
 
-        // Sun-lit golden/crimson cloud-top crest right near the LCL inversion ceiling vs cool misty valley core!
-        let top_crest = smoothstep(fog_top_wavy - 140.0, fog_top_wavy + 10.0, z);
-        let valley_cool = vec3<f32>(0.15, 0.20, 0.28) * (0.22 + 0.78 * day_fac);
+        let avg_crest = clamp(crest_acc / w_acc, 0.0, 1.0);
+        let fwd_silver = pow(cos_sun_h, 4.0) * collimated_beam * (0.28 + 0.52 * golden);
+        let valley_cool = vec3<f32>(0.15, 0.20, 0.29) * (0.20 + 0.80 * day_fac);
         let crest_warm = mix(
-            vec3<f32>(0.90, 0.56, 0.32),
-            peak_fire_rgb * 0.95,
-            clamp(u.sky_fire_color.w * 0.55, 0.0, 0.55),
+            vec3<f32>(0.92, 0.58, 0.34),
+            peak_fire_rgb * 1.02,
+            clamp(u.sky_fire_color.w * 0.58, 0.0, 0.58),
         );
         let lit_top = mix(
-            vec3<f32>(0.42, 0.48, 0.56) * (0.25 + 0.75 * day_fac),
-            crest_warm,
-            warm_beam_fac * (0.55 + 0.45 * top_crest) * (0.35 + 0.65 * terrain_shadow),
+            vec3<f32>(0.44, 0.50, 0.58) * (0.24 + 0.76 * day_fac),
+            crest_warm + vec3<f32>(1.0, 0.82, 0.55) * fwd_silver * 0.45,
+            warm_beam_fac * (0.50 + 0.50 * avg_crest) * (0.38 + 0.62 * terrain_shadow),
         );
-        let fog_col = mix(valley_cool, lit_top, clamp(top_crest * 0.75 + billow_macro * 0.25, 0.0, 1.0));
+        let fog_col = mix(valley_cool, lit_top, clamp(avg_crest * 0.82 + 0.14, 0.0, 1.0));
         color = mix(color, fog_col, fog_amt);
     }
 
-    // 9. Physically-Coupled Layered Rayleigh/Mie Aerial Perspective (exact exponential height integral!)
-    let ray_dir = normalize(in.world_pos - u.camera_pos.xyz);
-    let sun_az_align = clamp(dot(normalize(ray_dir.xz + vec2<f32>(1e-5)), normalize(sun_dir.xz + vec2<f32>(1e-5))) * 0.5 + 0.5, 0.0, 1.0);
+    // 9a. 3D Raymarched Volumetric God Rays / Crepuscular Light Shafts!
+    // Jittered 12-step raymarch sampling the GPU terrain shadow map + live advected satellite cloud mask
+    // so shafts of warm light physically stream through mountain passes and breaks in storm decks!
     let aod = u.fog_params.w;
+    if (style < 2.5 && sun_el > -1.5 && sun_el < 32.0 && collimated_beam > 0.08 && cam_dist > 120.0) {
+        let g_mie = 0.72;
+        let g2 = g_mie * g_mie;
+        let cos_r = dot(ray_dir, sun_dir);
+        let hg_phase = (1.0 - g2) / (4.0 * 3.14159265 * pow(max(1.0 + g2 - 2.0 * g_mie * cos_r, 0.08), 1.5));
+        let phase_w = clamp(hg_phase * 0.42 + 0.14, 0.0, 1.65);
+
+        let ray_max = min(cam_dist, 13500.0);
+        let dt = ray_max / 12.0;
+        let ign = fract(52.9829189 * fract(dot(in.clip_pos.xy, vec2<f32>(0.06711056, 0.00583715))));
+        let span_m = u.terrain_params.x;
+        let half_m = span_m * 0.5;
+        var shaft_acc = 0.0;
+        for (var s = 0; s < 12; s = s + 1) {
+            let t_s = (f32(s) + ign) * dt;
+            let sp = u.camera_pos.xyz + ray_dir * t_s;
+            let p_uv = vec2<f32>((sp.x + half_m) / span_m, (-sp.z + half_m) / span_m);
+            if (p_uv.x > 0.01 && p_uv.x < 0.99 && p_uv.y > 0.01 && p_uv.y < 0.99) {
+                // Lit air check: sample terrain shadow map + verify ray point sits cleanly above ridge shadow
+                let ground_h = sample_height_m(p_uv);
+                let sh_ground = textureSampleLevel(t_shadow, s_linear, p_uv, 0.0).r;
+                let air_clear = smoothstep(ground_h + 15.0, ground_h + 260.0, sp.y);
+                var lit_air = max(sh_ground, air_clear * 0.85);
+                // Carve genuine crepuscular sunbeams through gaps in the live advected satellite cloud mask!
+                if (u.sat_params.z > 1000.0 && sun_dir.y > 0.03) {
+                    let sat_h_r = max(u.cloud_params.x, sp.y + 400.0);
+                    let t_c = clamp((sat_h_r - sp.y) / max(sun_dir.y, 0.10), 60.0, 22000.0);
+                    let hp = sp + sun_dir * t_c;
+                    let hs = u.sat_params.z;
+                    let suv_r = vec2<f32>(((hp.x - u.sat_params.x) + hs) / (2.0 * hs), (hs - (-hp.z - u.sat_params.y)) / (2.0 * hs));
+                    if (suv_r.x > 0.01 && suv_r.x < 0.99 && suv_r.y > 0.01 && suv_r.y < 0.99) {
+                        let sc_r = textureSampleLevel(t_sat_cloud, s_linear, suv_r, 0.0);
+                        let od_r = sc_r.r * 1.25 + sc_r.g * 0.95 + sc_r.b * 0.25;
+                        lit_air *= clamp(exp(-od_r * 1.55), 0.10, 1.0);
+                    }
+                }
+                // Denser scattering closer to valley mist / lower troposphere
+                let alt_dens = exp(-max(sp.y - min_z, 0.0) / 2100.0);
+                shaft_acc += lit_air * alt_dens;
+            }
+        }
+        let shaft_avg = shaft_acc / 12.0;
+        // Boost crepuscular shafts subtly during Clearing Storm (arch 1), Diffusion (arch 2), or dusty/misty golden hour
+        let arch_boost = select(1.0, 1.55, arch_id == 1 || arch_id == 2);
+        let scatter_media = clamp(0.18 + aod * 1.65 + fog_dens * 0.65 + u.weather_b.x * 0.30, 0.15, 1.45);
+        let dist_fac = smoothstep(350.0, 5200.0, ray_max);
+        let shaft_energy = shaft_avg * phase_w * scatter_media * arch_boost * dist_fac
+            * collimated_beam * (0.35 + 0.65 * golden) * day_fac * 0.26;
+        let shaft_col = mix(
+            mix(vec3<f32>(1.00, 0.90, 0.74), vec3<f32>(1.00, 0.56, 0.24), warm_beam_fac * 0.85),
+            peak_fire_rgb * 1.15,
+            clamp(u.sky_fire_color.w * 0.45, 0.0, 0.45),
+        );
+        color += shaft_col * beam_tint * clamp(shaft_energy, 0.0, 0.55);
+    }
+
+    // 9. Physically-Coupled Layered Rayleigh/Mie Aerial Perspective (exact exponential height integral!)
+    let sun_az_align = clamp(dot(normalize(ray_dir.xz + vec2<f32>(1e-5)), normalize(sun_dir.xz + vec2<f32>(1e-5))) * 0.5 + 0.5, 0.0, 1.0);
     let h_ovc = mix(overcast_scatter, sky_overcast, ocean_edge_match);
     let h_warm = mix(warm_beam_fac, sky_warm_fac, ocean_edge_match);
     let h_coll = mix(collimated_beam, sky_collimated, ocean_edge_match);
@@ -641,7 +775,6 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let horiz_cool = vec3<f32>(0.34, 0.48, 0.72);
     let horiz_warm_base_h = mix(vec3<f32>(0.96, 0.52, 0.22), vec3<f32>(1.00, 0.36, 0.18), max(u.wind_storm.w, u.sky_fire_color.w) * 0.7);
     let horiz_warm = mix(horiz_warm_base_h, peak_fire_rgb * 1.05, clamp(u.sky_fire_color.w * 0.52, 0.0, 0.52));
-    let cos_sun_h = max(dot(ray_dir, sun_dir), 0.0);
     let mie_wide_h = pow(cos_sun_h, 6.0) * (0.24 + 0.52 * h_gold) * h_coll;
     let sun_col_h = mix(vec3<f32>(1.0, 0.95, 0.85), vec3<f32>(1.0, 0.56, 0.18), h_warm * 0.88);
     let horiz_clear = (mix(horiz_cool, horiz_warm, h_warm * (0.28 + 0.72 * pow(sun_az_align, 1.6))) + sun_col_h * mie_wide_h * 0.55) * (0.14 + 0.86 * h_day);
