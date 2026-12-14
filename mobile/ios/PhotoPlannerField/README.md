@@ -1,19 +1,40 @@
-# PhotoPlanner Field Companion (iOS SwiftUI + Offline PWA)
+# PhotoPlanner Field — Native iOS App (iOS 17+ / SwiftUI)
 
-Two zero-friction ways to take your Mac Desktop `TripStop`s, `SavedShot`s, 7-day light matrix, 3D vantages, and live sun compass into the field (even with zero cell signal):
+A rich native iPhone field companion paired with PhotoPlanner Mac Desktop & `photoplanner-server` (`pp-api`), designed to work both synced over Wi-Fi / Tailscale and **100% offline in zero-signal backcountry**.
 
-## Option A: Instant Offline-First iPhone PWA (Zero Xcode Required)
-1. Start the Rust Edge API on your Mac:
+## What's Included
+
+- **Field Brief (`BriefTabView.swift`)**:
+  - Hero Light Verdict ring (`0–100`), 7-Archetype probability bars, `p10–p50–p90` ensemble range bar, bimodal regime split callouts, and 3-factor `Why This Score` + per-model NWP votes + 3D Wind × Terrain orographic physics.
+  - **Live Departure Countdown**: Tracks next 3D terrain first-light / raking-peak / ridge-cutoff moment minus your configurable trailhead buffer, with 1-tap local iOS reminder (`UNUserNotificationCenter`) and `.ics` Calendar export.
+  - **Interactive 3D Light Script (`Swift Charts`)**: Plots raking sidelight %, horizon-gate transmittance %, and chronological light beats (`First Direct Light`, `Raking Peak`, `Ridge Cutoff`, `Alpenglow`).
+  - **Field Report Verification**: Log real-world `Epic / Partial / Bust` + crowd reports directly from the trailhead.
+- **3D Interactive Vantage Map (`FieldMapTabView.swift`)**:
+  - Native iOS 17 `MapKit` with Hybrid / Imagery / Standard 3D elevation styles.
+  - Subject pin, ranked `#1–#8` 3D vantage pins, synced Mac `SavedShot` pins, sunrise/sunset/scrubbed sun-azimuth rays, and vantage-to-subject camera sightline.
+  - Real-time offline `SolarMath` time scrubber + 1-tap Apple Maps turn-by-turn navigation.
+- **7-Day Multi-Spot Trip Matrix (`TripMatrixTabView.swift`)**:
+  - Filter across all 7 photographic light archetypes, browse proactive high-priority shoot alerts, export `.ics` calendar invites, and add/remove trip stops via `/v1/geocode` with bidirectional Mac Desktop sync.
+- **Live AR Sky & 3D Ridge-Cutoff Viewfinder (`ARSkyCompassView.swift`)**:
+  - Live `AVFoundation` rear camera + 60 Hz `CMMotionManager` (`xTrueNorthZVertical`) overlaying the **360° 3D DEM terrain ridge silhouette** (`horizon_ring_deg`), full daily sun path arc with hourly labels, and target peak beacon.
+  - Graceful Simulator / no-camera twilight-sky mode with touch-drag sky panning.
+  - **2D Tripod Compass Mode** with a 360° polar terrain-horizon sky-clearance radar.
+
+## 1-Command Xcode Setup (macOS)
+
+1. From the repository root on your Mac:
    ```bash
-   cargo run --release --manifest-path raycaster/Cargo.toml --bin photoplanner-server -- --port 8787
+   ./scripts/open-ios-xcode.sh
    ```
-2. On your iPhone (same Wi-Fi or Tailscale), open Safari to:
-   `http://<your-mac-name>.local:8787/field`
-3. Tap **Share → Add to Home Screen** (`PhotoPlanner Field`).
-4. Tap **Sync** once before heading off-grid — the Service Worker caches your latest forecasts, 7-day matrix, and 3D vantages for offline backcountry use!
+   *(Installs `xcodegen` via Homebrew if needed, generates `mobile/ios/PhotoPlannerField/PhotoPlannerField.xcodeproj`, and opens it in Xcode.)*
+2. In Xcode, pick your **Team** under **Signing & Capabilities** (for physical iPhone runs) or pick any **iPhone 15 / 16 Simulator** and press **⌘R**.
+3. *(Optional — Live Mac Sync)* Start the Rust Edge API on your Mac:
+   ```bash
+   cargo run --release --manifest-path raycaster/Cargo.toml --bin photoplanner-server -- --bind 0.0.0.0:8787
+   ```
+   Then tap the **Settings slider** icon in the **Brief** tab and enter `http://<your-mac-name>.local:8787` (or your Tailscale IP).
+   Without a running server, the app automatically boots into a rich offline Preview Mode with real NOAA `SolarMath` ephemeris so you can explore every screen immediately.
 
-## Option B: Native iOS SwiftUI App (Xcode 15+ / iOS 17+)
-1. In Xcode on your Mac: **File → New → Project → iOS App** (`PhotoPlannerField`, SwiftUI).
-2. Drag `PhotoPlannerFieldApp.swift`, `PhotoPlannerAPI.swift`, and `SunCompassView.swift` from `mobile/ios/PhotoPlannerField/` into the project.
-3. Add `NSLocationWhenInUseUsageDescription` in Info.plist (for live true-North Sun Compass).
-4. Set the Mac Sync Server URL in the **Brief** tab (`http://<your-mac-name>.local:8787` or your deployed `pp-api` URL) and run on your iPhone!
+## Option B: Zero-Xcode Offline iPhone PWA
+
+`photoplanner-server` also serves an installable offline PWA at `http://<your-mac-name>.local:8787/field` (**Safari → Share → Add to Home Screen**).

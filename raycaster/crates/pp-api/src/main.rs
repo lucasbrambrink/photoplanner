@@ -911,6 +911,8 @@ struct VantagesApiResponse {
     local_hour: usize,
     matched_archetype: LightArchetypeId,
     horizon_ring_max_deg: f32,
+    #[serde(default)]
+    horizon_ring_deg: Vec<f32>,
     light_script: SubjectLightScript,
     vantages: Vec<ApiVantageSpot>,
 }
@@ -1170,6 +1172,7 @@ async fn handle_vantages(
             local_hour: hour,
             matched_archetype: matched_arch,
             horizon_ring_max_deg,
+            horizon_ring_deg: ring,
             light_script,
             vantages: ranked,
         })
@@ -2069,5 +2072,34 @@ mod tests {
         assert_eq!(st.trip_stops.len(), 1);
         assert_eq!(st.trip_stops[0]["name"], "Half Dome");
         let _ = std::fs::remove_dir_all(&tmp);
+
+        let v_resp = VantagesApiResponse {
+            target_lat: 37.7459,
+            target_lon: -119.5332,
+            target_elev_m: 2694.0,
+            date_str: "2026-12-15".to_string(),
+            local_hour: 16,
+            matched_archetype: LightArchetypeId::FilteredGold,
+            horizon_ring_max_deg: 8.5,
+            horizon_ring_deg: vec![4.2; 360],
+            light_script: SubjectLightScript {
+                date_str: "2026-12-15".to_string(),
+                first_light_h: Some(7.2),
+                morning_raking_peak_h: Some(7.7),
+                morning_raking_pct: 84,
+                afternoon_raking_peak_h: Some(16.4),
+                afternoon_raking_pct: 91,
+                last_direct_light_h: Some(16.9),
+                post_cutoff_alpenglow_h: Some(17.2),
+                east_ridge_el_deg: 6.1,
+                west_ridge_el_deg: 5.8,
+                summary: "Test script".to_string(),
+                moments: Vec::new(),
+            },
+            vantages: Vec::new(),
+        };
+        let v_json = serde_json::to_string(&v_resp).expect("serialize VantagesApiResponse");
+        let v_back: VantagesApiResponse = serde_json::from_str(&v_json).expect("deserialize VantagesApiResponse");
+        assert_eq!(v_back.horizon_ring_deg.len(), 360);
     }
 }

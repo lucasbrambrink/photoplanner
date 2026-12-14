@@ -1,0 +1,44 @@
+name: PhotoPlannerField
+options:
+  bundleIdPrefix: app.photoplanner
+  deploymentTarget:
+    iOS: "17.0"
+  xcodeVersion: "15.0"
+  createIntermediateGroups: true
+settings:
+  base:
+    SWIFT_VERSION: "5.9"
+    TARGETED_DEVICE_FAMILY: "1,2"
+    MARKETING_VERSION: "0.4.0"
+    CURRENT_PROJECT_VERSION: "1"
+    ENABLE_PREVIEWS: YES
+    GENERATE_INFOPLIST_FILE: NO
+targets:
+  PhotoPlannerField:
+    type: application
+    platform: iOS
+    deploymentTarget: "17.0"
+    sources:
+      - path: Sources
+        type: group
+      - path: Resources
+        type: group
+    info:
+      path: Info.plist
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: app.photoplanner.field
+        PRODUCT_NAME: PhotoPlanner Field
+        INFOPLIST_FILE: Info.plist
+        ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME: AccentColor
+        DEVELOPMENT_TEAM: ""
+        CODE_SIGN_STYLE: Automatic
+schemes:
+  PhotoPlannerField:
+    build:
+      targets:
+        PhotoPlannerField: all
+    run:
+      config: Debug
+    archive:
+      config: Release
