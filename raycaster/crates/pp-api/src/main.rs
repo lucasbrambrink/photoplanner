@@ -1531,6 +1531,98 @@ async fn handle_calendar_ics(Query(q): Query<CalendarIcsQuery>) -> impl IntoResp
         .into_response()
 }
 
+const FIELD_PWA_HTML: &str = include_str!("../../../../mobile/pwa/index.html");
+const FIELD_PWA_JS: &str = include_str!("../../../../mobile/pwa/app.js");
+const FIELD_PWA_MANIFEST: &str = include_str!("../../../../mobile/pwa/manifest.json");
+const FIELD_PWA_SW: &str = include_str!("../../../../mobile/pwa/sw.js");
+
+fn desktop_sync_dir() -> PathBuf {
+    if let Ok(home) = std::env::var("HOME") {
+        PathBuf::from(home).join(".cache").join("photoplanner")
+    } else {
+        std::env::temp_dir().join("photoplanner_cache")
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+struct DesktopSyncState {
+    #[serde(default)]
+    trip_stops: Vec<serde_json::Value>,
+    #[serde(default)]
+    saved_shots: Vec<serde_json::Value>,
+}
+
+fn load_desktop_sync_state(dir: &std::path::Path) -> DesktopSyncState {
+    let stops = std::fs::read_to_string(dir.join("trip_stops.json"))
+        .ok()
+        .and_then(|s| serde_json::from_str::<Vec<serde_json::Value>>(&s).ok())
+        .unwrap_or_default();
+    let shots = std::fs::read_to_string(dir.join("saved_shots.json"))
+        .ok()
+        .and_then(|s| serde_json::from_str::<Vec<serde_json::Value>>(&s).ok())
+        .unwrap_or_default();
+    DesktopSyncState {
+        trip_stops: stops,
+        saved_shots: shots,
+    }
+}
+
+async fn handle_get_sync_state() -> impl IntoResponse {
+    let state = load_desktop_sync_state(&desktop_sync_dir());
+    (StatusCode::OK, Json(state))
+}
+
+async fn handle_post_sync_state(Json(body): Json<DesktopSyncState>) -> impl IntoResponse {
+    let dir = desktop_sync_dir();
+    let _ = std::fs::create_dir_all(&dir);
+    if !body.trip_stops.is_empty() {
+        if let Ok(j) = serde_json::to_string_pretty(&body.trip_stops) {
+            let _ = std::fs::write(dir.join("trip_stops.json"), j);
+        }
+    }
+    if !body.saved_shots.is_empty() {
+        if let Ok(j) = serde_json::to_string_pretty(&body.saved_shots) {
+            let _ = std::fs::write(dir.join("saved_shots.json"), j);
+        }
+    }
+    (StatusCode::OK, Json(load_desktop_sync_state(&dir)))
+}
+
+async fn handle_field_html() -> impl IntoResponse {
+    (
+        StatusCode::OK,
+        [(header::CONTENT_TYPE, "text/html; charset=utf-8")],
+        FIELD_PWA_HTML,
+    )
+}
+
+async fn handle_field_js() -> impl IntoResponse {
+    (
+        StatusCode::OK,
+        [(header::CONTENT_TYPE, "application/javascript; charset=utf-8")],
+        FIELD_PWA_JS,
+    )
+}
+
+async fn handle_field_manifest() -> impl IntoResponse {
+    (
+        StatusCode::OK,
+        [(header::CONTENT_TYPE, "application/manifest+json")],
+        FIELD_PWA_MANIFEST,
+    )
+}
+
+async fn handle_field_sw() -> impl IntoResponse {
+    (
+        StatusCode::OK,
+        [
+            (header::CONTENT_TYPE, "application/javascript; charset=utf-8"),
+            (header::CACHE_CONTROL, "no-cache"),
+        ],
+        FIELD_PWA_SW,
+    )
+}
+
 fn build_router(state: Arc<AppState>) -> Router {
     Router::new()
         .route("/v1/health", get(handle_health))
@@ -1540,6 +1632,15 @@ fn build_router(state: Arc<AppState>) -> Router {
         .route("/v1/vantages", get(handle_vantages))
         .route("/v1/trip-matrix", post(handle_trip_matrix))
         .route("/v1/calendar.ics", get(handle_calendar_ics))
+        .route(
+            "/v1/sync/state",
+            get(handle_get_sync_state).post(handle_post_sync_state),
+        )
+        .route("/field", get(handle_field_html))
+        .route("/field/", get(handle_field_html))
+        .route("/field/app.js", get(handle_field_js))
+        .route("/field/manifest.json", get(handle_field_manifest))
+        .route("/field/sw.js", get(handle_field_sw))
         .route("/v1/geocode", get(handle_geocode))
         .route("/v1/trails", get(handle_trails))
         .route("/v1/webcams", get(handle_webcams))
@@ -1943,5 +2044,30 @@ mod tests {
         assert!(ics.contains("Clearing Storm"));
         assert!(ics.contains("70mm"));
         assert!(ics.ends_with("END:VCALENDAR\r\n"));
+    }
+
+    #[test]
+    fn test_desktop_sync_state_and_embedded_field_pwa() {
+        assert!(FIELD_PWA_HTML.contains("PhotoPlanner"));
+        assert!(FIELD_PWA_JS.contains("/v1/sync/state"));
+        assert!(FIELD_PWA_SW.contains("photoplanner-field-v1"));
+        let manifest: serde_json::Value =
+            serde_json::from_str(FIELD_PWA_MANIFEST).expect("manifest.json must be valid JSON");
+        assert_eq!(manifest["start_url"], "/field");
+
+        let tmp = std::env::temp_dir().join(format!(
+            "pp_api_sync_test_{}",
+            Utc::now().timestamp_nanos_opt().unwrap_or(7)
+        ));
+        std::fs::create_dir_all(&tmp).unwrap();
+        std::fs::write(
+            tmp.join("trip_stops.json"),
+            r#"[{"id":"s1","name":"Half Dome","region":"Yosemite","lat":37.7459,"lon":-119.5332,"elev_m":2694}]"#,
+        )
+        .unwrap();
+        let st = load_desktop_sync_state(&tmp);
+        assert_eq!(st.trip_stops.len(), 1);
+        assert_eq!(st.trip_stops[0]["name"], "Half Dome");
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

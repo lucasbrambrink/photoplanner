@@ -1,0 +1,11 @@
+{
+  "name": "PhotoPlanner Field",
+  "short_name": "PhotoField",
+  "description": "Offline-first 3D light forecast, 7-day trip matrix, 3D vantages, and live sun compass synced with PhotoPlanner Desktop.",
+  "start_url": "/field",
+  "scope": "/field",
+  "display": "standalone",
+  "background_color": "#090f1d",
+  "theme_color": "#090f1d",
+  "orientation": "portrait"
+}
