@@ -69,8 +69,9 @@ use std::time::Instant;
 use trails::{
     build_shaded_trail_inputs, build_trail_hike_profile, compute_trail_visibilities,
     discover_and_enrich_trails, export_trail_gpx, inspect_clicked_spot, recommend_hidden_gem_spots,
-    refresh_trail_light_categories, snap_click_to_nearest_trail, HiddenGemRecommendation,
-    HikeDistanceRange, HikingPace, PhotoTrail, SpotInspectionReport, TrailHikeProfile,
+    recommend_light_matched_vantages, refresh_trail_light_categories, snap_click_to_nearest_trail,
+    HiddenGemRecommendation, HikeDistanceRange, HikingPace, PhotoTrail, SpotInspectionReport,
+    TrailHikeProfile,
 };
 use trip_packs::{
     load_saved_shots, load_trip_bundle, save_saved_shots, write_trip_bundle, OfflineTripBundle,
@@ -1743,19 +1744,37 @@ impl PhotoPlannerApp {
             .direct_transmittance
     }
 
-    /// Recomputes the Top Hidden Gem / Conditions-Ranked Photo Hikes from real discovered trails,
-    /// 3D terrain LOS, personal hiking pace, distance range filter, and 7-day light forecast (<1.5 ms).
+    /// Recomputes the **Where to Stand for This Light (3D Vantage Solver)** from discovered trails
+    /// AND scanned 3D DEM ridge overlooks, coupled to 3D surface normals, inversion fog-lid clearance,
+    /// active/selected Light Archetype, and the 7-day forecast (<3 ms).
     fn refresh_hidden_gems(&mut self) {
         let Some(ref scene) = self.scene_arc else {
             self.hidden_gems.clear();
             return;
         };
-        if self.trails.is_empty() {
-            self.hidden_gems.clear();
-            return;
-        }
         let (t_lat, t_lon, t_name) = self.active_target_coords();
-        self.hidden_gems = recommend_hidden_gem_spots(
+        let base_vis = self
+            .weather_report
+            .as_ref()
+            .map(|r| {
+                let h = (self.local_hour.round() as usize).min(23);
+                r.verdict_for_hour_with_sat(h, self.use_satellite_nowcast)
+                    .1
+                    .visual_state_for_quantile(self.forecast_quantile)
+            })
+            .unwrap_or_default();
+        let active_vis = self
+            .weather_override
+            .visual_state_override(base_vis, self.center_elev_m);
+        let eff_arch_override = self.hud.vantage_archetype_override.or(match self.weather_override {
+            WeatherOverride::Live => None,
+            WeatherOverride::GoldenClear => Some(LightArchetypeId::FilteredGold),
+            WeatherOverride::CoastalFog => Some(LightArchetypeId::AtmosphericDiffusion),
+            WeatherOverride::Rainstorm | WeatherOverride::Snowstorm => {
+                Some(LightArchetypeId::GiantSoftbox)
+            }
+        });
+        self.hidden_gems = recommend_light_matched_vantages(
             &self.trails,
             scene,
             t_lat,
@@ -1765,6 +1784,8 @@ impl PhotoPlannerApp {
             self.hiking_pace,
             self.hike_distance_range,
             self.weather_report.as_ref(),
+            eff_arch_override,
+            Some(&active_vis),
         );
     }
 
@@ -1777,8 +1798,10 @@ impl PhotoPlannerApp {
         let (t_lat, t_lon, _) = self.active_target_coords();
         let utc_off = self.weather_report.as_ref().map(|r| r.utc_offset_seconds);
         let (sun_az, sun_el) = compute_sun(self.lat, self.lon, &self.date_str, self.local_hour, utc_off);
-        if recompute_visibility && !self.trails.is_empty() {
-            compute_trail_visibilities(&mut self.trails, &scene, t_lat, t_lon);
+        if recompute_visibility {
+            if !self.trails.is_empty() {
+                compute_trail_visibilities(&mut self.trails, &scene, t_lat, t_lon);
+            }
             self.refresh_hidden_gems();
         }
         refresh_trail_light_categories(&mut self.trails, t_lat, t_lon, sun_az as f64, sun_el as f64);
@@ -3353,8 +3376,8 @@ impl PhotoPlannerApp {
                     self.render_gen = self.render_gen.wrapping_add(1);
                     if !self.trails.is_empty() {
                         self.rebuild_shaded_trails(false);
-                        self.refresh_hidden_gems();
                     }
+                    self.refresh_hidden_gems();
                     if self.clicked_hit.is_some() {
                         self.refresh_spot_inspection(None);
                     }
@@ -4666,6 +4689,7 @@ impl eframe::App for PhotoPlannerApp {
                 .weather_override
                 .visual_state_override(base_visual, self.center_elev_m);
             self.start_cloud_volume_build(next_vis, sun_az, sun_el, true);
+            self.refresh_hidden_gems();
         }
         if actions.save_offline_pack {
             self.start_offline_pack_download();
@@ -4837,6 +4861,9 @@ impl eframe::App for PhotoPlannerApp {
         }
         if let Some(range) = actions.set_hike_distance_range {
             self.hike_distance_range = range;
+            self.refresh_hidden_gems();
+        }
+        if actions.refresh_vantages {
             self.refresh_hidden_gems();
         }
         if let Some(shot_name) = actions.save_current_shot {

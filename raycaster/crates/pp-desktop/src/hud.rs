@@ -231,6 +231,8 @@ pub struct HudState {
     pub hunt_scope: HuntScope,
     /// Optional photographic light-archetype target filter for Regional Hunt (`None` = Any)
     pub hunt_target_archetype: Option<LightArchetypeId>,
+    /// Optional photographic light-archetype override for the 3D Vantage Solver (`None` = Auto from forecast)
+    pub vantage_archetype_override: Option<LightArchetypeId>,
     pub field_report_outcome: &'static str,
     pub field_report_crowd: &'static str,
     pub field_card_status: Option<String>,
@@ -264,6 +266,7 @@ impl Default for HudState {
             hunt_phase: HuntPhase::Sunset,
             hunt_scope: HuntScope::RadiusMiles(150),
             hunt_target_archetype: None,
+            vantage_archetype_override: None,
             field_report_outcome: "epic",
             field_report_crowd: "empty",
             field_card_status: None,
@@ -313,6 +316,7 @@ pub struct HudActions {
     pub toggle_satellite_nowcast: Option<bool>,
     pub set_hiking_pace: Option<HikingPace>,
     pub set_hike_distance_range: Option<HikeDistanceRange>,
+    pub refresh_vantages: bool,
     pub save_current_shot: Option<String>,
     pub load_saved_shot: Option<SavedShot>,
     pub delete_saved_shot: Option<String>,
@@ -5280,10 +5284,10 @@ fn draw_brief_tab(
                 draw_goes_corridor_radar(ui, goes, hc.goes_radar_texture, hc.sun_az_deg, true);
             }
 
-            // TOP 3 HIDDEN GEM SHOTS (Lesser-Known Trails + Exact Best Day & Time!)
+            // WHERE TO STAND FOR THIS LIGHT (3D Vantage Solver: Trails + DEM Ridges!)
             if !hc.hidden_gems.is_empty() {
                 ui.add_space(7.0);
-                draw_hidden_gems_section(ui, hc.hidden_gems, actions);
+                draw_hidden_gems_section(ui, hud, hc.hidden_gems, actions);
             } else if hc.trails_loading {
                 ui.add_space(6.0);
                 ui.horizontal(|ui| {
@@ -5615,6 +5619,7 @@ fn draw_brief_tab(
 
 fn draw_hidden_gems_section(
     ui: &mut egui::Ui,
+    hud: &mut HudState,
     gems: &[HiddenGemRecommendation],
     actions: &mut HudActions,
 ) {
@@ -5622,11 +5627,43 @@ fn draw_hidden_gems_section(
         ui.spacing_mut().item_spacing.x = 4.5;
         draw_icon(ui, UiIcon::Sparkle, 12.5);
         ui.label(
-            egui::RichText::new("TOP 3 HIDDEN GEM SHOTS (LESSER-KNOWN SPOTS)")
+            egui::RichText::new("WHERE TO STAND FOR THIS LIGHT (3D VANTAGE SOLVER)")
                 .strong()
                 .size(10.0)
                 .color(Color32::from_rgb(253, 224, 71)),
         );
+    });
+    ui.add_space(2.5);
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = Vec2::new(3.5, 2.0);
+        for (opt, lbl) in [
+            (None, "Auto"),
+            (Some(LightArchetypeId::FilteredGold), "Gold"),
+            (Some(LightArchetypeId::ClearingStorm), "Storm"),
+            (Some(LightArchetypeId::GiantSoftbox), "Softbox"),
+            (Some(LightArchetypeId::AtmosphericDiffusion), "Mist"),
+            (Some(LightArchetypeId::BlueHour), "Blue Hr"),
+        ] {
+            let active = hud.vantage_archetype_override == opt;
+            if pill_button(ui, lbl, active)
+                .on_hover_text(
+                    opt.map(|a| {
+                        format!(
+                            "Re-solve 3D terrain & trails for {} ({})",
+                            a.label(),
+                            a.subtitle()
+                        )
+                    })
+                    .unwrap_or_else(|| {
+                        "Match standing spots to the live forecasted light archetype".into()
+                    }),
+                )
+                .clicked()
+            {
+                hud.vantage_archetype_override = opt;
+                actions.refresh_vantages = true;
+            }
+        }
     });
     ui.add_space(3.0);
 
@@ -5636,14 +5673,20 @@ fn draw_hidden_gems_section(
             gem.lighting_rgb[1],
             gem.lighting_rgb[2],
         );
+        let [ar, ag, ab] = gem.matched_archetype.rgb_accent();
+        let arch_col = Color32::from_rgb(ar, ag, ab);
         let phase_ic = match gem.best_phase {
             LightPhase::Sunrise => UiIcon::Sunrise,
             LightPhase::Sunset => UiIcon::Sunset,
         };
-        let crowd_badge = match gem.crowd_tier {
-            CrowdTier::QuietGem => ("Quiet Gem", Color32::from_rgb(52, 211, 153)),
-            CrowdTier::LowCrowd => ("Low Crowd", Color32::from_rgb(56, 189, 248)),
-            CrowdTier::Popular => ("Scenic", Color32::from_rgb(203, 213, 225)),
+        let crowd_badge = if gem.vantage_source == "3D Ridge" {
+            ("3D Ridge", Color32::from_rgb(165, 180, 252))
+        } else {
+            match gem.crowd_tier {
+                CrowdTier::QuietGem => ("Quiet Gem", Color32::from_rgb(52, 211, 153)),
+                CrowdTier::LowCrowd => ("Low Crowd", Color32::from_rgb(56, 189, 248)),
+                CrowdTier::Popular => ("Scenic", Color32::from_rgb(203, 213, 225)),
+            }
         };
         let sc_col = if gem.overall_score >= 82 {
             Color32::from_rgb(52, 211, 153)
@@ -5657,13 +5700,13 @@ fn draw_hidden_gems_section(
             .fill(Color32::from_rgba_unmultiplied(18, 28, 46, 205))
             .stroke(Stroke::new(
                 0.9,
-                Color32::from_rgba_unmultiplied(251, 191, 36, 78),
+                arch_col.gamma_multiply(0.55),
             ))
             .corner_radius(CornerRadius::same(8))
             .inner_margin(Margin::symmetric(8, 6))
             .show(ui, |ui| {
                 ui.spacing_mut().item_spacing.y = 2.5;
-                // Row 1: #Rank badge + Trail Name + Overall Score + Preview Shot button
+                // Row 1: #Rank badge + Trail/Ridge Name + Overall Score + Preview Shot button
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 5.0;
                     Frame::NONE
@@ -5708,6 +5751,78 @@ fn draw_hidden_gems_section(
                     });
                 });
 
+                // Row 1b: Matched Light Archetype + 3D Raking % + Fog Lid Clearance badges
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = Vec2::new(4.5, 2.0);
+                    Frame::NONE
+                        .fill(Color32::from_rgba_unmultiplied(ar, ag, ab, 32))
+                        .stroke(Stroke::new(0.6, arch_col.gamma_multiply(0.75)))
+                        .corner_radius(CornerRadius::same(4))
+                        .inner_margin(Margin::symmetric(4, 1))
+                        .show(ui, |ui| {
+                            ui.label(
+                                egui::RichText::new(gem.matched_archetype.label())
+                                    .strong()
+                                    .size(8.6)
+                                    .color(arch_col),
+                            );
+                        });
+                    if gem.raking_light_pct >= 18
+                        && !matches!(
+                            gem.matched_archetype,
+                            LightArchetypeId::GiantSoftbox | LightArchetypeId::BlueHour
+                        )
+                    {
+                        let rk_col = if gem.raking_light_pct >= 58 {
+                            Color32::from_rgb(251, 191, 36)
+                        } else {
+                            Color32::from_rgb(203, 213, 225)
+                        };
+                        Frame::NONE
+                            .fill(Color32::from_rgba_unmultiplied(15, 23, 42, 180))
+                            .stroke(Stroke::new(0.6, rk_col.gamma_multiply(0.6)))
+                            .corner_radius(CornerRadius::same(4))
+                            .inner_margin(Margin::symmetric(4, 1))
+                            .show(ui, |ui| {
+                                ui.label(
+                                    egui::RichText::new(format!(
+                                        "3D Raking {}%",
+                                        gem.raking_light_pct
+                                    ))
+                                    .strong()
+                                    .size(8.6)
+                                    .color(rk_col),
+                                );
+                            });
+                    }
+                    if let Some(ref fog_txt) = gem.fog_clearance_note {
+                        let is_above = fog_txt.starts_with("Above");
+                        let f_col = if is_above {
+                            Color32::from_rgb(56, 189, 248)
+                        } else {
+                            Color32::from_rgb(251, 191, 36)
+                        };
+                        Frame::NONE
+                            .fill(Color32::from_rgba_unmultiplied(
+                                f_col.r(),
+                                f_col.g(),
+                                f_col.b(),
+                                28,
+                            ))
+                            .stroke(Stroke::new(0.6, f_col.gamma_multiply(0.7)))
+                            .corner_radius(CornerRadius::same(4))
+                            .inner_margin(Margin::symmetric(4, 1))
+                            .show(ui, |ui| {
+                                ui.label(
+                                    egui::RichText::new(fog_txt)
+                                        .strong()
+                                        .size(8.6)
+                                        .color(f_col),
+                                );
+                            });
+                    }
+                });
+
                 // Row 2: EXACT BEST DAY + EXACT TIME WINDOW + Phenomenon
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 4.0;
@@ -5726,7 +5841,7 @@ fn draw_hidden_gems_section(
                     );
                 });
 
-                // Row 3: Spot specs (Solitude + Canopy Sightline + Round-Trip Distance + Milepost + Lens)
+                // Row 3: Spot specs (Solitude/Source + Canopy Sightline + Distance + Lens)
                 ui.horizontal_wrapped(|ui| {
                     ui.spacing_mut().item_spacing = Vec2::new(5.0, 2.0);
                     ui.label(
@@ -5758,31 +5873,32 @@ fn draw_hidden_gems_section(
                 });
 
                 // Row 3b: Full Trailhead Departure, Return Clock Time & Headlamp Status
-                let transit_col = if gem.transit_plan.headlamp_needed {
-                    Color32::from_rgb(251, 191, 36)
-                } else {
-                    Color32::from_rgb(125, 211, 252)
-                };
-                ui.label(
-                    egui::RichText::new(&gem.transit_plan.summary_line)
-                        .size(9.5)
-                        .color(transit_col),
-                );
+                if gem.vantage_source != "3D Ridge" {
+                    let transit_col = if gem.transit_plan.headlamp_needed {
+                        Color32::from_rgb(251, 191, 36)
+                    } else {
+                        Color32::from_rgb(125, 211, 252)
+                    };
+                    ui.label(
+                        egui::RichText::new(&gem.transit_plan.summary_line)
+                            .size(9.5)
+                            .color(transit_col),
+                    );
+                }
 
-                // Row 4: Lighting spectrum + Causal 70 km Horizon Gate Forecast Reason
+                // Row 4: 3D Light Match Rationale + LOS
                 ui.horizontal_wrapped(|ui| {
                     ui.spacing_mut().item_spacing = Vec2::new(4.0, 1.5);
                     let (dr, _) = ui.allocate_exact_size(Vec2::splat(7.5), egui::Sense::hover());
                     ui.painter().circle_filled(dr.center(), 3.6, light_col);
                     ui.label(
                         egui::RichText::new(format!(
-                            "{} ({:.0}% LOS) · {}",
-                            gem.lighting_label,
-                            gem.visibility_fraction * 100.0,
-                            gem.forecast_reason
+                            "{} · {:.0}% LOS",
+                            gem.light_match_reason,
+                            gem.visibility_fraction * 100.0
                         ))
-                        .size(9.5)
-                        .color(Color32::from_rgb(148, 163, 184)),
+                        .size(9.4)
+                        .color(Color32::from_rgb(226, 232, 240)),
                     );
                 });
 
@@ -6305,13 +6421,13 @@ fn draw_trails_tab(
             });
         } else {
             ui.vertical(|ui| {
-                draw_hidden_gems_section(ui, hc.hidden_gems, actions);
+                draw_hidden_gems_section(ui, hud, hc.hidden_gems, actions);
             });
         }
         ui.add_space(3.0);
     } else if !hc.hidden_gems.is_empty() {
-        ui.collapsing("Top 3 Hidden Gem Shots (Best Day & Time)", |ui| {
-            draw_hidden_gems_section(ui, hc.hidden_gems, actions);
+        ui.collapsing("Where to Stand for This Light (3D Vantage Solver)", |ui| {
+            draw_hidden_gems_section(ui, hud, hc.hidden_gems, actions);
         });
         ui.add_space(2.0);
     }

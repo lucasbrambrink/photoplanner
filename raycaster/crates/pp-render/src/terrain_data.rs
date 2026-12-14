@@ -470,7 +470,316 @@ pub fn terrain_disk_visibility(sun_el_deg: f32, horizon_el_deg: f32) -> f32 {
     t * t * (3.0 - 2.0 * t)
 }
 
+/// 3D surface-normal lighting analysis of the camera-facing side of a mountain/cliff subject
+/// as seen from a candidate tripod vantage point.
+#[derive(Debug, Clone, Copy)]
+pub struct SubjectFaceLight {
+    /// `[0.0 ..= 1.0]` how strongly visible cliff/ridge facets catch sculptural 15°–42° raking sidelight
+    pub facing_raking_score: f32,
+    /// `[0.0 ..= 1.0]` flat head-on frontlight index (high = washed-out rock micro-texture)
+    pub frontlit_flatness: f32,
+    /// `[0.0 ..= 1.0]` fraction of the camera-facing subject patch receiving direct sunlight (not ridge-shadowed)
+    pub lit_face_fraction: f32,
+    /// Mean terrain slope (`deg`) across the visible subject patch (`> 30°` = sheer cliff/wall)
+    pub mean_face_slope_deg: f32,
+    /// Concise photographic descriptor of the 3D subject-face illumination
+    pub light_angle_label: &'static str,
+}
+
+/// Off-trail 3D terrain vantage candidate discovered by scanning the loaded DEM heightmap
+/// (provides global coverage on backcountry ridges, Alps, Patagonia, Iceland, and safari plains
+/// even where OSM has zero hiking trails).
+#[derive(Debug, Clone)]
+pub struct TerrainVantageCandidate {
+    pub label: String,
+    pub lat: f64,
+    pub lon: f64,
+    pub elev_m: f32,
+    pub slope_deg: f32,
+    pub prominence_m: f32,
+    pub visibility_fraction: f32,
+    pub dist_to_subject_mi: f64,
+    pub bearing_from_subject_deg: f32,
+}
+
 impl TerrainSceneData {
+    /// Computes the unit 3D terrain surface normal `[nx_east, ny_north, nz_up]` and local slope
+    /// angle (`deg`) at `(east_m, north_m)` via central finite differences on the loaded DEM.
+    pub fn sample_normal_and_slope(&self, east_m: f64, north_m: f64) -> ([f32; 3], f32) {
+        let step = (self.span_m / self.height_res.max(16) as f64).clamp(18.0, 65.0);
+        let z_w = self.sample_elev_m(east_m - step, north_m) as f64;
+        let z_e = self.sample_elev_m(east_m + step, north_m) as f64;
+        let z_s = self.sample_elev_m(east_m, north_m - step) as f64;
+        let z_n = self.sample_elev_m(east_m, north_m + step) as f64;
+        let dz_de = (z_e - z_w) / (2.0 * step);
+        let dz_dn = (z_n - z_s) / (2.0 * step);
+        let nx = -dz_de;
+        let ny = -dz_dn;
+        let nz = 1.0_f64;
+        let len = (nx * nx + ny * ny + nz * nz).sqrt().max(1e-6);
+        let normal = [(nx / len) as f32, (ny / len) as f32, (nz / len) as f32];
+        let slope_deg = (dz_de.hypot(dz_dn)).atan().to_degrees() as f32;
+        (normal, slope_deg)
+    }
+
+    /// Evaluates true 3D surface-normal raking sidelight, frontlight flatness, and direct ridge
+    /// illumination across a 7-point patch on the camera-facing side of `(target_lat, target_lon)`
+    /// as viewed from `(vantage_lat, vantage_lon)` under sun `(sun_az_deg, sun_el_deg)`.
+    pub fn evaluate_subject_face_lighting(
+        &self,
+        vantage_lat: f64,
+        vantage_lon: f64,
+        target_lat: f64,
+        target_lon: f64,
+        sun_az_deg: f32,
+        sun_el_deg: f32,
+    ) -> SubjectFaceLight {
+        let m_per_lon = meters_per_deg_lon(self.origin_lat).max(100.0);
+        let ve = (vantage_lon - self.origin_lon) * m_per_lon;
+        let vn = (vantage_lat - self.origin_lat) * METERS_PER_DEG_LAT;
+        let te = (target_lon - self.origin_lon) * m_per_lon;
+        let tn = (target_lat - self.origin_lat) * METERS_PER_DEG_LAT;
+
+        let to_cam_e = ve - te;
+        let to_cam_n = vn - tn;
+        let cam_dist = to_cam_e.hypot(to_cam_n).max(1.0);
+        let dir_cam_e = to_cam_e / cam_dist;
+        let dir_cam_n = to_cam_n / cam_dist;
+        // Lateral axis perpendicular to camera sightline
+        let right_e = dir_cam_n;
+        let right_n = -dir_cam_e;
+
+        let az_rad = (sun_az_deg as f64).to_radians();
+        let el_rad = (sun_el_deg as f64).to_radians();
+        let sun_e = (el_rad.cos() * az_rad.sin()) as f32;
+        let sun_n = (el_rad.cos() * az_rad.cos()) as f32;
+        let sun_u = el_rad.sin() as f32;
+        let sun_horiz_dot_cam =
+            (az_rad.sin() * dir_cam_e + az_rad.cos() * dir_cam_n).clamp(-1.0, 1.0) as f32;
+
+        // 7-point patch biased onto the camera-facing flank of the subject peak/cliff
+        let patch_offsets_m: [(f64, f64); 7] = [
+            (0.0, 0.0),
+            (110.0, 0.0),
+            (240.0, 0.0),
+            (140.0, -140.0),
+            (140.0, 140.0),
+            (260.0, -180.0),
+            (260.0, 180.0),
+        ];
+
+        let mut sum_w = 0.0_f32;
+        let mut sum_raking = 0.0_f32;
+        let mut sum_flat = 0.0_f32;
+        let mut sum_lit = 0.0_f32;
+        let mut sum_slope = 0.0_f32;
+        let mut n_samples = 0.0_f32;
+
+        let half = self.span_m * 0.48;
+        let vz = self.sample_elev_m(ve, vn);
+        for (fwd_m, lat_m) in patch_offsets_m {
+            // Don't march past the camera itself for close-up subjects
+            let f_clamped = fwd_m.min(cam_dist * 0.35);
+            let pe = te + dir_cam_e * f_clamped + right_e * lat_m;
+            let pn = tn + dir_cam_n * f_clamped + right_n * lat_m;
+            if pe.abs() > half || pn.abs() > half {
+                continue;
+            }
+            let pz = self.sample_elev_m(pe, pn);
+            let (nrm, slope_deg) = self.sample_normal_and_slope(pe, pn);
+            sum_slope += slope_deg;
+            n_samples += 1.0;
+
+            let p_lat = self.origin_lat + pn / METERS_PER_DEG_LAT;
+            let p_lon = self.origin_lon + pe / m_per_lon;
+            let sunlit = sun_el_deg > 0.05
+                && self
+                    .shadow_ridge_hit_m(p_lat, p_lon, sun_az_deg, sun_el_deg)
+                    .is_none();
+
+            // Unit vector from surface patch point toward camera
+            let vc_e = (ve - pe) as f32;
+            let vc_n = (vn - pn) as f32;
+            let vc_u = (vz + 2.0 - pz) as f32;
+            let vc_len = (vc_e * vc_e + vc_n * vc_n + vc_u * vc_u).sqrt().max(1.0);
+            let ndotv =
+                (nrm[0] * (vc_e / vc_len) + nrm[1] * (vc_n / vc_len) + nrm[2] * (vc_u / vc_len))
+                    .clamp(0.0, 1.0);
+
+            // Emphasize steep camera-facing walls when present; keep gentle domes non-zero
+            let face_w = (0.25 + 0.75 * ndotv) * (0.55 + 0.45 * (slope_deg / 35.0).clamp(0.0, 1.0));
+            let ndotl = (nrm[0] * sun_e + nrm[1] * sun_n + nrm[2] * sun_u).clamp(0.0, 1.0);
+
+            // Sculptural raking light peaks for grazing 15°..45° incidence (ndotl ~ 0.16..0.68)
+            // with strong side-angle separation from camera sightline (not dead-flat frontlight).
+            let grazing_bell = if sunlit && ndotl > 0.04 {
+                let rise = ((ndotl - 0.04) / 0.22).clamp(0.0, 1.0);
+                let fall = 1.0 - ((ndotl - 0.64) / 0.34).clamp(0.0, 1.0);
+                let side_sculpt = 1.0 - 0.42 * sun_horiz_dot_cam.max(0.0).powi(2);
+                (rise * fall * side_sculpt).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            let flat_front = if sunlit {
+                (((ndotl - 0.68) / 0.28).clamp(0.0, 1.0))
+                    * ((sun_horiz_dot_cam - 0.50) / 0.50).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+
+            sum_w += face_w;
+            sum_raking += face_w * grazing_bell;
+            sum_flat += face_w * flat_front;
+            sum_lit += face_w * if sunlit && ndotl > 0.03 { 1.0 } else { 0.0 };
+        }
+
+        let norm = sum_w.max(1e-4);
+        let facing_raking_score = (sum_raking / norm).clamp(0.0, 1.0);
+        let frontlit_flatness = (sum_flat / norm).clamp(0.0, 1.0);
+        let lit_face_fraction = (sum_lit / norm).clamp(0.0, 1.0);
+        let mean_face_slope_deg = if n_samples > 0.0 {
+            sum_slope / n_samples
+        } else {
+            0.0
+        };
+
+        let light_angle_label = if sun_el_deg <= -0.5 {
+            "Twilight Ambient"
+        } else if lit_face_fraction < 0.20 {
+            if sun_horiz_dot_cam < -0.45 {
+                "Backlit Silhouette"
+            } else {
+                "Ridge-Shadowed Face"
+            }
+        } else if facing_raking_score >= 0.58 {
+            "3D Raking Sidelight"
+        } else if facing_raking_score >= 0.36 && frontlit_flatness < 0.45 {
+            "Sculpted 3/4 Light"
+        } else if frontlit_flatness >= 0.45 {
+            "Flat Front-Lit"
+        } else if sun_horiz_dot_cam < -0.35 {
+            "Backlit Rim"
+        } else {
+            "Warm Side-Front Light"
+        };
+
+        SubjectFaceLight {
+            facing_raking_score,
+            frontlit_flatness,
+            lit_face_fraction,
+            mean_face_slope_deg,
+            light_angle_label,
+        }
+    }
+
+    /// Scans the loaded 3D DEM heightmap around `(target_lat, target_lon)` on a 24-azimuth × 7-radius
+    /// polar grid (`< 4 ms`) to discover safe, non-cliff (`slope <= 26°`), unobstructed 3D terrain
+    /// vantages with local prominence — enabling global "Where to Stand" even with zero OSM trails.
+    pub fn scan_terrain_vantages(
+        &self,
+        target_lat: f64,
+        target_lon: f64,
+        max_candidates: usize,
+    ) -> Vec<TerrainVantageCandidate> {
+        let m_per_lon = meters_per_deg_lon(self.origin_lat).max(100.0);
+        let te = (target_lon - self.origin_lon) * m_per_lon;
+        let tn = (target_lat - self.origin_lat) * METERS_PER_DEG_LAT;
+        let half = self.span_m * 0.44;
+        let max_r = (self.span_m * 0.42).min(9_500.0);
+        let radii_m: [f64; 7] = [
+            550.0,
+            1_050.0,
+            1_800.0,
+            2_900.0,
+            4_300.0,
+            6_200.0,
+            8_400.0,
+        ];
+
+        let mut raw: Vec<TerrainVantageCandidate> = Vec::with_capacity(96);
+        for &r_m in &radii_m {
+            if r_m > max_r {
+                continue;
+            }
+            for sector in 0..24usize {
+                let brg_deg = sector as f64 * 15.0;
+                let brg_rad = brg_deg.to_radians();
+                let ve = te + brg_rad.sin() * r_m;
+                let vn = tn + brg_rad.cos() * r_m;
+                if ve.abs() > half || vn.abs() > half {
+                    continue;
+                }
+                let elev_m = self.sample_elev_m(ve, vn);
+                // Skip open ocean / sea-level water
+                if elev_m <= 2.5 {
+                    continue;
+                }
+                let (_, slope_deg) = self.sample_normal_and_slope(ve, vn);
+                // Reject dangerous steep cliffs & near-vertical walls
+                if slope_deg > 26.0 {
+                    continue;
+                }
+                let v_lat = self.origin_lat + vn / METERS_PER_DEG_LAT;
+                let v_lon = self.origin_lon + ve / m_per_lon;
+                let vis = self.subject_visibility_score(v_lat, v_lon, target_lat, target_lon);
+                if vis < 0.40 {
+                    continue;
+                }
+
+                // Local 4-point prominence (ridge/shoulder vs basin/gully)
+                let ring_r = 220.0;
+                let avg_ring = 0.25
+                    * (self.sample_elev_m(ve + ring_r, vn)
+                        + self.sample_elev_m(ve - ring_r, vn)
+                        + self.sample_elev_m(ve, vn + ring_r)
+                        + self.sample_elev_m(ve, vn - ring_r));
+                let prominence_m = elev_m - avg_ring;
+
+                let compass = match (((brg_deg + 22.5) / 45.0).floor() as usize) % 8 {
+                    0 => "N",
+                    1 => "NE",
+                    2 => "E",
+                    3 => "SE",
+                    4 => "S",
+                    5 => "SW",
+                    6 => "W",
+                    _ => "NW",
+                };
+                let geom_noun = if prominence_m >= 18.0 {
+                    "Ridge Overlook"
+                } else if prominence_m >= 4.0 {
+                    "Shoulder Bench"
+                } else if prominence_m <= -15.0 {
+                    "Valley Floor"
+                } else {
+                    "Open Slope"
+                };
+                let dist_mi = r_m / 1609.344;
+                raw.push(TerrainVantageCandidate {
+                    label: format!("{} {} ({:.1} mi)", compass, geom_noun, dist_mi),
+                    lat: v_lat,
+                    lon: v_lon,
+                    elev_m,
+                    slope_deg,
+                    prominence_m,
+                    visibility_fraction: vis,
+                    dist_to_subject_mi: dist_mi,
+                    bearing_from_subject_deg: brg_deg as f32,
+                });
+            }
+        }
+
+        // Keep highest-visibility, prominent, walkable candidates with angular diversity
+        raw.sort_by(|a, b| {
+            let sa = a.visibility_fraction * 40.0 + a.prominence_m.clamp(-20.0, 60.0) * 0.25
+                - a.slope_deg * 0.35;
+            let sb = b.visibility_fraction * 40.0 + b.prominence_m.clamp(-20.0, 60.0) * 0.25
+                - b.slope_deg * 0.35;
+            sb.total_cmp(&sa)
+        });
+        raw.truncate(max_candidates.max(1));
+        raw
+    }
 
     /// Computes hyper-local **True First Light** & **True Light Cutoff** for `(lat, lon)` on `date_str`
     /// by raycasting the 3D terrain DEM against the exact solar path (6-min coarse + 1-min fine, `< 0.8 ms`).
@@ -1184,6 +1493,89 @@ mod tests {
         assert!(
             (v_above - 1.0).abs() < 1e-5,
             "Sun above ridge should be 1.0, got {v_above}"
+        );
+    }
+
+    #[test]
+    fn test_subject_face_raking_light_and_terrain_vantage_scanner() {
+        let res = 128u32;
+        let span_m = 16_000.0_f64;
+        let mut heights = vec![1400.0_f32; (res * res) as usize];
+        // Build a prominent conical alpine peak at the center (elev 2,400 m, radius ~900 m)
+        // plus a walkable scenic ridge bench 2.5 km south (elev 1,650 m).
+        for r in 0..res as usize {
+            for c in 0..res as usize {
+                let east = ((c as f64 / (res - 1) as f64) - 0.5) * span_m;
+                let north = (0.5 - (r as f64 / (res - 1) as f64)) * span_m;
+                let d_peak = east.hypot(north);
+                let mut h = 1400.0_f64;
+                if d_peak < 1_100.0 {
+                    h += 1_000.0 * (1.0 - d_peak / 1_100.0).powf(1.2);
+                }
+                let d_bench = east.hypot(north + 2_500.0);
+                if d_bench < 900.0 {
+                    h = h.max(1400.0 + 260.0 * (1.0 - d_bench / 900.0));
+                }
+                heights[r * res as usize + c] = h as f32;
+            }
+        }
+        let scene = TerrainSceneData {
+            origin_lat: 37.7456,
+            origin_lon: -119.5383,
+            span_m,
+            height_res: res,
+            heights_m: heights,
+            detail_rgba: vec![0u8; (res * res * 4) as usize],
+            min_elev_m: 1400.0,
+            max_elev_m: 2400.0,
+            center_elev_m: 2400.0,
+            imagery: NestedImageryAtlases {
+                near_rgba: vec![0u8; 4],
+                wide_rgba: vec![0u8; 4],
+                near_res: 1,
+                wide_res: 1,
+                near_span_m: 4000.0,
+                wide_span_m: span_m,
+                has_live_imagery: false,
+            },
+            trees: Vec::new(),
+        };
+
+        // Camera 2.5 km due south looking north at the peak under low western sunset (az=270, el=8) -> true 90-deg sidelight!
+        let south_lat = 37.7456 - 2_500.0 / METERS_PER_DEG_LAT;
+        let side_light = scene.evaluate_subject_face_lighting(
+            south_lat,
+            -119.5383,
+            37.7456,
+            -119.5383,
+            270.0,
+            8.0,
+        );
+        // Camera 2.5 km due west looking east with sun directly behind camera (az=270, el=38) -> flat front-lit!
+        let m_per_lon = meters_per_deg_lon(37.7456);
+        let west_lon = -119.5383 - 2_500.0 / m_per_lon;
+        let flat_front = scene.evaluate_subject_face_lighting(
+            37.7456,
+            west_lon,
+            37.7456,
+            -119.5383,
+            270.0,
+            38.0,
+        );
+        assert!(
+            side_light.lit_face_fraction > 0.5,
+            "South vantage should see sunlit peak face: {side_light:?}"
+        );
+        assert!(
+            side_light.facing_raking_score > flat_front.facing_raking_score + 0.10,
+            "90-deg low sunset sidelight should outscore flat front-lit midday: side={side_light:?} flat={flat_front:?}"
+        );
+
+        let vantages = scene.scan_terrain_vantages(37.7456, -119.5383, 24);
+        assert!(!vantages.is_empty(), "Scanner should discover walkable 3D vantages");
+        assert!(
+            vantages.iter().all(|v| v.slope_deg <= 26.0 && v.visibility_fraction >= 0.40),
+            "All scanned vantages must respect cliff slope & LOS gates"
         );
     }
 }

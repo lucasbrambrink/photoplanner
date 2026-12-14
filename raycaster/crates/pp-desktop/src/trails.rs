@@ -3,7 +3,8 @@
 
 use chrono::{NaiveDate, TimeZone, Utc};
 use pp_render::{
-    CanopyStatus, ColoredTrailInput, ParkCanopyPack, TerrainLightCutoff, TerrainSceneData,
+    CanopyStatus, ColoredTrailInput, ParkCanopyPack, SubjectFaceLight, TerrainLightCutoff,
+    TerrainSceneData,
 };
 use pp_solar::solar_position;
 use pp_terrain::{meters_per_deg_lon, ElevationSurface, METERS_PER_DEG_LAT};
@@ -14,7 +15,7 @@ use pp_trails::{
     usgs_trails::{compute_smoothed_elevation_gain_m, fetch_trails_from_edge_api},
     CrowdTier, LightCategory, TrailRouteRecord,
 };
-use pp_weather::{DayLightWindow, LightPhase, WeatherReport};
+use pp_weather::{DayLightWindow, LightArchetypeId, LightPhase, WeatherReport, WeatherVisualState};
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
@@ -1321,6 +1322,16 @@ pub struct HiddenGemRecommendation {
     pub forecast_reason: String,
     /// Up to 2 runner-up days `(day_label, date_str, peak_time_str, light_score)` for the same phase
     pub alternate_days: Vec<(String, String, String, u8)>,
+    /// Photographic light archetype this vantage was optimized to shoot
+    pub matched_archetype: LightArchetypeId,
+    /// Origin of this standing coordinate (`"Trail"` vs `"3D Ridge"`)
+    pub vantage_source: &'static str,
+    /// 3D DEM surface-normal raking sidelight score across visible subject facets (`0..=100%`)
+    pub raking_light_pct: u8,
+    /// Optional boundary-layer inversion fog-lid clearance badge (e.g., `"Above Fog Lid (+420 ft)"`)
+    pub fog_clearance_note: Option<String>,
+    /// Concise 1-line 3D light-matching rationale explaining why this tripod fits today's light
+    pub light_match_reason: String,
 }
 
 fn is_generic_connector_name(name: &str) -> bool {
@@ -1406,13 +1417,206 @@ fn fallback_solar_window_for_phase(
     (best_h, w_s, w_e, best_az, best_el)
 }
 
+/// Scores how well a candidate 3D standing point matches a specific photographic `LightArchetypeId`
+/// using true 3D DEM surface-normal raking light, frontlight flatness, inversion fog-lid clearance,
+/// framing distance, and canopy openness.
+#[allow(clippy::too_many_arguments)]
+fn score_vantage_for_archetype(
+    archetype: LightArchetypeId,
+    face_light: &SubjectFaceLight,
+    diff_deg: f32,
+    dist_to_subj_mi: f64,
+    vantage_elev_m: f32,
+    target_elev_m: f32,
+    fog_top_m: f32,
+    fog_density: f32,
+    canopy_st: CanopyStatus,
+) -> (f32, Option<String>, String) {
+    let raking_pct = (face_light.facing_raking_score * 100.0).round().clamp(0.0, 100.0) as u8;
+    let lit_pct = (face_light.lit_face_fraction * 100.0).round().clamp(0.0, 100.0) as u8;
+
+    // Boundary-layer inversion / cloud-sea clearance analysis
+    let mut fog_note: Option<String> = None;
+    let mut fog_bonus = 0.0_f32;
+    if fog_density >= 0.14 && fog_top_m > 30.0 {
+        let clearance_m = vantage_elev_m - fog_top_m;
+        let clearance_ft = (clearance_m * 3.28084).round();
+        if clearance_m >= 35.0 {
+            fog_note = Some(format!("Above Fog Lid (+{:.0} ft)", clearance_ft));
+            fog_bonus = match archetype {
+                LightArchetypeId::AtmosphericDiffusion => 28.0,
+                LightArchetypeId::FilteredGold | LightArchetypeId::ClearingStorm => 14.0,
+                LightArchetypeId::BlueHour => 12.0,
+                _ => 6.0,
+            };
+        } else if clearance_m <= -55.0 && fog_density >= 0.35 {
+            fog_note = Some(format!("Inside Fog ({:.0} ft)", clearance_ft));
+            fog_bonus = match archetype {
+                LightArchetypeId::AtmosphericDiffusion => -18.0,
+                LightArchetypeId::GiantSoftbox => -4.0,
+                _ => -24.0,
+            };
+        } else {
+            fog_note = Some("Fog Rim Layer".to_string());
+            fog_bonus = if archetype == LightArchetypeId::AtmosphericDiffusion {
+                10.0
+            } else {
+                -4.0
+            };
+        }
+    }
+
+    let side_angle_bonus = if (60.0..=125.0).contains(&diff_deg) {
+        12.0_f32
+    } else if diff_deg > 125.0 {
+        7.0_f32
+    } else {
+        4.0_f32
+    };
+
+    let (arch_score, reason) = match archetype {
+        LightArchetypeId::FilteredGold => {
+            let raking_pts = face_light.facing_raking_score * 26.0;
+            let lit_pts = face_light.lit_face_fraction * 10.0;
+            let flat_pen = face_light.frontlit_flatness * 9.0;
+            let dist_pts = if (0.75..=4.8).contains(&dist_to_subj_mi) {
+                14.0
+            } else if (0.40..=7.2).contains(&dist_to_subj_mi) {
+                9.0
+            } else {
+                4.0
+            };
+            let sc = raking_pts + lit_pts + side_angle_bonus * 0.65 + dist_pts - flat_pen + fog_bonus;
+            let r = if let Some(ref fn_txt) = fog_note {
+                format!(
+                    "{} ({}% 3D raking, {}% lit face) · {}",
+                    face_light.light_angle_label, raking_pct, lit_pct, fn_txt
+                )
+            } else {
+                format!(
+                    "{} ({}% 3D raking across visible face, {}% sunlit)",
+                    face_light.light_angle_label, raking_pct, lit_pct
+                )
+            };
+            (sc, r)
+        }
+        LightArchetypeId::ClearingStorm => {
+            let wide_vista = if (1.0..=6.2).contains(&dist_to_subj_mi) {
+                16.0
+            } else if dist_to_subj_mi >= 0.5 {
+                9.0
+            } else {
+                3.0
+            };
+            let cross_drama = if (50.0..=135.0).contains(&diff_deg) {
+                14.0
+            } else {
+                6.0
+            };
+            let elev_cmd = ((vantage_elev_m - target_elev_m + 500.0) / 800.0).clamp(0.0, 1.0) * 8.0;
+            let sc = wide_vista
+                + cross_drama
+                + elev_cmd
+                + face_light.facing_raking_score * 16.0
+                + fog_bonus;
+            let r = format!(
+                "Commanding {:.1} mi storm-shaft overlook · {} ({}% 3D raking)",
+                dist_to_subj_mi, face_light.light_angle_label, raking_pct
+            );
+            (sc, r)
+        }
+        LightArchetypeId::AtmosphericDiffusion => {
+            let layered_dist = if (0.9..=6.5).contains(&dist_to_subj_mi) {
+                16.0
+            } else {
+                8.0
+            };
+            let high_perch = ((vantage_elev_m - target_elev_m + 600.0) / 900.0).clamp(0.0, 1.0) * 10.0;
+            let sc = layered_dist + high_perch + fog_bonus + face_light.facing_raking_score * 8.0;
+            let r = if let Some(ref fn_txt) = fog_note {
+                format!(
+                    "{} · Layered aerial depth across {:.1} mi ridges",
+                    fn_txt, dist_to_subj_mi
+                )
+            } else {
+                format!(
+                    "Elevated mist overlook · Graduated depth separation across {:.1} mi",
+                    dist_to_subj_mi
+                )
+            };
+            (sc, r)
+        }
+        LightArchetypeId::GiantSoftbox => {
+            // Calm uniform overcast: prefer intimate close-range framing & textured walls/canyons
+            // where blank grey sky can be excluded from the frame!
+            let intimate_dist = if (0.20..=1.65).contains(&dist_to_subj_mi) {
+                26.0
+            } else if dist_to_subj_mi <= 2.8 {
+                16.0
+            } else {
+                5.0
+            };
+            let texture_bonus = (face_light.mean_face_slope_deg / 30.0).clamp(0.0, 1.0) * 10.0;
+            let sheltered_bonus = if vantage_elev_m <= target_elev_m { 7.0 } else { 2.0 };
+            // Partial tree framing actually helps exclude flat overcast sky!
+            let sky_exclude = match canopy_st {
+                CanopyStatus::Partial => 5.0,
+                CanopyStatus::Open => 2.0,
+                _ => 0.0,
+            };
+            let sc = intimate_dist + texture_bonus + sheltered_bonus + sky_exclude + fog_bonus;
+            let r = format!(
+                "Intimate {:.1} mi softbox framing (exclude sky) · Even shadowless wrap on {:.0}° relief",
+                dist_to_subj_mi, face_light.mean_face_slope_deg
+            );
+            (sc, r)
+        }
+        LightArchetypeId::HighThinVeil => {
+            let bal_dist = if (0.55..=3.8).contains(&dist_to_subj_mi) {
+                16.0
+            } else {
+                9.0
+            };
+            let sc = bal_dist
+                + face_light.facing_raking_score * 16.0
+                + face_light.lit_face_fraction * 8.0
+                + fog_bonus;
+            let r = format!(
+                "Clean 1–2 stop cirrus scrim · {} ({}% 3D texture relief)",
+                face_light.light_angle_label, raking_pct
+            );
+            (sc, r)
+        }
+        LightArchetypeId::BlueHour => {
+            let skyline_elev = ((vantage_elev_m - target_elev_m + 550.0) / 850.0).clamp(0.0, 1.0) * 12.0;
+            let horizon_silhouette = if diff_deg <= 95.0 { 16.0 } else { 9.0 };
+            let dist_pts = if (0.8..=5.5).contains(&dist_to_subj_mi) { 12.0 } else { 7.0 };
+            let sc = skyline_elev + horizon_silhouette + dist_pts + fog_bonus;
+            let r = format!(
+                "Clean twilight skyline silhouette ({:.1} mi) · Cobalt ambient ridge separation",
+                dist_to_subj_mi
+            );
+            (sc, r)
+        }
+        LightArchetypeId::HarshSun => {
+            let graphic_side = face_light.facing_raking_score * 22.0 + side_angle_bonus;
+            let flat_pen = face_light.frontlit_flatness * 16.0;
+            let close_shelter = if dist_to_subj_mi <= 2.2 { 8.0 } else { 4.0 };
+            let sc = graphic_side + close_shelter - flat_pen + fog_bonus;
+            let r = format!(
+                "Graphic high-contrast side angle ({}% 3D shadow relief, avoids flat front glare)",
+                raking_pct
+            );
+            (sc, r)
+        }
+    };
+
+    (arch_score, fog_note, reason)
+}
+
 /// Automatically curates the **Top 3 Lesser-Known / Hidden Gem Photography Spots** around the active
-/// target by combining:
-/// 1. Real 3D terrain line-of-sight (`vertex_visibility`) across all discovered trails
-/// 2. Solitude / Crowd-tier weighting (`QuietGem` & `LowCrowd` strongly preferred over crowded overlooks)
-/// 3. Both Sunrise & Sunset 3D solar-shadow geometry (`scene.is_point_sunlit`) & view-to-sun angle
-/// 4. The 7-day `70 km` tropospheric horizon-gate light forecast (`weather.seven_day_light_windows`)
-///    so every hidden gem tells you **the exact best day(s), exact minute window, and trailhead departure time**!
+/// target by combining 3D DEM surface-normal raking light, 3D LOS visibility, inversion fog-lid
+/// clearance, solitude, and the 7-day light forecast.
 #[allow(clippy::too_many_arguments)]
 pub fn recommend_hidden_gem_spots(
     trails: &[PhotoTrail],
@@ -1425,10 +1629,39 @@ pub fn recommend_hidden_gem_spots(
     dist_range: HikeDistanceRange,
     weather: Option<&WeatherReport>,
 ) -> Vec<HiddenGemRecommendation> {
-    if trails.is_empty() {
-        return Vec::new();
-    }
+    recommend_light_matched_vantages(
+        trails,
+        scene,
+        target_lat,
+        target_lon,
+        target_name,
+        date_str,
+        pace,
+        dist_range,
+        weather,
+        None,
+        None,
+    )
+}
 
+/// Full **3D "Where to Stand for This Light" Vantage Solver**:
+/// Evaluates both real hiking trails AND (when trails are sparse or absent) scanned 3D DEM ridge
+/// overlooks against the active (or user-selected) [`LightArchetypeId`], true 3D surface-normal
+/// raking sidelight, and live boundary-layer fog-lid clearance!
+#[allow(clippy::too_many_arguments)]
+pub fn recommend_light_matched_vantages(
+    trails: &[PhotoTrail],
+    scene: &TerrainSceneData,
+    target_lat: f64,
+    target_lon: f64,
+    target_name: &str,
+    date_str: &str,
+    pace: HikingPace,
+    dist_range: HikeDistanceRange,
+    weather: Option<&WeatherReport>,
+    target_archetype_override: Option<LightArchetypeId>,
+    active_visual: Option<&WeatherVisualState>,
+) -> Vec<HiddenGemRecommendation> {
     let utc_off_s = weather
         .map(|w| w.utc_offset_seconds)
         .unwrap_or_else(|| ((target_lon / 15.0).round() as i32) * 3600);
@@ -1437,6 +1670,15 @@ pub fn recommend_hidden_gem_spots(
         (target_lon - scene.origin_lon) * m_per_lon,
         (target_lat - scene.origin_lat) * METERS_PER_DEG_LAT,
     );
+
+    let (fog_top_m, fog_density) = active_visual
+        .or_else(|| weather.map(|w| &w.verdict.visual_state))
+        .map(|v| (v.fog_top_m, v.fog_density))
+        .unwrap_or((0.0, 0.0));
+
+    let forecast_dominant_arch = weather
+        .and_then(|w| w.verdict.light_archetypes.as_ref())
+        .map(|a| a.dominant);
 
     let sr_windows: Vec<DayLightWindow> = weather
         .map(|w| w.best_light_windows_for_phase(LightPhase::Sunrise))
@@ -1506,16 +1748,337 @@ pub fn recommend_hidden_gem_spots(
 
     let mut candidates: Vec<Candidate> = Vec::new();
 
+    // Helper closure evaluating a single candidate standing point across Sunrise & Sunset
+    let eval_point_best = |trail_name: &str,
+                           vantage_source: &'static str,
+                           crowd_tier: CrowdTier,
+                           canopy_st: CanopyStatus,
+                           lat: f64,
+                           lon: f64,
+                           z: f32,
+                           vis: f32,
+                           dist_to_subj_mi: f64,
+                           mi_from_th: f32,
+                           effective_rt_mi: f32,
+                           gain_ft: u32,
+                           gem_bonus: f32|
+     -> Option<Candidate> {
+        let dn = (target_lat - lat) * METERS_PER_DEG_LAT;
+        let de = (target_lon - lon) * meters_per_deg_lon(0.5 * (lat + target_lat)).max(100.0);
+        let view_az = (de.atan2(dn).to_degrees() as f32).rem_euclid(360.0);
+        let elev_diff = (z - target_elev_m).abs();
+        let relief_bonus = if elev_diff <= 750.0 { 6.0 } else { 3.0 };
+
+        let mut best: Option<Candidate> = None;
+        for (phase, d_str, d_lbl, peak_h, w_s, w_e, s_az, s_el, sunlit, fc_opt, phase_list) in [
+            (
+                LightPhase::Sunrise,
+                &sr_date,
+                &sr_day_lbl,
+                sr_peak,
+                sr_ws,
+                sr_we,
+                sr_az,
+                sr_el,
+                sr_sunlit,
+                &sr_fc_opt,
+                &sr_windows,
+            ),
+            (
+                LightPhase::Sunset,
+                &ss_date,
+                &ss_day_lbl,
+                ss_peak,
+                ss_ws,
+                ss_we,
+                ss_az,
+                ss_el,
+                ss_sunlit,
+                &ss_fc_opt,
+                &ss_windows,
+            ),
+        ] {
+            let active_arch = target_archetype_override
+                .or(forecast_dominant_arch)
+                .or_else(|| fc_opt.as_ref().and_then(|f| f.dominant_archetype))
+                .unwrap_or(LightArchetypeId::FilteredGold);
+
+            let mut diff = (s_az - view_az).rem_euclid(360.0);
+            if diff > 180.0 {
+                diff = 360.0 - diff;
+            }
+            let (rgb_f, geom_lbl) = trail_lighting_spectrum_rgb(diff, s_el);
+
+            // True 3D DEM surface-normal raking sidelight on camera-facing subject facets!
+            let face_light = scene.evaluate_subject_face_lighting(
+                lat,
+                lon,
+                target_lat,
+                target_lon,
+                s_az,
+                s_el,
+            );
+            let (arch_geom_score, fog_note, light_match_reason) = score_vantage_for_archetype(
+                active_arch,
+                &face_light,
+                diff,
+                dist_to_subj_mi,
+                z,
+                target_elev_m,
+                fog_top_m,
+                fog_density,
+                canopy_st,
+            );
+
+            let sunlit_bonus = match active_arch {
+                LightArchetypeId::GiantSoftbox
+                | LightArchetypeId::BlueHour
+                | LightArchetypeId::AtmosphericDiffusion => 4.0,
+                _ => {
+                    if sunlit || face_light.lit_face_fraction >= 0.45 {
+                        9.0
+                    } else {
+                        1.5
+                    }
+                }
+            };
+
+            let fc_score = fc_opt
+                .as_ref()
+                .map(|f| f.light_score as f32)
+                .or_else(|| weather.map(|w| w.verdict.light_quality_score as f32))
+                .unwrap_or(55.0);
+
+            // Under calm Giant Softbox or Atmospheric Diffusion, don't penalize overcast as a sunset bust
+            let eff_fc_score = if matches!(
+                active_arch,
+                LightArchetypeId::GiantSoftbox | LightArchetypeId::AtmosphericDiffusion
+            ) {
+                let arch_prob = weather
+                    .and_then(|w| w.verdict.light_archetypes.as_ref())
+                    .map(|a| a.prob_of(active_arch) as f32)
+                    .unwrap_or(72.0);
+                fc_score.max(arch_prob.clamp(58.0, 92.0))
+            } else {
+                fc_score
+            };
+
+            let canopy_rank_adj = match (active_arch, canopy_st) {
+                (LightArchetypeId::GiantSoftbox, CanopyStatus::Partial) => 4.0_f32,
+                (_, CanopyStatus::Open) => 6.0_f32,
+                (_, CanopyStatus::Partial) => -4.0_f32,
+                (_, CanopyStatus::Occluded) => -18.0_f32,
+                (_, CanopyStatus::Unknown) => 0.0_f32,
+            };
+
+            let raw = vis * 26.0
+                + canopy_rank_adj
+                + gem_bonus
+                + relief_bonus
+                + arch_geom_score
+                + sunlit_bonus
+                + eff_fc_score * 0.42;
+
+            if best.as_ref().map(|b| raw > b.sort_score).unwrap_or(true) {
+                let (focal_str, focal_num) = recommend_focal_for_distance(dist_to_subj_mi);
+                let transit_plan = compute_hike_transit_plan(
+                    mi_from_th,
+                    gain_ft,
+                    w_s,
+                    w_e,
+                    official_sr_ref,
+                    official_ss_ref,
+                    pace,
+                );
+                let hike_min = transit_plan.outbound_min;
+                let headlamp = transit_plan.headlamp_needed;
+                let leave_str = transit_plan.summary_line.clone();
+                let alt_days: Vec<(String, String, String, u8)> = phase_list
+                    .iter()
+                    .skip(1)
+                    .filter(|w| !w.is_bust)
+                    .take(2)
+                    .map(|w| {
+                        (
+                            w.day_label.clone(),
+                            w.date_str.clone(),
+                            fmt_hhmm_short(w.peak_hour_local),
+                            w.light_score,
+                        )
+                    })
+                    .collect();
+
+                let crowd_desc = if vantage_source == "3D Ridge" {
+                    "Off-trail 3D DEM vantage"
+                } else {
+                    match crowd_tier {
+                        CrowdTier::QuietGem => "Lesser-known quiet trail",
+                        CrowdTier::LowCrowd => "Low-crowd vantage",
+                        CrowdTier::Popular => "Scenic trail vantage",
+                    }
+                };
+                let canopy_note = match canopy_st {
+                    CanopyStatus::Open => " · Open canopy",
+                    CanopyStatus::Partial => " · Tree window (±40 ft)",
+                    CanopyStatus::Occluded => " · Tree-screened",
+                    CanopyStatus::Unknown => "",
+                };
+                let why_hidden_gem = format!(
+                    "{} ({:.1} mi RT, +{} ft) · {:.0}% clear 3D sightline{} · {} across {:.1} mi",
+                    crowd_desc,
+                    effective_rt_mi,
+                    gain_ft,
+                    vis * 100.0,
+                    canopy_note,
+                    face_light.light_angle_label,
+                    dist_to_subj_mi
+                );
+                let (phenom, fc_reason, gate_open) = if let Some(ref fc) = fc_opt {
+                    (
+                        fc.phenomenon.clone(),
+                        fc.causal_reason.clone(),
+                        fc.horizon_gate_open_pct,
+                    )
+                } else if let Some(rep) = weather {
+                    (
+                        format!(
+                            "{} ({})",
+                            rep.verdict.light_quality_grade.label(),
+                            rep.verdict.headline
+                        ),
+                        rep.verdict.light_quality_summary.clone(),
+                        (rep.verdict.visual_state.direct_transmittance * 100.0).round(),
+                    )
+                } else {
+                    (
+                        format!("{} {}", phase.label(), geom_lbl),
+                        "Solar ephemeris & 3D DEM normal/LOS verified".to_string(),
+                        75.0,
+                    )
+                };
+
+                // Normalize overall photographic score (archetype-aware so Giant Softbox isn't falsely capped!)
+                let norm_arch_geom = ((arch_geom_score + 10.0) / 56.0).clamp(0.0, 1.0);
+                let mut display_raw = vis * 22.0
+                    + norm_arch_geom * 30.0
+                    + (eff_fc_score / 100.0) * 38.0
+                    + canopy_rank_adj * 0.65
+                    + if crowd_tier == CrowdTier::QuietGem {
+                        8.0
+                    } else if crowd_tier == CrowdTier::LowCrowd {
+                        5.0
+                    } else {
+                        2.0
+                    };
+                if eff_fc_score < 32.0 {
+                    display_raw = display_raw.min(eff_fc_score + 18.0);
+                }
+                let display_score = display_raw.clamp(15.0, 98.0).round() as u8;
+                let spot_label = if vantage_source == "3D Ridge" {
+                    format!("{:.1} mi away · {:.0} ft", dist_to_subj_mi, z * 3.28084)
+                } else {
+                    format!("{:.1} mi RT · {:.0} ft", effective_rt_mi, z * 3.28084)
+                };
+
+                best = Some(Candidate {
+                    rec: HiddenGemRecommendation {
+                        rank: 0,
+                        trail_name: trail_name.to_string(),
+                        spot_label,
+                        lat,
+                        lon,
+                        elev_m: z,
+                        target_name: target_name.to_string(),
+                        crowd_tier,
+                        canopy_status: canopy_st,
+                        distance_from_trailhead_mi: (mi_from_th * 10.0).round() / 10.0,
+                        round_trip_mi: (effective_rt_mi * 10.0).round() / 10.0,
+                        gain_to_spot_ft: gain_ft,
+                        hike_minutes_one_way: hike_min,
+                        headlamp_needed: headlamp,
+                        transit_plan,
+                        visibility_fraction: vis,
+                        distance_to_subject_mi: dist_to_subj_mi,
+                        recommended_focal_mm: focal_str.to_string(),
+                        focal_mm_numeric: focal_num,
+                        lighting_label: face_light.light_angle_label.to_string(),
+                        lighting_rgb: [
+                            (rgb_f[0] * 255.0) as u8,
+                            (rgb_f[1] * 255.0) as u8,
+                            (rgb_f[2] * 255.0) as u8,
+                        ],
+                        best_date_str: d_str.clone(),
+                        best_day_label: d_lbl.clone(),
+                        best_phase: phase,
+                        best_window_str: format!(
+                            "{}–{}",
+                            fmt_hhmm_short(w_s),
+                            fmt_hhmm_short(w_e)
+                        ),
+                        peak_hour: peak_h,
+                        leave_trailhead_str: leave_str,
+                        overall_score: display_score,
+                        light_forecast_score: eff_fc_score.round() as u8,
+                        horizon_gate_open_pct: gate_open,
+                        phenomenon: phenom,
+                        why_hidden_gem,
+                        forecast_reason: fc_reason,
+                        alternate_days: alt_days,
+                        matched_archetype: active_arch,
+                        vantage_source,
+                        raking_light_pct: (face_light.facing_raking_score * 100.0)
+                            .round()
+                            .clamp(0.0, 100.0) as u8,
+                        fog_clearance_note: fog_note,
+                        light_match_reason,
+                    },
+                    sort_score: raw,
+                    view_az_deg: view_az,
+                });
+            }
+        }
+        best
+    };
+
+    // 1. Evaluate discovered hiking trails (coarse-to-fine: pick top 3 vertices per trail by LOS + framing,
+    //    then run exact 7-point 3D DEM surface-normal lighting & archetype matching!)
     for tr in trails {
         if tr.coords.len() < 2 {
             continue;
         }
-        // Scan every vertex along this trail, tracking cumulative distance & gain from trailhead
         let mut cum_m = 0.0_f64;
         let mut cum_gain_m = 0.0_f64;
         let mut prev_z: Option<f32> = None;
 
-        let mut best_for_trail: Option<Candidate> = None;
+        let mut gem_bonus = match tr.crowd_tier {
+            CrowdTier::QuietGem => 22.0_f32,
+            CrowdTier::LowCrowd => 14.0_f32,
+            CrowdTier::Popular => 1.0_f32,
+        };
+        if is_famous_crowded_corridor(&tr.name) {
+            gem_bonus -= 11.0;
+        }
+        if is_generic_connector_name(&tr.name) {
+            gem_bonus -= 15.0;
+        }
+
+        // Collect coarse-ranked vertices along this trail (so we evaluate 3D face normals on top 3 per trail)
+        struct RawVert {
+            coarse: f32,
+            lat: f64,
+            lon: f64,
+            z: f32,
+            vis: f32,
+            dist_to_subj_mi: f64,
+            mi_from_th: f32,
+            effective_rt_mi: f32,
+            gain_ft: u32,
+            canopy_st: CanopyStatus,
+        }
+        let mut trail_verts: Vec<RawVert> = Vec::new();
+        let active_arch_hint = target_archetype_override
+            .or(forecast_dominant_arch)
+            .unwrap_or(LightArchetypeId::FilteredGold);
 
         for (i, c) in tr.coords.iter().enumerate() {
             let lon = c[0];
@@ -1543,17 +2106,13 @@ pub fn recommend_hidden_gem_spots(
             if vis < 0.42 {
                 continue;
             }
-
             let dist_to_subj_m = haversine_m(lat, lon, target_lat, target_lon);
             let dist_to_subj_mi = dist_to_subj_m / 1609.344;
-            if !(0.22..=11.0).contains(&dist_to_subj_mi) {
+            if !(0.20..=11.0).contains(&dist_to_subj_mi) {
                 continue;
             }
-
             let mi_from_th = (cum_m / 1609.344).max(0.1) as f32;
             let rt_mi = (mi_from_th * 2.0).max(0.2);
-            // When user specifies a target hike range (e.g. 3–5 mi), match either out-and-back RT
-            // distance to this exact vantage OR the full trail length when the vantage is the destination!
             let effective_rt_mi = if !dist_range.is_any() {
                 if dist_range.contains_round_trip(rt_mi) {
                     rt_mi
@@ -1565,263 +2124,98 @@ pub fn recommend_hidden_gem_spots(
             } else {
                 rt_mi
             };
-
-            // Distance composition score: peaks at 0.8..4.8 mi dramatic mountain framing
-            let dist_score = if (0.75..=4.8).contains(&dist_to_subj_mi) {
-                16.0
-            } else if (0.40..=7.0).contains(&dist_to_subj_mi) {
-                11.0
-            } else {
-                5.0
-            };
-
-            // Hidden-gem solitude / lesser-known bonus
-            let mut gem_bonus = match tr.crowd_tier {
-                CrowdTier::QuietGem => 22.0_f32,
-                CrowdTier::LowCrowd => 14.0_f32,
-                CrowdTier::Popular => 1.0_f32,
-            };
-            if is_famous_crowded_corridor(&tr.name) {
-                gem_bonus -= 11.0;
-            }
-            if is_generic_connector_name(&tr.name) {
-                gem_bonus -= 15.0;
-            }
-            // Subtle elevation relief bonus (high rim overlooks & valley dramatic uplooks both shine)
-            let elev_diff = (z - target_elev_m).abs();
-            let relief_bonus = if elev_diff <= 750.0 { 6.0 } else { 3.0 };
-
-            let dn = (target_lat - lat) * METERS_PER_DEG_LAT;
-            let de = (target_lon - lon) * meters_per_deg_lon(0.5 * (lat + target_lat)).max(100.0);
-            let view_az = (de.atan2(dn).to_degrees() as f32).rem_euclid(360.0);
-
+            let canopy_st = tr
+                .vertex_canopy
+                .get(i)
+                .copied()
+                .unwrap_or(CanopyStatus::Unknown);
             let gain_ft = (cum_gain_m * 3.28084).round().max(0.0) as u32;
 
-            // Evaluate BOTH Sunrise & Sunset for this trail vertex and keep the strongest phase!
-            for (phase, d_str, d_lbl, peak_h, w_s, w_e, s_az, s_el, sunlit, fc_opt, phase_list) in [
-                (
-                    LightPhase::Sunrise,
-                    &sr_date,
-                    &sr_day_lbl,
-                    sr_peak,
-                    sr_ws,
-                    sr_we,
-                    sr_az,
-                    sr_el,
-                    sr_sunlit,
-                    &sr_fc_opt,
-                    &sr_windows,
-                ),
-                (
-                    LightPhase::Sunset,
-                    &ss_date,
-                    &ss_day_lbl,
-                    ss_peak,
-                    ss_ws,
-                    ss_we,
-                    ss_az,
-                    ss_el,
-                    ss_sunlit,
-                    &ss_fc_opt,
-                    &ss_windows,
-                ),
-            ] {
-                let mut diff = (s_az - view_az).rem_euclid(360.0);
-                if diff > 180.0 {
-                    diff = 360.0 - diff;
-                }
-                let (rgb_f, geom_lbl) = trail_lighting_spectrum_rgb(diff, s_el);
-                let geom_score = if diff >= 120.0 {
-                    24.0_f32 // Front-Lit Alpenglow
-                } else if diff >= 62.0 {
-                    20.0_f32 // Sculptural Side-Light
-                } else {
-                    13.0_f32 // Dramatic Backlit Rim
-                };
-                let sunlit_bonus = if sunlit { 9.0 } else { 2.0 };
-                let fc_score = fc_opt
-                    .as_ref()
-                    .map(|f| f.light_score as f32)
-                    .or_else(|| weather.map(|w| w.verdict.light_quality_score as f32))
-                    .unwrap_or(55.0);
+            // Coarse pre-rank favors clear LOS, archetype framing distance, and fog-lid breakout
+            let dist_pref = if active_arch_hint == LightArchetypeId::GiantSoftbox {
+                (2.5 - dist_to_subj_mi as f32).clamp(-4.0, 2.5) * 4.0
+            } else if (0.75..=4.8).contains(&dist_to_subj_mi) {
+                8.0
+            } else {
+                3.0
+            };
+            let fog_pref = if fog_density >= 0.14 && fog_top_m > 30.0 {
+                if z >= fog_top_m + 35.0 { 12.0 } else { -8.0 }
+            } else {
+                0.0
+            };
+            let coarse = vis * 25.0 + dist_pref + fog_pref;
+            trail_verts.push(RawVert {
+                coarse,
+                lat,
+                lon,
+                z,
+                vis,
+                dist_to_subj_mi,
+                mi_from_th,
+                effective_rt_mi,
+                gain_ft,
+                canopy_st,
+            });
+        }
 
-                let canopy_st = tr
-                    .vertex_canopy
-                    .get(i)
-                    .copied()
-                    .unwrap_or(CanopyStatus::Unknown);
-                let canopy_rank_adj = match canopy_st {
-                    CanopyStatus::Open => 6.0_f32,
-                    CanopyStatus::Partial => -4.0_f32,
-                    CanopyStatus::Occluded => -18.0_f32,
-                    CanopyStatus::Unknown => 0.0_f32,
-                };
-
-                // Composite ranking: 3D LOS visibility + Canopy openness + Hidden-Gem solitude + Solar geometry + 7-Day forecast!
-                let raw = vis * 26.0
-                    + canopy_rank_adj
-                    + gem_bonus
-                    + dist_score
-                    + relief_bonus
-                    + geom_score
-                    + sunlit_bonus
-                    + fc_score * 0.48;
-
+        trail_verts.sort_by(|a, b| b.coarse.total_cmp(&a.coarse));
+        let mut best_for_trail: Option<Candidate> = None;
+        for rv in trail_verts.into_iter().take(3) {
+            if let Some(cand) = eval_point_best(
+                &tr.name,
+                "Trail",
+                tr.crowd_tier,
+                rv.canopy_st,
+                rv.lat,
+                rv.lon,
+                rv.z,
+                rv.vis,
+                rv.dist_to_subj_mi,
+                rv.mi_from_th,
+                rv.effective_rt_mi,
+                rv.gain_ft,
+                gem_bonus,
+            ) {
                 if best_for_trail
                     .as_ref()
-                    .map(|b| raw > b.sort_score)
+                    .map(|b| cand.sort_score > b.sort_score)
                     .unwrap_or(true)
                 {
-                    let (focal_str, focal_num) = recommend_focal_for_distance(dist_to_subj_mi);
-                    let transit_plan = compute_hike_transit_plan(
-                        mi_from_th,
-                        gain_ft,
-                        w_s,
-                        w_e,
-                        official_sr_ref,
-                        official_ss_ref,
-                        pace,
-                    );
-                    let hike_min = transit_plan.outbound_min;
-                    let headlamp = transit_plan.headlamp_needed;
-                    let leave_str = transit_plan.summary_line.clone();
-                    let alt_days: Vec<(String, String, String, u8)> = phase_list
-                        .iter()
-                        .skip(1)
-                        .filter(|w| !w.is_bust)
-                        .take(2)
-                        .map(|w| {
-                            (
-                                w.day_label.clone(),
-                                w.date_str.clone(),
-                                fmt_hhmm_short(w.peak_hour_local),
-                                w.light_score,
-                            )
-                        })
-                        .collect();
-
-                    let crowd_desc = match tr.crowd_tier {
-                        CrowdTier::QuietGem => "Lesser-known quiet trail",
-                        CrowdTier::LowCrowd => "Low-crowd vantage",
-                        CrowdTier::Popular => "Scenic trail vantage",
-                    };
-                    let canopy_note = match canopy_st {
-                        CanopyStatus::Open => " · Open canopy",
-                        CanopyStatus::Partial => " · Tree window (±40 ft)",
-                        CanopyStatus::Occluded => " · Tree-screened",
-                        CanopyStatus::Unknown => "",
-                    };
-                    let why_hidden_gem = format!(
-                        "{} ({:.1} mi RT, +{} ft) · {:.0}% clear 3D sightline{} · {} across {:.1} mi",
-                        crowd_desc,
-                        effective_rt_mi,
-                        gain_ft,
-                        vis * 100.0,
-                        canopy_note,
-                        geom_lbl,
-                        dist_to_subj_mi
-                    );
-                    let (phenom, fc_reason, gate_open) = if let Some(ref fc) = fc_opt {
-                        (
-                            fc.phenomenon.clone(),
-                            fc.causal_reason.clone(),
-                            fc.horizon_gate_open_pct,
-                        )
-                    } else if let Some(rep) = weather {
-                        (
-                            format!(
-                                "{} ({})",
-                                rep.verdict.light_quality_grade.label(),
-                                rep.verdict.headline
-                            ),
-                            rep.verdict.light_quality_summary.clone(),
-                            (rep.verdict.visual_state.direct_transmittance * 100.0).round(),
-                        )
-                    } else {
-                        (
-                            format!("{} {}", phase.label(), geom_lbl),
-                            "Solar ephemeris & 3D terrain LOS verified (7-day forecast loading)".to_string(),
-                            75.0,
-                        )
-                    };
-
-                    // Normalize overall photographic score into a realistic scale (bust weather caps score honestly!)
-                    let mut display_raw = vis * 24.0
-                        + (geom_score / 24.0) * 24.0
-                        + (fc_score / 100.0) * 42.0
-                        + canopy_rank_adj * 0.65
-                        + if tr.crowd_tier == CrowdTier::QuietGem {
-                            8.0
-                        } else if tr.crowd_tier == CrowdTier::LowCrowd {
-                            5.0
-                        } else {
-                            2.0
-                        };
-                    if fc_score < 32.0 {
-                        display_raw = display_raw.min(fc_score + 18.0);
-                    }
-                    let display_score = display_raw.clamp(15.0, 98.0).round() as u8;
-
-                    let spot_label = format!(
-                        "{:.1} mi RT · {:.0} ft",
-                        effective_rt_mi,
-                        z * 3.28084
-                    );
-
-                    best_for_trail = Some(Candidate {
-                        rec: HiddenGemRecommendation {
-                            rank: 0,
-                            trail_name: tr.name.clone(),
-                            spot_label,
-                            lat,
-                            lon,
-                            elev_m: z,
-                            target_name: target_name.to_string(),
-                            crowd_tier: tr.crowd_tier,
-                            canopy_status: canopy_st,
-                            distance_from_trailhead_mi: (mi_from_th * 10.0).round() / 10.0,
-                            round_trip_mi: (effective_rt_mi * 10.0).round() / 10.0,
-                            gain_to_spot_ft: gain_ft,
-                            hike_minutes_one_way: hike_min,
-                            headlamp_needed: headlamp,
-                            transit_plan,
-                            visibility_fraction: vis,
-                            distance_to_subject_mi: dist_to_subj_mi,
-                            recommended_focal_mm: focal_str.to_string(),
-                            focal_mm_numeric: focal_num,
-                            lighting_label: geom_lbl.to_string(),
-                            lighting_rgb: [
-                                (rgb_f[0] * 255.0) as u8,
-                                (rgb_f[1] * 255.0) as u8,
-                                (rgb_f[2] * 255.0) as u8,
-                            ],
-                            best_date_str: d_str.clone(),
-                            best_day_label: d_lbl.clone(),
-                            best_phase: phase,
-                            best_window_str: format!(
-                                "{}–{}",
-                                fmt_hhmm_short(w_s),
-                                fmt_hhmm_short(w_e)
-                            ),
-                            peak_hour: peak_h,
-                            leave_trailhead_str: leave_str,
-                            overall_score: display_score,
-                            light_forecast_score: fc_score.round() as u8,
-                            horizon_gate_open_pct: gate_open,
-                            phenomenon: phenom,
-                            why_hidden_gem,
-                            forecast_reason: fc_reason,
-                            alternate_days: alt_days,
-                        },
-                        sort_score: raw,
-                        view_az_deg: view_az,
-                    });
+                    best_for_trail = Some(cand);
                 }
             }
         }
-
         if let Some(c) = best_for_trail {
             candidates.push(c);
+        }
+    }
+
+    // 2. Global Backcountry / Zero-Trail 3D DEM Ridge Scanner:
+    // Whenever discovered trails yield < 3 clear vantages (e.g. backcountry peaks, Dolomites off-trail,
+    // Patagonia, Iceland, Safari plains, or while trails are still loading), scan the loaded 3D DEM!
+    if candidates.len() < 3 && dist_range.is_any() {
+        let scanned = scene.scan_terrain_vantages(target_lat, target_lon, 18);
+        for sv in scanned {
+            let approx_mi = (sv.dist_to_subject_mi as f32 * 0.5).clamp(0.2, 4.0);
+            let approx_gain = ((sv.elev_m - scene.min_elev_m).max(0.0) * 0.35 * 3.28084).round() as u32;
+            if let Some(cand) = eval_point_best(
+                &sv.label,
+                "3D Ridge",
+                CrowdTier::QuietGem,
+                CanopyStatus::Open,
+                sv.lat,
+                sv.lon,
+                sv.elev_m,
+                sv.visibility_fraction,
+                sv.dist_to_subject_mi,
+                approx_mi,
+                approx_mi * 2.0,
+                approx_gain,
+                14.0,
+            ) {
+                candidates.push(cand);
+            }
         }
     }
 
@@ -1831,7 +2225,7 @@ pub fn recommend_hidden_gem_spots(
             .unwrap_or(std::cmp::Ordering::Equal)
     });
 
-    // Greedily pick Top 3 (or Top 5 when a distance range like 3-5 mi is active) spatially distinct trails!
+    // Greedily pick Top 3 (or Top 5 when a distance range like 3-5 mi is active) spatially distinct vantages!
     let target_count = if dist_range.is_any() { 3 } else { 5 };
     fn base_trail_name(s: &str) -> &str {
         s.split(" (").next().unwrap_or(s).trim()
@@ -2603,5 +2997,123 @@ mod tests {
         assert!(occ_rgba[1] > occ_rgba[0] + 0.15 && occ_rgba[1] > occ_rgba[2] + 0.08);
         assert!((blk_rgba[1] - blk_rgba[0]).abs() < 0.08);
         assert!(open_rgba[3] > 0.85);
+    }
+
+    #[test]
+    fn test_light_matched_vantages_adapts_to_fog_lid_softbox_and_zero_trail_dem() {
+        let target_lat = 37.90;
+        let target_lon = -122.58;
+        let mut scene = make_flat_test_scene(target_lat, target_lon);
+        // Sculpt terrain: low coastal valley to the west (150 m) and high ridge to the east (720 m)
+        let res = scene.height_res as usize;
+        for r in 0..res {
+            for c in 0..res {
+                let frac = c as f32 / (res - 1) as f32;
+                scene.heights_m[r * res + c] = 150.0 + frac * 620.0;
+            }
+        }
+        scene.min_elev_m = 150.0;
+        scene.max_elev_m = 770.0;
+
+        let mk_trail = |name: &str, lat: f64, lon: f64| PhotoTrail {
+            name: name.to_string(),
+            distance_mi: 2.0,
+            gain_ft: 500,
+            best_light: "Sunset".into(),
+            vantage_lat: lat,
+            vantage_lon: lon,
+            light_category: LightCategory::Split,
+            crowd_tier: CrowdTier::QuietGem,
+            hike_minutes: 40,
+            headlamp_needed: false,
+            source_tag: "TEST".into(),
+            nudges: vec![],
+            coords: vec![[lon - 0.002, lat], [lon, lat]],
+            vertex_visibility: vec![0.92, 0.95],
+            max_visibility: 0.95,
+            vertex_canopy: vec![CanopyStatus::Open, CanopyStatus::Open],
+            best_canopy_status: CanopyStatus::Open,
+        };
+
+        // 1. AtmosphericDiffusion with a 420m fog lid: High Ridge (~620m) MUST beat Valley Floor (~250m)!
+        let high_ridge = mk_trail("High Cloud-Sea Ridge", target_lat, target_lon + 0.032);
+        let valley_floor = mk_trail("Low Fog-Buried Valley", target_lat, target_lon - 0.032);
+        let fog_visual = WeatherVisualState {
+            fog_top_m: 420.0,
+            fog_density: 0.72,
+            ..Default::default()
+        };
+        let mist_recs = recommend_light_matched_vantages(
+            &[valley_floor.clone(), high_ridge.clone()],
+            &scene,
+            target_lat,
+            target_lon,
+            "Coastal Peak",
+            "2026-06-21",
+            HikingPace::Standard,
+            HikeDistanceRange::ANY,
+            None,
+            Some(LightArchetypeId::AtmosphericDiffusion),
+            Some(&fog_visual),
+        );
+        assert!(!mist_recs.is_empty());
+        assert_eq!(
+            mist_recs[0].trail_name, "High Cloud-Sea Ridge",
+            "Above-fog-lid ridge must rank #1 over fog-buried valley: {mist_recs:?}"
+        );
+        assert!(
+            mist_recs[0]
+                .fog_clearance_note
+                .as_deref()
+                .is_some_and(|s| s.contains("Above Fog Lid")),
+            "Expected Above Fog Lid badge, got {:?}",
+            mist_recs[0].fog_clearance_note
+        );
+
+        // 2. GiantSoftbox: intimate closer trail (~0.8 mi) MUST outrank distant wide-sky trail (~4.8 mi)
+        //    and score >= 62 (never falsely capped as a sunset bust)!
+        let close_canyon = mk_trail("Intimate Canyon Wall", target_lat + 0.011, target_lon);
+        let far_vista = mk_trail("Distant Wide Overlook", target_lat + 0.068, target_lon);
+        let softbox_recs = recommend_light_matched_vantages(
+            &[far_vista, close_canyon],
+            &scene,
+            target_lat,
+            target_lon,
+            "Coastal Peak",
+            "2026-06-21",
+            HikingPace::Standard,
+            HikeDistanceRange::ANY,
+            None,
+            Some(LightArchetypeId::GiantSoftbox),
+            None,
+        );
+        assert_eq!(
+            softbox_recs[0].trail_name, "Intimate Canyon Wall",
+            "GiantSoftbox must prefer intimate close-range framing: {softbox_recs:?}"
+        );
+        assert!(
+            softbox_recs[0].overall_score >= 62,
+            "GiantSoftbox intimate vantage should not be bust-capped, got {}",
+            softbox_recs[0].overall_score
+        );
+
+        // 3. Zero-trail backcountry terrain automatically discovers 3D Ridge vantages!
+        let dem_only = recommend_light_matched_vantages(
+            &[],
+            &scene,
+            target_lat,
+            target_lon,
+            "Remote Peak",
+            "2026-06-21",
+            HikingPace::Standard,
+            HikeDistanceRange::ANY,
+            None,
+            Some(LightArchetypeId::FilteredGold),
+            None,
+        );
+        assert!(
+            !dem_only.is_empty() && dem_only.iter().all(|r| r.vantage_source == "3D Ridge"),
+            "Zero-trail backcountry should still find 3D Ridge vantages: {dem_only:?}"
+        );
     }
 }
