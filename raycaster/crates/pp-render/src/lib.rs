@@ -11,7 +11,10 @@ pub mod renderer;
 pub mod terrain_data;
 pub mod tiles;
 
-pub use camera::{CameraMode, SceneCamera};
+pub use camera::{
+    compute_depth_of_field, AspectCrop, CameraMode, CompositionGuide, DepthOfFieldReport,
+    SceneCamera, SensorFormat,
+};
 pub use canopy::{
     evaluate_canopy_horizon_for_scene, CanopyHorizonReport, CanopyStatus, ParkCanopyPack,
 };

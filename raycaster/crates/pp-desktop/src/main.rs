@@ -16,21 +16,23 @@ use chrono::{Duration as ChronoDuration, Local, NaiveDate, TimeZone, Utc};
 use clap::Parser;
 use glam::Vec3;
 use hud::{
-    draw_hud, draw_loading_checklist_overlay, ClickInspectMode, HudContext, HudDrawer, HudState,
-    LoadingChecklistView, LoadingStageRow, LoadingStageState, SpotVizMode, WeatherOverride,
+    draw_hud, draw_loading_checklist_overlay, estimate_exposure_for_aperture, ClickInspectMode,
+    HudContext, HudDrawer, HudState, LoadingChecklistView, LoadingStageRow, LoadingStageState,
+    SpotVizMode, WeatherOverride,
 };
 use landmarks::{find_preset, LandmarkPreset, PRESET_LANDMARKS};
 use pp_atmosphere::{AtmosphereTelemetry, FluidAtmosphere, GRID_NX, GRID_NY, GRID_NZ};
 use pp_render::{
     build_city_landmarks_mesh, build_composition_cone_mesh, build_composition_mini_3d,
     build_fluid_cloud_volume, build_fluid_cloud_volume_with_sounding,
-    build_streamed_terrain_scene_data, default_srtm_cache_dir, download_offline_region_pack,
-    evaluate_canopy_horizon_for_scene, fetch_osm_buildings_cached, list_offline_region_packs,
-    open_terrain_for_location, render_headless_scene_and_pip, update_offline_pack_manifest,
-    CameraMode, CanopyHorizonReport, CompositionCone, CompositionMini3D, CompositionTelemetry,
-    FrameParams, OfflineRegionPackManifest, OsmBuildingFootprint, PhotoRenderer, SceneCamera,
-    SubjectLightScript, SurfaceStyle, TerrainHit, TerrainLightCutoff, TerrainSceneData,
-    TerrariumElevationSurface, TilePyramidCache, DEFAULT_TERRAIN_SPAN_M, PIP_HEIGHT, PIP_WIDTH,
+    build_streamed_terrain_scene_data, compute_depth_of_field, default_srtm_cache_dir,
+    download_offline_region_pack, evaluate_canopy_horizon_for_scene, fetch_osm_buildings_cached,
+    list_offline_region_packs, open_terrain_for_location, render_headless_scene_and_pip,
+    update_offline_pack_manifest, CameraMode, CanopyHorizonReport, CompositionCone,
+    CompositionMini3D, CompositionTelemetry, FrameParams, OfflineRegionPackManifest,
+    OsmBuildingFootprint, PhotoRenderer, SceneCamera, SubjectLightScript, SurfaceStyle, TerrainHit,
+    TerrainLightCutoff, TerrainSceneData, TerrariumElevationSurface, TilePyramidCache,
+    DEFAULT_TERRAIN_SPAN_M, PIP_HEIGHT, PIP_WIDTH,
 };
 use pp_solar::{
     best_milky_way_hour_for_date, compute_day_sky_arcs, find_composition_alignments,
@@ -75,7 +77,8 @@ use trails::{
 };
 use trip_packs::{
     build_desktop_trip_matrix, export_shoot_ics_to_downloads, load_saved_shots, load_trip_bundle,
-    load_trip_stops, save_saved_shots, save_trip_stops, write_trip_bundle, OfflineTripBundle,
+    load_trip_stops, prepare_field_shot_sheet_dir, save_saved_shots, save_trip_stops,
+    write_field_shot_sheet_files, write_trip_bundle, FieldShotSheetPayload, OfflineTripBundle,
     SavedShot, TripMatrixSnapshot, TripStop,
 };
 
@@ -1084,6 +1087,7 @@ fn run_headless_screenshot(cli: &Cli, out_path: &std::path::Path) -> Result<()> 
         dominant_archetype_idx: 255,
         archetype_confidence: 0.0,
         weather: visual,
+        ..Default::default()
     };
 
     render_headless_scene_and_pip(
@@ -1750,6 +1754,43 @@ impl PhotoPlannerApp {
         self.custom_target
             .clone()
             .unwrap_or_else(|| (self.lat, self.lon, self.active_name.clone()))
+    }
+
+    fn active_dof_params(&self) -> (bool, f32, f32, f32) {
+        let focal_mm = if self.camera.mode == CameraMode::Viewfinder {
+            self.camera.focal_length_mm
+        } else if let Some(cone) = self.composition_cone {
+            cone.focal_mm
+        } else {
+            self.camera.focal_length_mm
+        };
+        let focus_m = self
+            .hud
+            .focus_dist_m
+            .or_else(|| self.composition_telemetry.as_ref().map(|t| t.distance_m))
+            .unwrap_or_else(|| {
+                compute_depth_of_field(
+                    self.hud.sensor_format,
+                    focal_mm,
+                    self.hud.aperture_f,
+                    200.0,
+                    2.0,
+                )
+                .hyperfocal_m
+            });
+        let dof = compute_depth_of_field(
+            self.hud.sensor_format,
+            focal_mm,
+            self.hud.aperture_f,
+            focus_m,
+            2.0,
+        );
+        (
+            self.hud.show_dof_band,
+            dof.near_sharp_m,
+            dof.far_sharp_m,
+            dof.focus_dist_m,
+        )
     }
 
     fn current_sky_transmittance(&self) -> f32 {
@@ -4177,11 +4218,13 @@ impl eframe::App for PhotoPlannerApp {
                     self.local_hour,
                     utc_off,
                 );
+                self.camera.sensor_format = self.hud.sensor_format;
                 let in_vf = self.camera.mode == CameraMode::Viewfinder;
                 let (sat_advect_east_m, sat_advect_north_m) =
                     self.active_sat_advect_m(self.local_hour);
                 let (dominant_archetype_idx, archetype_confidence) =
                     self.active_spectral_grade(scrubbed_verdict.as_ref());
+                let (show_dof_band, dof_near_m, dof_far_m, dof_focus_m) = self.active_dof_params();
                 let params = FrameParams {
                     sun_azimuth_deg: sun_az,
                     sun_elevation_deg: sun_el,
@@ -4216,6 +4259,10 @@ impl eframe::App for PhotoPlannerApp {
                     sat_advect_north_m,
                     dominant_archetype_idx,
                     archetype_confidence,
+                    show_dof_band,
+                    dof_near_m,
+                    dof_far_m,
+                    dof_focus_m,
                     weather: active_visual,
                 };
                 let now_r = Instant::now();
@@ -4251,6 +4298,7 @@ impl eframe::App for PhotoPlannerApp {
                                 cone.focal_mm,
                             )
                         };
+                        pov_cam.sensor_format = self.hud.sensor_format;
                         pov_cam.look_az_deg =
                             (pov_cam.look_az_deg + self.hud.pov_yaw_offset_deg).rem_euclid(360.0);
                         pov_cam.look_pitch_deg =
@@ -5237,6 +5285,134 @@ impl eframe::App for PhotoPlannerApp {
                 }
             }
         }
+        if actions.export_shot_sheet {
+            let (t_lat, t_lon, t_name) = self.active_target_coords();
+            let (tripod_lat, tripod_lon, tripod_elev, focal_mm) =
+                if let Some(cone) = self.composition_cone {
+                    (cone.origin_lat, cone.origin_lon, cone.origin_elev_m, cone.focal_mm)
+                } else {
+                    (self.lat, self.lon, self.center_elev_m, self.camera.focal_length_mm)
+                };
+            let focus_m = self
+                .hud
+                .focus_dist_m
+                .or_else(|| self.composition_telemetry.as_ref().map(|t| t.distance_m))
+                .unwrap_or(200.0);
+            let dof = compute_depth_of_field(
+                self.hud.sensor_format,
+                focal_mm,
+                self.hud.aperture_f,
+                focus_m,
+                2.0,
+            );
+            let (_, shutter_str, iso) = estimate_exposure_for_aperture(
+                sun_el,
+                active_visual.direct_transmittance,
+                active_visual.storm_darkening,
+                self.hud.aperture_f,
+                self.hud.nd_filter_stops,
+            );
+            let (arch_lbl, score, verdict_summary) = if let Some(ref v) = scrubbed_verdict {
+                (
+                    v.light_archetypes
+                        .as_ref()
+                        .map(|a| a.dominant.label().to_string())
+                        .unwrap_or_else(|| v.headline.clone()),
+                    v.light_quality_score,
+                    v.headline.clone(),
+                )
+            } else {
+                ("Light Plan".to_string(), 75, "3D terrain & light plan".to_string())
+            };
+            let mut script_lines: Vec<String> = Vec::new();
+            if let Some(ref sls) = self.subject_light_script {
+                script_lines.push(sls.summary.clone());
+                for m in sls.moments.iter().take(6) {
+                    let hh = (m.local_hour.floor() as u32) % 24;
+                    let mm = ((m.local_hour - m.local_hour.floor()) * 60.0).round() as u32 % 60;
+                    script_lines.push(format!(
+                        "{:02}:{:02} — {} (Sun {:+.1}° · {}% lit) · {}",
+                        hh, mm, m.label, m.solar_el_deg, m.lit_face_pct, m.detail
+                    ));
+                }
+            }
+            let hh = (self.local_hour.floor() as u32) % 24;
+            let mm = ((self.local_hour - self.local_hour.floor()) * 60.0).round() as u32 % 60;
+            match prepare_field_shot_sheet_dir(&self.active_slug, &self.date_str) {
+                Ok(dir) => {
+                    let png_path = dir.join("viewfinder.png");
+                    let png_ok = if self.camera.mode != CameraMode::Viewfinder
+                        && self.composition_cone.is_some()
+                    {
+                        self.renderer
+                            .save_pip_frame_png(&self.device, &self.queue, &png_path)
+                            .is_ok()
+                    } else {
+                        self.renderer
+                            .save_current_frame_png(&self.device, &self.queue, &png_path)
+                            .is_ok()
+                    };
+                    let gpx_string: Option<String> = self
+                        .selected_trail_name
+                        .as_deref()
+                        .and_then(|nm| self.trails.iter().find(|t| t.name == nm))
+                        .zip(self.selected_trail_profile.as_ref())
+                        .map(|(tr, prof)| {
+                            trails::build_trail_gpx_xml(tr, prof, t_lat, t_lon, &t_name, &self.date_str)
+                        });
+                    let gpx_opt = gpx_string.as_deref();
+                    let payload = FieldShotSheetPayload {
+                        title: t_name,
+                        region: self.active_region.clone(),
+                        date_str: self.date_str.clone(),
+                        local_time_str: format!("{:02}:{:02}", hh, mm),
+                        local_hour: self.local_hour,
+                        tripod_lat,
+                        tripod_lon,
+                        tripod_elev_m: tripod_elev,
+                        target_lat: t_lat,
+                        target_lon: t_lon,
+                        sensor_label: self.hud.sensor_format.label().to_string(),
+                        focal_mm,
+                        eq_focal_mm: dof.eq_focal_mm,
+                        aspect_label: self.hud.aspect_crop.label().to_string(),
+                        aperture_f: self.hud.aperture_f,
+                        shutter_str,
+                        iso,
+                        nd_stops: self.hud.nd_filter_stops,
+                        hyperfocal_m: dof.hyperfocal_m,
+                        near_sharp_m: dof.near_sharp_m,
+                        far_sharp_m: dof.far_sharp_m,
+                        focus_stack_shots: dof.focus_stack_shots,
+                        sun_az_deg: sun_az,
+                        sun_el_deg: sun_el,
+                        archetype_label: arch_lbl,
+                        light_score: score,
+                        verdict_summary,
+                        script_lines,
+                        has_viewfinder_png: png_ok,
+                        has_gpx: gpx_opt.is_some(),
+                    };
+                    match write_field_shot_sheet_files(&dir, &payload, gpx_opt) {
+                        Ok(_) => {
+                            let folder = dir
+                                .file_name()
+                                .and_then(|n| n.to_str())
+                                .unwrap_or("shot_sheet");
+                            let msg = format!("Shot Sheet saved: {}/", folder);
+                            self.hud.shot_sheet_status = Some(msg.clone());
+                            self.hud.field_card_status = Some(msg);
+                        }
+                        Err(e) => {
+                            self.hud.shot_sheet_status = Some(format!("Shot Sheet err: {}", e));
+                        }
+                    }
+                }
+                Err(e) => {
+                    self.hud.shot_sheet_status = Some(format!("Shot Sheet err: {}", e));
+                }
+            }
+        }
         if let Some((outcome, crowd)) = actions.submit_field_report {
             let payload = FieldReportPayload {
                 spot_name: self.active_name.clone(),
@@ -5575,10 +5751,12 @@ impl eframe::App for PhotoPlannerApp {
             self.local_hour,
             post_utc_off,
         );
+        self.camera.sensor_format = self.hud.sensor_format;
         let post_in_vf = self.camera.mode == CameraMode::Viewfinder;
         let (post_sat_e, post_sat_n) = self.active_sat_advect_m(self.local_hour);
         let (post_arch_idx, post_arch_conf) =
             self.active_spectral_grade(scrubbed_verdict.as_ref());
+        let (post_show_dof, post_dof_near, post_dof_far, post_dof_focus) = self.active_dof_params();
         let post_params = FrameParams {
             sun_azimuth_deg: post_sun_az,
             sun_elevation_deg: post_sun_el,
@@ -5613,6 +5791,10 @@ impl eframe::App for PhotoPlannerApp {
             sat_advect_north_m: post_sat_n,
             dominant_archetype_idx: post_arch_idx,
             archetype_confidence: post_arch_conf,
+            show_dof_band: post_show_dof,
+            dof_near_m: post_dof_near,
+            dof_far_m: post_dof_far,
+            dof_focus_m: post_dof_focus,
             weather: post_active_vis,
         };
         let post_fp = self.compute_frame_fingerprint(
@@ -5715,6 +5897,7 @@ fn compute_scene_fingerprint(
     camera.look_az_deg.to_bits().hash(&mut h);
     camera.look_pitch_deg.to_bits().hash(&mut h);
     camera.focal_length_mm.to_bits().hash(&mut h);
+    camera.sensor_format.hash(&mut h);
     params.sun_azimuth_deg.to_bits().hash(&mut h);
     params.sun_elevation_deg.to_bits().hash(&mut h);
     params.time_sec.to_bits().hash(&mut h);
@@ -5732,6 +5915,10 @@ fn compute_scene_fingerprint(
     params.sat_advect_north_m.to_bits().hash(&mut h);
     params.dominant_archetype_idx.hash(&mut h);
     params.archetype_confidence.to_bits().hash(&mut h);
+    params.show_dof_band.hash(&mut h);
+    params.dof_near_m.to_bits().hash(&mut h);
+    params.dof_far_m.to_bits().hash(&mut h);
+    params.dof_focus_m.to_bits().hash(&mut h);
     if let Some(c) = params.composition_cone {
         1u8.hash(&mut h);
         c.origin_world.x.to_bits().hash(&mut h);

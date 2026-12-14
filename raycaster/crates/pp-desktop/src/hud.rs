@@ -23,10 +23,10 @@ use egui::{Align2, Color32, CornerRadius, Frame, Margin, Pos2, Rect, Stroke, Vec
 use pp_atmosphere::AtmosphereTelemetry;
 use pp_raycast::{CorridorCrossSectionSample, SkyDomeFireReport};
 use pp_render::{
-    canopy::interp_ring_deg, CameraMode, CanopyHorizonReport, CanopyStatus, CompositionCone,
-    CompositionMini3D, CompositionTelemetry, LensTrioPreset, OfflineRegionPackManifest,
-    SceneCamera, SubjectLightScript, SurfaceStyle, TerrainHit, TerrainLightCutoff,
-    NESTED_CONE_COLORS_RGB,
+    canopy::interp_ring_deg, compute_depth_of_field, AspectCrop, CameraMode, CanopyHorizonReport,
+    CanopyStatus, CompositionCone, CompositionGuide, CompositionMini3D, CompositionTelemetry,
+    LensTrioPreset, OfflineRegionPackManifest, SceneCamera, SensorFormat, SubjectLightScript,
+    SurfaceStyle, TerrainHit, TerrainLightCutoff, NESTED_CONE_COLORS_RGB,
 };
 use pp_solar::{CelestialAlignmentMatch, CelestialBody, SkyArcPoint};
 use pp_trails::{CrowdTier, CustomTripodAnalysisReport, LightCategory};
@@ -214,6 +214,19 @@ pub struct HudState {
     pub advanced_pro_mode: bool,
     /// Inline ND filter stop density (`0`, `3`, `6`, `10` stops) on the Camera POV exposure bar.
     pub nd_filter_stops: u8,
+    /// Active camera sensor format (FF / MF44 / APS-C / APS-C 1.6 / M4/3)
+    pub sensor_format: SensorFormat,
+    /// Active framing aspect ratio crop overlay (`3:2`, `4:5`, `16:9`, `65:24`, `1:1`)
+    pub aspect_crop: AspectCrop,
+    /// Active composition guide inside Viewfinder & PiP (`Thirds`, `Phi`, `Spiral`, `Level`, `Off`)
+    pub comp_guide: CompositionGuide,
+    /// Active lens aperture f-stop (`f/1.4..f/22`, default `f/8.0`)
+    pub aperture_f: f32,
+    /// Optional explicit focus distance in meters (`None` = hyperfocal / target distance)
+    pub focus_dist_m: Option<f32>,
+    /// Render 3D GPU Depth-of-Field sharp-zone overlay on terrain
+    pub show_dof_band: bool,
+    pub shot_sheet_status: Option<String>,
     /// Pitch offset (`-65°..=+85°`) applied to the Camera POV PiP for free vertical / sky framing.
     pub pov_sky_tilt_deg: f32,
     /// Horizontal azimuth pan offset (`-180°..=+180°`) applied to the Camera POV PiP for full 360° ball-head panning.
@@ -256,6 +269,13 @@ impl Default for HudState {
             active_drawer: Some(HudDrawer::Brief),
             advanced_pro_mode: false,
             nd_filter_stops: 0,
+            sensor_format: SensorFormat::FullFrame,
+            aspect_crop: AspectCrop::Native3x2,
+            comp_guide: CompositionGuide::RuleOfThirds,
+            aperture_f: 8.0,
+            focus_dist_m: None,
+            show_dof_band: false,
+            shot_sheet_status: None,
             pov_sky_tilt_deg: 0.0,
             pov_yaw_offset_deg: 0.0,
             show_canopy_band: true,
@@ -310,6 +330,7 @@ pub struct HudActions {
     pub select_webcam_idx: Option<usize>,
     pub snap_camera_to_webcam: Option<WebcamCandidate>,
     pub export_field_card: bool,
+    pub export_shot_sheet: bool,
     pub submit_field_report: Option<(&'static str, &'static str)>,
     pub rebuild_clouds: bool,
     pub save_offline_pack: bool,
@@ -967,12 +988,175 @@ fn draw_canopy_horizon_band(
 }
 
 /// Draws photographer framing guides (Rule of Thirds + Lens Focal Length + Compass Azimuth +
-/// translucent CHM Canopy Horizon Band + quick Viewfinder controls) directly over the 3D scene
+/// Draws physical aspect-ratio matte crop masks (`3:2`, `4:5`, `16:9`, `65:24`, `1:1`) and
+/// composition guides (`Rule of Thirds`, `Golden Ratio Phi`, `Golden Spiral`, `Horizon Level`)
+/// inside either the Fullscreen Viewfinder or Live 3:2 PiP viewfinder.
+fn draw_pro_framing_overlay(
+    painter: &egui::Painter,
+    outer: Rect,
+    aspect: AspectCrop,
+    guide: CompositionGuide,
+    pitch_deg: f32,
+    is_fullscreen: bool,
+) -> Rect {
+    let target_ratio = aspect.ratio();
+    let cur_ratio = (outer.width() / outer.height().max(1.0)).max(0.1);
+    let active = if (cur_ratio - target_ratio).abs() < 0.025
+        || (is_fullscreen && aspect == AspectCrop::Native3x2)
+    {
+        outer
+    } else if cur_ratio > target_ratio {
+        let new_w = outer.height() * target_ratio;
+        let pad = (outer.width() - new_w) * 0.5;
+        Rect::from_min_max(
+            Pos2::new(outer.left() + pad, outer.top()),
+            Pos2::new(outer.right() - pad, outer.bottom()),
+        )
+    } else {
+        let new_h = outer.width() / target_ratio;
+        let pad = (outer.height() - new_h) * 0.5;
+        Rect::from_min_max(
+            Pos2::new(outer.left(), outer.top() + pad),
+            Pos2::new(outer.right(), outer.bottom() - pad),
+        )
+    };
+
+    // Draw dark translucent letterbox / pillarbox matte masks outside the cropped frame
+    let matte = Color32::from_rgba_unmultiplied(4, 7, 15, if is_fullscreen { 165 } else { 188 });
+    if active.left() > outer.left() + 1.0 {
+        painter.rect_filled(
+            Rect::from_min_max(outer.min, Pos2::new(active.left(), outer.bottom())),
+            CornerRadius::ZERO,
+            matte,
+        );
+        painter.rect_filled(
+            Rect::from_min_max(Pos2::new(active.right(), outer.top()), outer.max),
+            CornerRadius::ZERO,
+            matte,
+        );
+    }
+    if active.top() > outer.top() + 1.0 {
+        painter.rect_filled(
+            Rect::from_min_max(outer.min, Pos2::new(outer.right(), active.top())),
+            CornerRadius::ZERO,
+            matte,
+        );
+        painter.rect_filled(
+            Rect::from_min_max(Pos2::new(outer.left(), active.bottom()), outer.max),
+            CornerRadius::ZERO,
+            matte,
+        );
+    }
+    if active != outer {
+        painter.rect_stroke(
+            active,
+            CornerRadius::ZERO,
+            Stroke::new(1.0, Color32::from_rgba_unmultiplied(248, 250, 252, 145)),
+            egui::StrokeKind::Inside,
+        );
+    }
+
+    let stroke = Stroke::new(
+        if is_fullscreen { 0.8 } else { 0.65 },
+        Color32::from_rgba_unmultiplied(248, 250, 252, if is_fullscreen { 62 } else { 52 }),
+    );
+    let top_inset: f32 = if is_fullscreen { 62.0 } else { 4.0 };
+    let bot_inset: f32 = if is_fullscreen { 116.0 } else { 4.0 };
+    let side_inset: f32 = if is_fullscreen { 28.0 } else { 4.0 };
+    let g_rect = Rect::from_min_max(
+        Pos2::new(active.left() + side_inset.min(active.width() * 0.08), active.top() + top_inset.min(active.height() * 0.12)),
+        Pos2::new(active.right() - side_inset.min(active.width() * 0.08), active.bottom() - bot_inset.min(active.height() * 0.16)),
+    );
+
+    match guide {
+        CompositionGuide::RuleOfThirds => {
+            for frac in [1.0 / 3.0, 2.0 / 3.0] {
+                let x = g_rect.left() + g_rect.width() * frac;
+                let y = g_rect.top() + g_rect.height() * frac;
+                painter.line_segment([Pos2::new(x, g_rect.top()), Pos2::new(x, g_rect.bottom())], stroke);
+                painter.line_segment([Pos2::new(g_rect.left(), y), Pos2::new(g_rect.right(), y)], stroke);
+            }
+        }
+        CompositionGuide::GoldenRatio => {
+            for frac in [0.381966_f32, 0.618034_f32] {
+                let x = g_rect.left() + g_rect.width() * frac;
+                let y = g_rect.top() + g_rect.height() * frac;
+                painter.line_segment([Pos2::new(x, g_rect.top()), Pos2::new(x, g_rect.bottom())], stroke);
+                painter.line_segment([Pos2::new(g_rect.left(), y), Pos2::new(g_rect.right(), y)], stroke);
+            }
+        }
+        CompositionGuide::GoldenSpiral => {
+            // Golden rectangle subdivisions + smooth logarithmic Fibonacci spiral toward right-lower focus eye
+            let x_phi = g_rect.left() + g_rect.width() * 0.618034;
+            let y_phi = g_rect.top() + g_rect.height() * 0.618034;
+            painter.line_segment([Pos2::new(x_phi, g_rect.top()), Pos2::new(x_phi, g_rect.bottom())], stroke);
+            painter.line_segment([Pos2::new(x_phi, y_phi), Pos2::new(g_rect.right(), y_phi)], stroke);
+            let eye = Pos2::new(
+                g_rect.left() + g_rect.width() * 0.724,
+                g_rect.top() + g_rect.height() * 0.724,
+            );
+            let max_rx = g_rect.width() * 0.72;
+            let max_ry = g_rect.height() * 0.72;
+            let sp_stroke = Stroke::new(
+                if is_fullscreen { 1.15 } else { 0.9 },
+                Color32::from_rgba_unmultiplied(253, 224, 71, 130),
+            );
+            let steps = 48usize;
+            let mut prev: Option<Pos2> = None;
+            for i in 0..=steps {
+                let t = i as f32 / steps as f32;
+                let theta = t * std::f32::consts::PI * 2.75;
+                let decay = (-0.306349 * theta).exp();
+                let px = eye.x - max_rx * decay * theta.cos();
+                let py = eye.y - max_ry * decay * theta.sin();
+                let pt = Pos2::new(px.clamp(g_rect.left(), g_rect.right()), py.clamp(g_rect.top(), g_rect.bottom()));
+                if let Some(p0) = prev {
+                    painter.line_segment([p0, pt], sp_stroke);
+                }
+                prev = Some(pt);
+            }
+        }
+        CompositionGuide::CrosshairLevel => {
+            let c = active.center();
+            let lvl_col = if pitch_deg.abs() <= 1.2 {
+                Color32::from_rgba_unmultiplied(52, 211, 153, 200)
+            } else {
+                Color32::from_rgba_unmultiplied(251, 191, 36, 175)
+            };
+            let lvl_s = Stroke::new(1.2, lvl_col);
+            let span = (active.width() * 0.24).clamp(24.0, 120.0);
+            let gap = 12.0;
+            painter.line_segment([Pos2::new(c.x - span, c.y), Pos2::new(c.x - gap, c.y)], lvl_s);
+            painter.line_segment([Pos2::new(c.x + gap, c.y), Pos2::new(c.x + span, c.y)], lvl_s);
+            // Pitch tick indicator shifted vertically from true level
+            let pitch_dy = (pitch_deg * 1.6).clamp(-active.height() * 0.25, active.height() * 0.25);
+            painter.line_segment(
+                [Pos2::new(c.x - 16.0, c.y + pitch_dy), Pos2::new(c.x + 16.0, c.y + pitch_dy)],
+                Stroke::new(1.0, Color32::from_rgba_unmultiplied(248, 250, 252, 130)),
+            );
+        }
+        CompositionGuide::Off => {}
+    }
+
+    let c = active.center();
+    let ret_len = if is_fullscreen { 10.0 } else { 7.0 };
+    let ret_stroke = Stroke::new(
+        if is_fullscreen { 1.1 } else { 0.95 },
+        Color32::from_rgba_unmultiplied(253, 224, 71, 150),
+    );
+    painter.line_segment([Pos2::new(c.x - ret_len, c.y), Pos2::new(c.x + ret_len, c.y)], ret_stroke);
+    painter.line_segment([Pos2::new(c.x, c.y - ret_len), Pos2::new(c.x, c.y + ret_len)], ret_stroke);
+    active
+}
+
+/// Draws the subtle photographic viewfinder HUD (aspect matte, composition guide, reticle, optical telemetry,
+/// translucent CHM Canopy Horizon Band + quick Pro Viewfinder controls) directly over the 3D scene
 /// when Ground Viewfinder mode is active.
 pub fn draw_viewfinder_overlay(
     ctx: &egui::Context,
     hud: &mut HudState,
     hc: &mut HudContext<'_>,
+    actions: &mut HudActions,
 ) {
     let camera = &*hc.camera;
     if camera.mode != CameraMode::Viewfinder {
@@ -991,63 +1175,80 @@ pub fn draw_viewfinder_overlay(
         }
     }
 
-    let stroke = Stroke::new(0.75, Color32::from_rgba_unmultiplied(248, 250, 252, 55));
-    let w = screen.width();
-    let h = screen.height();
-    for frac in [1.0 / 3.0, 2.0 / 3.0] {
-        painter.line_segment(
-            [
-                Pos2::new(screen.left() + w * frac, screen.top() + 65.0),
-                Pos2::new(screen.left() + w * frac, screen.bottom() - 120.0),
-            ],
-            stroke,
-        );
-        painter.line_segment(
-            [
-                Pos2::new(screen.left() + 40.0, screen.top() + h * frac),
-                Pos2::new(screen.right() - 40.0, screen.top() + h * frac),
-            ],
-            stroke,
-        );
-    }
-    let c = screen.center();
-    let ret_stroke = Stroke::new(1.1, Color32::from_rgba_unmultiplied(253, 224, 71, 140));
-    painter.line_segment([Pos2::new(c.x - 10.0, c.y), Pos2::new(c.x + 10.0, c.y)], ret_stroke);
-    painter.line_segment([Pos2::new(c.x, c.y - 10.0), Pos2::new(c.x, c.y + 10.0)], ret_stroke);
+    // 1b. Pro Aspect Crop Matte + Composition Guide (Rule of Thirds / Phi / Golden Spiral / Level)
+    draw_pro_framing_overlay(
+        &painter,
+        screen,
+        hud.aspect_crop,
+        hud.comp_guide,
+        camera.look_pitch_deg,
+        true,
+    );
 
-    let fov_h = (2.0 * (18.0_f32 / camera.focal_length_mm.clamp(14.0, 400.0)).atan()).to_degrees();
+    let fov_h = camera.horizontal_fov_deg();
+    let eq_fl = hud.sensor_format.eq_focal_mm(camera.focal_length_mm);
+    let focus_m = hud
+        .focus_dist_m
+        .or_else(|| hc.composition_telemetry.map(|t| t.distance_m))
+        .unwrap_or_else(|| {
+            compute_depth_of_field(hud.sensor_format, camera.focal_length_mm, hud.aperture_f, 100.0, 2.0)
+                .hyperfocal_m
+        });
+    let dof = compute_depth_of_field(
+        hud.sensor_format,
+        camera.focal_length_mm,
+        hud.aperture_f,
+        focus_m,
+        2.0,
+    );
+    let far_lbl = if dof.is_infinity_sharp {
+        "∞".to_string()
+    } else {
+        format!("{:.0}m", dof.far_sharp_m)
+    };
+    let stack_tag = if dof.focus_stack_shots > 1 {
+        format!("  |  STACK {}×", dof.focus_stack_shots)
+    } else {
+        String::new()
+    };
     painter.text(
         Pos2::new(screen.right() - 18.0, screen.top() + 108.0),
         Align2::RIGHT_TOP,
         format!(
-            "{:.0}mm  |  HFOV {:.0}°  |  AZ {:.0}°  |  PITCH {:+.1}°  |  SUN {:.0}° / {:+.1}°",
+            "{} {:.0}mm (eq {:.0}mm) f/{:.1}  |  {}  |  HFOV {:.0}°  |  DOF {:.1}m→{} (HF {:.1}m){}  |  AZ {:.0}°  PITCH {:+.1}°",
+            hud.sensor_format.short_label(),
             camera.focal_length_mm,
+            eq_fl,
+            hud.aperture_f,
+            hud.aspect_crop.label(),
             fov_h,
+            dof.near_sharp_m,
+            far_lbl,
+            dof.hyperfocal_m,
+            stack_tag,
             camera.look_az_deg,
             camera.look_pitch_deg,
-            hc.sun_az_deg,
-            hc.sun_el_deg
         ),
-        egui::FontId::monospace(11.5),
-        Color32::from_rgba_unmultiplied(254, 240, 138, 220),
+        egui::FontId::monospace(11.0),
+        Color32::from_rgba_unmultiplied(254, 240, 138, 228),
     );
 
-    // 2. Floating Bottom-Center Canopy Status & Quick Viewfinder Controls Pill
+    // 2. Floating Bottom-Center Canopy Status & Quick Pro Viewfinder Controls Pill
     egui::Area::new(egui::Id::unique("pp_vf_canopy_pill"))
         .anchor(Align2::CENTER_BOTTOM, Vec2::new(0.0, -76.0))
         .order(egui::Order::Foreground)
         .show(ctx, |ui| {
             Frame::NONE
-                .fill(Color32::from_rgba_unmultiplied(9, 15, 29, 218))
+                .fill(Color32::from_rgba_unmultiplied(9, 15, 29, 224))
                 .stroke(Stroke::new(
                     0.9,
-                    Color32::from_rgba_unmultiplied(148, 163, 184, 72),
+                    Color32::from_rgba_unmultiplied(148, 163, 184, 78),
                 ))
                 .corner_radius(CornerRadius::same(9))
                 .inner_margin(Margin::symmetric(10, 5))
                 .show(ui, |ui| {
                     ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing.x = 7.0;
+                        ui.spacing_mut().item_spacing.x = 6.0;
                         if let Some(rep) = hc.canopy_horizon {
                             let (fg, bg, border) = canopy_status_colors(rep.status);
                             Frame::NONE
@@ -1059,55 +1260,63 @@ pub fn draw_viewfinder_overlay(
                                     ui.label(
                                         egui::RichText::new(&rep.label)
                                             .strong()
-                                            .size(10.5)
+                                            .size(10.0)
                                             .color(fg),
                                     );
                                 });
-                            ui.label(
-                                egui::RichText::new(&rep.detail)
-                                    .size(10.0)
-                                    .color(Color32::from_rgb(203, 213, 225)),
-                            )
-                            .on_hover_text(format!(
-                                "Source: {} · Overhead canopy {:.0} m · Foreground max {:.0} m",
-                                rep.source, rep.overhead_canopy_m, rep.foreground_max_canopy_m
-                            ));
                         } else if hc.canopy_loading {
                             ui.spinner();
-                            ui.label(
-                                egui::RichText::new("Checking 1 m canopy sightline...")
-                                    .size(10.0)
-                                    .color(Color32::from_rgb(148, 163, 184)),
-                            );
-                        } else {
-                            ui.label(
-                                egui::RichText::new("Viewfinder (clean terrain · eye-level)")
-                                    .size(10.0)
-                                    .color(Color32::from_rgb(148, 163, 184)),
-                            );
+                        }
+
+                        if pill_button(ui, hud.sensor_format.short_label(), hud.sensor_format != SensorFormat::FullFrame)
+                            .on_hover_text(format!("Sensor: {} (click to cycle FF / MF44 / APS-C / M4/3)", hud.sensor_format.label()))
+                            .clicked()
+                        {
+                            hud.sensor_format = hud.sensor_format.next();
+                        }
+                        if pill_button(ui, hud.aspect_crop.label(), hud.aspect_crop != AspectCrop::Native3x2)
+                            .on_hover_text("Cycle aspect-ratio crop matte (3:2 / 4:5 / 16:9 / 65:24 XPan / 1:1)")
+                            .clicked()
+                        {
+                            hud.aspect_crop = hud.aspect_crop.next();
+                        }
+                        if pill_button(ui, hud.comp_guide.label(), hud.comp_guide != CompositionGuide::Off)
+                            .on_hover_text("Cycle composition guide (Rule of Thirds / Phi / Golden Spiral / Horizon Level / Off)")
+                            .clicked()
+                        {
+                            hud.comp_guide = hud.comp_guide.next();
+                        }
+                        let ap_lbl = format!("f/{:.1}", hud.aperture_f);
+                        if pill_button(ui, &ap_lbl, hud.aperture_f != 8.0)
+                            .on_hover_text("Cycle lens aperture (f/2.8 · f/5.6 · f/8 · f/11 · f/16)")
+                            .clicked()
+                        {
+                            hud.aperture_f = match hud.aperture_f.round() as i32 {
+                                0..=3 => 5.6,
+                                4..=6 => 8.0,
+                                7..=9 => 11.0,
+                                10..=13 => 16.0,
+                                _ => 2.8,
+                            };
+                        }
+                        if pill_button(ui, "DoF 3D", hud.show_dof_band)
+                            .on_hover_text("Shade exact Near→Far Depth-of-Field sharp zone and gold focus plane directly on the 3D terrain")
+                            .clicked()
+                        {
+                            hud.show_dof_band = !hud.show_dof_band;
                         }
 
                         ui.separator();
-                        let band_lbl = if hud.show_canopy_band {
-                            "Canopy: Band"
-                        } else {
-                            "Canopy: Off"
-                        };
+                        let band_lbl = if hud.show_canopy_band { "Canopy" } else { "Canopy: Off" };
                         if pill_button(ui, band_lbl, hud.show_canopy_band)
-                            .on_hover_text(
-                                "Toggle translucent 1 m CHM/LiDAR canopy horizon band (dashed gold = ±40 ft gap)",
-                            )
+                            .on_hover_text("Toggle translucent 1 m CHM/LiDAR canopy horizon band")
                             .clicked()
                         {
                             hud.show_canopy_band = !hud.show_canopy_band;
                         }
-
                         let is_relief = *hc.viewfinder_surface_style == SurfaceStyle::Relief;
-                        let surf_lbl = if is_relief { "Relief" } else { "Satellite" };
-                        if pill_button(ui, surf_lbl, !is_relief)
-                            .on_hover_text(
-                                "Switch Viewfinder surface between clean Relief (default) and Satellite imagery",
-                            )
+                        if pill_button(ui, if is_relief { "Relief" } else { "Sat" }, !is_relief)
+                            .on_hover_text("Switch Viewfinder surface between clean Relief and Satellite imagery")
                             .clicked()
                         {
                             *hc.viewfinder_surface_style = if is_relief {
@@ -1115,6 +1324,12 @@ pub fn draw_viewfinder_overlay(
                             } else {
                                 SurfaceStyle::Relief
                             };
+                        }
+                        if pill_button(ui, "Shot Sheet", false)
+                            .on_hover_text("Export complete Field Shot-Sheet folder (Viewfinder PNG + HTML Light Script + DoF/Exposure card + .ics + .gpx)")
+                            .clicked()
+                        {
+                            actions.export_shot_sheet = true;
                         }
                     });
                 });
@@ -1140,7 +1355,7 @@ fn fmt_hour_hhmm(h: f32) -> String {
 pub fn draw_hud(ctx: &egui::Context, hud: &mut HudState, hc: &mut HudContext<'_>) -> HudActions {
     let mut actions = HudActions::default();
 
-    draw_viewfinder_overlay(ctx, hud, hc);
+    draw_viewfinder_overlay(ctx, hud, hc, &mut actions);
     draw_sky_arc_overlay(ctx, hc, &mut actions);
 
     let active_v = hc.scrubbed_verdict.or_else(|| hc.weather.map(|r| &r.verdict));
@@ -2997,12 +3212,13 @@ fn fmt_short_date(date_str: &str) -> String {
     }
 }
 
-/// Estimates golden-hour/daylight/twilight `EV100` and recommended `f/8` shutter + ISO from solar elevation,
-/// weather transmittance, and optional inline ND filter stops (`0 | 3 | 6 | 10`).
-fn estimate_exposure_readout(
+/// Estimates golden-hour/daylight/twilight `EV100` and recommended shutter + ISO for any aperture
+/// `aperture_f` (`f/1.4..f/22`) and optional inline ND filter stops (`0 | 3 | 6 | 10`).
+pub fn estimate_exposure_for_aperture(
     sun_el_deg: f32,
     direct_transmittance: f32,
     storm_darkening: f32,
+    aperture_f: f32,
     nd_stops: u8,
 ) -> (f32, String, u32) {
     let base_ev = if sun_el_deg >= 18.0 {
@@ -3029,7 +3245,8 @@ fn estimate_exposure_readout(
         100
     };
     let ev_iso = ev100 + (iso as f32 / 100.0).log2();
-    let base_shutter_s = 64.0 / 2.0_f32.powf(ev_iso); // f/8 => N^2 = 64
+    let ap = aperture_f.clamp(1.2, 32.0);
+    let base_shutter_s = (ap * ap) / 2.0_f32.powf(ev_iso);
     let shutter_s = base_shutter_s * 2.0_f32.powi(nd_stops.min(16) as i32);
     let shutter_str = if shutter_s < 0.35 {
         let denom = (1.0 / shutter_s).max(1.0);
@@ -3054,9 +3271,25 @@ fn estimate_exposure_readout(
     (ev100, shutter_str, iso)
 }
 
+#[cfg(test)]
+fn estimate_exposure_readout(
+    sun_el_deg: f32,
+    direct_transmittance: f32,
+    storm_darkening: f32,
+    nd_stops: u8,
+) -> (f32, String, u32) {
+    estimate_exposure_for_aperture(
+        sun_el_deg,
+        direct_transmittance,
+        storm_darkening,
+        8.0,
+        nd_stops,
+    )
+}
+
 /// Live Zero-Copy GPU 3:2 DSLR Camera Viewfinder Picture-in-Picture (`420 × 280` offscreen target)
-/// with Rule-of-Thirds, Leica-style nested focal-length crop frames, projected Sun/Moon sky arc,
-/// and inline ND filter + hyperfocal + EV exposure telemetry.
+/// with Aspect Crop Matte, Composition Guides, Leica-style nested focal-length crop frames,
+/// projected Sun/Moon sky arc, and inline Sensor + DoF/Hyperfocal + ND + Shot-Sheet telemetry.
 fn draw_camera_pov_pip(
     ui: &mut egui::Ui,
     hud: &mut HudState,
@@ -3113,9 +3346,10 @@ fn draw_camera_pov_pip(
         );
     }
 
-    // Build matching PiP camera (with active 360° Pan & Sky Tilt) for both canopy horizon band & sky arcs
+    // Build matching PiP camera (with active 360° Pan, Sky Tilt & SensorFormat)
     let mut pov_cam =
         SceneCamera::viewfinder_from_points(cone.origin_world, cone.target_world, cone.focal_mm);
+    pov_cam.sensor_format = hud.sensor_format;
     pov_cam.look_az_deg = (pov_cam.look_az_deg + hud.pov_yaw_offset_deg).rem_euclid(360.0);
     pov_cam.look_pitch_deg = (pov_cam.look_pitch_deg + hud.pov_sky_tilt_deg).clamp(-75.0, 85.0);
 
@@ -3126,28 +3360,16 @@ fn draw_camera_pov_pip(
         }
     }
 
-    // 1. Subtle Rule-of-Thirds & center gold focus bracket
-    let rot_stroke = Stroke::new(0.65, Color32::from_rgba_unmultiplied(248, 250, 252, 46));
-    for frac in [1.0 / 3.0, 2.0 / 3.0] {
-        p.line_segment(
-            [
-                Pos2::new(rect.left() + rect.width() * frac, rect.top() + 6.0),
-                Pos2::new(rect.left() + rect.width() * frac, rect.bottom() - 6.0),
-            ],
-            rot_stroke,
-        );
-        p.line_segment(
-            [
-                Pos2::new(rect.left() + 6.0, rect.top() + rect.height() * frac),
-                Pos2::new(rect.right() - 6.0, rect.top() + rect.height() * frac),
-            ],
-            rot_stroke,
-        );
-    }
+    // 1. Pro Aspect Ratio Crop Matte + Composition Guide (Rule of Thirds / Phi / Golden Spiral / Level)
+    let _active_frame = draw_pro_framing_overlay(
+        &p,
+        rect,
+        hud.aspect_crop,
+        hud.comp_guide,
+        pov_cam.look_pitch_deg,
+        false,
+    );
     let c = rect.center();
-    let ret_s = Stroke::new(1.0, Color32::from_rgba_unmultiplied(253, 224, 71, 160));
-    p.line_segment([Pos2::new(c.x - 7.0, c.y), Pos2::new(c.x + 7.0, c.y)], ret_s);
-    p.line_segment([Pos2::new(c.x, c.y - 7.0), Pos2::new(c.x, c.y + 7.0)], ret_s);
 
     // 2. Leica-style nested focal-length inner crop frames (exact pinhole ratio f_active / f_inner)
     if cone.show_nested {
@@ -3242,7 +3464,7 @@ fn draw_camera_pov_pip(
         }
     }
 
-    // 4. Crisp top-left lens badge + bottom-left Canopy Status badge + outer glass stroke
+    // 4. Crisp top-left lens + sensor badge + bottom-left Canopy Status badge + outer glass stroke
     let offset_tag = if hud.pov_yaw_offset_deg.abs() >= 0.5 || hud.pov_sky_tilt_deg.abs() >= 0.5 {
         format!(
             " · Δ{:+.0}°/{:+.0}°",
@@ -3252,8 +3474,10 @@ fn draw_camera_pov_pip(
         String::new()
     };
     let top_tag = format!(
-        "{:.0}mm · {:.0}° {} · {:+.1}°{}",
+        "{} {:.0}mm ({}) · {:.0}° {} · {:+.1}°{}",
+        hud.sensor_format.short_label(),
         cone.focal_mm,
+        hud.aspect_crop.label(),
         pov_cam.look_az_deg,
         compass_cardinal(pov_cam.look_az_deg),
         pov_cam.look_pitch_deg,
@@ -3261,7 +3485,7 @@ fn draw_camera_pov_pip(
     );
     let galley = p.layout_no_wrap(
         top_tag,
-        egui::FontId::monospace(9.3),
+        egui::FontId::monospace(9.1),
         Color32::from_rgb(254, 249, 195),
     );
     let tag_rect = Rect::from_min_size(
@@ -3330,10 +3554,19 @@ fn draw_camera_pov_pip(
         egui::StrokeKind::Inside,
     );
 
-    // 5. Compact Exposure (auto-switches to NPF / 500-Rule Astro Exposure at night!) + Sky Tilt + ND Strip
+    // 5. Compact Exposure (auto-switches to NPF / 500-Rule Astro Exposure at night!) + DoF / Focus-Stack Strip
     let f_mm = cone.focal_mm.clamp(14.0, 400.0);
+    let focus_m = hud
+        .focus_dist_m
+        .or_else(|| hc.composition_telemetry.map(|t| t.distance_m))
+        .unwrap_or(200.0);
+    let dof = compute_depth_of_field(hud.sensor_format, f_mm, hud.aperture_f, focus_m, 2.0);
+    let far_lbl = if dof.is_infinity_sharp {
+        "∞".to_string()
+    } else {
+        format!("{:.0}m", dof.far_sharp_m)
+    };
     if hc.sun_el_deg < -6.0 {
-        // NPF rule (45MP FF 4.35µm pixel pitch, f/2.0 wide-open astro glass) for pinpoint stars
         let npf_s = ((35.0 * 2.0 + 30.0 * 4.35) / f_mm).clamp(0.5, 30.0);
         let rule500_s = (500.0 / f_mm).clamp(1.0, 30.0);
         let astro_iso = if hc.moon_el_deg > 8.0 && hc.moon_illum_frac > 0.35 {
@@ -3345,29 +3578,29 @@ fn draw_camera_pov_pip(
             ui.spacing_mut().item_spacing.x = 4.0;
             ui.label(
                 egui::RichText::new(format!(
-                    "Astro f/2.0 · {:.0}s (NPF) / {:.0}s (500) · ISO {} · {:.0}mm",
-                    npf_s, rule500_s, astro_iso, f_mm
+                    "Astro f/2.0 · {:.0}s (NPF) / {:.0}s (500) · ISO {} · eq {:.0}mm",
+                    npf_s, rule500_s, astro_iso, dof.eq_focal_mm
                 ))
                 .monospace()
-                .size(9.1)
+                .size(9.0)
                 .color(Color32::from_rgb(196, 181, 253)),
             );
         });
     } else {
-        let (ev100, shutter_s, iso) = estimate_exposure_readout(
+        let (ev100, shutter_s, iso) = estimate_exposure_for_aperture(
             hc.sun_el_deg,
             hc.active_visual.direct_transmittance,
             hc.active_visual.storm_darkening,
+            hud.aperture_f,
             hud.nd_filter_stops,
         );
-        let hf_ft = ((f_mm * f_mm) / (8.0 * 0.030 * 1000.0) + f_mm / 1000.0) * 3.28084;
-        let hf_str = if hf_ft >= 100.0 {
-            format!("{:.0} ft", hf_ft)
-        } else {
-            format!("{:.1} ft", hf_ft)
-        };
         let nd_tag = if hud.nd_filter_stops > 0 {
             format!(" (ND{})", hud.nd_filter_stops)
+        } else {
+            String::new()
+        };
+        let stack_tag = if dof.focus_stack_shots > 1 {
+            format!(" · Stack {}×", dof.focus_stack_shots)
         } else {
             String::new()
         };
@@ -3375,11 +3608,11 @@ fn draw_camera_pov_pip(
             ui.spacing_mut().item_spacing.x = 4.0;
             ui.label(
                 egui::RichText::new(format!(
-                    "f/8 · {}{} · ISO {} · EV {:.1} · HF {}",
-                    shutter_s, nd_tag, iso, ev100, hf_str
+                    "f/{:.1} · {}{} · ISO {} · EV {:.1} · {:.1}m→{} (HF {:.1}m){}",
+                    hud.aperture_f, shutter_s, nd_tag, iso, ev100, dof.near_sharp_m, far_lbl, dof.hyperfocal_m, stack_tag
                 ))
                 .monospace()
-                .size(9.1)
+                .size(8.8)
                 .color(if hud.nd_filter_stops > 0 {
                     Color32::from_rgb(125, 211, 252)
                 } else {
@@ -3388,6 +3621,62 @@ fn draw_camera_pov_pip(
             );
         });
     }
+
+    // Pro Optical Bar: Sensor · Aspect Crop · Guide · Aperture · 3D DoF · Shot Sheet
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = Vec2::new(3.0, 3.0);
+        if pill_button(ui, hud.sensor_format.short_label(), hud.sensor_format != SensorFormat::FullFrame)
+            .on_hover_text(format!("Sensor: {} (click to cycle)", hud.sensor_format.label()))
+            .clicked()
+        {
+            hud.sensor_format = hud.sensor_format.next();
+        }
+        if pill_button(ui, hud.aspect_crop.label(), hud.aspect_crop != AspectCrop::Native3x2)
+            .on_hover_text("Cycle aspect-ratio crop matte (3:2 / 4:5 / 16:9 / 65:24 XPan / 1:1)")
+            .clicked()
+        {
+            hud.aspect_crop = hud.aspect_crop.next();
+        }
+        if pill_button(ui, hud.comp_guide.label(), hud.comp_guide != CompositionGuide::Off)
+            .on_hover_text("Cycle composition guide (Thirds / Phi / Golden Spiral / Level / Off)")
+            .clicked()
+        {
+            hud.comp_guide = hud.comp_guide.next();
+        }
+        let ap_lbl = format!("f/{:.1}", hud.aperture_f);
+        if pill_button(ui, &ap_lbl, hud.aperture_f != 8.0)
+            .on_hover_text("Cycle aperture f-stop (f/2.8 · f/5.6 · f/8 · f/11 · f/16)")
+            .clicked()
+        {
+            hud.aperture_f = match hud.aperture_f.round() as i32 {
+                0..=3 => 5.6,
+                4..=6 => 8.0,
+                7..=9 => 11.0,
+                10..=13 => 16.0,
+                _ => 2.8,
+            };
+        }
+        if pill_button(ui, "DoF 3D", hud.show_dof_band)
+            .on_hover_text("Shade exact Near→Far Depth-of-Field sharp zone directly on 3D terrain")
+            .clicked()
+        {
+            hud.show_dof_band = !hud.show_dof_band;
+        }
+        if pill_button(ui, "Shot Sheet", false)
+            .on_hover_text("Export complete Field Shot-Sheet folder (Viewfinder PNG + HTML Light Script + DoF/Exposure + .ics + .gpx)")
+            .clicked()
+        {
+            actions.export_shot_sheet = true;
+        }
+    });
+    if let Some(ref st) = hud.shot_sheet_status {
+        ui.label(
+            egui::RichText::new(st)
+                .size(8.8)
+                .color(Color32::from_rgb(134, 239, 172)),
+        );
+    }
+
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 3.0;
         ui.label(

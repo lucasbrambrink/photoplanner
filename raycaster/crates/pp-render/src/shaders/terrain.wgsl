@@ -32,6 +32,7 @@ struct SceneUniforms {
     gal_north: vec4<f32>,
     sat_params: vec4<f32>,      // x=advect_east_m, y=advect_north_m, z=half_span_m (>1000 active), w=overlay_alpha
     light_grade: vec4<f32>,     // x=archetype_idx (0..6, 255=none), y=archetype_conf [0..1], z=sat_shadow_active
+    dof_params: vec4<f32>,      // x=near_m, y=far_m (>1e6=inf), z=focus_m, w=enabled (>0.5)
 };
 
 @group(0) @binding(0) var<uniform> u: SceneUniforms;
@@ -849,6 +850,31 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
                 }
             }
         }
+    }
+
+    // 11. 3D Depth-of-Field Sharp-Zone Visualizer (Near -> Focus Plane -> Far/Infinity)
+    if (u.dof_params.w > 0.5) {
+        let eye_ref = select(u.camera_pos.xyz, u.comp_origin.xyz, u.comp_origin.w > 0.5);
+        let d_cam = length(in.world_pos - eye_ref);
+        let d_near = u.dof_params.x;
+        let d_far = u.dof_params.y;
+        let d_foc = u.dof_params.z;
+        let in_sharp = smoothstep(d_near * 0.94, d_near * 1.03, d_cam)
+            * (1.0 - smoothstep(d_far * 0.97, d_far * 1.06, d_cam));
+        let fg_soft = 1.0 - smoothstep(d_near * 0.90, d_near * 1.02, d_cam);
+        // Subtle emerald wash inside acceptable focus zone; faint warm-amber warning if foreground is soft
+        color = mix(color, color * 0.86 + vec3<f32>(0.06, 0.44, 0.30), in_sharp * 0.16);
+        color = mix(color, color * 0.88 + vec3<f32>(0.42, 0.18, 0.06), fg_soft * 0.18);
+        // Crisp near/far boundary contour rings + warm gold exact focus-plane ribbon
+        let near_ring = 1.0 - smoothstep(0.0, max(d_near * 0.035, 1.2), abs(d_cam - d_near));
+        let far_ring = select(
+            1.0 - smoothstep(0.0, max(d_far * 0.035, 4.0), abs(d_cam - d_far)),
+            0.0,
+            d_far > 2.0e6,
+        );
+        let foc_ring = 1.0 - smoothstep(0.0, max(d_foc * 0.025, 1.8), abs(d_cam - d_foc));
+        color = mix(color, vec3<f32>(0.22, 0.96, 0.66), max(near_ring, far_ring) * 0.62);
+        color = mix(color, vec3<f32>(1.00, 0.86, 0.24), foc_ring * 0.72);
     }
 
     // Output pure linear HDR radiance (AgX tonemap + bloom + FXAA run in post_process.wgsl!)

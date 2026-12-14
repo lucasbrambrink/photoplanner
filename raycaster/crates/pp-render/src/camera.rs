@@ -2,11 +2,252 @@
 
 use glam::{Mat4, Vec3};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum CameraMode {
     Orbit,
     Map2D,
     Viewfinder,
+}
+
+/// Physical camera sensor format with exact dimensions, 35mm crop factor, and Circle of Confusion.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum SensorFormat {
+    #[default]
+    FullFrame,
+    MediumFormat,
+    ApsC,
+    ApsCCanon,
+    MicroFourThirds,
+}
+
+impl SensorFormat {
+    pub const ALL: [Self; 5] = [
+        Self::FullFrame,
+        Self::MediumFormat,
+        Self::ApsC,
+        Self::ApsCCanon,
+        Self::MicroFourThirds,
+    ];
+
+    pub fn next(self) -> Self {
+        match self {
+            Self::FullFrame => Self::MediumFormat,
+            Self::MediumFormat => Self::ApsC,
+            Self::ApsC => Self::ApsCCanon,
+            Self::ApsCCanon => Self::MicroFourThirds,
+            Self::MicroFourThirds => Self::FullFrame,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::FullFrame => "Full Frame (36×24mm)",
+            Self::MediumFormat => "Medium Format (44×33mm)",
+            Self::ApsC => "APS-C 1.5× (Sony/Nikon/Fuji)",
+            Self::ApsCCanon => "APS-C 1.6× (Canon)",
+            Self::MicroFourThirds => "Micro 4/3 (2.0×)",
+        }
+    }
+
+    pub fn short_label(self) -> &'static str {
+        match self {
+            Self::FullFrame => "FF",
+            Self::MediumFormat => "MF44",
+            Self::ApsC => "APS-C",
+            Self::ApsCCanon => "APS-1.6",
+            Self::MicroFourThirds => "M4/3",
+        }
+    }
+
+    /// Physical sensor `(width_mm, height_mm)`.
+    pub fn sensor_wh_mm(self) -> (f32, f32) {
+        match self {
+            Self::FullFrame => (36.0, 24.0),
+            Self::MediumFormat => (43.8, 32.9),
+            Self::ApsC => (23.5, 15.6),
+            Self::ApsCCanon => (22.3, 14.9),
+            Self::MicroFourThirds => (17.3, 13.0),
+        }
+    }
+
+    /// Diagonal 35mm full-frame equivalent crop factor.
+    pub fn crop_factor(self) -> f32 {
+        match self {
+            Self::FullFrame => 1.0,
+            Self::MediumFormat => 0.79,
+            Self::ApsC => 1.52,
+            Self::ApsCCanon => 1.61,
+            Self::MicroFourThirds => 2.0,
+        }
+    }
+
+    /// Standard print/display Circle of Confusion in millimeters (`diag / 1440`).
+    pub fn coc_mm(self) -> f32 {
+        match self {
+            Self::FullFrame => 0.030,
+            Self::MediumFormat => 0.036,
+            Self::ApsC => 0.020,
+            Self::ApsCCanon => 0.019,
+            Self::MicroFourThirds => 0.015,
+        }
+    }
+
+    /// Full-frame 35mm equivalent focal length for a given physical lens focal length.
+    pub fn eq_focal_mm(self, physical_focal_mm: f32) -> f32 {
+        physical_focal_mm * self.crop_factor()
+    }
+}
+
+/// Viewfinder & PiP aspect-ratio framing mask.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum AspectCrop {
+    #[default]
+    Native3x2,
+    Portrait4x5,
+    Cinema16x9,
+    XPan65x24,
+    Square1x1,
+}
+
+impl AspectCrop {
+    pub fn next(self) -> Self {
+        match self {
+            Self::Native3x2 => Self::Portrait4x5,
+            Self::Portrait4x5 => Self::Cinema16x9,
+            Self::Cinema16x9 => Self::XPan65x24,
+            Self::XPan65x24 => Self::Square1x1,
+            Self::Square1x1 => Self::Native3x2,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Native3x2 => "3:2",
+            Self::Portrait4x5 => "4:5",
+            Self::Cinema16x9 => "16:9",
+            Self::XPan65x24 => "65:24",
+            Self::Square1x1 => "1:1",
+        }
+    }
+
+    pub fn ratio(self) -> f32 {
+        match self {
+            Self::Native3x2 => 1.5,
+            Self::Portrait4x5 => 0.8,
+            Self::Cinema16x9 => 16.0 / 9.0,
+            Self::XPan65x24 => 65.0 / 24.0,
+            Self::Square1x1 => 1.0,
+        }
+    }
+}
+
+/// Composition guide grid drawn inside Viewfinder & PiP.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum CompositionGuide {
+    #[default]
+    RuleOfThirds,
+    GoldenRatio,
+    GoldenSpiral,
+    CrosshairLevel,
+    Off,
+}
+
+impl CompositionGuide {
+    pub fn next(self) -> Self {
+        match self {
+            Self::RuleOfThirds => Self::GoldenRatio,
+            Self::GoldenRatio => Self::GoldenSpiral,
+            Self::GoldenSpiral => Self::CrosshairLevel,
+            Self::CrosshairLevel => Self::Off,
+            Self::Off => Self::RuleOfThirds,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::RuleOfThirds => "Thirds",
+            Self::GoldenRatio => "Phi",
+            Self::GoldenSpiral => "Spiral",
+            Self::CrosshairLevel => "Level",
+            Self::Off => "No Grid",
+        }
+    }
+}
+
+/// Exact thin-lens Depth-of-Field, Hyperfocal, and Focus-Stacking summary.
+#[derive(Debug, Clone, Copy)]
+pub struct DepthOfFieldReport {
+    pub sensor: SensorFormat,
+    pub focal_mm: f32,
+    pub eq_focal_mm: f32,
+    pub aperture_f: f32,
+    pub focus_dist_m: f32,
+    pub hyperfocal_m: f32,
+    pub near_sharp_m: f32,
+    pub far_sharp_m: f32,
+    pub is_infinity_sharp: bool,
+    pub focus_stack_shots: u8,
+}
+
+/// Computes thin-lens hyperfocal distance, near/far sharp plane distances, and estimated
+/// focus-stacking shot count from `foreground_m` to infinity (`f = focal_mm`, `N = aperture_f`).
+pub fn compute_depth_of_field(
+    sensor: SensorFormat,
+    focal_mm: f32,
+    aperture_f: f32,
+    focus_dist_m: f32,
+    foreground_m: f32,
+) -> DepthOfFieldReport {
+    let f = focal_mm.clamp(10.0, 600.0);
+    let n = aperture_f.clamp(1.2, 32.0);
+    let c = sensor.coc_mm().max(0.005);
+    // Hyperfocal distance in meters: H = f^2 / (N * c) + f (all in mm -> / 1000)
+    let h_m = ((f * f) / (n * c) + f) / 1000.0;
+    let s = focus_dist_m.max(0.35);
+    let f_m = f / 1000.0;
+    let near_m = (h_m * s) / (h_m + (s - f_m)).max(1e-4);
+    let is_inf = s >= h_m * 0.995;
+    let far_m = if is_inf {
+        f32::INFINITY
+    } else {
+        (h_m * s) / (h_m - (s - f_m)).max(1e-4)
+    };
+
+    // Estimate how many focus-bracketed shots are required to keep [fg .. ∞] tack-sharp
+    let fg = foreground_m.max(0.5);
+    let stack_shots = if fg >= h_m * 0.50 {
+        1
+    } else {
+        // Stepping from near=fg forward: each step focuses at s_i = near_i * H / (H - near_i)
+        // whose far sharp limit is far_i = H * near_i / (H - 2 * near_i).
+        let mut cur_near = fg;
+        let mut shots: u8 = 1;
+        while shots < 12 && cur_near < h_m * 0.50 {
+            let denom = (h_m - 2.0 * cur_near).max(0.05);
+            let next_far = (h_m * cur_near) / denom;
+            if !next_far.is_finite() || next_far >= h_m * 1.05 {
+                shots += 1;
+                break;
+            }
+            // Overlap adjacent DoF slices by 15% for clean focus-stack blending
+            cur_near = (next_far * 0.85).max(cur_near * 1.25);
+            shots += 1;
+        }
+        shots.clamp(1, 12)
+    };
+
+    DepthOfFieldReport {
+        sensor,
+        focal_mm: f,
+        eq_focal_mm: sensor.eq_focal_mm(f),
+        aperture_f: n,
+        focus_dist_m: s,
+        hyperfocal_m: h_m,
+        near_sharp_m: near_m,
+        far_sharp_m: far_m,
+        is_infinity_sharp: is_inf,
+        focus_stack_shots: stack_shots,
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -23,8 +264,10 @@ pub struct SceneCamera {
     /// Saved 3D orbit orientation when switching into Map2D
     saved_orbit_yaw_deg: f32,
     saved_orbit_pitch_deg: f32,
-    /// Full-frame 35mm equivalent lens focal length in mm (Viewfinder mode: 16..200mm)
+    /// Physical lens focal length in mm (Viewfinder mode: 14..400mm; combined with `sensor_format`)
     pub focal_length_mm: f32,
+    /// Active camera sensor format (defaults to Full Frame 36×24mm)
+    pub sensor_format: SensorFormat,
     /// Ground eye position in scene coordinates when in Viewfinder mode
     pub eye_pos: Vec3,
     /// Viewfinder look azimuth clockwise from North (degrees) and pitch (degrees)
@@ -43,6 +286,7 @@ impl Default for SceneCamera {
             saved_orbit_yaw_deg: 215.0,
             saved_orbit_pitch_deg: 22.0,
             focal_length_mm: 35.0,
+            sensor_format: SensorFormat::FullFrame,
             eye_pos: Vec3::new(-3200.0, 2250.0, 2600.0),
             look_az_deg: 50.0,
             look_pitch_deg: 4.0,
@@ -130,16 +374,24 @@ impl SceneCamera {
         }
     }
 
-    /// Vertical field of view in radians. In Viewfinder mode uses exact 35mm full-frame 24mm sensor height.
+    /// Vertical field of view in radians. In Viewfinder mode uses exact physical sensor height.
     pub fn vertical_fov_rad(&self) -> f32 {
         match self.mode {
             CameraMode::Orbit => 46.0_f32.to_radians(),
             CameraMode::Map2D => 42.0_f32.to_radians(),
             CameraMode::Viewfinder => {
                 let fl = self.focal_length_mm.clamp(14.0, 400.0);
-                2.0 * (12.0_f32 / fl).atan()
+                let (_, sensor_h) = self.sensor_format.sensor_wh_mm();
+                2.0 * ((sensor_h * 0.5) / fl).atan()
             }
         }
+    }
+
+    /// Horizontal field of view in degrees for the active `sensor_format` & `focal_length_mm`.
+    pub fn horizontal_fov_deg(&self) -> f32 {
+        let fl = self.focal_length_mm.clamp(14.0, 400.0);
+        let (sensor_w, _) = self.sensor_format.sensor_wh_mm();
+        (2.0 * ((sensor_w * 0.5) / fl).atan()).to_degrees()
     }
 
     pub fn view_matrix(&self) -> Mat4 {
@@ -485,5 +737,29 @@ mod tests {
             (vu - uv_x).abs() < 2e-2 && (vv - uv_y).abs() < 2e-2,
             "Viewfinder cursor point should remain near ({uv_x}, {uv_y}), got ({vu:.4}, {vv:.4})"
         );
+    }
+
+    #[test]
+    fn test_sensor_formats_and_depth_of_field_hyperfocal_math() {
+        // 35mm f/8 on Full Frame (CoC = 0.030mm): H = 35^2 / (8 * 0.030) / 1000 + 0.035 ≈ 5.14 m
+        let ff = compute_depth_of_field(SensorFormat::FullFrame, 35.0, 8.0, 5.15, 3.0);
+        assert!((ff.hyperfocal_m - 5.14).abs() < 0.08, "FF 35mm f/8 H={}", ff.hyperfocal_m);
+        assert!(ff.is_infinity_sharp);
+        assert!(ff.far_sharp_m.is_infinite());
+        assert!(ff.near_sharp_m > 2.4 && ff.near_sharp_m < 2.7);
+        assert_eq!(ff.focus_stack_shots, 1);
+
+        // Close foreground (0.8m) at 50mm f/5.6 needs focus stacking (> 1 shot)
+        let close = compute_depth_of_field(SensorFormat::FullFrame, 50.0, 5.6, 15.0, 0.8);
+        assert!(close.focus_stack_shots >= 2, "Expected focus stack >= 2, got {}", close.focus_stack_shots);
+
+        // APS-C 1.5x gives narrower FOV than Full Frame at the same 35mm physical lens
+        let mut cam_ff = SceneCamera::default();
+        cam_ff.set_mode(CameraMode::Viewfinder);
+        cam_ff.focal_length_mm = 35.0;
+        let mut cam_apsc = cam_ff.clone();
+        cam_apsc.sensor_format = SensorFormat::ApsC;
+        assert!(cam_apsc.vertical_fov_rad() < cam_ff.vertical_fov_rad());
+        assert!(cam_apsc.horizontal_fov_deg() < cam_ff.horizontal_fov_deg());
     }
 }

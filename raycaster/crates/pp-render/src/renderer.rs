@@ -79,6 +79,11 @@ pub struct FrameParams {
     pub dominant_archetype_idx: u8,
     /// Confidence/probability weight `[0.0..=1.0]` for physical spectral archetype color grading
     pub archetype_confidence: f32,
+    /// Render 3D Depth-of-Field sharp-zone overlay (`[dof_near_m .. dof_far_m]`) on terrain
+    pub show_dof_band: bool,
+    pub dof_near_m: f32,
+    pub dof_far_m: f32,
+    pub dof_focus_m: f32,
     pub weather: WeatherVisualState,
 }
 
@@ -110,6 +115,10 @@ impl Default for FrameParams {
             sat_advect_north_m: 0.0,
             dominant_archetype_idx: 255,
             archetype_confidence: 0.0,
+            show_dof_band: false,
+            dof_near_m: 0.0,
+            dof_far_m: 1e7,
+            dof_focus_m: 0.0,
             weather: WeatherVisualState::default(),
         }
     }
@@ -143,6 +152,7 @@ struct SceneUniforms {
     gal_north: [f32; 4],
     sat_params: [f32; 4],
     light_grade: [f32; 4],
+    dof_params: [f32; 4],
 }
 
 #[repr(C)]
@@ -529,6 +539,7 @@ impl PhotoRenderer {
             gal_north: [0.0, 0.9075, -0.42, 0.0],
             sat_params: [0.0, 0.0, 0.0, 0.0],
             light_grade: [255.0, 0.0, 0.0, 0.0],
+            dof_params: [0.0, 1e7, 0.0, 0.0],
         };
         let uniform_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("pp_scene_uniforms"),
@@ -2406,6 +2417,16 @@ impl PhotoRenderer {
                 params.archetype_confidence.clamp(0.0, 1.0),
                 if self.sat_half_span_m > 1000.0 { 1.0 } else { 0.0 },
                 0.0,
+            ],
+            dof_params: [
+                params.dof_near_m.max(0.1),
+                if params.dof_far_m.is_finite() {
+                    params.dof_far_m.clamp(0.2, 5.0e6)
+                } else {
+                    1.0e7
+                },
+                params.dof_focus_m.max(0.2),
+                if params.show_dof_band { 1.0 } else { 0.0 },
             ],
         };
         queue.write_buffer(&self.uniform_buf, 0, bytemuck::bytes_of(&uniforms));

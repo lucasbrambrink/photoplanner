@@ -407,6 +407,234 @@ pub fn export_shoot_ics_to_downloads(ev: &CalendarShootExport) -> Result<PathBuf
     Ok(path)
 }
 
+/// Complete field-ready shot plan exported as a self-contained folder (`shot_sheet.html` +
+/// `viewfinder.png` + `shoot.ics` + optional `route.gpx`) for AirDrop / offline field reference.
+#[derive(Debug, Clone)]
+pub struct FieldShotSheetPayload {
+    pub title: String,
+    pub region: String,
+    pub date_str: String,
+    pub local_time_str: String,
+    pub local_hour: f32,
+    pub tripod_lat: f64,
+    pub tripod_lon: f64,
+    pub tripod_elev_m: f32,
+    pub target_lat: f64,
+    pub target_lon: f64,
+    pub sensor_label: String,
+    pub focal_mm: f32,
+    pub eq_focal_mm: f32,
+    pub aspect_label: String,
+    pub aperture_f: f32,
+    pub shutter_str: String,
+    pub iso: u32,
+    pub nd_stops: u8,
+    pub hyperfocal_m: f32,
+    pub near_sharp_m: f32,
+    pub far_sharp_m: f32,
+    pub focus_stack_shots: u8,
+    pub sun_az_deg: f32,
+    pub sun_el_deg: f32,
+    pub archetype_label: String,
+    pub light_score: u8,
+    pub verdict_summary: String,
+    pub script_lines: Vec<String>,
+    pub has_viewfinder_png: bool,
+    pub has_gpx: bool,
+}
+
+fn html_escape(s: &str) -> String {
+    s.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+}
+
+/// Renders a crisp, dark-mode, print & AirDrop-friendly HTML Field Shot Sheet.
+pub fn render_field_shot_sheet_html(p: &FieldShotSheetPayload) -> String {
+    let far_str = if p.far_sharp_m.is_finite() {
+        format!("{:.1} m", p.far_sharp_m)
+    } else {
+        "∞ (Infinity)".to_string()
+    };
+    let nd_str = if p.nd_stops > 0 {
+        format!("ND{} ({}-stop)", 1u32 << p.nd_stops.min(10), p.nd_stops)
+    } else {
+        "None".to_string()
+    };
+    let stack_str = if p.focus_stack_shots <= 1 {
+        "Single frame (sharp front-to-back)".to_string()
+    } else {
+        format!("{} frames recommended (focus stack)", p.focus_stack_shots)
+    };
+    let img_block = if p.has_viewfinder_png {
+        "<div class=\"card\"><img src=\"viewfinder.png\" alt=\"3D Camera Viewfinder Preview\" style=\"width:100%;border-radius:10px;display:block;\"/></div>"
+    } else {
+        ""
+    };
+    let gpx_pill = if p.has_gpx {
+        "<a class=\"btn\" href=\"route.gpx\">Trail GPX</a>"
+    } else {
+        ""
+    };
+    let mut script_html = String::new();
+    for line in &p.script_lines {
+        script_html.push_str(&format!("<li>{}</li>", html_escape(line)));
+    }
+    if script_html.is_empty() {
+        script_html.push_str("<li>Live 3D terrain ridge &amp; light timing synced in PhotoPlanner.</li>");
+    }
+
+    format!(
+        r#"<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8"/>
+<meta name="viewport" content="width=device-width,initial-scale=1"/>
+<title>PhotoPlanner Shot Sheet — {title} ({date})</title>
+<style>
+  body {{ margin:0; padding:24px; background:#090f1d; color:#f1f5f9; font-family:-apple-system,BlinkMacSystemFont,"SF Pro Text",sans-serif; }}
+  .wrap {{ max-width:900px; margin:0 auto; }}
+  h1 {{ margin:0 0 4px 0; font-size:24px; }}
+  .sub {{ color:#94a3b8; font-size:13px; margin-bottom:16px; }}
+  .grid {{ display:grid; grid-template-columns:repeat(auto-fit,minmax(250px,1fr)); gap:12px; margin:14px 0; }}
+  .card {{ background:#111b30; border:1px solid #233354; border-radius:12px; padding:14px; }}
+  .k {{ color:#94a3b8; font-size:11px; text-transform:uppercase; letter-spacing:0.06em; }}
+  .v {{ font-size:15px; font-weight:600; margin:2px 0 8px 0; }}
+  .badge {{ display:inline-block; background:#1e293b; border:1px solid #f59e0b; color:#fde047; padding:3px 9px; border-radius:999px; font-size:12px; font-weight:600; }}
+  .btn {{ display:inline-block; background:#1d4ed8; color:#fff; text-decoration:none; padding:7px 12px; border-radius:8px; font-size:12px; font-weight:600; margin-right:8px; }}
+  ul {{ margin:6px 0 0 18px; padding:0; line-height:1.55; color:#cbd5e1; font-size:13px; }}
+  @media print {{ body {{ background:#fff; color:#111; }} .card {{ background:#f8fafc; border-color:#cbd5e1; }} }}
+</style>
+</head>
+<body>
+<div class="wrap">
+  <h1>{title}</h1>
+  <div class="sub">{region} · {date} at {time} local · <span class="badge">{arch} · {score}/100</span></div>
+  <div style="margin-bottom:14px;">
+    <a class="btn" href="https://maps.apple.com/?ll={tlat:.5},{tlon:.5}&q={title}">Open in Apple Maps</a>
+    <a class="btn" href="shoot.ics">Add to Apple Calendar (.ics)</a>
+    {gpx_pill}
+  </div>
+  {img_block}
+  <div class="grid">
+    <div class="card">
+      <div class="k">Camera &amp; Lens</div>
+      <div class="v">{sensor} · {focal:.0}mm (eq {eq:.0}mm) · Crop {aspect}</div>
+      <div class="k">Exposure &amp; Filter</div>
+      <div class="v">f/{ap:.1} · {shutter} · ISO {iso} · {nd}</div>
+      <div class="k">Depth of Field &amp; Focus</div>
+      <div class="v">Hyperfocal {hf:.1} m · Sharp {near:.1} m → {far}</div>
+      <div class="sub" style="margin:0;">{stack}</div>
+    </div>
+    <div class="card">
+      <div class="k">Tripod GPS &amp; Elevation</div>
+      <div class="v">{tlat:.5}, {tlon:.5} ({elev:.0} m)</div>
+      <div class="k">Target Aim &amp; Sun</div>
+      <div class="v">Target {alat:.5}, {alon:.5} · Sun {saz:.0}° / {sel:+.1}°</div>
+      <div class="k">Light Verdict</div>
+      <div class="sub" style="margin:4px 0 0 0;color:#e2e8f0;">{verdict}</div>
+    </div>
+  </div>
+  <div class="card">
+    <div class="k">Per-Minute 3D Subject Light Script &amp; Field Notes</div>
+    <ul>{script_html}</ul>
+  </div>
+</div>
+</body>
+</html>
+"#,
+        title = html_escape(&p.title),
+        region = html_escape(&p.region),
+        date = html_escape(&p.date_str),
+        time = html_escape(&p.local_time_str),
+        arch = html_escape(&p.archetype_label),
+        score = p.light_score,
+        tlat = p.tripod_lat,
+        tlon = p.tripod_lon,
+        elev = p.tripod_elev_m,
+        alat = p.target_lat,
+        alon = p.target_lon,
+        saz = p.sun_az_deg,
+        sel = p.sun_el_deg,
+        sensor = html_escape(&p.sensor_label),
+        focal = p.focal_mm,
+        eq = p.eq_focal_mm,
+        aspect = html_escape(&p.aspect_label),
+        ap = p.aperture_f,
+        shutter = html_escape(&p.shutter_str),
+        iso = p.iso,
+        nd = nd_str,
+        hf = p.hyperfocal_m,
+        near = p.near_sharp_m,
+        far = far_str,
+        stack = stack_str,
+        verdict = html_escape(&p.verdict_summary),
+        img_block = img_block,
+        gpx_pill = gpx_pill,
+        script_html = script_html,
+    )
+}
+
+/// Allocates a timestamped Shot-Sheet export folder in `~/Downloads` (or cache fallback).
+pub fn prepare_field_shot_sheet_dir(slug: &str, date_str: &str) -> Result<PathBuf> {
+    let base = std::env::var("HOME")
+        .map(|h| PathBuf::from(h).join("Downloads"))
+        .ok()
+        .filter(|p| p.exists())
+        .unwrap_or_else(|| {
+            default_trip_stops_path()
+                .parent()
+                .map(|p| p.to_path_buf())
+                .unwrap_or_else(|| PathBuf::from("/tmp"))
+        });
+    let clean_slug: String = slug
+        .to_lowercase()
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
+        .take(28)
+        .collect();
+    let dir = base.join(format!(
+        "photoplanner_shot_{}_{}",
+        clean_slug.trim_matches('_'),
+        date_str
+    ));
+    fs::create_dir_all(&dir)?;
+    Ok(dir)
+}
+
+/// Writes `shot_sheet.html`, `shoot.ics`, and optional `route.gpx` into `dir` and opens the sheet on macOS.
+pub fn write_field_shot_sheet_files(
+    dir: &Path,
+    payload: &FieldShotSheetPayload,
+    gpx_xml: Option<&str>,
+) -> Result<PathBuf> {
+    let html_path = dir.join("shot_sheet.html");
+    fs::write(&html_path, render_field_shot_sheet_html(payload))?;
+    let ics = render_desktop_shoot_ics(&CalendarShootExport {
+        title: payload.title.clone(),
+        lat: payload.tripod_lat,
+        lon: payload.tripod_lon,
+        date_str: payload.date_str.clone(),
+        local_hour: payload.local_hour,
+        archetype_label: payload.archetype_label.clone(),
+        focal_mm: payload.focal_mm.round() as u16,
+        note: format!(
+            "{} · f/{:.1} · {} · ISO {} · HF {:.1}m",
+            payload.sensor_label, payload.aperture_f, payload.shutter_str, payload.iso, payload.hyperfocal_m
+        ),
+    });
+    fs::write(dir.join("shoot.ics"), ics)?;
+    if let Some(gpx) = gpx_xml {
+        fs::write(dir.join("route.gpx"), gpx)?;
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let _ = std::process::Command::new("open").arg(&html_path).spawn();
+    }
+    Ok(html_path)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -563,6 +791,56 @@ mod tests {
         assert!(ics.contains("GEO:37.73040;-119.57360\r\n"));
         assert!(ics.contains("TRIGGER:-PT45M\r\n"));
         assert!(ics.contains("Clearing Storm"));
+        let _ = fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn test_field_shot_sheet_export_bundle() {
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "pp_shot_sheet_test_{}",
+            Utc::now().timestamp_nanos_opt().unwrap_or(3)
+        ));
+        fs::create_dir_all(&tmp_dir).unwrap();
+        let payload = FieldShotSheetPayload {
+            title: "Glacier Point -> Half Dome".into(),
+            region: "Yosemite, CA".into(),
+            date_str: "2026-12-16".into(),
+            local_time_str: "17:15".into(),
+            local_hour: 17.25,
+            tripod_lat: 37.7304,
+            tripod_lon: -119.5736,
+            tripod_elev_m: 2199.0,
+            target_lat: 37.7459,
+            target_lon: -119.5332,
+            sensor_label: "Full Frame (36×24mm)".into(),
+            focal_mm: 50.0,
+            eq_focal_mm: 50.0,
+            aspect_label: "65:24".into(),
+            aperture_f: 11.0,
+            shutter_str: "1/15s".into(),
+            iso: 100,
+            nd_stops: 3,
+            hyperfocal_m: 7.6,
+            near_sharp_m: 3.8,
+            far_sharp_m: f32::INFINITY,
+            focus_stack_shots: 2,
+            sun_az_deg: 242.0,
+            sun_el_deg: 4.5,
+            archetype_label: "Filtered Gold".into(),
+            light_score: 88,
+            verdict_summary: "Warm low-angle alpenglow on NW face.".into(),
+            script_lines: vec!["17:04 PM Rake · 17:19 Ridge Cutoff".into()],
+            has_viewfinder_png: true,
+            has_gpx: true,
+        };
+        let html_path = write_field_shot_sheet_files(&tmp_dir, &payload, Some("<gpx/>")).unwrap();
+        assert!(html_path.exists());
+        let html = fs::read_to_string(&html_path).unwrap();
+        assert!(html.contains("Full Frame"));
+        assert!(html.contains("65:24"));
+        assert!(html.contains("2 frames recommended"));
+        assert!(tmp_dir.join("shoot.ics").exists());
+        assert!(tmp_dir.join("route.gpx").exists());
         let _ = fs::remove_dir_all(&tmp_dir);
     }
 }
