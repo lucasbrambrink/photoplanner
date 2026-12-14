@@ -1077,6 +1077,11 @@ fn run_headless_screenshot(cli: &Cli, out_path: &std::path::Path) -> Result<()> 
         gal_center_world,
         gal_east_world,
         gal_north_world,
+        show_satellite_overlay: false,
+        sat_advect_east_m: 0.0,
+        sat_advect_north_m: 0.0,
+        dominant_archetype_idx: 255,
+        archetype_confidence: 0.0,
         weather: visual,
     };
 
@@ -1388,6 +1393,7 @@ struct PhotoPlannerApp {
     show_sky_arc: bool,
     light_ray_opacity: f32,
     show_volumetric_clouds: bool,
+    show_satellite_overlay: bool,
     live_wind_evolution: bool,
     hud: HudState,
 
@@ -1575,6 +1581,7 @@ impl PhotoPlannerApp {
             show_sky_arc: true,
             light_ray_opacity: 1.0,
             show_volumetric_clouds: true,
+            show_satellite_overlay: false,
             live_wind_evolution: false,
             hud: HudState::default(),
             start_instant: now,
@@ -1829,6 +1836,65 @@ impl PhotoPlannerApp {
             utc_off,
             cirrus_likely,
         ));
+    }
+
+    /// Computes live semi-Lagrangian satellite cloud displacement `(east_m, north_m)` at `local_hour`
+    /// so scrubbing the 24-hour timeline sweeps real GOES/Meteosat/Himawari-9 cloud shadows across 3D terrain!
+    fn active_sat_advect_m(&self, local_hour: f32) -> (f32, f32) {
+        if !self.use_satellite_nowcast || self.weather_override != WeatherOverride::Live {
+            return (0.0, 0.0);
+        }
+        let Some(ref rep) = self.weather_report else {
+            return (0.0, 0.0);
+        };
+        let Some(ref g) = rep.goes_nowcast else {
+            return (0.0, 0.0);
+        };
+        let Ok(naive) = NaiveDate::parse_from_str(&self.date_str, "%Y-%m-%d") else {
+            return g.advection_offset_m();
+        };
+        let base_utc = Utc.from_utc_datetime(&naive.and_hms_opt(0, 0, 0).unwrap());
+        let valid_utc = base_utc
+            + ChronoDuration::seconds((local_hour * 3600.0).round() as i64 - rep.utc_offset_seconds as i64);
+        let dt_s = ((valid_utc.timestamp() - g.scan_unix_secs) as f32).clamp(-3600.0, 4.5 * 3600.0);
+        let de = (g.motion.east_ms * dt_s).clamp(-160_000.0, 160_000.0);
+        let dn = (g.motion.north_ms * dt_s).clamp(-160_000.0, 160_000.0);
+        (de, dn)
+    }
+
+    /// Resolves the active photographic light archetype index (`0..=6` matching `terrain.wgsl`) and
+    /// grading confidence `[0..1]`, honoring live Weather Override presets immediately.
+    fn active_spectral_grade(&self, verdict: Option<&pp_weather::ActionableVerdict>) -> (u8, f32) {
+        let to_idx = |a: LightArchetypeId| -> u8 {
+            match a {
+                LightArchetypeId::FilteredGold => 0,
+                LightArchetypeId::ClearingStorm => 1,
+                LightArchetypeId::AtmosphericDiffusion => 2,
+                LightArchetypeId::HighThinVeil => 3,
+                LightArchetypeId::GiantSoftbox => 4,
+                LightArchetypeId::BlueHour => 5,
+                LightArchetypeId::HarshSun => 6,
+            }
+        };
+        match self.weather_override {
+            WeatherOverride::GoldenClear => return (to_idx(LightArchetypeId::FilteredGold), 0.92),
+            WeatherOverride::CoastalFog => {
+                return (to_idx(LightArchetypeId::AtmosphericDiffusion), 0.92)
+            }
+            WeatherOverride::Rainstorm | WeatherOverride::Snowstorm => {
+                return (to_idx(LightArchetypeId::GiantSoftbox), 0.90)
+            }
+            WeatherOverride::Live => {}
+        }
+        if let Some(v) = verdict.or_else(|| self.weather_report.as_ref().map(|r| &r.verdict)) {
+            if let Some(ref la) = v.light_archetypes {
+                return (
+                    to_idx(la.dominant),
+                    (la.dominant_prob_pct as f32 / 100.0).clamp(0.25, 1.0),
+                );
+            }
+        }
+        (255, 0.0)
     }
 
     /// Recomputes (when requested) per-vertex 3D subject visibility along every trail and uploads
@@ -2569,6 +2635,7 @@ impl PhotoPlannerApp {
         self.webcam_frame = None;
         self.webcam_texture = None;
         self.goes_radar_texture = None;
+        self.renderer.clear_satellite_cloud_mask();
         self.webcam_error = None;
         self.cloud_solver = None;
         self.cloud_telemetry = None;
@@ -3527,8 +3594,20 @@ impl PhotoPlannerApp {
                                 egui::TextureOptions::LINEAR,
                             ));
                         }
+                        if let Some((gdim, half_km, mask_rgba)) = g.gpu_cloud_mask_rgba8() {
+                            self.renderer.upload_satellite_cloud_mask(
+                                &self.device,
+                                &self.queue,
+                                gdim,
+                                half_km,
+                                &mask_rgba,
+                            );
+                        } else {
+                            self.renderer.clear_satellite_cloud_mask();
+                        }
                     } else {
                         self.goes_radar_texture = None;
+                        self.renderer.clear_satellite_cloud_mask();
                     }
                     self.weather_report = Some(*report);
                     self.last_slab_sig = None;
@@ -4024,6 +4103,10 @@ impl eframe::App for PhotoPlannerApp {
                     utc_off,
                 );
                 let in_vf = self.camera.mode == CameraMode::Viewfinder;
+                let (sat_advect_east_m, sat_advect_north_m) =
+                    self.active_sat_advect_m(self.local_hour);
+                let (dominant_archetype_idx, archetype_confidence) =
+                    self.active_spectral_grade(scrubbed_verdict.as_ref());
                 let params = FrameParams {
                     sun_azimuth_deg: sun_az,
                     sun_elevation_deg: sun_el,
@@ -4053,6 +4136,11 @@ impl eframe::App for PhotoPlannerApp {
                     gal_center_world,
                     gal_east_world,
                     gal_north_world,
+                    show_satellite_overlay: self.show_satellite_overlay,
+                    sat_advect_east_m,
+                    sat_advect_north_m,
+                    dominant_archetype_idx,
+                    archetype_confidence,
                     weather: active_visual,
                 };
                 let now_r = Instant::now();
@@ -4664,6 +4752,7 @@ impl eframe::App for PhotoPlannerApp {
             show_sky_arc: &mut self.show_sky_arc,
             light_ray_opacity: &mut self.light_ray_opacity,
             show_volumetric_clouds: &mut self.show_volumetric_clouds,
+            show_satellite_overlay: &mut self.show_satellite_overlay,
             live_wind_evolution: &mut self.live_wind_evolution,
             camera: &mut self.camera,
             weather: self.weather_report.as_ref(),
@@ -5292,6 +5381,9 @@ impl eframe::App for PhotoPlannerApp {
             post_utc_off,
         );
         let post_in_vf = self.camera.mode == CameraMode::Viewfinder;
+        let (post_sat_e, post_sat_n) = self.active_sat_advect_m(self.local_hour);
+        let (post_arch_idx, post_arch_conf) =
+            self.active_spectral_grade(scrubbed_verdict.as_ref());
         let post_params = FrameParams {
             sun_azimuth_deg: post_sun_az,
             sun_elevation_deg: post_sun_el,
@@ -5321,6 +5413,11 @@ impl eframe::App for PhotoPlannerApp {
             gal_center_world: post_gal_center,
             gal_east_world: post_gal_east,
             gal_north_world: post_gal_north,
+            show_satellite_overlay: self.show_satellite_overlay,
+            sat_advect_east_m: post_sat_e,
+            sat_advect_north_m: post_sat_n,
+            dominant_archetype_idx: post_arch_idx,
+            archetype_confidence: post_arch_conf,
             weather: post_active_vis,
         };
         let post_fp = self.compute_frame_fingerprint(
@@ -5434,6 +5531,11 @@ fn compute_scene_fingerprint(
     params.show_light_rays.hash(&mut h);
     params.light_ray_opacity.to_bits().hash(&mut h);
     params.show_volumetric_clouds.hash(&mut h);
+    params.show_satellite_overlay.hash(&mut h);
+    params.sat_advect_east_m.to_bits().hash(&mut h);
+    params.sat_advect_north_m.to_bits().hash(&mut h);
+    params.dominant_archetype_idx.hash(&mut h);
+    params.archetype_confidence.to_bits().hash(&mut h);
     if let Some(c) = params.composition_cone {
         1u8.hash(&mut h);
         c.origin_world.x.to_bits().hash(&mut h);

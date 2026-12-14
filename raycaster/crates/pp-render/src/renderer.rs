@@ -70,6 +70,15 @@ pub struct FrameParams {
     pub gal_center_world: [f32; 3],
     pub gal_east_world: [f32; 3],
     pub gal_north_world: [f32; 3],
+    /// Drape translucent live satellite cloud-top radar (GOES/Meteosat/Himawari-9) over 3D/2D terrain
+    pub show_satellite_overlay: bool,
+    /// Semi-Lagrangian satellite cloud displacement `(east_m, north_m)` at the active forecast hour
+    pub sat_advect_east_m: f32,
+    pub sat_advect_north_m: f32,
+    /// Active dominant photographic light archetype (`0..=6` in `ARCHETYPE_ORDER`, or `255` = neutral)
+    pub dominant_archetype_idx: u8,
+    /// Confidence/probability weight `[0.0..=1.0]` for physical spectral archetype color grading
+    pub archetype_confidence: f32,
     pub weather: WeatherVisualState,
 }
 
@@ -96,6 +105,11 @@ impl Default for FrameParams {
             gal_center_world: [0.0, 0.42, 0.9075],
             gal_east_world: [1.0, 0.0, 0.0],
             gal_north_world: [0.0, 0.9075, -0.42],
+            show_satellite_overlay: false,
+            sat_advect_east_m: 0.0,
+            sat_advect_north_m: 0.0,
+            dominant_archetype_idx: 255,
+            archetype_confidence: 0.0,
             weather: WeatherVisualState::default(),
         }
     }
@@ -127,6 +141,8 @@ struct SceneUniforms {
     gal_center: [f32; 4],
     gal_east: [f32; 4],
     gal_north: [f32; 4],
+    sat_params: [f32; 4],
+    light_grade: [f32; 4],
 }
 
 #[repr(C)]
@@ -217,6 +233,8 @@ pub struct PhotoRenderer {
     corridor_slab_view: wgpu::TextureView,
     has_corridor_slab: f32,
     corridor_slab_max_dist_km: f32,
+    sat_cloud_view: wgpu::TextureView,
+    sat_half_span_m: f32,
 
     cloud_vol_view: wgpu::TextureView,
     detail_noise_3d_view: wgpu::TextureView,
@@ -509,6 +527,8 @@ impl PhotoRenderer {
             gal_center: [0.0, 0.42, 0.9075, 0.0],
             gal_east: [1.0, 0.0, 0.0, 0.0],
             gal_north: [0.0, 0.9075, -0.42, 0.0],
+            sat_params: [0.0, 0.0, 0.0, 0.0],
+            light_grade: [255.0, 0.0, 0.0, 0.0],
         };
         let uniform_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("pp_scene_uniforms"),
@@ -585,6 +605,15 @@ impl PhotoRenderer {
             queue,
             "pp_dummy_corridor_slab",
             &[0, 0, 210, 90],
+            1,
+            1,
+        );
+        // 1x1 transparent dummy satellite cloud mask until live GOES/Meteosat/Himawari-9 data uploads
+        let sat_cloud_view = create_rgba8_texture_view(
+            device,
+            queue,
+            "pp_dummy_sat_cloud",
+            &[0, 0, 0, 0],
             1,
             1,
         );
@@ -745,6 +774,16 @@ impl PhotoRenderer {
                     ty: wgpu::BindingType::Texture {
                         sample_type: wgpu::TextureSampleType::Float { filterable: true },
                         view_dimension: wgpu::TextureViewDimension::D3,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 10,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
                         multisampled: false,
                     },
                     count: None,
@@ -1762,6 +1801,8 @@ impl PhotoRenderer {
             corridor_slab_view,
             has_corridor_slab: 0.0,
             corridor_slab_max_dist_km: pp_weather::SLAB_MAX_DIST_KM,
+            sat_cloud_view,
+            sat_half_span_m: 0.0,
             cloud_vol_view,
             detail_noise_3d_view,
             cloud_domain_m: 0.0,
@@ -1964,6 +2005,7 @@ impl PhotoRenderer {
                     wgpu::BindGroupEntry { binding: 7, resource: wgpu::BindingResource::TextureView(&self.corridor_lut_view) },
                     wgpu::BindGroupEntry { binding: 8, resource: wgpu::BindingResource::TextureView(&self.corridor_slab_view) },
                     wgpu::BindGroupEntry { binding: 9, resource: wgpu::BindingResource::TextureView(&self.cloud_vol_view) },
+                    wgpu::BindGroupEntry { binding: 10, resource: wgpu::BindingResource::TextureView(&self.sat_cloud_view) },
                 ],
             }));
         }
@@ -2016,6 +2058,36 @@ impl PhotoRenderer {
             self.rebuild_terrain_bind_group(device);
             self.rebuild_cloud_bind_groups(device);
         }
+    }
+
+    /// Uploads a live geostationary satellite cloud mask (`dim x dim` RGBA8: `R=low, G=mid, B=high, A=opacity`,
+    /// row 0 = North, row dim-1 = South) for real-time 3D cloud-shadow ground spotlights and draped radar overlay!
+    pub fn upload_satellite_cloud_mask(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        dim: u32,
+        half_span_km: f32,
+        rgba8: &[u8],
+    ) {
+        let expected = (dim as usize) * (dim as usize) * 4;
+        if dim >= 2 && half_span_km > 10.0 && rgba8.len() == expected {
+            self.sat_cloud_view = create_rgba8_texture_view(
+                device,
+                queue,
+                "pp_sat_cloud_mask",
+                rgba8,
+                dim,
+                dim,
+            );
+            self.sat_half_span_m = half_span_km * 1000.0;
+            self.rebuild_terrain_bind_group(device);
+        }
+    }
+
+    /// Disables live satellite cloud-shadow projection & draped radar overlay (e.g. on location reset).
+    pub fn clear_satellite_cloud_mask(&mut self) {
+        self.sat_half_span_m = 0.0;
     }
 
     /// Uploads ground-draped 3D trail ribbon vertices to the GPU.
@@ -2317,6 +2389,22 @@ impl PhotoRenderer {
                 params.gal_north_world[0],
                 params.gal_north_world[1],
                 params.gal_north_world[2],
+                0.0,
+            ],
+            sat_params: [
+                params.sat_advect_east_m,
+                params.sat_advect_north_m,
+                self.sat_half_span_m,
+                if params.show_satellite_overlay && self.sat_half_span_m > 1000.0 {
+                    0.56
+                } else {
+                    0.0
+                },
+            ],
+            light_grade: [
+                params.dominant_archetype_idx as f32,
+                params.archetype_confidence.clamp(0.0, 1.0),
+                if self.sat_half_span_m > 1000.0 { 1.0 } else { 0.0 },
                 0.0,
             ],
         };

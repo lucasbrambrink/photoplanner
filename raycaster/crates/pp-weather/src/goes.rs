@@ -1726,6 +1726,34 @@ impl GoesNowcastReport {
         }
         (last.low_cloud_frac, last.mid_cloud_frac, last.high_cloud_frac)
     }
+
+    /// Packs the decoded satellite patch (`128 x 128`, row 0 = North, row dim-1 = South)
+    /// into an RGBA8 GPU texture `(R=low, G=mid, B=high, A=optical_opacity)` along with
+    /// `(dim, half_span_km)` for real-time 3D cloud-shadow projection and terrain radar overlay.
+    pub fn gpu_cloud_mask_rgba8(&self) -> Option<(u32, f32, Vec<u8>)> {
+        let f = self.decoded_field.as_ref()?;
+        let n = f.dim * f.dim;
+        if f.dim < 2 || f.opacity.len() != n || f.low.len() != n || f.mid.len() != n || f.high.len() != n {
+            return None;
+        }
+        let mut rgba = Vec::with_capacity(n * 4);
+        for i in 0..n {
+            rgba.push((f.low[i].clamp(0.0, 1.0) * 255.0).round() as u8);
+            rgba.push((f.mid[i].clamp(0.0, 1.0) * 255.0).round() as u8);
+            rgba.push((f.high[i].clamp(0.0, 1.0) * 255.0).round() as u8);
+            rgba.push((f.opacity[i].clamp(0.0, 1.0) * 255.0).round() as u8);
+        }
+        Some((f.dim as u32, f.half_span_km, rgba))
+    }
+
+    /// Returns the semi-Lagrangian cloud displacement `(east_m, north_m)` from the satellite scan
+    /// timestamp to `self.lead_hours`, clamped cleanly to `±160 km`.
+    pub fn advection_offset_m(&self) -> (f32, f32) {
+        let dt_s = self.lead_hours.clamp(-1.0, 4.5) * 3600.0;
+        let de = (self.motion.east_ms * dt_s).clamp(-160_000.0, 160_000.0);
+        let dn = (self.motion.north_ms * dt_s).clamp(-160_000.0, 160_000.0);
+        (de, dn)
+    }
 }
 
 /// Fetches live NOAA GOES-18 (West) or GOES-19 (East) nowcast:

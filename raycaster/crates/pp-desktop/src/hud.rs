@@ -360,6 +360,7 @@ pub struct HudContext<'a> {
     pub show_sky_arc: &'a mut bool,
     pub light_ray_opacity: &'a mut f32,
     pub show_volumetric_clouds: &'a mut bool,
+    pub show_satellite_overlay: &'a mut bool,
     pub live_wind_evolution: &'a mut bool,
     pub camera: &'a mut SceneCamera,
     pub weather: Option<&'a WeatherReport>,
@@ -1714,6 +1715,16 @@ pub fn draw_hud(ctx: &egui::Context, hud: &mut HudState, hc: &mut HudContext<'_>
                         .clicked()
                     {
                         *hc.show_sky_arc = !*hc.show_sky_arc;
+                    }
+                    if hc.active_goes_nowcast.is_some() {
+                        if pill_button(ui, "IR", *hc.show_satellite_overlay)
+                            .on_hover_text(
+                                "Drape live geostationary satellite cloud-top radar (GOES / Meteosat / Himawari-9) & clearing edges onto the 3D/2D terrain",
+                            )
+                            .clicked()
+                        {
+                            *hc.show_satellite_overlay = !*hc.show_satellite_overlay;
+                        }
                     }
                     ui.separator();
                     for (st, lbl) in [

@@ -30,6 +30,8 @@ struct SceneUniforms {
     gal_center: vec4<f32>,
     gal_east: vec4<f32>,
     gal_north: vec4<f32>,
+    sat_params: vec4<f32>,      // x=advect_east_m, y=advect_north_m, z=half_span_m (>1000 active), w=overlay_alpha
+    light_grade: vec4<f32>,     // x=archetype_idx (0..6, 255=none), y=archetype_conf [0..1], z=sat_shadow_active
 };
 
 @group(0) @binding(0) var<uniform> u: SceneUniforms;
@@ -42,6 +44,7 @@ struct SceneUniforms {
 @group(0) @binding(7) var t_corridor_lut: texture_2d<f32>;
 @group(0) @binding(8) var t_corridor_slab: texture_2d<f32>;
 @group(0) @binding(9) var t_cloud_vol: texture_3d<f32>;
+@group(0) @binding(10) var t_sat_cloud: texture_2d<f32>;
 
 struct VsIn {
     @location(0) uv: vec2<f32>,
@@ -319,6 +322,26 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         cloud_shadow = mix(proc_shadow, mix(proc_shadow, vol_shadow, 0.78), vol_w);
     }
 
+    // Live geostationary satellite (GOES-18/19 / Meteosat / Himawari-9) advected cloud-shadow spotlights!
+    // Projects each pixel's solar ray up to the cloud layer, applies semi-Lagrangian advection at the
+    // scrubbed forecast hour, and carves real moving sunlight pools & storm shadows across the 3D DEM.
+    if (u.sat_params.z > 1000.0 && sun_dir.y > 0.02 && collimated_beam > 0.03) {
+        let sat_h = max(u.cloud_params.x, z + 550.0);
+        let t_sat = clamp((sat_h - z) / max(sun_dir.y, 0.08), 80.0, 26000.0);
+        let hit_p = in.world_pos + sun_dir * t_sat;
+        let sat_e = hit_p.x - u.sat_params.x;
+        let sat_n = -hit_p.z - u.sat_params.y;
+        let half_s = u.sat_params.z;
+        let suv = vec2<f32>((sat_e + half_s) / (2.0 * half_s), (half_s - sat_n) / (2.0 * half_s));
+        if (suv.x > 0.01 && suv.x < 0.99 && suv.y > 0.01 && suv.y < 0.99) {
+            let s_c = textureSampleLevel(t_sat_cloud, s_linear, suv, 0.0);
+            // Low stratus & mid deck block strongly; thin high cirrus casts a gentle translucent veil
+            let sat_od = s_c.r * 1.18 + s_c.g * 0.92 + s_c.b * 0.28;
+            let sat_trans = clamp(exp(-sat_od * 1.48), 0.14, 1.0);
+            cloud_shadow = mix(cloud_shadow, sat_trans, 0.72);
+        }
+    }
+
     let sh_sample = textureSample(t_shadow, s_linear, in.uv);
     let terrain_shadow = sh_sample.r;
     let grazing_edge = sh_sample.g;
@@ -405,6 +428,48 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let umbra_scale = mix(1.0, 0.56, sharp_umbra_w);
     let shadow_tint = mix(vec3<f32>(0.80, 0.89, 1.12), vec3<f32>(0.92, 0.86, 1.04), alpenglow_bounce * 0.48 * gate_warmth);
     color *= mix(vec3<f32>(1.0), shadow_tint * umbra_scale, sharp_umbra_w * 0.86);
+
+    // 5b. Physical 7-Archetype Spectral Color-Temperature & Contrast Grading:
+    // Ensures Filtered Gold, Clearing Storm, Atmospheric Diffusion, High Thin Veil, Giant Softbox,
+    // Blue Hour, and Harsh Sun look physically and photographically distinct in 3D & Viewfinder POV!
+    let arch_id = i32(round(u.light_grade.x));
+    let arch_w = clamp(u.light_grade.y, 0.0, 1.0);
+    if (arch_id >= 0 && arch_id <= 6 && arch_w > 0.05) {
+        let g_str = arch_w * 0.42;
+        if (arch_id == 0) {
+            // Filtered Gold: warm 2900K amber-gold directional key + sculpted cool shadow contrast
+            let key_warm = mix(vec3<f32>(0.94, 0.96, 1.05), vec3<f32>(1.16, 1.01, 0.84), direct_vis);
+            color *= mix(vec3<f32>(1.0), key_warm, g_str * (0.45 + 0.55 * day_fac));
+        } else if (arch_id == 1) {
+            // Clearing Storm: brooding cool slate-indigo storm shadow vs electric warm sunlit breaks
+            let storm_split = mix(vec3<f32>(0.76, 0.84, 1.02), vec3<f32>(1.24, 1.08, 0.88), direct_vis);
+            color *= mix(vec3<f32>(1.0), storm_split, g_str * 1.15);
+        } else if (arch_id == 2) {
+            // Atmospheric Diffusion: pale cool-teal mist veil below fog lid, warm clean peaks above
+            let below_lid = 1.0 - smoothstep(u.fog_params.y - 120.0, u.fog_params.y + 180.0, z);
+            let mist_tint = vec3<f32>(0.68, 0.78, 0.84) * (0.30 + 0.45 * day_fac);
+            color = mix(color, mist_tint, below_lid * g_str * 0.65);
+        } else if (arch_id == 3) {
+            // High Thin Veil: silky 4400K creamy diffused highlights with gentle shadow lift
+            let scrim_tint = mix(vec3<f32>(1.03, 1.01, 0.99), vec3<f32>(1.08, 1.03, 0.94), direct_vis);
+            color *= mix(vec3<f32>(1.0), scrim_tint, g_str * 0.85);
+        } else if (arch_id == 4) {
+            // Giant Softbox: clean 5800K shadowless wrap + boosted foliage/rock micro-saturation
+            let lum = dot(color, vec3<f32>(0.2126, 0.7152, 0.0722));
+            let sat_boost = mix(vec3<f32>(lum), color, 1.24);
+            color = mix(color, sat_boost * vec3<f32>(0.98, 1.02, 1.06), g_str * 0.95);
+        } else if (arch_id == 5) {
+            // Blue Hour: luminous cobalt-violet zenith ambient + faint rose Belt of Venus on high peaks
+            let cobalt = vec3<f32>(0.78, 0.88, 1.22);
+            let rose_rim = vec3<f32>(1.14, 0.90, 1.05);
+            let bh = mix(cobalt, rose_rim, smoothstep(0.55, 0.95, rel_z) * 0.55);
+            color *= mix(vec3<f32>(1.0), bh, g_str * 1.05);
+        } else if (arch_id == 6) {
+            // Harsh Sun: crisp high-key 5800K neutral daylight + deep stark shadows
+            let harsh_c = mix(vec3<f32>(0.84, 0.87, 0.92), vec3<f32>(1.08, 1.07, 1.04), direct_vis);
+            color *= mix(vec3<f32>(1.0), harsh_c, g_str * 0.75);
+        }
+    }
 
     // 6. Photorealistic Ocean Water Shading (organic multi-octave FBM waves + HDR sun glitter + seamless horizon handoff!)
     let patch_edge = max(abs(in.uv.x - 0.5), abs(in.uv.y - 0.5));
@@ -657,6 +722,32 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
 
         // Preserve mild depth perspective without washing out the light-quality palette
         color = mix(lm_col, haze_col * 0.75, clamp(total_haze * 0.30, 0.0, 0.32));
+    }
+
+    // 9b. Live Geostationary Satellite Cloud-Top Radar Overlay (GOES-18/19 / Meteosat / Himawari-9)
+    // Drapes real advected cloud decks & clearing edges directly onto the 3D terrain / 2D map!
+    if (u.sat_params.w > 0.02 && u.sat_params.z > 1000.0) {
+        let sat_e = in.world_pos.x - u.sat_params.x;
+        let sat_n = -in.world_pos.z - u.sat_params.y;
+        let half_s = u.sat_params.z;
+        let suv = vec2<f32>((sat_e + half_s) / (2.0 * half_s), (half_s - sat_n) / (2.0 * half_s));
+        if (suv.x > 0.005 && suv.x < 0.995 && suv.y > 0.005 && suv.y < 0.995) {
+            let sc = textureSampleLevel(t_sat_cloud, s_linear, suv, 0.0);
+            let op = sc.a;
+            if (op > 0.05) {
+                // High cirrus = luminous cyan-sky; Mid deck = crisp pearl-amber; Low fog/stratus = warm violet-slate
+                let hi_col = vec3<f32>(0.22, 0.78, 0.98);
+                let mid_col = vec3<f32>(0.96, 0.86, 0.68);
+                let lo_col = vec3<f32>(0.68, 0.56, 0.92);
+                let w_sum = max(sc.r + sc.g + sc.b, 0.001);
+                var sat_col = (lo_col * sc.r + mid_col * sc.g + hi_col * sc.b) / w_sum;
+                // Highlight the crisp clearing edge (0.18..0.42 opacity band) with emerald-cyan glow
+                let edge_band = smoothstep(0.10, 0.24, op) * (1.0 - smoothstep(0.28, 0.48, op));
+                sat_col = mix(sat_col, vec3<f32>(0.20, 0.96, 0.68), edge_band * 0.55);
+                let blend = clamp(op * u.sat_params.w, 0.0, 0.72);
+                color = mix(color, sat_col, blend);
+            }
+        }
     }
 
     // 10. Open-Ended Composition Frustum: GPU-Raycasted Visible Ground Footprint (Nested 20–400mm!)
