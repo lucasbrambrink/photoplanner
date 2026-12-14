@@ -7,6 +7,7 @@ public struct FieldMapTabView: View {
     @State private var mapStyleIndex: Int = 0 // 0: Hybrid, 1: Imagery, 2: Standard
     @State private var scrubHour: Double = 16.5
     @State private var hasInitializedHour = false
+    @State private var showTrails: Bool = true
 
     public init() {}
 
@@ -20,6 +21,16 @@ public struct FieldMapTabView: View {
 
     private var activeSun: SolarMath.SolarPosition {
         SolarMath.solarPositionAtLocalHour(
+            lat: store.activeStop.lat,
+            lon: store.activeStop.lon,
+            dateStr: store.dateStr,
+            localHour: scrubHour,
+            utcOffsetSeconds: store.utcOffsetSeconds
+        )
+    }
+
+    private var activeMoon: SolarMath.MoonPosition {
+        SolarMath.moonPositionAtLocalHour(
             lat: store.activeStop.lat,
             lon: store.activeStop.lon,
             dateStr: store.dateStr,
@@ -72,8 +83,32 @@ public struct FieldMapTabView: View {
         let sunriseEnd = SolarMath.destinationPoint(from: rayAnchor, bearingDeg: events.sunriseAzimuthDeg, distanceKm: 10.0)
         let sunsetEnd = SolarMath.destinationPoint(from: rayAnchor, bearingDeg: events.sunsetAzimuthDeg, distanceKm: 10.0)
         let activeSunEnd = SolarMath.destinationPoint(from: rayAnchor, bearingDeg: activeSun.azimuthDeg, distanceKm: 10.0)
+        let activeMoonEnd = SolarMath.destinationPoint(from: rayAnchor, bearingDeg: activeMoon.azimuthDeg, distanceKm: 10.0)
 
         return Map(position: $cameraPosition) {
+            // Real Hiking Trails from `/v1/trails`
+            if showTrails {
+                ForEach(Array(store.trails.prefix(8))) { trail in
+                    let coords = trail.coordinates
+                    if coords.count >= 2 {
+                        MapPolyline(coordinates: coords)
+                            .stroke(Color.green.opacity(0.82), lineWidth: 2.8)
+                    }
+                    Annotation(trail.trailhead_name, coordinate: trail.trailheadCoordinate) {
+                        HStack(spacing: 3) {
+                            Image(systemName: "figure.hiking")
+                                .font(.system(size: 10, weight: .bold))
+                            Text(String(format: "%.1f mi", trail.distance_miles))
+                                .font(.system(size: 9, weight: .bold))
+                        }
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 3)
+                        .background(Color.green.opacity(0.9), in: Capsule())
+                        .foregroundStyle(.black)
+                    }
+                }
+            }
+
             // Sunrise & Sunset azimuth rays
             MapPolyline(coordinates: [rayAnchor, sunriseEnd])
                 .stroke(Color.orange.opacity(0.75), style: StrokeStyle(lineWidth: 2.5, dash: [6, 4]))
@@ -84,6 +119,10 @@ public struct FieldMapTabView: View {
             // Live scrubbed Sun azimuth ray
             MapPolyline(coordinates: [rayAnchor, activeSunEnd])
                 .stroke(Color.yellow, lineWidth: 3.5)
+
+            // Live scrubbed Moon azimuth ray
+            MapPolyline(coordinates: [rayAnchor, activeMoonEnd])
+                .stroke(Color(red: 0.7, green: 0.76, blue: 1.0).opacity(0.85), style: StrokeStyle(lineWidth: 2.4, dash: [3, 4]))
 
             // Selected Vantage -> Subject camera sightline
             if let v = store.selectedVantage {
@@ -160,17 +199,30 @@ public struct FieldMapTabView: View {
     // MARK: - Top Controls
 
     private var topControlsOverlay: some View {
-        HStack {
+        HStack(spacing: 8) {
             Picker("Style", selection: $mapStyleIndex) {
                 Text("Hybrid").tag(0)
                 Text("Sat").tag(1)
                 Text("Topo").tag(2)
             }
             .pickerStyle(.segmented)
-            .frame(width: 190)
+            .frame(width: 176)
             .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 8))
 
             Spacer()
+
+            Button {
+                withAnimation(.easeInOut(duration: 0.2)) {
+                    showTrails.toggle()
+                }
+            } label: {
+                Label("Trails", systemImage: "figure.hiking")
+                    .font(.caption2.bold())
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 8)
+                    .background(showTrails ? Color.green.opacity(0.9) : Color.black.opacity(0.45), in: Capsule())
+                    .foregroundStyle(showTrails ? .black : .white)
+            }
 
             Button {
                 recenterCamera()
@@ -195,24 +247,26 @@ public struct FieldMapTabView: View {
                 Spacer()
                 Text(
                     String(
-                        format: "Sun %.0f° %@ · El %+.1f°",
+                        format: "☀ %.0f° (%+.0f°) · ☾ %.0f° (%.0f%%)",
                         activeSun.azimuthDeg,
-                        SolarMath.cardinalLabel(for: activeSun.azimuthDeg),
-                        activeSun.elevationDeg
+                        activeSun.elevationDeg,
+                        activeMoon.azimuthDeg,
+                        activeMoon.illuminationPct
                     )
                 )
                 .font(.caption2.monospacedDigit())
                 .foregroundStyle(.white.opacity(0.9))
             }
 
-            Slider(value: $scrubHour, in: 4.5...21.5, step: 0.1)
+            Slider(value: $scrubHour, in: 0.0...23.9, step: 0.1)
                 .tint(.yellow)
 
-            HStack(spacing: 12) {
-                legendDot(color: .orange, text: "Sunrise")
-                legendDot(color: .yellow, text: "Sun Ray")
-                legendDot(color: .pink, text: "Sunset")
-                legendDot(color: .cyan, text: "Sightline")
+            HStack(spacing: 10) {
+                legendDot(color: .orange, text: "Rise")
+                legendDot(color: .yellow, text: "Sun")
+                legendDot(color: Color(red: 0.7, green: 0.76, blue: 1.0), text: "Moon")
+                legendDot(color: .green, text: "Trail")
+                legendDot(color: .cyan, text: "Sight")
                 Spacer()
                 Button("Now") {
                     scrubHour = store.currentLocalHour()

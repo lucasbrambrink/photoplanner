@@ -175,6 +175,85 @@ public final class PhotoPlannerAPI: Sendable {
         return try JSONDecoder().decode(FieldReportSummary.self, from: data)
     }
 
+    public func fetchHealth() async throws -> (health: ServerHealthResponse, latencyMs: Int) {
+        let start = Date()
+        let url = baseURL.appendingPathComponent("v1/health")
+        let (data, resp) = try await session.data(from: url)
+        guard let http = resp as? HTTPURLResponse, (200..<300).contains(http.statusCode) else {
+            throw URLError(.badServerResponse)
+        }
+        let decoded = try JSONDecoder().decode(ServerHealthResponse.self, from: data)
+        let ms = Int((Date().timeIntervalSince(start) * 1000.0).rounded())
+        return (decoded, max(1, ms))
+    }
+
+    public func fetchTrails(stop: SyncedTripStop, radiusKm: Double = 10.5) async throws -> CachedResult<[TrailRouteRecord]> {
+        var comps = URLComponents(url: baseURL.appendingPathComponent("v1/trails"), resolvingAgainstBaseURL: false)!
+        comps.queryItems = [
+            URLQueryItem(name: "lat", value: String(format: "%.4f", stop.lat)),
+            URLQueryItem(name: "lon", value: String(format: "%.4f", stop.lon)),
+            URLQueryItem(name: "radius_km", value: String(format: "%.1f", radiusKm)),
+        ]
+        return try await fetchCached(request: URLRequest(url: comps.url!), cacheKey: "trails_\(stop.id)")
+    }
+
+    public func fetchWebcams(stop: SyncedTripStop) async throws -> CachedResult<[WebcamCandidate]> {
+        var comps = URLComponents(url: baseURL.appendingPathComponent("v1/webcams"), resolvingAgainstBaseURL: false)!
+        comps.queryItems = [
+            URLQueryItem(name: "lat", value: String(format: "%.4f", stop.lat)),
+            URLQueryItem(name: "lon", value: String(format: "%.4f", stop.lon)),
+        ]
+        return try await fetchCached(request: URLRequest(url: comps.url!), cacheKey: "webcams_\(stop.id)")
+    }
+
+    public func fetchAstro(stop: SyncedTripStop, dateStr: String) async throws -> CachedResult<AstroCalendarReport> {
+        var comps = URLComponents(url: baseURL.appendingPathComponent("v1/astro"), resolvingAgainstBaseURL: false)!
+        comps.queryItems = [
+            URLQueryItem(name: "lat", value: String(format: "%.4f", stop.lat)),
+            URLQueryItem(name: "lon", value: String(format: "%.4f", stop.lon)),
+            URLQueryItem(name: "date", value: dateStr),
+            URLQueryItem(name: "name", value: stop.name),
+        ]
+        return try await fetchCached(request: URLRequest(url: comps.url!), cacheKey: "astro_\(stop.id)_\(dateStr)")
+    }
+
+    public func fetchRegionalHunt(
+        around stop: SyncedTripStop,
+        dateStr: String,
+        phase: String,
+        radiusMiles: Int = 150,
+        archetype: LightArchetypeId? = nil
+    ) async throws -> CachedResult<RegionalHuntReport> {
+        var comps = URLComponents(url: baseURL.appendingPathComponent("v1/hunt"), resolvingAgainstBaseURL: false)!
+        var items = [
+            URLQueryItem(name: "lat", value: String(format: "%.4f", stop.lat)),
+            URLQueryItem(name: "lon", value: String(format: "%.4f", stop.lon)),
+            URLQueryItem(name: "scope", value: "radius:\(radiusMiles)"),
+            URLQueryItem(name: "date", value: dateStr),
+            URLQueryItem(name: "phase", value: phase.lowercased()),
+        ]
+        if let arch = archetype {
+            items.append(URLQueryItem(name: "archetype", value: arch.rawValue))
+        }
+        comps.queryItems = items
+        return try await fetchCached(
+            request: URLRequest(url: comps.url!),
+            cacheKey: "hunt_\(stop.id)_\(dateStr)_\(phase)_\(archetype?.rawValue ?? "any")"
+        )
+    }
+
+    public func cacheSummary() -> (fileCount: Int, totalKB: Int) {
+        guard let urls = try? FileManager.default.contentsOfDirectory(at: cacheDir, includingPropertiesForKeys: [.fileSizeKey]) else {
+            return (0, 0)
+        }
+        var bytes = 0
+        for u in urls {
+            let sz = (try? u.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0
+            bytes += sz
+        }
+        return (urls.count, max(0, bytes / 1024))
+    }
+
     public func calendarICSURL(
         name: String,
         lat: Double,

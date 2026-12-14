@@ -395,6 +395,140 @@ public struct FieldReportSummary: Codable, Sendable {
     public let dominant_crowd: String
 }
 
+// MARK: - Server Health, Trails, Live Webcams, Astro & Regional Light Hunt
+
+public struct ServerHealthResponse: Codable, Sendable {
+    public let status: String
+    public let version: String
+    public let uptime_secs: Int
+    public let cached_forecasts: Int
+    public let cached_hunts: Int
+    public let cached_trails: Int
+    public let upstream_calls_saved: Int
+    public let prewarmed_corridors: Int
+}
+
+public struct TrailRouteRecord: Codable, Identifiable, Hashable, Sendable {
+    public let id: Int64
+    public let name: String
+    public let route_type: String
+    public let trailhead_id: String
+    public let trailhead_name: String
+    public let trailhead_lat: Double
+    public let trailhead_lon: Double
+    public let distance_miles: Double
+    public let elevation_gain_feet: Double
+    /// `[[lon, lat], ...]` matching Rust `pp_trails::TrailRouteRecord`
+    public let geometry: [[Double]]
+    public let landmarks: [String]
+
+    public var coordinates: [CLLocationCoordinate2D] {
+        geometry.compactMap { pair in
+            guard pair.count >= 2 else { return nil }
+            return CLLocationCoordinate2D(latitude: pair[1], longitude: pair[0])
+        }
+    }
+
+    public var trailheadCoordinate: CLLocationCoordinate2D {
+        CLLocationCoordinate2D(latitude: trailhead_lat, longitude: trailhead_lon)
+    }
+}
+
+public struct WebcamCandidate: Codable, Identifiable, Hashable, Sendable {
+    public let source: String
+    public let id: String
+    public let name: String
+    public let lat: Double
+    public let lon: Double
+    public let elevation_m: Double
+    public let distance_km: Double
+    public let azimuth_deg: Double?
+    public let pitch_deg: Double?
+    public let fov_deg: Double?
+    public let image_url: String
+
+    public var distanceMiles: Double { distance_km * 0.621371 }
+    public var elevationFeet: Int { Int((elevation_m * 3.28084).rounded()) }
+}
+
+public struct AstroCalendarReport: Codable, Sendable {
+    public struct AstroNightSummary: Codable, Sendable {
+        public let date: String
+        public let moon_phase_name: String
+        public let moon_illumination_pct: Double
+        public let moon_phase_angle_deg: Double
+        public let moon_distance_km: Double
+        public let astronomical_dusk_local: String
+        public let astronomical_dawn_local: String
+        public let flat_moonrise_local: String?
+        public let flat_moonset_local: String?
+        public let terrain_moonrise_local: String?
+        public let terrain_moonset_local: String?
+        public let terrain_moonset_lead_minutes: Int?
+        public let terrain_moonrise_lag_minutes: Int?
+        public let shadowed_dark_sky_window_local: String?
+        public let shadowed_dark_sky_duration_minutes: Int
+        public let galactic_core_visible: Bool
+        public let galactic_core_window_local: String?
+        public let galactic_core_peak_local: String?
+        public let galactic_core_peak_az_deg: Double
+    }
+
+    public struct AnnualAlignment: Codable, Identifiable, Hashable, Sendable {
+        public var id: String { "\(date_str)_\(phase)_\(peak_local_time)" }
+        public let date_str: String
+        public let phase: String
+        public let peak_local_time: String
+        public let sun_azimuth_deg: Double
+        public let sun_elevation_deg: Double
+        public let notch_azimuth_deg: Double
+        public let depth_below_walls_deg: Double
+    }
+
+    public let year: Int
+    public let date_str: String
+    public let astro_night: AstroNightSummary
+    public let notches_detected: Int
+    public let annual_alignments: [AnnualAlignment]
+}
+
+public struct RegionalHuntReport: Codable, Sendable {
+    public struct Spot: Codable, Identifiable, Hashable, Sendable {
+        public let id: String
+        public let name: String
+        public let state: String
+        public let lat: Double
+        public let lon: Double
+        public let elev_m: Double
+        public let distance_miles: Double
+        public let score: Double
+        public let phenomenon: String
+        public let weather_icon: String
+        public let temp_f: Double
+        public let cloud_pct: Double
+        public let precip_prob_pct: Double
+        public let wind_mph: Double
+        public let causal_note: String
+        public let target_hour_local: Int
+        public let signature_hike_name: String?
+        public let signature_hike_rt_mi: Double?
+        public let signature_gain_ft: Int?
+        public let corridor_gate_open_pct: Double?
+        public let active_alert: String?
+        public let dominant_archetype: LightArchetypeId?
+        public let dominant_archetype_pct: Int?
+
+        public var scoreInt: Int { Int(score.rounded()) }
+    }
+
+    public let date_str: String
+    public let phase: String
+    public let scope_label: String
+    public let fetch_ms: Int
+    public let target_archetype: LightArchetypeId?
+    public let spots: [Spot]
+}
+
 // MARK: - Offline / First-Launch Preview Fixtures
 
 public enum FieldSampleData {
@@ -622,6 +756,82 @@ public enum FieldSampleData {
             best_windows: rows,
             alerts: alerts,
             total_evaluated: rows.count * 3
+        )
+    }
+
+    public static func sampleTrails(for stop: SyncedTripStop) -> [TrailRouteRecord] {
+        let p0 = SolarMath.destinationPoint(from: stop.coordinate, bearingDeg: 245, distanceKm: 4.1)
+        let p1 = SolarMath.destinationPoint(from: stop.coordinate, bearingDeg: 242, distanceKm: 3.3)
+        let p2 = SolarMath.destinationPoint(from: stop.coordinate, bearingDeg: 238, distanceKm: 2.6)
+        let p3 = SolarMath.destinationPoint(from: stop.coordinate, bearingDeg: 242, distanceKm: 2.1)
+        return [
+            TrailRouteRecord(
+                id: 1001,
+                name: "\(stop.name) Rim Overlook Trail",
+                route_type: "Out & Back",
+                trailhead_id: "th_1",
+                trailhead_name: "Glacier Rim Trailhead",
+                trailhead_lat: p0.latitude,
+                trailhead_lon: p0.longitude,
+                distance_miles: 4.6,
+                elevation_gain_feet: 1180,
+                geometry: [
+                    [p0.longitude, p0.latitude],
+                    [p1.longitude, p1.latitude],
+                    [p2.longitude, p2.latitude],
+                    [p3.longitude, p3.latitude],
+                ],
+                landmarks: ["SW Granite Overlook"]
+            )
+        ]
+    }
+
+    public static func sampleAstro(for stop: SyncedTripStop, dateStr: String) -> AstroCalendarReport {
+        let m = SolarMath.moonPosition(lat: stop.lat, lon: stop.lon, date: Date())
+        return AstroCalendarReport(
+            year: Calendar.current.component(.year, from: Date()),
+            date_str: dateStr,
+            astro_night: .init(
+                date: dateStr,
+                moon_phase_name: m.phaseName,
+                moon_illumination_pct: m.illuminationPct,
+                moon_phase_angle_deg: 64.0,
+                moon_distance_km: 384_400,
+                astronomical_dusk_local: "6:28 PM",
+                astronomical_dawn_local: "5:42 AM",
+                flat_moonrise_local: "9:14 PM",
+                flat_moonset_local: "8:02 AM",
+                terrain_moonrise_local: "9:36 PM",
+                terrain_moonset_local: "7:38 AM",
+                terrain_moonset_lead_minutes: 24,
+                terrain_moonrise_lag_minutes: 22,
+                shadowed_dark_sky_window_local: "6:28 PM – 9:36 PM",
+                shadowed_dark_sky_duration_minutes: 188,
+                galactic_core_visible: true,
+                galactic_core_window_local: "6:35 PM – 8:15 PM",
+                galactic_core_peak_local: "7:05 PM",
+                galactic_core_peak_az_deg: 214.0
+            ),
+            notches_detected: 2,
+            annual_alignments: [
+                .init(date_str: "2026-02-21", phase: "Sunset", peak_local_time: "5:38 PM", sun_azimuth_deg: 256.4, sun_elevation_deg: 4.8, notch_azimuth_deg: 256.2, depth_below_walls_deg: 3.1),
+                .init(date_str: "2026-10-19", phase: "Sunset", peak_local_time: "5:54 PM", sun_azimuth_deg: 256.6, sun_elevation_deg: 4.9, notch_azimuth_deg: 256.2, depth_below_walls_deg: 3.1),
+            ]
+        )
+    }
+
+    public static func sampleHunt(around stop: SyncedTripStop, dateStr: String, phase: String) -> RegionalHuntReport {
+        RegionalHuntReport(
+            date_str: dateStr,
+            phase: phase.capitalized,
+            scope_label: "Within 150 mi",
+            fetch_ms: 140,
+            target_archetype: nil,
+            spots: [
+                .init(id: "hunt_1", name: "Glacier Point", state: "CA", lat: 37.7281, lon: -119.5731, elev_m: 2199, distance_miles: 12.4, score: 91, phenomenon: "Sculpted Alpenglow Fire", weather_icon: "🌅", temp_f: 42, cloud_pct: 38, precip_prob_pct: 5, wind_mph: 8, causal_note: "89% open western corridor illuminating high wave cirrus", target_hour_local: 17, signature_hike_name: "Four Mile Trail", signature_hike_rt_mi: 9.6, signature_gain_ft: 3200, corridor_gate_open_pct: 89, active_alert: nil, dominant_archetype: .filteredGold, dominant_archetype_pct: 66),
+                .init(id: "hunt_2", name: "Mono Lake South Tufa", state: "CA", lat: 37.9426, lon: -119.0279, elev_m: 1945, distance_miles: 44.8, score: 86, phenomenon: "Leeward Foehn Wave Canvas", weather_icon: "🔥", temp_f: 39, cloud_pct: 44, precip_prob_pct: 10, wind_mph: 11, causal_note: "Sierra wave lenticulars catching warm dusk beam", target_hour_local: 17, signature_hike_name: "South Tufa Boardwalk", signature_hike_rt_mi: 1.2, signature_gain_ft: 40, corridor_gate_open_pct: 84, active_alert: nil, dominant_archetype: .clearingStorm, dominant_archetype_pct: 58),
+                .init(id: "hunt_3", name: "Alabama Hills", state: "CA", lat: 36.6054, lon: -118.1173, elev_m: 1380, distance_miles: 112.0, score: 82, phenomenon: "Golden Sierra Crest Spotlight", weather_icon: "✨", temp_f: 48, cloud_pct: 28, precip_prob_pct: 0, wind_mph: 6, causal_note: "Dry leeward air mass with razor-sharp alpenglow on Whitney", target_hour_local: 7, signature_hike_name: "Mobius Arch Loop", signature_hike_rt_mi: 0.7, signature_gain_ft: 85, corridor_gate_open_pct: 92, active_alert: nil, dominant_archetype: .filteredGold, dominant_archetype_pct: 72),
+            ]
         )
     }
 }

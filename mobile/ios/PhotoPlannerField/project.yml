@@ -9,8 +9,8 @@ settings:
   base:
     SWIFT_VERSION: "5.9"
     TARGETED_DEVICE_FAMILY: "1,2"
-    MARKETING_VERSION: "0.4.0"
-    CURRENT_PROJECT_VERSION: "1"
+    MARKETING_VERSION: "0.5.0"
+    CURRENT_PROJECT_VERSION: "2"
     ENABLE_PREVIEWS: YES
     GENERATE_INFOPLIST_FILE: NO
 targets:
@@ -25,6 +25,8 @@ targets:
         type: group
     info:
       path: Info.plist
+    dependencies:
+      - target: PhotoPlannerWidgets
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: app.photoplanner.field
@@ -33,11 +35,29 @@ targets:
         ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME: AccentColor
         DEVELOPMENT_TEAM: ""
         CODE_SIGN_STYLE: Automatic
+  PhotoPlannerWidgets:
+    type: app-extension
+    platform: iOS
+    deploymentTarget: "17.0"
+    sources:
+      - path: Widgets/PhotoPlannerWidget.swift
+      - path: Sources/SharedWidgetSnapshot.swift
+    info:
+      path: Widgets/Info.plist
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: app.photoplanner.field.widgets
+        PRODUCT_NAME: PhotoPlannerWidgets
+        INFOPLIST_FILE: Widgets/Info.plist
+        SKIP_INSTALL: YES
+        DEVELOPMENT_TEAM: ""
+        CODE_SIGN_STYLE: Automatic
 schemes:
   PhotoPlannerField:
     build:
       targets:
         PhotoPlannerField: all
+        PhotoPlannerWidgets: all
     run:
       config: Debug
     archive:

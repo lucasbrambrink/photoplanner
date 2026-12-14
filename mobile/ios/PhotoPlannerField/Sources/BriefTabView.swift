@@ -7,6 +7,8 @@ public struct BriefTabView: View {
     @State private var showSettings = false
     @State private var showAddSpot = false
     @State private var showReportSheet = false
+    @State private var showToolsSheet = false
+    @State private var selectedWebcam: WebcamCandidate?
 
     private var themeBg: Color { Color(red: 0.04, green: 0.055, blue: 0.095) }
     private var cardBg: Color { Color(red: 0.085, green: 0.11, blue: 0.175) }
@@ -32,6 +34,14 @@ public struct BriefTabView: View {
                         lightScriptChartCard(script: script, gateHourly: store.brief?.hourly_gate_trans_pct)
                     }
 
+                    if let astro = store.astroReport {
+                        astroSummaryCard(astro)
+                    }
+
+                    if !store.webcams.isEmpty {
+                        webcamsStrip(store.webcams)
+                    }
+
                     if let brief = store.brief {
                         if let why = brief.verdict.why_score {
                             whyScoreCard(why: why, orographic: brief.orographic_adjustment)
@@ -53,7 +63,7 @@ public struct BriefTabView: View {
             .navigationTitle("Field Brief")
             .navigationBarTitleDisplayMode(.large)
             .toolbar {
-                ToolbarItem(placement: .topBarLeading) {
+                ToolbarItemGroup(placement: .topBarLeading) {
                     Button {
                         showAddSpot = true
                     } label: {
@@ -61,6 +71,14 @@ public struct BriefTabView: View {
                             .foregroundStyle(.yellow)
                     }
                     .accessibilityLabel("Add Spot")
+
+                    Button {
+                        showToolsSheet = true
+                    } label: {
+                        Image(systemName: "camera.aperture")
+                            .foregroundStyle(.cyan)
+                    }
+                    .accessibilityLabel("Field Toolkit")
                 }
                 ToolbarItemGroup(placement: .topBarTrailing) {
                     DatePicker(
@@ -94,6 +112,13 @@ public struct BriefTabView: View {
             .sheet(isPresented: $showReportSheet) {
                 FieldReportSheet()
                     .environmentObject(store)
+            }
+            .sheet(isPresented: $showToolsSheet) {
+                FieldToolsView()
+                    .environmentObject(store)
+            }
+            .sheet(item: $selectedWebcam) { cam in
+                WebcamLightboxSheet(cam: cam)
             }
         }
     }
@@ -626,7 +651,7 @@ public struct BriefTabView: View {
                 }
             }
 
-            ForEach(profile.ranked.prefix(5)) { entry in
+            ForEach(Array(profile.ranked.prefix(5))) { entry in
                 HStack(spacing: 8) {
                     Image(systemName: entry.id.sfSymbol)
                         .font(.caption)
@@ -655,25 +680,126 @@ public struct BriefTabView: View {
         .background(cardBg, in: RoundedRectangle(cornerRadius: 16))
     }
 
+    // MARK: - Tonight's Moon & Astro Card
+
+    private func astroSummaryCard(_ astro: AstroCalendarReport) -> some View {
+        let n = astro.astro_night
+        return Button {
+            showToolsSheet = true
+        } label: {
+            VStack(alignment: .leading, spacing: 8) {
+                HStack {
+                    Label("Tonight · \(n.moon_phase_name)", systemImage: "moon.stars.fill")
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(Color(red: 0.68, green: 0.74, blue: 1.0))
+                    Spacer()
+                    Text(String(format: "%.0f%% Lit", n.moon_illumination_pct))
+                        .font(.caption.bold().monospacedDigit())
+                        .foregroundStyle(.yellow)
+                }
+                HStack(spacing: 14) {
+                    Text("3D Moonrise \(n.terrain_moonrise_local ?? n.flat_moonrise_local ?? "—")")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                    if let darkWin = n.shadowed_dark_sky_window_local {
+                        Text("· Dark Sky \(darkWin)")
+                            .font(.caption2)
+                            .foregroundStyle(.cyan)
+                            .lineLimit(1)
+                    }
+                }
+                HStack {
+                    Text("Open DoF · ND Bulb · Milky Way NPF · Offline Pack →")
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(.yellow)
+                    Spacer()
+                }
+            }
+            .padding(14)
+            .background(cardBg, in: RoundedRectangle(cornerRadius: 16))
+            .overlay(
+                RoundedRectangle(cornerRadius: 16)
+                    .stroke(Color.indigo.opacity(0.32), lineWidth: 1)
+            )
+        }
+        .buttonStyle(.plain)
+    }
+
+    // MARK: - Live Nearby Sky Webcams
+
+    private func webcamsStrip(_ cams: [WebcamCandidate]) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack {
+                Label("Live Nearby Sky Webcams", systemImage: "video.fill")
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(.cyan)
+                Spacer()
+                Text("Ground-truth clouds")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+            }
+
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 10) {
+                    ForEach(Array(cams.prefix(6))) { cam in
+                        Button {
+                            selectedWebcam = cam
+                        } label: {
+                            VStack(alignment: .leading, spacing: 5) {
+                                AsyncImage(url: URL(string: cam.image_url)) { phase in
+                                    switch phase {
+                                    case .success(let image):
+                                        image.resizable().scaledToFill()
+                                    default:
+                                        ZStack {
+                                            Color.black.opacity(0.35)
+                                            Image(systemName: "camera.metering.unknown")
+                                                .foregroundStyle(.secondary)
+                                        }
+                                    }
+                                }
+                                .frame(width: 176, height: 100)
+                                .clipShape(RoundedRectangle(cornerRadius: 10))
+
+                                Text(cam.name)
+                                    .font(.caption.weight(.semibold))
+                                    .foregroundStyle(.white)
+                                    .lineLimit(1)
+                                Text(String(format: "%.1f mi · %d ft · %@", cam.distanceMiles, cam.elevationFeet, cam.source))
+                                    .font(.caption2)
+                                    .foregroundStyle(.secondary)
+                                    .lineLimit(1)
+                            }
+                            .frame(width: 176, alignment: .leading)
+                            .padding(8)
+                            .background(cardBg, in: RoundedRectangle(cornerRadius: 12))
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+            }
+        }
+    }
+
     // MARK: - Field Actions Footer
 
     private var fieldActionsFooter: some View {
         HStack(spacing: 10) {
             Button {
-                showReportSheet = true
+                showToolsSheet = true
             } label: {
-                Label("Log Field Report", systemImage: "checkmark.seal.fill")
+                Label("Field Toolkit", systemImage: "camera.aperture")
                     .font(.subheadline.weight(.semibold))
                     .frame(maxWidth: .infinity)
                     .padding(.vertical, 11)
                     .background(cardBg, in: RoundedRectangle(cornerRadius: 12))
-                    .foregroundStyle(.white)
+                    .foregroundStyle(.cyan)
             }
 
             Button {
-                store.selectedTab = 1
+                showReportSheet = true
             } label: {
-                Label("3D Vantages Map", systemImage: "map.fill")
+                Label("Log Light", systemImage: "checkmark.seal.fill")
                     .font(.subheadline.weight(.semibold))
                     .frame(maxWidth: .infinity)
                     .padding(.vertical, 11)
@@ -686,10 +812,59 @@ public struct BriefTabView: View {
 
 // MARK: - Sheets
 
+struct WebcamLightboxSheet: View {
+    let cam: WebcamCandidate
+    @Environment(\.dismiss) private var dismiss
+
+    var body: some View {
+        NavigationStack {
+            VStack(spacing: 14) {
+                AsyncImage(url: URL(string: cam.image_url)) { phase in
+                    switch phase {
+                    case .success(let image):
+                        image.resizable().scaledToFit().clipShape(RoundedRectangle(cornerRadius: 14))
+                    case .failure:
+                        ContentUnavailableView("Webcam Unavailable", systemImage: "wifi.slash")
+                    default:
+                        ProgressView().tint(.yellow)
+                    }
+                }
+                .padding()
+
+                VStack(alignment: .leading, spacing: 4) {
+                    Text(cam.name).font(.headline)
+                    Text(String(format: "%@ · %.1f mi away · %d ft elevation", cam.source, cam.distanceMiles, cam.elevationFeet))
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    if let az = cam.azimuth_deg {
+                        Text(String(format: "Camera Bearing: %.0f° %@", az, SolarMath.cardinalLabel(for: az)))
+                            .font(.caption)
+                            .foregroundStyle(.cyan)
+                    }
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.horizontal)
+
+                Spacer()
+            }
+            .background(Color(red: 0.04, green: 0.055, blue: 0.095).ignoresSafeArea())
+            .navigationTitle("Live Sky Webcam")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("Done") { dismiss() }
+                }
+            }
+        }
+    }
+}
+
 struct MacSyncSettingsSheet: View {
     @EnvironmentObject private var store: FieldStore
     @Environment(\.dismiss) private var dismiss
     @State private var draftURL: String = ""
+    @State private var pingStatus: String?
+    @State private var isPinging = false
 
     var body: some View {
         NavigationStack {
@@ -702,10 +877,36 @@ struct MacSyncSettingsSheet: View {
                     Text("Run on your Mac: `cargo run --release --bin photoplanner-server -- --bind 0.0.0.0:8787`")
                         .font(.caption)
                         .foregroundStyle(.secondary)
+
+                    Button {
+                        Task { await testConnection() }
+                    } label: {
+                        HStack {
+                            Label(isPinging ? "Pinging server..." : "Test Connection (/v1/health)", systemImage: "antenna.radiowaves.left.and.right")
+                            Spacer()
+                            if isPinging { ProgressView() }
+                        }
+                    }
+                    if let pingStatus {
+                        Text(pingStatus)
+                            .font(.caption)
+                            .foregroundStyle(pingStatus.hasPrefix("Connected") ? .green : .orange)
+                    }
                 }
 
                 Section("Trailhead Departure Buffer") {
                     Stepper("\(store.trailheadBufferMin) min before light peak", value: $store.trailheadBufferMin, in: 10...180, step: 5)
+                }
+
+                Section("Backcountry Offline Cache") {
+                    let stats = store.apiClient().cacheSummary()
+                    Text("\(stats.fileCount) cached payloads (\(stats.totalKB) KB on disk)")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    Button("Download 3-Day Offline Pack Now") {
+                        Task { await store.downloadOfflineBackcountryPack() }
+                    }
+                    .foregroundStyle(.cyan)
                 }
 
                 Section {
@@ -727,6 +928,18 @@ struct MacSyncSettingsSheet: View {
                 }
             }
             .onAppear { draftURL = store.apiURL }
+        }
+    }
+
+    private func testConnection() async {
+        isPinging = true
+        defer { isPinging = false }
+        let api = PhotoPlannerAPI(baseURLString: draftURL)
+        do {
+            let (health, ms) = try await api.fetchHealth()
+            pingStatus = "Connected (\(ms) ms) · v\(health.version) · \(health.cached_forecasts) cached · \(health.prewarmed_corridors) HRRR"
+        } catch {
+            pingStatus = "Unreachable — verify Mac Wi-Fi / Tailscale & port 8787"
         }
     }
 }

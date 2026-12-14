@@ -2,6 +2,7 @@ import CoreLocation
 import Foundation
 import SwiftUI
 import UserNotifications
+import WidgetKit
 
 public enum SyncMode: String, Sendable {
     case live = "Live Mac Sync"
@@ -17,7 +18,7 @@ public struct DepartureCountdownInfo: Sendable {
     public let eventHourLocal: Double
 }
 
-/// Central reactive store driving all four tabs (Brief, Map, Trip 7d, AR Sky).
+/// Central reactive store driving all four tabs (Brief, Map, Trip 7d, AR Sky) and WidgetKit snapshots.
 @MainActor
 public final class FieldStore: ObservableObject {
     private static let apiURLKey = "pp_api_url"
@@ -41,6 +42,16 @@ public final class FieldStore: ObservableObject {
     @Published public var vantagesResponse: VantagesResponse?
     @Published public var selectedVantageId: String?
     @Published public var matrix: TripMatrixResponse?
+    @Published public var trails: [TrailRouteRecord] = []
+    @Published public var webcams: [WebcamCandidate] = []
+    @Published public var astroReport: AstroCalendarReport?
+    @Published public var huntReport: RegionalHuntReport?
+    @Published public var huntPhase: String = "sunset"
+
+    @Published public var isDownloadingOfflinePack: Bool = false
+    @Published public var offlinePackProgress: Double = 0.0
+    @Published public var offlinePackStatus: String = ""
+    @Published public var lastOfflinePackAt: Date?
 
     @Published public var syncMode: SyncMode = .demo
     @Published public var lastSyncedAt: Date?
@@ -57,6 +68,10 @@ public final class FieldStore: ObservableObject {
         self.vantagesResponse = FieldSampleData.sampleVantages(for: initialStop, dateStr: dateStr)
         self.selectedVantageId = self.vantagesResponse?.vantages.first?.id
         self.matrix = FieldSampleData.sampleTripMatrix(stops: stops, dateStr: dateStr)
+        self.trails = FieldSampleData.sampleTrails(for: initialStop)
+        self.astroReport = FieldSampleData.sampleAstro(for: initialStop, dateStr: dateStr)
+        self.huntReport = FieldSampleData.sampleHunt(around: initialStop, dateStr: dateStr, phase: "sunset")
+        publishWidgetSnapshot()
     }
 
     public static let isoFormatter: DateFormatter = {
@@ -208,8 +223,11 @@ public final class FieldStore: ObservableObject {
 
         async let briefTask = try? api.fetchBrief(stop: stop, dateStr: date, hour: hr)
         async let vantageTask = try? api.fetchVantages(stop: stop, dateStr: date, hour: hr, archetype: targetArchetype)
+        async let trailsTask = try? api.fetchTrails(stop: stop)
+        async let webcamsTask = try? api.fetchWebcams(stop: stop)
+        async let astroTask = try? api.fetchAstro(stop: stop, dateStr: date)
 
-        let (bRes, vRes) = await (briefTask, vantageTask)
+        let (bRes, vRes, tRes, wRes, aRes) = await (briefTask, vantageTask, trailsTask, webcamsTask, astroTask)
         if let bRes {
             brief = bRes.value
             syncMode = bRes.fromCache ? .offlineCache : .live
@@ -226,6 +244,26 @@ public final class FieldStore: ObservableObject {
             vantagesResponse = fallback
             selectedVantageId = fallback.vantages.first?.id
         }
+
+        if let tRes {
+            trails = tRes.value
+        } else if trails.isEmpty {
+            trails = FieldSampleData.sampleTrails(for: stop)
+        }
+
+        if let wRes {
+            webcams = wRes.value
+        } else {
+            webcams = []
+        }
+
+        if let aRes {
+            astroReport = aRes.value
+        } else {
+            astroReport = FieldSampleData.sampleAstro(for: stop, dateStr: date)
+        }
+
+        publishWidgetSnapshot()
     }
 
     public func refreshTripMatrix() async {
@@ -239,6 +277,122 @@ public final class FieldStore: ObservableObject {
         } else if matrix == nil {
             matrix = FieldSampleData.sampleTripMatrix(stops: stops, dateStr: dateStr)
         }
+    }
+
+    public func refreshRegionalHunt() async {
+        let api = apiClient()
+        let stop = activeStop
+        if let hRes = try? await api.fetchRegionalHunt(
+            around: stop,
+            dateStr: dateStr,
+            phase: huntPhase,
+            radiusMiles: 150,
+            archetype: targetArchetype
+        ) {
+            huntReport = hRes.value
+        } else {
+            huntReport = FieldSampleData.sampleHunt(around: stop, dateStr: dateStr, phase: huntPhase)
+        }
+    }
+
+    public func addStopFromHunt(_ spot: RegionalHuntReport.Spot) async {
+        if let existing = stops.first(where: { $0.name.caseInsensitiveCompare(spot.name) == .orderedSame }) {
+            activeStopId = existing.id
+            selectedTab = 0
+            await refreshActiveStop()
+            showToast("Switched to \(existing.name)")
+            return
+        }
+        let newStop = SyncedTripStop(
+            id: "hunt_\(spot.id)",
+            name: spot.name,
+            region: spot.state.isEmpty ? "Light Hunt" : spot.state,
+            lat: spot.lat,
+            lon: spot.lon,
+            elev_m: spot.elev_m
+        )
+        stops.append(newStop)
+        activeStopId = newStop.id
+        await pushStopsToMac()
+        await refreshActiveStop()
+        await refreshTripMatrix()
+        showToast("Added \(spot.name) to Trip & synced")
+    }
+
+    /// Pre-downloads forecasts (3 days), 3D vantages + 360° horizon rings, trails, astro, and 7-day matrix
+    /// for every synced trip stop so Airplane Mode backcountry shoots have full data on disk.
+    public func downloadOfflineBackcountryPack() async {
+        guard !isDownloadingOfflinePack else { return }
+        isDownloadingOfflinePack = true
+        offlinePackProgress = 0.02
+        defer { isDownloadingOfflinePack = false }
+
+        let api = apiClient()
+        let cal = Calendar.current
+        let today = Date()
+        let targetDates: [String] = (0..<3).compactMap { offset in
+            cal.date(byAdding: .day, value: offset, to: today).map { Self.isoFormatter.string(from: $0) }
+        }
+        let totalSteps = Double(max(1, stops.count * (targetDates.count + 3) + 1))
+        var doneSteps = 0.0
+        var cachedCount = 0
+
+        for stop in stops {
+            for d in targetDates {
+                offlinePackStatus = "Caching \(stop.name) forecast (\(d))..."
+                if (try? await api.fetchBrief(stop: stop, dateStr: d, hour: 17)) != nil {
+                    cachedCount += 1
+                }
+                doneSteps += 1
+                offlinePackProgress = min(0.98, doneSteps / totalSteps)
+            }
+            offlinePackStatus = "Caching \(stop.name) 3D vantages & ridge ring..."
+            if (try? await api.fetchVantages(stop: stop, dateStr: dateStr, hour: 17, archetype: nil)) != nil {
+                cachedCount += 1
+            }
+            doneSteps += 1
+            offlinePackProgress = min(0.98, doneSteps / totalSteps)
+
+            offlinePackStatus = "Caching \(stop.name) trails & astro..."
+            if (try? await api.fetchTrails(stop: stop)) != nil { cachedCount += 1 }
+            doneSteps += 1
+            if (try? await api.fetchAstro(stop: stop, dateStr: dateStr)) != nil { cachedCount += 1 }
+            doneSteps += 1
+            offlinePackProgress = min(0.98, doneSteps / totalSteps)
+        }
+
+        offlinePackStatus = "Caching 7-day trip matrix..."
+        if (try? await api.fetchTripMatrix(stops: stops, targetArchetype: targetArchetype)) != nil {
+            cachedCount += 1
+        }
+        offlinePackProgress = 1.0
+        lastOfflinePackAt = Date()
+        offlinePackStatus = cachedCount > 0
+            ? "Downloaded \(cachedCount) backcountry payloads"
+            : "Server unreachable — using offline ephemeris & prior cache"
+        showToast(cachedCount > 0 ? "Offline Pack ready (\(cachedCount) items)" : "Connect to Mac server to download live pack")
+    }
+
+    public func publishWidgetSnapshot() {
+        let stop = activeStop
+        let dominant = brief?.verdict.light_archetypes?.dominant ?? .filteredGold
+        let peak = nextDepartureCountdown
+        let snap = FieldWidgetSnapshot(
+            spotName: stop.name,
+            region: stop.region,
+            score: brief?.verdict.light_quality_score ?? 80,
+            archetypeCode: dominant.rawValue,
+            archetypeLabel: dominant.label,
+            archetypeSymbol: dominant.sfSymbol,
+            headline: brief?.verdict.headline ?? "Golden Light Window",
+            conditionsPill: brief?.verdict.conditions_pill ?? "",
+            horizonGatePct: brief?.verdict.why_score?.horizon_gate_pct ?? 75,
+            nextPeakTitle: peak?.title ?? "Golden Peak",
+            nextPeakClock: peak?.targetClockLabel ?? "5:00 PM",
+            updatedAt: Date()
+        )
+        snap.save()
+        WidgetCenter.shared.reloadAllTimelines()
     }
 
     public func addSpotFromSearch(_ place: PlaceSearchResult) async {

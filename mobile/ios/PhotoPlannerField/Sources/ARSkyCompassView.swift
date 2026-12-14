@@ -189,11 +189,23 @@ public struct ARSkyCompassView: View {
     @State private var cameraAuthorized: Bool = false
     @State private var hasInitialized: Bool = false
     @State private var lastDrag: CGSize = .zero
+    @State private var selectedLensMm: Int? = nil // nil = Off, or 24, 35, 50, 70, 135
+    @State private var showToolsSheet: Bool = false
 
     public init() {}
 
     private var activeSun: SolarMath.SolarPosition {
         SolarMath.solarPositionAtLocalHour(
+            lat: store.activeStop.lat,
+            lon: store.activeStop.lon,
+            dateStr: store.dateStr,
+            localHour: scrubHour,
+            utcOffsetSeconds: store.utcOffsetSeconds
+        )
+    }
+
+    private var activeMoon: SolarMath.MoonPosition {
+        SolarMath.moonPositionAtLocalHour(
             lat: store.activeStop.lat,
             lon: store.activeStop.lon,
             dateStr: store.dateStr,
@@ -212,6 +224,16 @@ public struct ARSkyCompassView: View {
         )
     }
 
+    private var dailyMoonTrack: [SolarMath.MoonPosition] {
+        SolarMath.dailyMoonTrack(
+            lat: store.activeStop.lat,
+            lon: store.activeStop.lon,
+            dateStr: store.dateStr,
+            utcOffsetSeconds: store.utcOffsetSeconds,
+            stepMinutes: 25
+        )
+    }
+
     private var ridgeAtSunDeg: Double {
         SolarMath.sampleHorizon(ring: store.activeHorizonRingDeg, azimuthDeg: activeSun.azimuthDeg)
     }
@@ -225,22 +247,45 @@ public struct ARSkyCompassView: View {
                     compass2DView
                 }
 
-                VStack {
-                    Picker("View Mode", selection: $mode) {
-                        Text("AR Sky + Ridge").tag(0)
-                        Text("2D Compass").tag(1)
+                VStack(spacing: 8) {
+                    HStack {
+                        Spacer()
+                        Picker("View Mode", selection: $mode) {
+                            Text("AR Sky + Ridge").tag(0)
+                            Text("2D Compass").tag(1)
+                        }
+                        .pickerStyle(.segmented)
+                        .frame(width: 224)
+                        .padding(4)
+                        .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 10))
+                        Spacer()
                     }
-                    .pickerStyle(.segmented)
-                    .frame(width: 240)
-                    .padding(4)
-                    .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 10))
                     .padding(.top, 8)
+
+                    if mode == 0 {
+                        lensFrameSelectorBar
+                    }
 
                     Spacer()
                 }
             }
             .navigationTitle(store.activeStop.name)
             .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button {
+                        showToolsSheet = true
+                    } label: {
+                        Image(systemName: "camera.aperture")
+                            .foregroundStyle(.yellow)
+                    }
+                    .accessibilityLabel("Field Toolkit")
+                }
+            }
+            .sheet(isPresented: $showToolsSheet) {
+                FieldToolsView()
+                    .environmentObject(store)
+            }
             .onAppear {
                 sensors.start()
                 requestCameraPermissionIfNeeded()
@@ -270,6 +315,27 @@ public struct ARSkyCompassView: View {
         }
     }
 
+    private var lensFrameSelectorBar: some View {
+        let presets: [(String, Int?)] = [("Wide", nil), ("35mm", 35), ("50mm", 50), ("70mm", 70), ("135mm", 135)]
+        return HStack(spacing: 6) {
+            ForEach(presets, id: \.0) { label, mm in
+                let active = selectedLensMm == mm
+                Button {
+                    withAnimation(.easeInOut(duration: 0.18)) {
+                        selectedLensMm = mm
+                    }
+                } label: {
+                    Text(label)
+                        .font(.caption2.bold())
+                        .padding(.horizontal, 9)
+                        .padding(.vertical, 5)
+                        .background(active ? Color.yellow : Color.black.opacity(0.45), in: Capsule())
+                        .foregroundStyle(active ? .black : .white)
+                }
+            }
+        }
+    }
+
     // MARK: - Live AR Sky + 3D Terrain Ridge Cutoff View
 
     private var arSkyView: some View {
@@ -294,7 +360,7 @@ public struct ARSkyCompassView: View {
             }
             #endif
 
-            // Real-time AR Canvas Projection (3D DEM Ridge Silhouette + Full Sun Path + Subject Tag)
+            // Real-time AR Canvas Projection (3D DEM Ridge Silhouette + Full Sun/Moon Path + Lens Frame)
             arOverlayCanvas
                 .ignoresSafeArea()
                 .gesture(
@@ -319,7 +385,10 @@ public struct ARSkyCompassView: View {
     private var arOverlayCanvas: some View {
         let horizonRing = store.activeHorizonRingDeg
         let track = dailyTrack
+        let moonTrack = dailyMoonTrack
         let sunNow = activeSun
+        let moonNow = activeMoon
+        let lensMm = selectedLensMm
         let camAz = sensors.azimuthDeg
         let camPitch = sensors.pitchDeg
         let subjectBearing: Double? = {
@@ -332,7 +401,7 @@ public struct ARSkyCompassView: View {
             return nil
         }()
 
-        // Typical iPhone wide-angle lens FOV in portrait
+        // Typical iPhone wide-angle lens FOV in portrait (~24mm eq.)
         let hFovDeg = 58.0
         let vFovDeg = 76.0
 
@@ -410,7 +479,39 @@ public struct ARSkyCompassView: View {
                 }
             }
 
-            // 4. Full Daily Sun Path Arc + Hourly Labels
+            // 4a. Daily Moon Path Arc (indigo-silver dashed curve)
+            let moonTint = Color(red: 0.72, green: 0.78, blue: 1.0)
+            var moonArc = Path()
+            var moonStarted = false
+            for sample in moonTrack where sample.elevationDeg > -6.0 {
+                if let pt = project(az: sample.azimuthDeg, el: sample.elevationDeg) {
+                    if !moonStarted {
+                        moonArc.move(to: pt)
+                        moonStarted = true
+                    } else {
+                        moonArc.addLine(to: pt)
+                    }
+                } else {
+                    moonStarted = false
+                }
+            }
+            ctx.stroke(moonArc, with: .color(moonTint.opacity(0.55)), style: StrokeStyle(lineWidth: 1.8, dash: [4, 5]))
+
+            // Active Moon Disk
+            if moonNow.elevationDeg > -8.0, let mPt = project(az: moonNow.azimuthDeg, el: moonNow.elevationDeg) {
+                let outer = CGRect(x: mPt.x - 16, y: mPt.y - 16, width: 32, height: 32)
+                ctx.fill(Path(ellipseIn: outer), with: .color(moonTint.opacity(0.2)))
+                let core = CGRect(x: mPt.x - 8, y: mPt.y - 8, width: 16, height: 16)
+                ctx.fill(Path(ellipseIn: core), with: .color(moonTint))
+                ctx.draw(
+                    Text(String(format: "☾ %.0f%%", moonNow.illuminationPct))
+                        .font(.system(size: 10, weight: .bold))
+                        .foregroundStyle(moonTint),
+                    at: CGPoint(x: mPt.x, y: mPt.y + 18)
+                )
+            }
+
+            // 4b. Full Daily Sun Path Arc + Hourly Labels
             var sunArc = Path()
             var arcStarted = false
             for sample in track where sample.elevationDeg > -8.0 {
@@ -468,7 +569,39 @@ public struct ARSkyCompassView: View {
                 )
             }
 
-            // 7. Center Viewfinder Crosshair
+            // 7. Optical Focal-Length Viewfinder Crop Frame (3:2 Full-Frame equivalent)
+            if let mm = lensMm {
+                let lensHFov = 2.0 * atan(36.0 / (2.0 * Double(mm))) * 180.0 / .pi
+                let lensVFov = 2.0 * atan(24.0 / (2.0 * Double(mm))) * 180.0 / .pi
+                let boxW = min(size.width * 0.92, max(68.0, CGFloat(lensHFov / hFovDeg) * size.width))
+                let boxH = min(size.height * 0.60, max(46.0, CGFloat(lensVFov / vFovDeg) * size.height))
+                let rect = CGRect(
+                    x: (size.width - boxW) * 0.5,
+                    y: (size.height - boxH) * 0.5,
+                    width: boxW,
+                    height: boxH
+                )
+                ctx.stroke(Path(rect), with: .color(.yellow.opacity(0.9)), lineWidth: 1.8)
+                // Rule-of-thirds lines inside crop box
+                var thirds = Path()
+                thirds.move(to: CGPoint(x: rect.minX + boxW / 3, y: rect.minY))
+                thirds.addLine(to: CGPoint(x: rect.minX + boxW / 3, y: rect.maxY))
+                thirds.move(to: CGPoint(x: rect.minX + 2 * boxW / 3, y: rect.minY))
+                thirds.addLine(to: CGPoint(x: rect.minX + 2 * boxW / 3, y: rect.maxY))
+                thirds.move(to: CGPoint(x: rect.minX, y: rect.minY + boxH / 3))
+                thirds.addLine(to: CGPoint(x: rect.maxX, y: rect.minY + boxH / 3))
+                thirds.move(to: CGPoint(x: rect.minX, y: rect.minY + 2 * boxH / 3))
+                thirds.addLine(to: CGPoint(x: rect.maxX, y: rect.minY + 2 * boxH / 3))
+                ctx.stroke(thirds, with: .color(.yellow.opacity(0.32)), lineWidth: 0.9)
+                ctx.draw(
+                    Text("\(mm)mm FF · 3:2")
+                        .font(.system(size: 10, weight: .bold))
+                        .foregroundStyle(.yellow),
+                    at: CGPoint(x: rect.minX + 44, y: rect.minY - 10)
+                )
+            }
+
+            // 8. Center Viewfinder Crosshair
             let cx = size.width * 0.5
             let cy = size.height * 0.5
             var cross = Path()
@@ -518,7 +651,7 @@ public struct ARSkyCompassView: View {
                 }
             }
 
-            Slider(value: $scrubHour, in: 4.5...21.5, step: 0.05)
+            Slider(value: $scrubHour, in: 0.0...23.9, step: 0.05)
                 .tint(.yellow)
 
             HStack(spacing: 8) {

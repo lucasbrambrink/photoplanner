@@ -204,6 +204,150 @@ public enum SolarMath {
         )
     }
 
+    // MARK: - Offline Lunar Ephemeris (Low-Precision Meeus / USNO Geocentric -> Topocentric)
+
+    public struct MoonPosition: Sendable, Hashable {
+        public let azimuthDeg: Double
+        public let elevationDeg: Double
+        public let illuminationPct: Double
+        public let phaseName: String
+        public let localHour: Double
+    }
+
+    /// Computes approximate topocentric lunar azimuth, apparent elevation, illumination %, and phase name
+    /// completely offline (accurate to ~0.5° for AR sky & MapKit ray alignment).
+    public static func moonPosition(
+        lat: Double,
+        lon: Double,
+        date: Date,
+        utcOffsetSeconds: Int? = nil
+    ) -> MoonPosition {
+        let jd = date.timeIntervalSince1970 / 86400.0 + 2440587.5
+        let d = jd - 2451545.0 // days since J2000.0
+        let deg2rad = Double.pi / 180.0
+        let rad2deg = 180.0 / Double.pi
+
+        // Lunar orbital elements (Meeus / Schlyter)
+        let lPrime = (218.316 + 13.176396 * d).truncatingRemainder(dividingBy: 360.0)
+        let meanAnom = (134.963 + 13.064993 * d).truncatingRemainder(dividingBy: 360.0)
+        let meanDist = (93.272 + 13.229350 * d).truncatingRemainder(dividingBy: 360.0)
+
+        let lonEcl = lPrime + 6.289 * sin(meanAnom * deg2rad)
+        let latEcl = 5.128 * sin(meanDist * deg2rad)
+        let distKm = 385001.0 - 20905.0 * cos(meanAnom * deg2rad)
+
+        let eps = (23.4393 - 3.563e-7 * d) * deg2rad
+        let lRad = lonEcl * deg2rad
+        let bRad = latEcl * deg2rad
+
+        let sinDec = sin(bRad) * cos(eps) + cos(bRad) * sin(eps) * sin(lRad)
+        let dec = asin(max(-1.0, min(1.0, sinDec)))
+        let ra = atan2(sin(lRad) * cos(eps) - tan(bRad) * sin(eps), cos(lRad))
+
+        // Local Sidereal Time
+        let gmstDeg = (280.46061837 + 360.98564736629 * d).truncatingRemainder(dividingBy: 360.0)
+        let lstRad = (gmstDeg + lon) * deg2rad
+        let ha = lstRad - ra
+
+        let latRad = lat * deg2rad
+        let sinAlt = sin(latRad) * sin(dec) + cos(latRad) * cos(dec) * cos(ha)
+        let geoAlt = asin(max(-1.0, min(1.0, sinAlt)))
+
+        // Horizontal parallax correction (~0.95° at horizon)
+        let parallax = asin(min(1.0, 6378.14 / max(300_000.0, distKm))) * cos(geoAlt)
+        let topoAltDeg = (geoAlt - parallax) * rad2deg
+        let refractionDeg = topoAltDeg > -1.0
+            ? (1.02 / tan((topoAltDeg + 10.3 / (topoAltDeg + 5.11)) * deg2rad)) / 60.0
+            : 0.0
+        let apparentAlt = topoAltDeg + max(0.0, refractionDeg)
+
+        let yAz = sin(ha)
+        let xAz = cos(ha) * sin(latRad) - tan(dec) * cos(latRad)
+        var azDeg = (atan2(yAz, xAz) * rad2deg + 180.0).truncatingRemainder(dividingBy: 360.0)
+        if azDeg < 0 { azDeg += 360.0 }
+
+        // Illumination & phase from Sun-Moon ecliptic elongation
+        let sunMeanLon = (280.460 + 0.9856474 * d).truncatingRemainder(dividingBy: 360.0)
+        let sunAnom = (357.528 + 0.9856003 * d).truncatingRemainder(dividingBy: 360.0)
+        let sunEcl = sunMeanLon + 1.915 * sin(sunAnom * deg2rad) + 0.020 * sin(2.0 * sunAnom * deg2rad)
+        var elong = (lonEcl - sunEcl).truncatingRemainder(dividingBy: 360.0)
+        if elong < 0 { elong += 360.0 }
+        let illumPct = (1.0 - cos(elong * deg2rad)) * 50.0
+
+        let phaseName: String
+        switch elong {
+        case 0..<22.5, 337.5...360: phaseName = "New Moon"
+        case 22.5..<67.5: phaseName = "Waxing Crescent"
+        case 67.5..<112.5: phaseName = "First Quarter"
+        case 112.5..<157.5: phaseName = "Waxing Gibbous"
+        case 157.5..<202.5: phaseName = "Full Moon"
+        case 202.5..<247.5: phaseName = "Waning Gibbous"
+        case 247.5..<292.5: phaseName = "Last Quarter"
+        default: phaseName = "Waning Crescent"
+        }
+
+        let offset = utcOffsetSeconds ?? Int((lon / 15.0).rounded()) * 3600
+        let localSec = (date.timeIntervalSince1970 + Double(offset)).truncatingRemainder(dividingBy: 86400.0)
+        let localHour = (localSec < 0 ? localSec + 86400.0 : localSec) / 3600.0
+
+        return MoonPosition(
+            azimuthDeg: azDeg,
+            elevationDeg: apparentAlt,
+            illuminationPct: illumPct,
+            phaseName: phaseName,
+            localHour: localHour
+        )
+    }
+
+    public static func moonPositionAtLocalHour(
+        lat: Double,
+        lon: Double,
+        dateStr: String,
+        localHour: Double,
+        utcOffsetSeconds: Int?
+    ) -> MoonPosition {
+        let offset = utcOffsetSeconds ?? Int((lon / 15.0).rounded()) * 3600
+        let base = localMidnightUTC(dateStr: dateStr, utcOffsetSeconds: offset) ?? Date()
+        let dt = base.addingTimeInterval(localHour * 3600.0)
+        let p = moonPosition(lat: lat, lon: lon, date: dt, utcOffsetSeconds: offset)
+        return MoonPosition(
+            azimuthDeg: p.azimuthDeg,
+            elevationDeg: p.elevationDeg,
+            illuminationPct: p.illuminationPct,
+            phaseName: p.phaseName,
+            localHour: localHour
+        )
+    }
+
+    public static func dailyMoonTrack(
+        lat: Double,
+        lon: Double,
+        dateStr: String,
+        utcOffsetSeconds: Int?,
+        stepMinutes: Int = 20
+    ) -> [MoonPosition] {
+        let offset = utcOffsetSeconds ?? Int((lon / 15.0).rounded()) * 3600
+        guard let midnightUTC = localMidnightUTC(dateStr: dateStr, utcOffsetSeconds: offset) else {
+            return []
+        }
+        let step = max(10, stepMinutes)
+        var out: [MoonPosition] = []
+        var m = 0
+        while m <= 24 * 60 {
+            let d = midnightUTC.addingTimeInterval(Double(m) * 60.0)
+            let p = moonPosition(lat: lat, lon: lon, date: d, utcOffsetSeconds: offset)
+            out.append(MoonPosition(
+                azimuthDeg: p.azimuthDeg,
+                elevationDeg: p.elevationDeg,
+                illuminationPct: p.illuminationPct,
+                phaseName: p.phaseName,
+                localHour: Double(m) / 60.0
+            ))
+            m += step
+        }
+        return out
+    }
+
     /// Linearly interpolates a 360-degree terrain horizon elevation ring (`deg` at 1° azimuth bins).
     public static func sampleHorizon(ring: [Double], azimuthDeg: Double) -> Double {
         guard ring.count >= 360 else { return 0.0 }
