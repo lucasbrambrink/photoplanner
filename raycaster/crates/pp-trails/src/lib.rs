@@ -147,13 +147,253 @@ pub fn discover_routes_for_location(
 
     if !combined.is_empty() {
         combined.truncate(140);
+        let mut known_ths = db
+            .list_trailheads_near(lat, lon, (radius_km / 111.32).clamp(0.05, 0.30))
+            .unwrap_or_default();
+        if let Ok(mut osm_ths) = overpass::fetch_overpass_trailheads_near(
+            lat,
+            lon,
+            radius_km * 1000.0,
+            terrain,
+            cache_dir,
+        ) {
+            known_ths.append(&mut osm_ths);
+        }
+        orient_routes_to_trailheads(&mut combined, &known_ths, terrain);
         return combined;
     }
 
     // 4. Last-resort offline fallback only if both USGS & OSM are unreachable
     let radius_deg = (radius_km / 111.32).clamp(0.05, 0.35);
-    db.find_all_routes_near(lat, lon, radius_deg, 24.0)
-        .unwrap_or_default()
+    let mut fallback = db
+        .find_all_routes_near(lat, lon, radius_deg, 24.0)
+        .unwrap_or_default();
+    let known_ths = db
+        .list_trailheads_near(lat, lon, radius_deg)
+        .unwrap_or_default();
+    orient_routes_to_trailheads(&mut fallback, &known_ths, terrain);
+    fallback
+}
+
+/// Discovers real road-accessible trailheads & parking lots near `(lat, lon)` by fusing:
+/// 1. Local TrailBinder / RIDB `ridb_permitentrance` records
+/// 2. OpenStreetMap `highway=trailhead`, `information=trailhead`, and scenic `amenity=parking` POIs
+/// 3. Enriched with the nearest matching trail name, mileage, elevation gain, and Tobler hike time!
+pub fn discover_trailheads_near(
+    db: &RecreationDbHarness,
+    lat: f64,
+    lon: f64,
+    radius_km: f64,
+    terrain: Option<&dyn ElevationSurface>,
+    cache_dir: &Path,
+) -> Vec<TrailheadPoi> {
+    let radius_deg = (radius_km / 111.32).clamp(0.05, 0.30);
+    let mut pois = db
+        .list_trailheads_near(lat, lon, radius_deg)
+        .unwrap_or_default();
+    if let Ok(osm_ths) = overpass::fetch_overpass_trailheads_near(
+        lat,
+        lon,
+        radius_km * 1000.0,
+        terrain,
+        cache_dir,
+    ) {
+        for p in osm_ths {
+            if !pois.iter().any(|e| haversine_m(e.lat, e.lon, p.lat, p.lon) < 90.0) {
+                pois.push(p);
+            }
+        }
+    }
+
+    // Attach nearest trail stats (distance, gain, Tobler hike minutes) from discovered routes
+    let routes = discover_routes_for_location(db, lat, lon, radius_km, terrain, cache_dir);
+    for poi in &mut pois {
+        if let Some(best_route) = routes.iter().min_by(|a, b| {
+            let da = haversine_m(poi.lat, poi.lon, a.trailhead_lat, a.trailhead_lon);
+            let db_m = haversine_m(poi.lat, poi.lon, b.trailhead_lat, b.trailhead_lon);
+            da.partial_cmp(&db_m).unwrap_or(std::cmp::Ordering::Equal)
+        }) {
+            if haversine_m(poi.lat, poi.lon, best_route.trailhead_lat, best_route.trailhead_lon)
+                <= 650.0
+            {
+                poi.nearest_trail_name = Some(best_route.name.clone());
+                poi.nearest_trail_miles = Some(best_route.distance_miles);
+                poi.nearest_trail_gain_ft = Some(best_route.elevation_gain_feet);
+                poi.estimated_hike_minutes = best_route.estimated_hike_minutes;
+            }
+        }
+    }
+
+    // If neither OSM nor local DB returned any POIs, promote top verified/oriented route starts
+    if pois.is_empty() {
+        for r in routes.iter().take(12) {
+            let elev_m = terrain
+                .map(|t| t.elevation_m(r.trailhead_lat, r.trailhead_lon))
+                .filter(|z| z.is_finite())
+                .unwrap_or(0.0);
+            pois.push(TrailheadPoi {
+                id: r.trailhead_id.clone(),
+                name: r.trailhead_name.clone(),
+                kind: if r.trailhead_verified {
+                    "trailhead".to_string()
+                } else {
+                    "trail_start".to_string()
+                },
+                lat: r.trailhead_lat,
+                lon: r.trailhead_lon,
+                elevation_m: elev_m,
+                source: r.route_type.clone(),
+                parking_available: r.trailhead_verified,
+                nearest_trail_name: Some(r.name.clone()),
+                nearest_trail_miles: Some(r.distance_miles),
+                nearest_trail_gain_ft: Some(r.elevation_gain_feet),
+                estimated_hike_minutes: r.estimated_hike_minutes,
+            });
+        }
+    }
+
+    pois.sort_by(|a, b| {
+        let da = haversine_m(lat, lon, a.lat, a.lon);
+        let db_m = haversine_m(lat, lon, b.lat, b.lon);
+        da.partial_cmp(&db_m).unwrap_or(std::cmp::Ordering::Equal)
+    });
+    pois.truncate(40);
+    pois
+}
+
+/// Estimates one-way hike duration in minutes using Tobler's Hiking Function (with Naismith fallback).
+pub fn estimate_route_tobler_minutes(
+    route: &TrailRouteRecord,
+    terrain: Option<&dyn ElevationSurface>,
+) -> u32 {
+    if let Some(t) = terrain {
+        if route.geometry.len() >= 2 {
+            let mut total_min = 0.0_f64;
+            let mut prev = route.geometry[0];
+            let mut prev_z = t.elevation_m(prev[1], prev[0]);
+            for &pt in &route.geometry[1..] {
+                let d_m = haversine_m(prev[1], prev[0], pt[1], pt[0]);
+                let z = t.elevation_m(pt[1], pt[0]);
+                if d_m > 1.0 && prev_z.is_finite() && z.is_finite() {
+                    let slope = ((z - prev_z) / d_m).clamp(-0.6, 0.6);
+                    let speed = tobler_speed_m_per_min(slope).max(12.0);
+                    total_min += d_m / speed;
+                }
+                prev = pt;
+                prev_z = z;
+            }
+            if total_min >= 5.0 {
+                return total_min.round() as u32;
+            }
+        }
+    }
+    // Naismith / Tobler macroscopic fallback: ~20 min/mi + 3 min per 100 ft gain
+    let est = (route.distance_miles.max(0.1) * 20.0) + (route.elevation_gain_feet.max(0.0) / 100.0) * 3.0;
+    est.round().clamp(5.0, 960.0) as u32
+}
+
+/// Orients each route's `geometry` so vertex `0` is the **real road-accessible trailhead / parking lot**
+/// rather than an arbitrary backcountry junction or summit, and computes Tobler hike duration.
+pub fn orient_routes_to_trailheads(
+    routes: &mut [TrailRouteRecord],
+    known_trailheads: &[TrailheadPoi],
+    terrain: Option<&dyn ElevationSurface>,
+) {
+    const SNAP_RADIUS_M: f64 = 480.0;
+    for route in routes.iter_mut() {
+        if route.geometry.len() >= 2 {
+            let first = route.geometry[0];
+            let last = *route.geometry.last().unwrap();
+
+            let best_for = |pt: [f64; 2]| -> Option<(f64, &TrailheadPoi)> {
+                known_trailheads
+                    .iter()
+                    .map(|p| (haversine_m(pt[1], pt[0], p.lat, p.lon), p))
+                    .filter(|(d, _)| *d <= SNAP_RADIUS_M)
+                    .min_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal))
+            };
+
+            let near_first = best_for(first);
+            let near_last = best_for(last);
+
+            match (near_first, near_last) {
+                (Some((df, pf)), Some((dl, pl))) => {
+                    if dl + 25.0 < df {
+                        route.geometry.reverse();
+                        route.trailhead_lat = pl.lat;
+                        route.trailhead_lon = pl.lon;
+                        route.trailhead_name = pl.name.clone();
+                        route.trailhead_verified = true;
+                        route.parking_lat = Some(pl.lat);
+                        route.parking_lon = Some(pl.lon);
+                    } else {
+                        route.trailhead_lat = pf.lat;
+                        route.trailhead_lon = pf.lon;
+                        route.trailhead_name = pf.name.clone();
+                        route.trailhead_verified = true;
+                        route.parking_lat = Some(pf.lat);
+                        route.parking_lon = Some(pf.lon);
+                    }
+                }
+                (Some((_, pf)), None) => {
+                    route.trailhead_lat = pf.lat;
+                    route.trailhead_lon = pf.lon;
+                    route.trailhead_name = pf.name.clone();
+                    route.trailhead_verified = true;
+                    route.parking_lat = Some(pf.lat);
+                    route.parking_lon = Some(pf.lon);
+                }
+                (None, Some((_, pl))) => {
+                    route.geometry.reverse();
+                    route.trailhead_lat = pl.lat;
+                    route.trailhead_lon = pl.lon;
+                    route.trailhead_name = pl.name.clone();
+                    route.trailhead_verified = true;
+                    route.parking_lat = Some(pl.lat);
+                    route.parking_lon = Some(pl.lon);
+                }
+                (None, None) => {
+                    // Elevation heuristic: for non-loop mountain trails, lower endpoint is typically
+                    // the valley/road trailhead rather than the ridge/summit end.
+                    let is_loop = haversine_m(first[1], first[0], last[1], last[0]) < 150.0;
+                    if !is_loop {
+                        if let Some(t) = terrain {
+                            let z_first = t.elevation_m(first[1], first[0]);
+                            let z_last = t.elevation_m(last[1], last[0]);
+                            if z_first.is_finite() && z_last.is_finite() && z_last + 35.0 < z_first {
+                                route.geometry.reverse();
+                                route.trailhead_lat = last[1];
+                                route.trailhead_lon = last[0];
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        route.estimated_hike_minutes = Some(estimate_route_tobler_minutes(route, terrain));
+    }
+}
+
+/// Verified road-accessible trailhead or trailhead parking POI.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TrailheadPoi {
+    pub id: String,
+    pub name: String,
+    /// `"trailhead"`, `"parking"`, `"permit_entrance"`, or `"trail_start"`
+    pub kind: String,
+    pub lat: f64,
+    pub lon: f64,
+    pub elevation_m: f64,
+    pub source: String,
+    pub parking_available: bool,
+    #[serde(default)]
+    pub nearest_trail_name: Option<String>,
+    #[serde(default)]
+    pub nearest_trail_miles: Option<f64>,
+    #[serde(default)]
+    pub nearest_trail_gain_ft: Option<f64>,
+    #[serde(default)]
+    pub estimated_hike_minutes: Option<u32>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -181,6 +421,17 @@ pub struct TrailRouteRecord {
     /// `[[lon, lat], ...]`
     pub geometry: Vec<[f64; 2]>,
     pub landmarks: Vec<String>,
+    /// True when `trailhead_lat/lon` is snapped to a verified OSM/RIDB trailhead or parking lot
+    #[serde(default)]
+    pub trailhead_verified: bool,
+    /// Road-accessible parking coordinates when verified
+    #[serde(default)]
+    pub parking_lat: Option<f64>,
+    #[serde(default)]
+    pub parking_lon: Option<f64>,
+    /// Estimated hike duration in minutes via Tobler's Hiking Function
+    #[serde(default)]
+    pub estimated_hike_minutes: Option<u32>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -485,6 +736,10 @@ impl RecreationDbHarness {
                 elevation_gain_feet: row.get(8)?,
                 geometry,
                 landmarks,
+                trailhead_verified: true,
+                parking_lat: row.get::<_, f64>(5).ok(),
+                parking_lon: row.get::<_, f64>(6).ok(),
+                estimated_hike_minutes: None,
             })
         })?;
 
@@ -598,10 +853,119 @@ impl RecreationDbHarness {
                     elevation_gain_feet: row.get(8)?,
                     geometry,
                     landmarks,
+                    trailhead_verified: true,
+                    parking_lat: row.get::<_, f64>(5).ok(),
+                    parking_lon: row.get::<_, f64>(6).ok(),
+                    estimated_hike_minutes: None,
                 })
             },
         )?;
 
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
+    /// Lists all `ridb_permitentrance` trailheads within `radius_deg` of `(center_lat, center_lon)`.
+    pub fn list_trailheads_near(
+        &self,
+        center_lat: f64,
+        center_lon: f64,
+        radius_deg: f64,
+    ) -> Result<Vec<TrailheadPoi>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT permit_entrance_id, permit_entrance_name, latitude, longitude
+             FROM ridb_permitentrance
+             WHERE latitude BETWEEN ?1 AND ?2
+               AND longitude BETWEEN ?3 AND ?4
+             LIMIT 80",
+        )?;
+        let rows = stmt.query_map(
+            params![
+                center_lat - radius_deg,
+                center_lat + radius_deg,
+                center_lon - radius_deg,
+                center_lon + radius_deg
+            ],
+            |row| {
+                Ok(TrailheadPoi {
+                    id: row.get(0)?,
+                    name: row.get(1)?,
+                    kind: "permit_entrance".to_string(),
+                    lat: row.get(2)?,
+                    lon: row.get(3)?,
+                    elevation_m: 0.0,
+                    source: if self.is_real_db {
+                        "TrailBinder".to_string()
+                    } else {
+                        "Built-in TH".to_string()
+                    },
+                    parking_available: true,
+                    nearest_trail_name: None,
+                    nearest_trail_miles: None,
+                    nearest_trail_gain_ft: None,
+                    estimated_hike_minutes: None,
+                })
+            },
+        )?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
+    /// Searches trailheads by keyword across `ridb_permitentrance` and linked `web_precomputedroute`s.
+    pub fn search_trailheads(&self, keyword: &str, limit: usize) -> Result<Vec<TrailheadPoi>> {
+        let trimmed = keyword.trim();
+        if trimmed.len() < 2 {
+            return Ok(Vec::new());
+        }
+        let pattern = format!("%{}%", trimmed);
+        let mut stmt = self.conn.prepare(
+            "SELECT th.permit_entrance_id,
+                    th.permit_entrance_name,
+                    th.latitude,
+                    th.longitude,
+                    r.name,
+                    r.distance_miles,
+                    r.elevation_gain_feet
+             FROM ridb_permitentrance th
+             LEFT JOIN web_precomputedroute r ON r.start_trailhead_id = th.permit_entrance_id
+             WHERE th.permit_entrance_name LIKE ?1
+                OR r.name LIKE ?1
+                OR r.landmarks LIKE ?1
+             GROUP BY th.permit_entrance_id
+             LIMIT ?2",
+        )?;
+        let rows = stmt.query_map(params![pattern, limit as i64], |row| {
+            let miles: Option<f64> = row.get(5).ok();
+            let gain: Option<f64> = row.get(6).ok();
+            let est = match (miles, gain) {
+                (Some(m), Some(g)) => Some(((m * 20.0) + (g / 100.0) * 3.0).round().max(10.0) as u32),
+                _ => None,
+            };
+            Ok(TrailheadPoi {
+                id: row.get(0)?,
+                name: row.get(1)?,
+                kind: "trailhead".to_string(),
+                lat: row.get(2)?,
+                lon: row.get(3)?,
+                elevation_m: 0.0,
+                source: if self.is_real_db {
+                    "TrailBinder".to_string()
+                } else {
+                    "Built-in TH".to_string()
+                },
+                parking_available: true,
+                nearest_trail_name: row.get(4).ok(),
+                nearest_trail_miles: miles,
+                nearest_trail_gain_ft: gain,
+                estimated_hike_minutes: est,
+            })
+        })?;
         let mut out = Vec::new();
         for r in rows {
             out.push(r?);
@@ -2048,7 +2412,50 @@ mod tests {
             trailhead_lon: geom[0][0],
             geometry: geom,
             landmarks: vec!["Ridge".to_string()],
+            trailhead_verified: false,
+            parking_lat: None,
+            parking_lon: None,
+            estimated_hike_minutes: None,
         }
+    }
+
+    #[test]
+    fn test_orient_routes_reverses_summit_first_trail_to_real_parking_trailhead() {
+        // Summit at index 0, real parking lot near last vertex!
+        let geom = vec![
+            [-119.5332, 37.7459], // summit
+            [-119.5450, 37.7390],
+            [-119.5585, 37.7327], // parking end
+        ];
+        let mut routes = vec![make_route("USGS · NPS", geom)];
+        let th = TrailheadPoi {
+            id: "OSM_TH_1".to_string(),
+            name: "Happy Isles / Mist Trailhead".to_string(),
+            kind: "trailhead".to_string(),
+            lat: 37.7326,
+            lon: -119.5586,
+            elevation_m: 1220.0,
+            source: "OSM".to_string(),
+            parking_available: true,
+            nearest_trail_name: None,
+            nearest_trail_miles: None,
+            nearest_trail_gain_ft: None,
+            estimated_hike_minutes: None,
+        };
+        orient_routes_to_trailheads(&mut routes, &[th], None);
+        assert!(routes[0].trailhead_verified);
+        assert_eq!(routes[0].trailhead_name, "Happy Isles / Mist Trailhead");
+        assert!((routes[0].trailhead_lat - 37.7326).abs() < 1e-4);
+        assert!((routes[0].geometry[0][1] - 37.7327).abs() < 1e-4, "Route should reverse so vertex 0 is at the parking lot");
+        assert!(routes[0].estimated_hike_minutes.unwrap_or(0) >= 60);
+    }
+
+    #[test]
+    fn test_builtin_recreation_db_search_trailheads() {
+        let db = RecreationDbHarness::open(Path::new("/nonexistent-test-fallback")).unwrap();
+        let hits = db.search_trailheads("Glacier", 10).unwrap();
+        assert!(!hits.is_empty());
+        assert!(hits.iter().any(|h| h.name.contains("Glacier")));
     }
 
     #[test]

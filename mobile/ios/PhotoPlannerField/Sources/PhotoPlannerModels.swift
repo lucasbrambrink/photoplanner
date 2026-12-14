@@ -372,9 +372,44 @@ public struct PlaceSearchResult: Codable, Identifiable, Hashable, Sendable {
     public let lat: Double
     public let lon: Double
     public let elevation_m: Double
+    public let kind: String?
+    public let source: String?
 
     public var regionLabel: String {
         [admin1, country].filter { !$0.isEmpty && $0 != "United States" }.joined(separator: ", ")
+    }
+
+    public var kindBadge: String {
+        switch kind ?? "place" {
+        case "trailhead": return "Trailhead"
+        case "parking": return "Parking"
+        case "overlook": return "Overlook"
+        case "peak": return "Peak"
+        case "trail": return "Trail"
+        case "park": return "Park"
+        default: return "Spot"
+        }
+    }
+
+    public var kindSymbol: String {
+        switch kind ?? "place" {
+        case "trailhead": return "figure.hiking"
+        case "parking": return "parkingsign.circle.fill"
+        case "overlook": return "binoculars.fill"
+        case "peak": return "mountain.2.fill"
+        case "trail": return "point.topleft.down.curvedto.point.bottomright.up"
+        default: return "mappin.circle.fill"
+        }
+    }
+
+    public var kindColor: Color {
+        switch kind ?? "place" {
+        case "trailhead", "parking": return .green
+        case "overlook": return .cyan
+        case "peak": return .yellow
+        case "trail": return .mint
+        default: return .secondary
+        }
     }
 }
 
@@ -395,7 +430,7 @@ public struct FieldReportSummary: Codable, Sendable {
     public let dominant_crowd: String
 }
 
-// MARK: - Server Health, Trails, Live Webcams, Astro & Regional Light Hunt
+// MARK: - Server Health, Trails, Trailheads, Live Webcams, Astro & Regional Light Hunt
 
 public struct ServerHealthResponse: Codable, Sendable {
     public let status: String
@@ -406,6 +441,27 @@ public struct ServerHealthResponse: Codable, Sendable {
     public let cached_trails: Int
     public let upstream_calls_saved: Int
     public let prewarmed_corridors: Int
+}
+
+public struct TrailheadPoi: Codable, Identifiable, Hashable, Sendable {
+    public let id: String
+    public let name: String
+    public let kind: String
+    public let lat: Double
+    public let lon: Double
+    public let elevation_m: Double
+    public let source: String
+    public let parking_available: Bool
+    public let nearest_trail_name: String?
+    public let nearest_trail_miles: Double?
+    public let nearest_trail_gain_ft: Double?
+    public let estimated_hike_minutes: Int?
+
+    public var coordinate: CLLocationCoordinate2D {
+        CLLocationCoordinate2D(latitude: lat, longitude: lon)
+    }
+
+    public var elevationFeet: Int { Int((elevation_m * 3.28084).rounded()) }
 }
 
 public struct TrailRouteRecord: Codable, Identifiable, Hashable, Sendable {
@@ -421,6 +477,10 @@ public struct TrailRouteRecord: Codable, Identifiable, Hashable, Sendable {
     /// `[[lon, lat], ...]` matching Rust `pp_trails::TrailRouteRecord`
     public let geometry: [[Double]]
     public let landmarks: [String]
+    public let trailhead_verified: Bool?
+    public let parking_lat: Double?
+    public let parking_lon: Double?
+    public let estimated_hike_minutes: Int?
 
     public var coordinates: [CLLocationCoordinate2D] {
         geometry.compactMap { pair in
@@ -431,6 +491,19 @@ public struct TrailRouteRecord: Codable, Identifiable, Hashable, Sendable {
 
     public var trailheadCoordinate: CLLocationCoordinate2D {
         CLLocationCoordinate2D(latitude: trailhead_lat, longitude: trailhead_lon)
+    }
+
+    public var parkingCoordinate: CLLocationCoordinate2D {
+        if let pLat = parking_lat, let pLon = parking_lon {
+            return CLLocationCoordinate2D(latitude: pLat, longitude: pLon)
+        }
+        return trailheadCoordinate
+    }
+
+    public var hikeMinutes: Int {
+        if let est = estimated_hike_minutes, est > 0 { return est }
+        let fallback = (distance_miles * 20.0) + (elevation_gain_feet / 100.0) * 3.0
+        return max(10, Int(fallback.rounded()))
     }
 }
 
@@ -770,7 +843,7 @@ public enum FieldSampleData {
                 name: "\(stop.name) Rim Overlook Trail",
                 route_type: "Out & Back",
                 trailhead_id: "th_1",
-                trailhead_name: "Glacier Rim Trailhead",
+                trailhead_name: "Glacier Rim Trailhead Parking",
                 trailhead_lat: p0.latitude,
                 trailhead_lon: p0.longitude,
                 distance_miles: 4.6,
@@ -781,8 +854,47 @@ public enum FieldSampleData {
                     [p2.longitude, p2.latitude],
                     [p3.longitude, p3.latitude],
                 ],
-                landmarks: ["SW Granite Overlook"]
+                landmarks: ["SW Granite Overlook"],
+                trailhead_verified: true,
+                parking_lat: p0.latitude,
+                parking_lon: p0.longitude,
+                estimated_hike_minutes: 78
             )
+        ]
+    }
+
+    public static func sampleTrailheads(for stop: SyncedTripStop) -> [TrailheadPoi] {
+        let p0 = SolarMath.destinationPoint(from: stop.coordinate, bearingDeg: 245, distanceKm: 4.1)
+        let p1 = SolarMath.destinationPoint(from: stop.coordinate, bearingDeg: 282, distanceKm: 2.8)
+        return [
+            TrailheadPoi(
+                id: "th_1",
+                name: "Glacier Rim Trailhead Parking",
+                kind: "trailhead",
+                lat: p0.latitude,
+                lon: p0.longitude,
+                elevation_m: max(200, stop.elev_m - 620),
+                source: "OSM",
+                parking_available: true,
+                nearest_trail_name: "\(stop.name) Rim Overlook Trail",
+                nearest_trail_miles: 4.6,
+                nearest_trail_gain_ft: 1180,
+                estimated_hike_minutes: 78
+            ),
+            TrailheadPoi(
+                id: "th_2",
+                name: "West Ridge Spur Parking",
+                kind: "parking",
+                lat: p1.latitude,
+                lon: p1.longitude,
+                elevation_m: max(200, stop.elev_m - 490),
+                source: "TrailBinder",
+                parking_available: true,
+                nearest_trail_name: "West Spur Approach",
+                nearest_trail_miles: 2.4,
+                nearest_trail_gain_ft: 640,
+                estimated_hike_minutes: 42
+            ),
         ]
     }
 

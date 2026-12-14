@@ -8,6 +8,8 @@ public struct FieldMapTabView: View {
     @State private var scrubHour: Double = 16.5
     @State private var hasInitializedHour = false
     @State private var showTrails: Bool = true
+    @State private var selectedTrail: TrailRouteRecord? = nil
+    @State private var selectedTrailheadPoi: TrailheadPoi? = nil
 
     public init() {}
 
@@ -53,7 +55,27 @@ public struct FieldMapTabView: View {
                     topControlsOverlay
                     Spacer()
                     sunScrubberHUD
-                    if let vantage = store.selectedVantage {
+                    if let trail = selectedTrail {
+                        selectedTrailheadApproachCard(
+                            title: trail.trailhead_name,
+                            subtitle: trail.name,
+                            verified: trail.trailhead_verified ?? false,
+                            miles: trail.distance_miles,
+                            gainFt: trail.elevation_gain_feet,
+                            hikeMinutes: trail.hikeMinutes,
+                            parkingCoord: trail.parkingCoordinate
+                        )
+                    } else if let poi = selectedTrailheadPoi {
+                        selectedTrailheadApproachCard(
+                            title: poi.name,
+                            subtitle: poi.nearest_trail_name ?? "\(poi.source) Trailhead Parking",
+                            verified: poi.parking_available,
+                            miles: poi.nearest_trail_miles,
+                            gainFt: poi.nearest_trail_gain_ft,
+                            hikeMinutes: poi.estimated_hike_minutes ?? 45,
+                            parkingCoord: poi.coordinate
+                        )
+                    } else if let vantage = store.selectedVantage {
                         selectedVantageCard(vantage)
                     }
                 }
@@ -71,6 +93,8 @@ public struct FieldMapTabView: View {
                 recenterCamera()
             }
             .onChange(of: store.activeStopId) { _, _ in
+                selectedTrail = nil
+                selectedTrailheadPoi = nil
                 recenterCamera()
             }
         }
@@ -86,25 +110,52 @@ public struct FieldMapTabView: View {
         let activeMoonEnd = SolarMath.destinationPoint(from: rayAnchor, bearingDeg: activeMoon.azimuthDeg, distanceKm: 10.0)
 
         return Map(position: $cameraPosition) {
-            // Real Hiking Trails from `/v1/trails`
+            // Real Hiking Trails from `/v1/trails` (oriented from verified trailhead parking)
             if showTrails {
                 ForEach(Array(store.trails.prefix(8))) { trail in
+                    let isSel = selectedTrail?.id == trail.id
                     let coords = trail.coordinates
                     if coords.count >= 2 {
                         MapPolyline(coordinates: coords)
-                            .stroke(Color.green.opacity(0.82), lineWidth: 2.8)
+                            .stroke(isSel ? Color.mint : Color.green.opacity(0.82), lineWidth: isSel ? 4.0 : 2.8)
                     }
-                    Annotation(trail.trailhead_name, coordinate: trail.trailheadCoordinate) {
-                        HStack(spacing: 3) {
-                            Image(systemName: "figure.hiking")
-                                .font(.system(size: 10, weight: .bold))
-                            Text(String(format: "%.1f mi", trail.distance_miles))
-                                .font(.system(size: 9, weight: .bold))
+                    Annotation(trail.trailhead_name, coordinate: trail.parkingCoordinate) {
+                        Button {
+                            withAnimation(.spring(response: 0.25)) {
+                                selectedTrail = trail
+                                selectedTrailheadPoi = nil
+                            }
+                        } label: {
+                            HStack(spacing: 3) {
+                                Image(systemName: (trail.trailhead_verified ?? false) ? "parkingsign.circle.fill" : "figure.hiking")
+                                    .font(.system(size: 10, weight: .bold))
+                                Text(String(format: "%.1f mi", trail.distance_miles))
+                                    .font(.system(size: 9, weight: .bold))
+                            }
+                            .padding(.horizontal, 7)
+                            .padding(.vertical, 4)
+                            .background(isSel ? Color.white : Color.green.opacity(0.92), in: Capsule())
+                            .foregroundStyle(.black)
+                            .overlay(Capsule().stroke(isSel ? Color.green : Color.clear, lineWidth: 1.5))
                         }
-                        .padding(.horizontal, 6)
-                        .padding(.vertical, 3)
-                        .background(Color.green.opacity(0.9), in: Capsule())
-                        .foregroundStyle(.black)
+                    }
+                }
+
+                // Dedicated verified Trailhead Parking POIs from `/v1/trailheads`
+                ForEach(Array(store.trailheads.prefix(10))) { poi in
+                    let isSel = selectedTrailheadPoi?.id == poi.id
+                    Annotation(poi.name, coordinate: poi.coordinate) {
+                        Button {
+                            withAnimation(.spring(response: 0.25)) {
+                                selectedTrailheadPoi = poi
+                                selectedTrail = nil
+                            }
+                        } label: {
+                            Image(systemName: poi.kind == "parking" ? "parkingsign.circle.fill" : "figure.hiking.circle.fill")
+                                .font(.title3)
+                                .foregroundStyle(isSel ? .yellow : .green)
+                                .background(Color.black.opacity(0.7), in: Circle())
+                        }
                     }
                 }
             }
@@ -346,6 +397,101 @@ public struct FieldMapTabView: View {
         )
     }
 
+    // MARK: - Trailhead Approach Drawer Card
+
+    private func selectedTrailheadApproachCard(
+        title: String,
+        subtitle: String,
+        verified: Bool,
+        miles: Double?,
+        gainFt: Double?,
+        hikeMinutes: Int,
+        parkingCoord: CLLocationCoordinate2D
+    ) -> some View {
+        let events = store.currentSolarEvents
+        let firstLight = store.vantagesResponse?.light_script?.first_light_h ?? events.trueFirstLightHour ?? 6.8
+        let departBeforeDawn = (firstLight - Double(hikeMinutes + 20) / 60.0) < ((events.sunriseHour ?? 6.5) - 0.35)
+        let hrs = hikeMinutes / 60
+        let remMin = hikeMinutes % 60
+        let hikeLabel = hrs > 0 ? "~\(hrs)h \(remMin)m hike" : "~\(remMin)m hike"
+
+        return VStack(alignment: .leading, spacing: 8) {
+            HStack(alignment: .top) {
+                VStack(alignment: .leading, spacing: 2) {
+                    HStack(spacing: 6) {
+                        Text(title)
+                            .font(.headline)
+                            .foregroundStyle(.white)
+                            .lineLimit(1)
+                        Text(verified ? "✓ Parking" : "Start")
+                            .font(.system(size: 9, weight: .bold))
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 2)
+                            .background((verified ? Color.green : Color.orange).opacity(0.22), in: Capsule())
+                            .foregroundStyle(verified ? .green : .orange)
+                    }
+                    Text(subtitle)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                }
+                Spacer()
+                Button {
+                    withAnimation(.easeInOut(duration: 0.2)) {
+                        selectedTrail = nil
+                        selectedTrailheadPoi = nil
+                    }
+                } label: {
+                    Image(systemName: "xmark.circle.fill")
+                        .foregroundStyle(.secondary)
+                }
+            }
+
+            HStack(spacing: 8) {
+                chip(hikeLabel, tint: .yellow)
+                if let m = miles {
+                    chip(String(format: "%.1f mi", m), tint: .green)
+                }
+                if let g = gainFt, g > 0 {
+                    chip(String(format: "+%.0f ft", g), tint: .cyan)
+                }
+                if departBeforeDawn {
+                    chip("🔦 Headlamp", tint: .orange)
+                }
+            }
+
+            HStack(spacing: 8) {
+                Button {
+                    store.applyTrailheadApproach(name: title, hikeMinutes: hikeMinutes)
+                } label: {
+                    Label("Use Hike Time", systemImage: "clock.badge.checkmark")
+                        .font(.caption.weight(.semibold))
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 7)
+                        .background(Color.white.opacity(0.1), in: Capsule())
+                        .foregroundStyle(.cyan)
+                }
+
+                Button {
+                    openCoordinateInAppleMaps(coord: parkingCoord, name: title)
+                } label: {
+                    Label("Drive to Parking", systemImage: "car.fill")
+                        .font(.caption.weight(.semibold))
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 7)
+                        .background(Color.green, in: Capsule())
+                        .foregroundStyle(.black)
+                }
+            }
+        }
+        .padding(12)
+        .background(Color(red: 0.055, green: 0.095, blue: 0.12).opacity(0.96), in: RoundedRectangle(cornerRadius: 16))
+        .overlay(
+            RoundedRectangle(cornerRadius: 16)
+                .stroke(Color.green.opacity(0.42), lineWidth: 1)
+        )
+    }
+
     private func chip(_ text: String, tint: Color) -> some View {
         Text(text)
             .font(.caption2.weight(.semibold))
@@ -364,9 +510,13 @@ public struct FieldMapTabView: View {
     }
 
     private func openInAppleMaps(vantage: VantagesResponse.Vantage) {
-        let placemark = MKPlacemark(coordinate: vantage.coordinate)
+        openCoordinateInAppleMaps(coord: vantage.coordinate, name: "\(vantage.label) (\(store.activeStop.name))")
+    }
+
+    private func openCoordinateInAppleMaps(coord: CLLocationCoordinate2D, name: String) {
+        let placemark = MKPlacemark(coordinate: coord)
         let item = MKMapItem(placemark: placemark)
-        item.name = "\(vantage.label) (\(store.activeStop.name))"
+        item.name = name
         item.openInMaps(launchOptions: [
             MKLaunchOptionsDirectionsModeKey: MKLaunchOptionsDirectionsModeDriving
         ])

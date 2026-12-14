@@ -169,6 +169,10 @@ pub fn parse_overpass_elements(
             elevation_gain_feet: gain_ft,
             geometry: pts,
             landmarks: Vec::new(),
+            trailhead_verified: false,
+            parking_lat: None,
+            parking_lon: None,
+            estimated_hike_minutes: None,
         });
     }
     out.sort_by(|a, b| {
@@ -177,6 +181,181 @@ pub fn parse_overpass_elements(
             .unwrap_or(std::cmp::Ordering::Equal)
     });
     out.truncate(16);
+    out
+}
+
+/// Fetches real road-accessible OpenStreetMap `highway=trailhead`, `information=trailhead`,
+/// and scenic trailhead `amenity=parking` POIs within `radius_m` of `(lat, lon)`.
+pub fn fetch_overpass_trailheads_near(
+    lat: f64,
+    lon: f64,
+    radius_m: f64,
+    terrain: Option<&dyn ElevationSurface>,
+    cache_dir: &Path,
+) -> Result<Vec<crate::TrailheadPoi>> {
+    let radius_clamped = radius_m.clamp(1_500.0, 14_000.0);
+    let cache_key = format!(
+        "osm_trailheads_v1_{:.2}_{:.2}_{:.0}.json",
+        lat, lon, radius_clamped
+    );
+    let cache_path = cache_dir.join(&cache_key);
+
+    if let Ok(meta) = fs::metadata(&cache_path) {
+        if let Ok(mod_t) = meta.modified() {
+            let age_s = now_secs().saturating_sub(
+                mod_t
+                    .duration_since(UNIX_EPOCH)
+                    .unwrap_or(Duration::ZERO)
+                    .as_secs(),
+            );
+            if age_s < 14 * 86_400 {
+                if let Ok(bytes) = fs::read(&cache_path) {
+                    if let Ok(pois) = serde_json::from_slice::<Vec<crate::TrailheadPoi>>(&bytes) {
+                        return Ok(pois);
+                    }
+                }
+            }
+        }
+    }
+
+    let query = format!(
+        "[out:json][timeout:12];(\
+         node[\"highway\"=\"trailhead\"](around:{r:.0},{la:.5},{lo:.5});\
+         node[\"information\"=\"trailhead\"](around:{r:.0},{la:.5},{lo:.5});\
+         node[\"amenity\"=\"parking\"][\"name\"](around:{r:.0},{la:.5},{lo:.5});\
+         way[\"amenity\"=\"parking\"][\"name\"](around:{r:.0},{la:.5},{lo:.5});\
+         );out center;",
+        r = radius_clamped,
+        la = lat,
+        lo = lon
+    );
+
+    let agent = ureq::AgentBuilder::new()
+        .timeout_connect(Duration::from_secs(4))
+        .timeout_read(Duration::from_secs(12))
+        .build();
+
+    let mut json_opt: Option<serde_json::Value> = None;
+    let mut last_err = String::new();
+    for ep in OVERPASS_ENDPOINTS {
+        match agent
+            .post(ep)
+            .set("User-Agent", "PhotoPlannerDesktop/5.2 (OSM trailhead discovery)")
+            .send_form(&[("data", query.as_str())])
+        {
+            Ok(resp) => match resp.into_json::<serde_json::Value>() {
+                Ok(v) => {
+                    json_opt = Some(v);
+                    break;
+                }
+                Err(e) => last_err = e.to_string(),
+            },
+            Err(e) => last_err = e.to_string(),
+        }
+    }
+
+    let json = json_opt.ok_or_else(|| anyhow!("Overpass trailhead fetch failed: {}", last_err))?;
+    let pois = parse_overpass_trailheads(&json, terrain);
+
+    let _ = fs::create_dir_all(cache_dir);
+    if let Ok(serialized) = serde_json::to_vec(&pois) {
+        let tmp = cache_dir.join(format!("{}.tmp.{}", cache_key, std::process::id()));
+        if fs::write(&tmp, &serialized).is_ok() {
+            let _ = fs::rename(&tmp, &cache_path);
+        }
+    }
+    Ok(pois)
+}
+
+/// Parses Overpass trailhead & parking elements into deduplicated `TrailheadPoi` records.
+pub fn parse_overpass_trailheads(
+    json: &serde_json::Value,
+    terrain: Option<&dyn ElevationSurface>,
+) -> Vec<crate::TrailheadPoi> {
+    let Some(elements) = json.get("elements").and_then(|v| v.as_array()) else {
+        return Vec::new();
+    };
+    let mut out: Vec<crate::TrailheadPoi> = Vec::new();
+    for el in elements {
+        let id = el.get("id").and_then(|v| v.as_i64()).unwrap_or(0);
+        let lat = el
+            .get("lat")
+            .and_then(|v| v.as_f64())
+            .or_else(|| el.get("center").and_then(|c| c.get("lat")).and_then(|v| v.as_f64()));
+        let lon = el
+            .get("lon")
+            .and_then(|v| v.as_f64())
+            .or_else(|| el.get("center").and_then(|c| c.get("lon")).and_then(|v| v.as_f64()));
+        let (Some(la), Some(lo)) = (lat, lon) else {
+            continue;
+        };
+        let tags = el.get("tags");
+        let is_th = tags
+            .and_then(|t| t.get("highway"))
+            .and_then(|v| v.as_str())
+            .is_some_and(|v| v == "trailhead")
+            || tags
+                .and_then(|t| t.get("information"))
+                .and_then(|v| v.as_str())
+                .is_some_and(|v| v == "trailhead");
+        let is_parking = tags
+            .and_then(|t| t.get("amenity"))
+            .and_then(|v| v.as_str())
+            .is_some_and(|v| v == "parking");
+        let raw_name = tags
+            .and_then(|t| t.get("name"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .trim();
+        let name = if !raw_name.is_empty() {
+            raw_name.to_string()
+        } else if is_th {
+            "OSM Trailhead".to_string()
+        } else {
+            continue;
+        };
+        if is_parking && !is_th {
+            let low = name.to_lowercase();
+            let looks_scenic = [
+                "trail", "head", "overlook", "view", "summit", "lake", "creek", "falls",
+                "pass", "park", "ridge", "point", "canyon", "dome", "meadow", "camp", "lot",
+            ]
+            .iter()
+            .any(|kw| low.contains(kw));
+            if !looks_scenic {
+                continue;
+            }
+        }
+        if out.iter().any(|existing| {
+            crate::haversine_m(existing.lat, existing.lon, la, lo) < 60.0
+                && existing.name.eq_ignore_ascii_case(&name)
+        }) {
+            continue;
+        }
+        let elev_m = terrain
+            .map(|t| t.elevation_m(la, lo))
+            .filter(|z| z.is_finite())
+            .unwrap_or(0.0);
+        out.push(crate::TrailheadPoi {
+            id: format!("OSM_TH_{}", id),
+            name,
+            kind: if is_th {
+                "trailhead".to_string()
+            } else {
+                "parking".to_string()
+            },
+            lat: la,
+            lon: lo,
+            elevation_m: elev_m,
+            source: "OSM".to_string(),
+            parking_available: is_parking || is_th,
+            nearest_trail_name: None,
+            nearest_trail_miles: None,
+            nearest_trail_gain_ft: None,
+            estimated_hike_minutes: None,
+        });
+    }
+    out.truncate(60);
     out
 }
 
@@ -220,5 +399,36 @@ mod tests {
         assert_eq!(routes[0].name, "Ridge Crest Trail");
         assert_eq!(routes[0].geometry.len(), 3);
         assert!(routes[0].distance_miles > 0.8);
+    }
+
+    #[test]
+    fn test_parse_overpass_trailheads_extracts_th_and_scenic_parking() {
+        let sample = serde_json::json!({
+            "elements": [
+                {
+                    "id": 501,
+                    "lat": 37.7327,
+                    "lon": -119.5586,
+                    "tags": { "highway": "trailhead", "name": "Mist Trailhead" }
+                },
+                {
+                    "id": 502,
+                    "center": { "lat": 37.7118, "lon": -119.5865 },
+                    "tags": { "amenity": "parking", "name": "Sentinel Dome Trailhead Parking" }
+                },
+                {
+                    "id": 503,
+                    "lat": 37.7500,
+                    "lon": -122.4200,
+                    "tags": { "amenity": "parking", "name": "Target Superstore Garage" }
+                }
+            ]
+        });
+        let pois = parse_overpass_trailheads(&sample, None);
+        assert_eq!(pois.len(), 2);
+        assert_eq!(pois[0].name, "Mist Trailhead");
+        assert_eq!(pois[0].kind, "trailhead");
+        assert_eq!(pois[1].name, "Sentinel Dome Trailhead Parking");
+        assert_eq!(pois[1].kind, "parking");
     }
 }

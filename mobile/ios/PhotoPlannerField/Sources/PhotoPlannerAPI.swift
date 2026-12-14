@@ -153,14 +153,54 @@ public final class PhotoPlannerAPI: Sendable {
         )
     }
 
-    public func searchPlaces(query: String) async throws -> [PlaceSearchResult] {
+    public func searchPlaces(
+        query: String,
+        kind: String? = nil,
+        near: (lat: Double, lon: Double)? = nil
+    ) async throws -> [PlaceSearchResult] {
         var comps = URLComponents(url: baseURL.appendingPathComponent("v1/geocode"), resolvingAgainstBaseURL: false)!
-        comps.queryItems = [URLQueryItem(name: "q", value: query)]
+        var items = [URLQueryItem(name: "q", value: query)]
+        if let kind, !kind.isEmpty, kind != "all" {
+            items.append(URLQueryItem(name: "kind", value: kind))
+        }
+        if let near {
+            items.append(URLQueryItem(name: "lat", value: String(format: "%.4f", near.lat)))
+            items.append(URLQueryItem(name: "lon", value: String(format: "%.4f", near.lon)))
+        }
+        comps.queryItems = items
         let (data, resp) = try await session.data(from: comps.url!)
         guard let http = resp as? HTTPURLResponse, (200..<300).contains(http.statusCode) else {
             throw URLError(.badServerResponse)
         }
         return try JSONDecoder().decode([PlaceSearchResult].self, from: data)
+    }
+
+    public func fetchTrailheadsNear(stop: SyncedTripStop, radiusKm: Double = 10.5) async throws -> CachedResult<[TrailheadPoi]> {
+        var comps = URLComponents(url: baseURL.appendingPathComponent("v1/trailheads"), resolvingAgainstBaseURL: false)!
+        comps.queryItems = [
+            URLQueryItem(name: "lat", value: String(format: "%.4f", stop.lat)),
+            URLQueryItem(name: "lon", value: String(format: "%.4f", stop.lon)),
+            URLQueryItem(name: "radius_km", value: String(format: "%.1f", radiusKm)),
+        ]
+        return try await fetchCached(request: URLRequest(url: comps.url!), cacheKey: "trailheads_\(stop.id)")
+    }
+
+    public func searchTrailheads(
+        query: String,
+        near: (lat: Double, lon: Double)? = nil
+    ) async throws -> [TrailheadPoi] {
+        var comps = URLComponents(url: baseURL.appendingPathComponent("v1/trailheads"), resolvingAgainstBaseURL: false)!
+        var items = [URLQueryItem(name: "q", value: query)]
+        if let near {
+            items.append(URLQueryItem(name: "lat", value: String(format: "%.4f", near.lat)))
+            items.append(URLQueryItem(name: "lon", value: String(format: "%.4f", near.lon)))
+        }
+        comps.queryItems = items
+        let (data, resp) = try await session.data(from: comps.url!)
+        guard let http = resp as? HTTPURLResponse, (200..<300).contains(http.statusCode) else {
+            throw URLError(.badServerResponse)
+        }
+        return try JSONDecoder().decode([TrailheadPoi].self, from: data)
     }
 
     public func submitFieldReport(_ payload: FieldReportPayload) async throws -> FieldReportSummary {

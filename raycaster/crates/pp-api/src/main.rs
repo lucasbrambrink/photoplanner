@@ -21,13 +21,16 @@ use pp_render::{
 };
 use pp_solar::solar_position;
 use pp_terrain::ElevationSurface;
-use pp_trails::{discover_routes_for_location, open_default_recreation_db};
+use pp_trails::{
+    discover_routes_for_location, discover_trailheads_near, open_default_recreation_db,
+    TrailheadPoi,
+};
 use pp_weather::{
     api_client::{parse_hunt_scope_param_strict, FieldReportPayload},
     cache::{default_cache_dir, validate_iso_date},
     calendar::compute_astro_and_annual_calendar,
     field_card::{submit_local_field_report, summarize_local_field_reports},
-    geocode::search_places,
+    geocode::{merge_and_rank_places, search_places_filtered, PlaceSearchResult},
     hunt::{HuntPhase, HuntScope, RegionalHuntReport},
     parse_archetype_code,
     webcams::find_nearest_webcams,
@@ -209,8 +212,9 @@ struct AppState {
     tile_cache: Arc<TilePyramidCache>,
     forecast_cache: TtlCache<WeatherReport>,
     hunt_cache: TtlCache<RegionalHuntReport>,
-    geocode_cache: TtlCache<Vec<pp_weather::geocode::PlaceSearchResult>>,
+    geocode_cache: TtlCache<Vec<PlaceSearchResult>>,
     trails_cache: TtlCache<Vec<pp_trails::TrailRouteRecord>>,
+    trailheads_cache: TtlCache<Vec<TrailheadPoi>>,
     webcams_cache: TtlCache<Vec<pp_weather::webcams::WebcamCandidate>>,
     astro_cache: TtlCache<pp_weather::calendar::AstroCalendarReport>,
     vantages_cache: TtlCache<VantagesApiResponse>,
@@ -608,28 +612,198 @@ async fn handle_hunt(
 #[derive(Deserialize)]
 struct GeocodeQuery {
     q: String,
+    kind: Option<String>,
+    lat: Option<f64>,
+    lon: Option<f64>,
 }
 
 async fn handle_geocode(
     State(st): State<Arc<AppState>>,
     Query(q): Query<GeocodeQuery>,
 ) -> impl IntoResponse {
-    let key = q.q.trim().to_lowercase();
-    if key.is_empty() || key.len() > 160 {
+    let trimmed = q.q.trim();
+    if trimmed.is_empty() || trimmed.len() > 160 {
         return (StatusCode::BAD_REQUEST, "Query must be 1..=160 characters").into_response();
     }
+    let near = match (q.lat, q.lon) {
+        (Some(la), Some(lo)) => {
+            if let Err(err) = validate_lat_lon(la, lo) {
+                return err.into_response();
+            }
+            Some((la, lo))
+        }
+        _ => None,
+    };
+    let kind_norm = q
+        .kind
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("all"))
+        .map(|s| s.to_lowercase());
+    let key = format!(
+        "{}_{}_{}",
+        trimmed.to_lowercase(),
+        kind_norm.as_deref().unwrap_or("all"),
+        near.map(|(a, b)| format!("{:.1}_{:.1}", a, b))
+            .unwrap_or_default()
+    );
     if let Some(list) = st.geocode_cache.get(&key) {
         return json_with_cache_header(list.as_ref(), true, 3600);
     }
     let cache_dir = st.cache_dir.clone();
-    let query = q.q;
-    let res = tokio::task::spawn_blocking(move || search_places(&query, &cache_dir)).await;
+    let query = trimmed.to_string();
+    let kind_c = kind_norm.clone();
+    let res = tokio::task::spawn_blocking(move || -> anyhow::Result<Vec<PlaceSearchResult>> {
+        let mut combined =
+            search_places_filtered(&query, kind_c.as_deref(), near, &cache_dir).unwrap_or_default();
+        // Fuse instant local TrailBinder / built-in trailhead matches!
+        if let Ok(db) = open_default_recreation_db() {
+            if let Ok(ths) = db.search_trailheads(&query, 6) {
+                for th in ths {
+                    combined.push(PlaceSearchResult {
+                        name: th.name,
+                        admin1: th.nearest_trail_name.unwrap_or_default(),
+                        country: "United States".to_string(),
+                        lat: th.lat,
+                        lon: th.lon,
+                        elevation_m: th.elevation_m,
+                        kind: "trailhead".to_string(),
+                        source: th.source,
+                    });
+                }
+            }
+        }
+        Ok(merge_and_rank_places(
+            combined,
+            &query,
+            kind_c.as_deref(),
+            near,
+        ))
+    })
+    .await;
     match res {
         Ok(Ok(list)) => {
             let cached = st.geocode_cache.put(key, list);
             json_with_cache_header(cached.as_ref(), false, 3600)
         }
         Ok(Err(e)) => (StatusCode::BAD_GATEWAY, format!("Geocode error: {}", e)).into_response(),
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, format!("Task error: {}", e)).into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+struct TrailheadsQuery {
+    q: Option<String>,
+    lat: Option<f64>,
+    lon: Option<f64>,
+    radius_km: Option<f64>,
+}
+
+async fn handle_trailheads(
+    State(st): State<Arc<AppState>>,
+    Query(q): Query<TrailheadsQuery>,
+) -> impl IntoResponse {
+    let near = match (q.lat, q.lon) {
+        (Some(la), Some(lo)) => {
+            if let Err(err) = validate_lat_lon(la, lo) {
+                return err.into_response();
+            }
+            Some((la, lo))
+        }
+        _ => None,
+    };
+    let keyword = q
+        .q
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+
+    if keyword.is_none() && near.is_none() {
+        return (
+            StatusCode::BAD_REQUEST,
+            "Provide either ?q=<keyword> or ?lat=<lat>&lon=<lon>",
+        )
+            .into_response();
+    }
+
+    let radius_km = q.radius_km.unwrap_or(10.5).clamp(1.0, 25.0);
+    let key = format!(
+        "th_{}_{}_{:.1}",
+        keyword.as_deref().unwrap_or("near").to_lowercase(),
+        near.map(|(a, b)| format!("{:.2}_{:.2}", a, b))
+            .unwrap_or_default(),
+        radius_km
+    );
+    if let Some(cached) = st.trailheads_cache.get(&key) {
+        return json_with_cache_header(cached.as_ref(), true, 3600);
+    }
+
+    let cache_dir = st.cache_dir.clone();
+    let tcache = st.trails_cache_dir.clone();
+    let tile_cache = Arc::clone(&st.tile_cache);
+    let res = tokio::task::spawn_blocking(move || -> anyhow::Result<Vec<TrailheadPoi>> {
+        let db = open_default_recreation_db()?;
+        let surf = TerrariumElevationSurface::new(tile_cache, 12);
+
+        if let Some(kw) = keyword {
+            let mut out = db.search_trailheads(&kw, 12).unwrap_or_default();
+            if let Ok(places) = search_places_filtered(&kw, Some("trailhead"), near, &cache_dir) {
+                for p in places {
+                    if out.iter().any(|e| {
+                        pp_trails::haversine_m(e.lat, e.lon, p.lat, p.lon) < 120.0
+                            && e.name.eq_ignore_ascii_case(&p.name)
+                    }) {
+                        continue;
+                    }
+                    let elev_m = if p.elevation_m.abs() > 1.0 {
+                        p.elevation_m
+                    } else {
+                        let z = surf.elevation_m(p.lat, p.lon);
+                        if z.is_finite() { z } else { 0.0 }
+                    };
+                    out.push(TrailheadPoi {
+                        id: format!("GEO_{:.4}_{:.4}", p.lat, p.lon),
+                        name: p.name,
+                        kind: p.kind,
+                        lat: p.lat,
+                        lon: p.lon,
+                        elevation_m: elev_m,
+                        source: p.source,
+                        parking_available: true,
+                        nearest_trail_name: if p.admin1.is_empty() {
+                            None
+                        } else {
+                            Some(p.admin1)
+                        },
+                        nearest_trail_miles: None,
+                        nearest_trail_gain_ft: None,
+                        estimated_hike_minutes: None,
+                    });
+                }
+            }
+            out.truncate(20);
+            return Ok(out);
+        }
+
+        let (lat, lon) = near.unwrap();
+        Ok(discover_trailheads_near(
+            &db,
+            lat,
+            lon,
+            radius_km,
+            Some(&surf),
+            &tcache,
+        ))
+    })
+    .await;
+
+    match res {
+        Ok(Ok(list)) => {
+            let cached = st.trailheads_cache.put(key, list);
+            json_with_cache_header(cached.as_ref(), false, 3600)
+        }
+        Ok(Err(e)) => (StatusCode::INTERNAL_SERVER_ERROR, format!("Trailheads error: {}", e)).into_response(),
         Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, format!("Task error: {}", e)).into_response(),
     }
 }
@@ -1646,6 +1820,7 @@ fn build_router(state: Arc<AppState>) -> Router {
         .route("/field/sw.js", get(handle_field_sw))
         .route("/v1/geocode", get(handle_geocode))
         .route("/v1/trails", get(handle_trails))
+        .route("/v1/trailheads", get(handle_trailheads))
         .route("/v1/webcams", get(handle_webcams))
         .route("/v1/astro", get(handle_astro))
         .route("/v1/tiles/:layer/:z/:x/:y", get(handle_tile))
@@ -1769,6 +1944,7 @@ async fn main() -> anyhow::Result<()> {
         hunt_cache: TtlCache::new(512, HUNT_TTL_SECS),
         geocode_cache: TtlCache::new(2048, GEOCODE_TTL_SECS),
         trails_cache: TtlCache::new(512, TRAILS_TTL_SECS),
+        trailheads_cache: TtlCache::new(512, TRAILS_TTL_SECS),
         webcams_cache: TtlCache::new(512, WEBCAMS_TTL_SECS),
         astro_cache: TtlCache::new(512, ASTRO_TTL_SECS),
         vantages_cache: TtlCache::new(512, VANTAGES_TTL_SECS),

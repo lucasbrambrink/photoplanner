@@ -43,6 +43,8 @@ public final class FieldStore: ObservableObject {
     @Published public var selectedVantageId: String?
     @Published public var matrix: TripMatrixResponse?
     @Published public var trails: [TrailRouteRecord] = []
+    @Published public var trailheads: [TrailheadPoi] = []
+    @Published public var activeApproachName: String? = nil
     @Published public var webcams: [WebcamCandidate] = []
     @Published public var astroReport: AstroCalendarReport?
     @Published public var huntReport: RegionalHuntReport?
@@ -69,6 +71,7 @@ public final class FieldStore: ObservableObject {
         self.selectedVantageId = self.vantagesResponse?.vantages.first?.id
         self.matrix = FieldSampleData.sampleTripMatrix(stops: stops, dateStr: dateStr)
         self.trails = FieldSampleData.sampleTrails(for: initialStop)
+        self.trailheads = FieldSampleData.sampleTrailheads(for: initialStop)
         self.astroReport = FieldSampleData.sampleAstro(for: initialStop, dateStr: dateStr)
         self.huntReport = FieldSampleData.sampleHunt(around: initialStop, dateStr: dateStr, phase: "sunset")
         publishWidgetSnapshot()
@@ -224,10 +227,11 @@ public final class FieldStore: ObservableObject {
         async let briefTask = try? api.fetchBrief(stop: stop, dateStr: date, hour: hr)
         async let vantageTask = try? api.fetchVantages(stop: stop, dateStr: date, hour: hr, archetype: targetArchetype)
         async let trailsTask = try? api.fetchTrails(stop: stop)
+        async let trailheadsTask = try? api.fetchTrailheadsNear(stop: stop)
         async let webcamsTask = try? api.fetchWebcams(stop: stop)
         async let astroTask = try? api.fetchAstro(stop: stop, dateStr: date)
 
-        let (bRes, vRes, tRes, wRes, aRes) = await (briefTask, vantageTask, trailsTask, webcamsTask, astroTask)
+        let (bRes, vRes, tRes, thRes, wRes, aRes) = await (briefTask, vantageTask, trailsTask, trailheadsTask, webcamsTask, astroTask)
         if let bRes {
             brief = bRes.value
             syncMode = bRes.fromCache ? .offlineCache : .live
@@ -247,8 +251,14 @@ public final class FieldStore: ObservableObject {
 
         if let tRes {
             trails = tRes.value
-        } else if trails.isEmpty {
+        } else {
             trails = FieldSampleData.sampleTrails(for: stop)
+        }
+
+        if let thRes {
+            trailheads = thRes.value
+        } else {
+            trailheads = FieldSampleData.sampleTrailheads(for: stop)
         }
 
         if let wRes {
@@ -264,6 +274,36 @@ public final class FieldStore: ObservableObject {
         }
 
         publishWidgetSnapshot()
+    }
+
+    /// Syncs a selected trailhead's Tobler hike duration (+20 min tripod/setup buffer) into Departure Countdown.
+    public func applyTrailheadApproach(name: String, hikeMinutes: Int) {
+        let total = max(15, min(240, hikeMinutes + 20))
+        trailheadBufferMin = total
+        activeApproachName = name
+        publishWidgetSnapshot()
+        showToast("Departure buffer set to \(total)m (\(name))")
+    }
+
+    public func addStopFromTrailhead(_ th: TrailheadPoi) async {
+        let newStop = SyncedTripStop(
+            id: "th_\(Int(Date().timeIntervalSince1970))",
+            name: th.name,
+            region: th.nearest_trail_name ?? th.source,
+            lat: th.lat,
+            lon: th.lon,
+            elev_m: th.elevation_m
+        )
+        stops.append(newStop)
+        activeStopId = newStop.id
+        if let mins = th.estimated_hike_minutes {
+            trailheadBufferMin = max(15, min(240, mins + 20))
+            activeApproachName = th.name
+        }
+        await pushStopsToMac()
+        await refreshActiveStop()
+        await refreshTripMatrix()
+        showToast("Added trailhead \(th.name) & synced")
     }
 
     public func refreshTripMatrix() async {
@@ -353,8 +393,9 @@ public final class FieldStore: ObservableObject {
             doneSteps += 1
             offlinePackProgress = min(0.98, doneSteps / totalSteps)
 
-            offlinePackStatus = "Caching \(stop.name) trails & astro..."
+            offlinePackStatus = "Caching \(stop.name) trails, trailheads & astro..."
             if (try? await api.fetchTrails(stop: stop)) != nil { cachedCount += 1 }
+            if (try? await api.fetchTrailheadsNear(stop: stop)) != nil { cachedCount += 1 }
             doneSteps += 1
             if (try? await api.fetchAstro(stop: stop, dateStr: dateStr)) != nil { cachedCount += 1 }
             doneSteps += 1

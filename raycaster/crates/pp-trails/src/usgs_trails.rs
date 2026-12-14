@@ -461,6 +461,10 @@ pub fn parse_usgs_trails_geojson(
                     elevation_gain_feet: gain_ft,
                     geometry: chain,
                     landmarks: Vec::new(),
+                    trailhead_verified: false,
+                    parking_lat: None,
+                    parking_lon: None,
+                    estimated_hike_minutes: None,
                 },
             ));
             seq += 1;
@@ -498,6 +502,10 @@ pub fn parse_usgs_trails_geojson(
                     elevation_gain_feet: gain_ft,
                     geometry: chain,
                     landmarks: Vec::new(),
+                    trailhead_verified: false,
+                    parking_lat: None,
+                    parking_lon: None,
+                    estimated_hike_minutes: None,
                 },
             ));
             seq += 1;

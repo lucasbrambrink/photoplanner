@@ -334,9 +334,13 @@ public struct BriefTabView: View {
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }
-                Text("Includes \(store.trailheadBufferMin) min trailhead setup buffer")
-                    .font(.caption2)
-                    .foregroundStyle(.secondary)
+                Text(
+                    store.activeApproachName.map { "Includes \(store.trailheadBufferMin) min approach from \($0)" }
+                        ?? "Includes \(store.trailheadBufferMin) min trailhead setup buffer"
+                )
+                .font(.caption2)
+                .foregroundStyle(.secondary)
+                .lineLimit(1)
             }
 
             Spacer()
@@ -948,7 +952,10 @@ struct AddSpotSearchSheet: View {
     @EnvironmentObject private var store: FieldStore
     @Environment(\.dismiss) private var dismiss
     @State private var query: String = ""
-    @State private var results: [PlaceSearchResult] = []
+    @State private var searchMode: String = "trailhead" // "all", "trailhead", "peak"
+    @State private var biasNearActiveSpot: Bool = true
+    @State private var placeResults: [PlaceSearchResult] = []
+    @State private var trailheadResults: [TrailheadPoi] = []
     @State private var isSearching = false
     @State private var errorMsg: String?
 
@@ -956,10 +963,27 @@ struct AddSpotSearchSheet: View {
         NavigationStack {
             List {
                 Section {
+                    Picker("Search Type", selection: $searchMode) {
+                        Text("Trailheads").tag("trailhead")
+                        Text("All").tag("all")
+                        Text("Peaks").tag("peak")
+                    }
+                    .pickerStyle(.segmented)
+                    .onChange(of: searchMode) { _, _ in
+                        if !query.trimmingCharacters(in: .whitespaces).isEmpty {
+                            Task { await runSearch() }
+                        }
+                    }
+
                     HStack {
-                        TextField("Search peak, park, or coastline...", text: $query)
-                            .submitLabel(.search)
-                            .onSubmit { Task { await runSearch() } }
+                        TextField(
+                            searchMode == "trailhead"
+                                ? "Search trailhead or parking lot..."
+                                : "Search peak, trailhead, or park...",
+                            text: $query
+                        )
+                        .submitLabel(.search)
+                        .onSubmit { Task { await runSearch() } }
                         if isSearching {
                             ProgressView()
                         } else {
@@ -967,31 +991,138 @@ struct AddSpotSearchSheet: View {
                                 .foregroundStyle(.yellow)
                         }
                     }
+
+                    Toggle("Bias near \(store.activeStop.name)", isOn: $biasNearActiveSpot)
+                        .font(.caption)
+                        .tint(.yellow)
                 }
 
                 if let errorMsg {
                     Text(errorMsg).font(.caption).foregroundStyle(.orange)
                 }
 
-                Section("Results") {
-                    ForEach(results) { place in
-                        Button {
-                            Task {
-                                await store.addSpotFromSearch(place)
-                                dismiss()
+                if !trailheadResults.isEmpty {
+                    Section("Verified Trailheads & Parking") {
+                        ForEach(trailheadResults) { th in
+                            Button {
+                                Task {
+                                    await store.addStopFromTrailhead(th)
+                                    dismiss()
+                                }
+                            } label: {
+                                VStack(alignment: .leading, spacing: 4) {
+                                    HStack(spacing: 6) {
+                                        Image(systemName: th.kind == "parking" ? "parkingsign.circle.fill" : "figure.hiking")
+                                            .foregroundStyle(.green)
+                                            .font(.caption)
+                                        Text(th.name)
+                                            .font(.headline)
+                                            .foregroundStyle(.white)
+                                        Spacer()
+                                        Text(th.source)
+                                            .font(.caption2.weight(.semibold))
+                                            .padding(.horizontal, 6)
+                                            .padding(.vertical, 2)
+                                            .background(Color.green.opacity(0.18), in: Capsule())
+                                            .foregroundStyle(.green)
+                                    }
+                                    if let trail = th.nearest_trail_name {
+                                        Text(trail)
+                                            .font(.caption)
+                                            .foregroundStyle(.cyan)
+                                    }
+                                    HStack(spacing: 10) {
+                                        if let mi = th.nearest_trail_miles {
+                                            Text(String(format: "%.1f mi", mi))
+                                        }
+                                        if let gain = th.nearest_trail_gain_ft, gain > 0 {
+                                            Text(String(format: "+%.0f ft", gain))
+                                        }
+                                        if let mins = th.estimated_hike_minutes {
+                                            Text("~\(mins) min")
+                                                .foregroundStyle(.yellow)
+                                        }
+                                        Text(String(format: "%.3f, %.3f", th.lat, th.lon))
+                                    }
+                                    .font(.caption2)
+                                    .foregroundStyle(.secondary)
+                                }
                             }
-                        } label: {
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text(place.name).font(.headline).foregroundStyle(.white)
-                                Text(String(format: "%@ · %.0f m · %.3f, %.3f", place.regionLabel, place.elevation_m, place.lat, place.lon))
+                        }
+                    }
+                }
+
+                if !placeResults.isEmpty {
+                    Section(searchMode == "trailhead" ? "More Matching Locations" : "Places & Peaks") {
+                        ForEach(placeResults) { place in
+                            Button {
+                                Task {
+                                    await store.addSpotFromSearch(place)
+                                    dismiss()
+                                }
+                            } label: {
+                                VStack(alignment: .leading, spacing: 3) {
+                                    HStack(spacing: 6) {
+                                        Image(systemName: place.kindSymbol)
+                                            .foregroundStyle(place.kindColor)
+                                            .font(.caption)
+                                        Text(place.name)
+                                            .font(.headline)
+                                            .foregroundStyle(.white)
+                                        Spacer()
+                                        Text(place.kindBadge)
+                                            .font(.caption2.weight(.semibold))
+                                            .padding(.horizontal, 6)
+                                            .padding(.vertical, 2)
+                                            .background(place.kindColor.opacity(0.18), in: Capsule())
+                                            .foregroundStyle(place.kindColor)
+                                    }
+                                    Text(
+                                        String(
+                                            format: "%@ · %.0f m · %.3f, %.3f",
+                                            place.regionLabel.isEmpty ? (place.source ?? "OSM") : place.regionLabel,
+                                            place.elevation_m,
+                                            place.lat,
+                                            place.lon
+                                        )
+                                    )
                                     .font(.caption)
                                     .foregroundStyle(.secondary)
+                                }
+                            }
+                        }
+                    }
+                }
+
+                if trailheadResults.isEmpty && placeResults.isEmpty && !store.trailheads.isEmpty {
+                    Section("Nearby Trailheads around \(store.activeStop.name)") {
+                        ForEach(Array(store.trailheads.prefix(6))) { th in
+                            Button {
+                                Task {
+                                    await store.addStopFromTrailhead(th)
+                                    dismiss()
+                                }
+                            } label: {
+                                HStack {
+                                    Image(systemName: th.kind == "parking" ? "parkingsign.circle.fill" : "figure.hiking")
+                                        .foregroundStyle(.green)
+                                    VStack(alignment: .leading, spacing: 2) {
+                                        Text(th.name).font(.subheadline.weight(.semibold)).foregroundStyle(.white)
+                                        if let trail = th.nearest_trail_name {
+                                            Text(trail).font(.caption2).foregroundStyle(.secondary)
+                                        }
+                                    }
+                                    Spacer()
+                                    if let mins = th.estimated_hike_minutes {
+                                        Text("~\(mins)m").font(.caption.bold()).foregroundStyle(.yellow)
+                                    }
+                                }
                             }
                         }
                     }
                 }
             }
-            .navigationTitle("Add Trip Stop")
+            .navigationTitle("Search Peaks & Trailheads")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
@@ -1007,11 +1138,22 @@ struct AddSpotSearchSheet: View {
         isSearching = true
         errorMsg = nil
         defer { isSearching = false }
+        let nearBias: (lat: Double, lon: Double)? = biasNearActiveSpot
+            ? (store.activeStop.lat, store.activeStop.lon)
+            : nil
         do {
-            results = try await store.apiClient().searchPlaces(query: q)
-            if results.isEmpty { errorMsg = "No matching places found." }
+            if searchMode == "trailhead" {
+                trailheadResults = try await store.apiClient().searchTrailheads(query: q, near: nearBias)
+                placeResults = (try? await store.apiClient().searchPlaces(query: q, kind: "trailhead", near: nearBias)) ?? []
+            } else {
+                trailheadResults = []
+                placeResults = try await store.apiClient().searchPlaces(query: q, kind: searchMode, near: nearBias)
+            }
+            if trailheadResults.isEmpty && placeResults.isEmpty {
+                errorMsg = "No matching trailheads or places found."
+            }
         } catch {
-            errorMsg = "Connect to your Mac server (`pp-api`) to search global peaks."
+            errorMsg = "Connect to your Mac server (`pp-api`) to search global trailheads & peaks."
         }
     }
 }
