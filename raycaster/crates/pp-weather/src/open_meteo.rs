@@ -660,6 +660,7 @@ fn parse_seven_day_light_windows(
                 visibility_m: sample_blended(oh, "visibility", idx0, idx1, 0, 24000.0),
                 aod_550: 0.0,
                 target_elev_m,
+                ..Default::default()
             };
             out.push(score_day_light_window(&day.date_str, &day_lbl, phase, inp));
         }

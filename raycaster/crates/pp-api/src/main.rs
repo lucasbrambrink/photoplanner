@@ -26,7 +26,7 @@ use pp_weather::{
     calendar::compute_astro_and_annual_calendar,
     field_card::{submit_local_field_report, summarize_local_field_reports},
     geocode::search_places,
-    hunt::{run_regional_light_hunt, HuntPhase, HuntScope, RegionalHuntReport},
+    hunt::{HuntPhase, HuntScope, RegionalHuntReport},
     webcams::find_nearest_webcams,
     WeatherEngine, WeatherReport,
 };
@@ -511,6 +511,7 @@ struct HuntQuery {
     scope: Option<String>,
     date: Option<String>,
     phase: Option<String>,
+    archetype: Option<String>,
 }
 
 async fn handle_hunt(
@@ -542,10 +543,30 @@ async fn handle_hunt(
                 .into_response();
         }
     };
+    let target_archetype = match q.archetype.as_deref().map(str::trim).filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("any")) {
+        None => None,
+        Some(code) => match pp_weather::parse_archetype_code(code) {
+            Some(a) => Some(a),
+            None => {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    format!(
+                        "Invalid archetype '{}' (expected filtered_gold|clearing_storm|atmospheric_diffusion|high_thin_veil|giant_softbox|blue_hour|harsh_sun)",
+                        code
+                    ),
+                )
+                    .into_response();
+            }
+        },
+    };
+    let arch_key = target_archetype.map(|a| a.code()).unwrap_or("any");
     let key = match scope {
-        HuntScope::Region(r) => format!("reg_{}_{}_{:?}", r.code(), date_str, phase),
+        HuntScope::Region(r) => format!("reg_{}_{}_{:?}_{}", r.code(), date_str, phase, arch_key),
         HuntScope::RadiusMiles(mi) => {
-            format!("rad_{}_{:.1}_{:.1}_{}_{:?}", mi, q.lat, q.lon, date_str, phase)
+            format!(
+                "rad_{}_{:.1}_{:.1}_{}_{:?}_{}",
+                mi, q.lat, q.lon, date_str, phase, arch_key
+            )
         }
     };
 
@@ -557,7 +578,15 @@ async fn handle_hunt(
     let lat = q.lat;
     let lon = q.lon;
     let res = tokio::task::spawn_blocking(move || {
-        run_regional_light_hunt(lat, lon, scope, &date_str, phase, &cache_dir)
+        pp_weather::hunt::run_regional_light_hunt_for_archetype(
+            lat,
+            lon,
+            scope,
+            &date_str,
+            phase,
+            target_archetype,
+            &cache_dir,
+        )
     })
     .await;
 
@@ -1088,6 +1117,7 @@ mod tests {
             raob: None,
             consensus_diagnostics: None,
             source_attributions: vec!["NOAA GFS (Public Domain)".into()],
+            terrain_horizon_ring_deg: vec![4.5; 360],
             verdict,
         };
         let compact = make_compact_report(&rep);
@@ -1096,8 +1126,17 @@ mod tests {
         assert_eq!(parsed.verdict.light_phase_mode, pp_weather::LightPhaseMode::SunriseGolden);
         assert!(parsed.verdict.bimodal_split.is_some());
         assert_eq!(parsed.verdict.bimodal_split.as_ref().unwrap().high_regime_prob_pct, 60);
+        assert!(parsed.verdict.light_archetypes.is_some());
+        let arch = parsed.verdict.light_archetypes.as_ref().unwrap();
+        let arch_sum: u16 = arch.ranked.iter().map(|e| e.prob_pct as u16).sum();
+        assert_eq!(arch_sum, 100);
+        assert_eq!(parsed.terrain_horizon_ring_deg.len(), 360);
         assert_eq!(parsed.hourly_sunrise_gate_trans_pct[17], 88.0);
         assert_eq!(parsed.hourly_sunset_gate_trans_pct[17], 32.0);
         assert_eq!(parsed.source_attributions.len(), 1);
+        assert_eq!(
+            pp_weather::parse_archetype_code("giant_softbox"),
+            Some(pp_weather::LightArchetypeId::GiantSoftbox)
+        );
     }
 }

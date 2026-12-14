@@ -34,6 +34,7 @@ pub enum SurfaceStyle {
     Photoreal = 0,
     Topo = 1,
     Relief = 2,
+    LightMap = 3,
 }
 
 #[derive(Debug, Clone)]

@@ -710,6 +710,15 @@ pub struct DayLightWindow {
     pub phenomenon: String,
     pub causal_reason: String,
     pub is_bust: bool,
+    /// Dominant photographic light archetype for this sunrise/sunset window
+    #[serde(default)]
+    pub dominant_archetype: Option<crate::archetypes::LightArchetypeId>,
+    /// Probability (%) of the dominant archetype (`0..=100`)
+    #[serde(default)]
+    pub dominant_archetype_pct: u8,
+    /// Optional 3D DEM horizon elevation angle (`deg`) along this window's solar azimuth
+    #[serde(default)]
+    pub terrain_horizon_el_deg: Option<f32>,
 }
 
 /// Raw meteorological inputs for scoring a single Sunrise or Sunset golden-hour light window.
@@ -737,6 +746,8 @@ pub struct LightWindowInputs {
     pub aod_550: f32,
     /// Observer / target elevation in meters ASL (0.0 = sea level).
     pub target_elev_m: f32,
+    /// Optional 3D DEM terrain horizon elevation angle (`deg`) along this window's solar azimuth.
+    pub terrain_horizon_el_deg: Option<f32>,
 }
 
 /// Scores a single Sunrise or Sunset golden-hour window using curved-Earth `70 km` horizon-gate
@@ -854,8 +865,72 @@ pub fn score_day_light_window(
         score -= ((wind_mph - 25.0) * 0.35).min(8.0);
     }
 
+    // Optional 3D DEM terrain ridge horizon coupling: if a steep local ridge (>6°) blocks
+    // low-angle sun (<6°), direct face light cuts off early; overhead cirrus canvas still fires!
+    let canvas_pct = ((high_canvas * 0.58 + mid_canvas * 0.42) * 100.0).clamp(0.0, 100.0);
+    let terrain_disk_frac = inp
+        .terrain_horizon_el_deg
+        .map(|hor_el| crate::archetypes::terrain_disk_visibility_from_horizon(3.0, hor_el))
+        .unwrap_or(1.0);
+    if let Some(hor_el) = inp.terrain_horizon_el_deg {
+        if hor_el >= 6.0 && canvas_pct < 48.0 {
+            let ridge_pen = (smoothstep(6.0, 18.0, hor_el) * 12.0 * (1.0 - canvas_pct / 60.0))
+                .clamp(0.0, 12.0);
+            score -= ridge_pen;
+        }
+    }
+
     let final_score = score.clamp(5.0, 98.0).round() as u8;
     let is_bust = heavy_precip || active_precip || solid_overcast || final_score < 36;
+
+    // Classify dominant photographic light archetype for this golden-hour window
+    let half_spread = if clearing_storm {
+        26.0
+    } else if solid_overcast || heavy_precip {
+        7.0
+    } else {
+        12.0
+    };
+    let p50_est = if heavy_precip || active_precip {
+        (horizon_gate_open * 0.25).min(18.0)
+    } else {
+        horizon_gate_open
+    };
+    let arch_prof = crate::archetypes::compute_light_archetypes(
+        &crate::archetypes::LightArchetypeInputs {
+            sun_el_deg: 2.8,
+            p10_pct: (p50_est - half_spread).clamp(0.0, 100.0),
+            p50_pct: p50_est.clamp(0.0, 100.0),
+            p90_pct: (p50_est + half_spread).clamp(0.0, 100.0),
+            cloud_low_pct: low,
+            cloud_mid_pct: mid,
+            cloud_high_pct: high,
+            fog_pct: if inp.visibility_m > 0.0 && inp.visibility_m < 4000.0 {
+                Some(((4500.0 - inp.visibility_m) / 40.0).clamp(20.0, 95.0))
+            } else {
+                None
+            },
+            fog_top_m: 0.0,
+            target_elev_m: inp.target_elev_m,
+            canvas_glow_score: (canvas_pct * (0.35 + 0.65 * gate_frac)).clamp(0.0, 100.0),
+            aod_550: aod,
+            high_optical_depth: None,
+            inversion_delta_t_c: 0.0,
+            visibility_m: if inp.visibility_m > 0.0 {
+                inp.visibility_m
+            } else {
+                24_000.0
+            },
+            rh_pct: if active_precip || solid_overcast {
+                88.0
+            } else {
+                55.0
+            },
+            direct_beam_pct: Some(p50_est),
+            terrain_disk_fraction: terrain_disk_frac,
+            is_coastal: inp.target_elev_m < 450.0,
+        },
+    );
 
     let az_hint = match phase {
         LightPhase::Sunrise => "E",
@@ -956,6 +1031,55 @@ pub fn score_day_light_window(
         phenomenon,
         causal_reason,
         is_bust,
+        dominant_archetype: Some(arch_prof.dominant),
+        dominant_archetype_pct: arch_prof.dominant_prob_pct,
+        terrain_horizon_el_deg: inp.terrain_horizon_el_deg,
+    }
+}
+
+impl DayLightWindow {
+    /// Couples an already-scored 7-day sunrise/sunset window to the local 3D DEM horizon angle
+    /// at that day's exact solar azimuth, updating `terrain_horizon_el_deg` and re-evaluating
+    /// `dominant_archetype`.
+    pub fn apply_terrain_horizon_el(&mut self, horizon_el_deg: f32, target_elev_m: f32) {
+        self.terrain_horizon_el_deg = Some(horizon_el_deg);
+        let gate_frac = (self.horizon_gate_open_pct / 100.0).clamp(0.0, 1.0);
+        let high_canvas = smooth_high_cloud_canvas(self.local_high_pct);
+        let mid_canvas = smooth_mid_cloud_canvas(self.local_mid_pct);
+        let canvas_pct = ((high_canvas * 0.58 + mid_canvas * 0.42) * 100.0).clamp(0.0, 100.0);
+        let terrain_disk_frac =
+            crate::archetypes::terrain_disk_visibility_from_horizon(3.0, horizon_el_deg);
+        let half_spread = if self.phenomenon.contains("Clearing Storm") {
+            26.0
+        } else if self.is_bust {
+            7.0
+        } else {
+            12.0
+        };
+        let p50_est = if self.precip_mm_hr >= 0.25 || self.snowfall_cm_hr >= 0.15 {
+            (self.horizon_gate_open_pct * 0.25).min(18.0)
+        } else {
+            self.horizon_gate_open_pct
+        };
+        let prof = crate::archetypes::compute_light_archetypes(
+            &crate::archetypes::LightArchetypeInputs {
+                sun_el_deg: 2.8,
+                p10_pct: (p50_est - half_spread).clamp(0.0, 100.0),
+                p50_pct: p50_est.clamp(0.0, 100.0),
+                p90_pct: (p50_est + half_spread).clamp(0.0, 100.0),
+                cloud_low_pct: self.local_low_pct,
+                cloud_mid_pct: self.local_mid_pct,
+                cloud_high_pct: self.local_high_pct,
+                target_elev_m,
+                canvas_glow_score: (canvas_pct * (0.35 + 0.65 * gate_frac)).clamp(0.0, 100.0),
+                direct_beam_pct: Some(p50_est),
+                terrain_disk_fraction: terrain_disk_frac,
+                is_coastal: target_elev_m < 450.0,
+                ..Default::default()
+            },
+        );
+        self.dominant_archetype = Some(prof.dominant);
+        self.dominant_archetype_pct = prof.dominant_prob_pct;
     }
 }
 
@@ -1441,6 +1565,7 @@ mod tests {
                 visibility_m: 28000.0,
                 aod_550: 0.08,
                 target_elev_m: 2600.0,
+                ..Default::default()
             },
         );
         let smoky_day = score_day_light_window(

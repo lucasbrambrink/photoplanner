@@ -2431,6 +2431,7 @@ mod tests {
             raob: None,
             consensus_diagnostics: None,
             source_attributions: Vec::new(),
+            terrain_horizon_ring_deg: Vec::new(),
             verdict,
         };
 

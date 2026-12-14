@@ -587,6 +587,78 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let total_haze = clamp(haze * mix(0.84, 0.86, h_ovc), 0.0, 0.94);
     color = mix(color, haze_col, total_haze);
 
+    // 9b. GPU-Native Photographic Light Quality Map (`SurfaceStyle::LightMap`, style > 2.5)
+    // Visualizes per-pixel raking golden sidelight, summit alpenglow, cloud-sea breakout/mist,
+    // softbox diffuse wrap, harsh midday sun, and hard mountain ridge shadows over subtle contours.
+    if (style > 2.5) {
+        let base_hill = mix(0.14, 0.42, clamp(sky_hemi * 0.72 + (0.25 + 0.55 * ndotl) * 0.28, 0.0, 1.0));
+        var lm_col = vec3<f32>(base_hill * 0.85, base_hill * 0.90, base_hill * 1.02);
+
+        if (is_ocean > 0.5) {
+            // Keep water dark subtle slate so coastal headlands & light zones pop crisply
+            lm_col = vec3<f32>(0.04, 0.07, 0.12) * (0.45 + 0.55 * day_fac);
+        } else {
+            // Subtle engraved 50m / 250m elevation contours for instant terrain orientation
+            let fw_lm = max(fwidth(z), 0.9);
+            let c50 = 1.0 - smoothstep(0.0, fw_lm * 1.25, abs(fract(z / 50.0 + 0.5) - 0.5) * 50.0);
+            let c250 = 1.0 - smoothstep(0.0, fw_lm * 1.85, abs(fract(z / 250.0 + 0.5) - 0.5) * 250.0);
+            let contour_line = clamp(c50 * 0.16 + c250 * 0.34, 0.0, 0.45);
+
+            // Regime weights (physically grounded from GPU shadow, normals, corridor slab & fog deck)
+            let is_day = smoothstep(-2.5, 2.5, sun_el);
+            let is_night = 1.0 - is_day;
+
+            // 1) Grazing Raking Sidelight & Golden Direct Sun (#f59e0b -> #fde047)
+            let raking = smoothstep(0.03, 0.26, ndotl) * (1.0 - smoothstep(0.60, 0.92, ndotl));
+            let golden_direct = direct_vis * collimated_beam * golden * is_day;
+            let gold_w = clamp(golden_direct * (0.45 + 0.95 * raking + grazing_edge * 0.40), 0.0, 1.0);
+            let gold_col = mix(vec3<f32>(0.92, 0.48, 0.06), vec3<f32>(0.99, 0.86, 0.24), clamp(raking * 1.25 + grazing_edge * 0.35, 0.0, 1.0));
+
+            // 2) Peak Alpenglow / Sky-Fire Rim (#fb7185 rose-coral)
+            let alpen_w = clamp(summit_alpenglow * 1.45 + alpenglow_bounce * smoothstep(0.45, 0.92, rel_z) * (1.0 - overcast_scatter * 0.85) * 0.65, 0.0, 1.0);
+            let alpen_col = vec3<f32>(0.98, 0.38, 0.50);
+
+            // 3) Cloud-Sea Breakout / Mist Layer (#38bdf8 ice-cyan near/above fog lid)
+            let fog_top_lm = u.fog_params.y;
+            let near_fog_rim = smoothstep(fog_top_lm - 180.0, fog_top_lm + 20.0, z)
+                * (1.0 - smoothstep(fog_top_lm + 40.0, fog_top_lm + 280.0, z));
+            let in_mist_valley = smoothstep(fog_top_lm + 30.0, fog_top_lm - 110.0, z);
+            let mist_w = clamp(smoothstep(0.12, 0.45, fog_dens) * max(near_fog_rim * 0.95, in_mist_valley * 0.68), 0.0, 0.95);
+            let mist_col = mix(vec3<f32>(0.14, 0.52, 0.72), vec3<f32>(0.24, 0.78, 0.98), near_fog_rim);
+
+            // 4) Softbox Diffuse / Even Wrap (#94a3b8 / #a5b4fc)
+            let softbox_w = clamp(smoothstep(0.45, 0.82, diffuse_frac) * is_day, 0.0, 1.0);
+            let softbox_col = mix(vec3<f32>(0.42, 0.47, 0.58), vec3<f32>(0.62, 0.67, 0.86), clamp(sky_hemi * 0.75, 0.0, 1.0));
+
+            // 5) Hard Ridge Shadow / Umbra (#1e293b deep indigo)
+            let ridge_shadow_w = clamp((1.0 - smoothstep(0.05, 0.35, direct_vis)) * smoothstep(0.25, 0.60, collimated_beam) * is_day, 0.0, 1.0);
+            let shadow_col = vec3<f32>(0.08, 0.12, 0.22) * (0.65 + 0.55 * sky_hemi);
+
+            // 6) Harsh Midday Sun (#bae6fd crisp sky-white)
+            let harsh_w = clamp(smoothstep(14.0, 26.0, sun_el) * smoothstep(0.35, 0.75, direct_vis) * smoothstep(0.48, 0.80, collimated_beam), 0.0, 1.0);
+            let harsh_col = mix(vec3<f32>(0.52, 0.76, 0.92), vec3<f32>(0.82, 0.94, 1.00), clamp(ndotl, 0.0, 1.0));
+
+            // 7) Blue Hour / Night Twilight (#4f46e5 indigo-violet)
+            let twilight_col = vec3<f32>(0.18, 0.22, 0.48) * (0.45 + 0.65 * sky_hemi);
+
+            // Layer cleanly in priority order: Twilight -> Softbox -> Harsh -> Shadow -> Mist -> Gold -> Alpenglow
+            lm_col = mix(lm_col, twilight_col, is_night * 0.88);
+            lm_col = mix(lm_col, softbox_col, softbox_w * 0.82);
+            lm_col = mix(lm_col, harsh_col, harsh_w * 0.82);
+            lm_col = mix(lm_col, shadow_col, ridge_shadow_w * 0.88);
+            lm_col = mix(lm_col, mist_col, mist_w * 0.78);
+            lm_col = mix(lm_col, gold_col, gold_w * 0.92);
+            lm_col = mix(lm_col, alpen_col, alpen_w * 0.85);
+
+            // Modulate lightly with topographic relief & crisp contour lines for spatial legibility
+            lm_col *= (0.76 + 0.34 * sky_hemi);
+            lm_col = mix(lm_col, vec3<f32>(0.96, 0.95, 0.90), contour_line * 0.65);
+        }
+
+        // Preserve mild depth perspective without washing out the light-quality palette
+        color = mix(lm_col, haze_col * 0.75, clamp(total_haze * 0.30, 0.0, 0.32));
+    }
+
     // 10. Open-Ended Composition Frustum: GPU-Raycasted Visible Ground Footprint (Nested 20–400mm!)
     // Projects the photographer's exact 2D camera sensor slice onto 3D terrain, masking out any
     // valleys or slopes occluded behind foreground ridges via an exact 40-step 3D LOS check!

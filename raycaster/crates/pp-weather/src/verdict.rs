@@ -308,6 +308,10 @@ pub struct SynthesisExtras<'a> {
     pub has_raob_anchor: bool,
     /// True when the detected inversion has verified moist stratus below + dry air above (cloud-sea cap)
     pub is_moist_capping_inversion: bool,
+    /// Optional 3D DEM terrain horizon elevation angle (`deg`) at this hour's solar azimuth
+    pub terrain_horizon_el_deg: Option<f32>,
+    /// Optional smooth visible fraction `[0.0 ..= 1.0]` of the solar disk above local 3D ridges
+    pub terrain_disk_fraction: Option<f32>,
 }
 
 /// True continuous multi-model `p10 / p50 / p90` joint probabilistic forecast distribution.
@@ -393,6 +397,9 @@ pub struct ActionableVerdict {
     /// Full continuous `p10 / p50 / p90` multi-model probabilistic distribution & visual states
     #[serde(default)]
     pub probabilistic: ProbabilisticForecast,
+    /// Probabilistic 7-archetype photographic light distribution (strictly sums to 100%)
+    #[serde(default)]
+    pub light_archetypes: Option<crate::archetypes::LightArchetypeProfile>,
     /// Default Best-Estimate (`p50`) visual state directly consumed by `pp-render`
     pub visual_state: WeatherVisualState,
 }
@@ -516,11 +523,23 @@ pub fn synthesize_verdict_full(
         .get(11..13)
         .and_then(|s| s.parse().ok())
         .unwrap_or(17);
-    let light_phase_mode = extras
+    let resolved_sun_el = extras
         .sun_el_deg
-        .or_else(|| corridor.map(|c| c.sun_elevation_deg))
+        .or_else(|| corridor.map(|c| c.sun_elevation_deg));
+    let light_phase_mode = resolved_sun_el
         .map(|el| LightPhaseMode::classify(el, target_hour))
         .unwrap_or(LightPhaseMode::SunsetGolden);
+    let terrain_disk_frac = extras
+        .terrain_disk_fraction
+        .or_else(|| {
+            extras.terrain_horizon_el_deg.and_then(|hor_el| {
+                resolved_sun_el.map(|sun_el| {
+                    crate::archetypes::terrain_disk_visibility_from_horizon(sun_el as f32, hor_el)
+                })
+            })
+        })
+        .unwrap_or(1.0)
+        .clamp(0.0, 1.0);
 
     // Inversion-aware summit cloud-sea breakout: compute ONCE using true lead time & RAOB anchor
     // and propagate consistently across METAR exclusion, fog, quality score, and hazards!
@@ -1238,6 +1257,13 @@ pub fn synthesize_verdict_full(
         None
     };
 
+    let sun_el_for_arch = resolved_sun_el.unwrap_or(match light_phase_mode {
+        LightPhaseMode::SunriseGolden | LightPhaseMode::SunsetGolden => 3.0,
+        LightPhaseMode::DaytimeLight => 32.0,
+        LightPhaseMode::NightAstro => -12.0,
+    }) as f32;
+    let in_ridge_shadow = sun_el_for_arch > 0.0 && terrain_disk_frac < 0.35;
+
     // Build explainable 3-factor "Why This Score?" breakdown + per-model votes
     let why_score = build_why_this_score(
         &s_fused,
@@ -1254,7 +1280,67 @@ pub fn synthesize_verdict_full(
         light_phase_mode,
         beam_color_kelvin,
         chappuis_rose_index,
+        extras.terrain_horizon_el_deg,
+        terrain_disk_frac,
+        sun_el_for_arch,
     );
+
+    // Compute probabilistic 7-archetype photographic light distribution (strict sum == 100%)
+    let canvas_glow = ((visual_state.sky_fire_intensity * 100.0)
+        .max(best_fire_score as f32)
+        .max(why_score.cloud_canvas_pct as f32 * 0.72))
+    .clamp(0.0, 100.0);
+    let fog_top_for_arch = if extras.is_moist_capping_inversion {
+        extras.inversion_top_m.unwrap_or(0.0) as f32
+    } else if visual_state.fog_density >= 0.15 {
+        visual_state.fog_top_m
+    } else {
+        0.0
+    };
+    let fog_pct_for_arch = if visual_state.fog_density > 0.01 {
+        Some((visual_state.fog_density * 100.0).clamp(0.0, 100.0))
+    } else {
+        None
+    };
+    let light_archetypes = Some(crate::archetypes::compute_light_archetypes(
+        &crate::archetypes::LightArchetypeInputs {
+            sun_el_deg: sun_el_for_arch,
+            p10_pct: light_p10_pct as f32,
+            p50_pct: light_p50_pct as f32,
+            p90_pct: light_p90_pct as f32,
+            cloud_low_pct: s_fused.cloud_low_pct as f32,
+            cloud_mid_pct: s_fused.cloud_mid_pct as f32,
+            cloud_high_pct: s_fused.cloud_high_pct as f32,
+            fog_pct: fog_pct_for_arch,
+            fog_top_m: fog_top_for_arch,
+            target_elev_m: target_elev_m as f32,
+            canvas_glow_score: canvas_glow,
+            aod_550: aod_val,
+            high_optical_depth: None,
+            inversion_delta_t_c: if extras.is_moist_capping_inversion { 2.0 } else { 0.0 },
+            visibility_m: s_fused.visibility_m as f32,
+            rh_pct: s_fused.rh_pct as f32,
+            direct_beam_pct: Some(
+                (visual_state.direct_transmittance * 100.0 * (0.15 + 0.85 * terrain_disk_frac))
+                    .clamp(0.0, 100.0),
+            ),
+            terrain_disk_fraction: terrain_disk_frac,
+            is_coastal: extras.is_coastal,
+        },
+    ));
+
+    // When a local 3D ridge blocks the direct solar disk, direct terrain beam drops and diffuse
+    // open-shade fraction rises (while overhead sky-fire remains intact in `visual_state`).
+    let eff_direct_on_subject = if in_ridge_shadow {
+        visual_state.direct_transmittance * (0.12 + 0.88 * terrain_disk_frac)
+    } else {
+        visual_state.direct_transmittance
+    };
+    let diffuse_fraction_pct = ((1.0
+        - eff_direct_on_subject * (1.0 - visual_state.storm_darkening * 0.75))
+        * 100.0)
+        .clamp(10.0, 99.0)
+        .round();
 
     ActionableVerdict {
         icon: icon.to_string(),
@@ -1273,15 +1359,12 @@ pub fn synthesize_verdict_full(
         light_phase_mode,
         bimodal_split,
         why_score,
-        diffuse_fraction_pct: ((1.0
-            - visual_state.direct_transmittance * (1.0 - visual_state.storm_darkening * 0.75))
-            * 100.0)
-            .clamp(10.0, 99.0)
-            .round(),
+        diffuse_fraction_pct,
         best_sky_fire_label: best_fire_label,
         best_sky_fire_score: best_fire_score,
         nws_excerpt,
         probabilistic,
+        light_archetypes,
         visual_state,
     }
 }
@@ -2201,6 +2284,9 @@ fn build_why_this_score(
     light_phase_mode: LightPhaseMode,
     beam_color_kelvin: Option<f64>,
     chappuis_rose_index: f64,
+    terrain_horizon_el_deg: Option<f32>,
+    terrain_disk_frac: f32,
+    sun_el_deg: f32,
 ) -> WhyThisScore {
     let low = if above_inversion {
         (surface.cloud_low_pct as f32) * 0.15
@@ -2336,6 +2422,19 @@ fn build_why_this_score(
             "{}% clear star sky · {}% atmospheric transparency (AOD {:.2})",
             cloud_canvas_pct, clarity_pct, aod_550
         )
+    } else if sun_el_deg > 0.0 && terrain_disk_frac < 0.35 {
+        let hor_deg = terrain_horizon_el_deg.unwrap_or(sun_el_deg + 1.0);
+        if cloud_canvas_pct >= 50 && horizon_gate_pct >= 50 {
+            format!(
+                "In local ridge shadow (horizon {:.1}°) — direct beam blocked, {}% overhead cloud canvas still catches alpenglow",
+                hor_deg, cloud_canvas_pct
+            )
+        } else {
+            format!(
+                "In local ridge shadow (horizon {:.1}°) — direct sun blocked behind terrain ridge",
+                hor_deg
+            )
+        }
     } else if let Some(bl) = dominant_blocker.filter(|_| horizon_gate_pct < 55) {
         format!("{} ({}% gate survival)", bl.summary, horizon_gate_pct)
     } else if let Some(km) = corridor_blocker_km.filter(|_| horizon_gate_pct < 52) {

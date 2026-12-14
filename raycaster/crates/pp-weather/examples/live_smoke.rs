@@ -68,19 +68,27 @@ fn main() {
         return;
     }
 
-    let cache_dir = PathBuf::from("/tmp/pp_live_smoke_cache");
+    let is_global = args.iter().any(|a| a == "--global");
+    let cache_dir = PathBuf::from(if is_global {
+        "/tmp/pp_live_smoke_global_cache"
+    } else {
+        "/tmp/pp_live_smoke_cache"
+    });
     let _ = std::fs::remove_dir_all(&cache_dir);
     let _ = std::fs::create_dir_all(&cache_dir);
     let now_utc = Utc::now();
     let target_utc = now_utc + Duration::hours(2);
     let date_str = now_utc.format("%Y-%m-%d").to_string();
 
-    println!("=== PhotoPlanner Live S3 & Feed Smoke Test ===");
+    println!(
+        "=== PhotoPlanner Live S3 & Feed Smoke Test ({}) ===",
+        if is_global { "GLOBAL / SAFARI" } else { "US CONUS" }
+    );
     println!("UTC now:    {}", now_utc.to_rfc3339());
     println!("Target UTC: {} (date={})", target_utc.to_rfc3339(), date_str);
     println!();
 
-    let sites = [
+    let us_sites = [
         SmokeSite {
             name: "Marin Headlands (CA Coastal)",
             lat: 37.8270,
@@ -114,10 +122,45 @@ fn main() {
             is_coastal: true,
         },
     ];
+    let global_sites = [
+        SmokeSite {
+            name: "Masai Mara / Serengeti (Kenya Safari)",
+            lat: -1.4931,
+            lon: 35.1439,
+            elev_m: 1610.0,
+            local_sunset_hour: 18,
+            is_coastal: false,
+        },
+        SmokeSite {
+            name: "Seceda / Dolomites (Italy Alps)",
+            lat: 46.6003,
+            lon: 11.7244,
+            elev_m: 2519.0,
+            local_sunset_hour: 16,
+            is_coastal: false,
+        },
+        SmokeSite {
+            name: "Torres del Paine (Patagonia, Chile)",
+            lat: -50.9423,
+            lon: -73.4068,
+            elev_m: 850.0,
+            local_sunset_hour: 21,
+            is_coastal: false,
+        },
+        SmokeSite {
+            name: "Kirkjufell (Snæfellsnes, Iceland)",
+            lat: 64.9245,
+            lon: -23.3122,
+            elev_m: 463.0,
+            local_sunset_hour: 15,
+            is_coastal: true,
+        },
+    ];
+    let sites: &[SmokeSite] = if is_global { &global_sites } else { &us_sites };
 
     let engine = WeatherEngine::new(cache_dir.clone());
 
-    for site in &sites {
+    for site in sites {
         println!("------------------------------------------------------------");
         println!(
             "SITE: {} ({:.4}, {:.4}, {:.0} m)",
@@ -276,16 +319,28 @@ fn main() {
             Ok(rep) => {
                 let (_, scrub_same) = rep.verdict_for_hour(rep.local_hour);
                 let (_, scrub_night) = rep.verdict_for_hour(2);
+                let arch_str = rep
+                    .verdict
+                    .light_archetypes
+                    .as_ref()
+                    .map(|a| {
+                        let top3: Vec<String> = a
+                            .top_n(3)
+                            .iter()
+                            .map(|e| format!("{} {}%", e.id.short_label(), e.prob_pct))
+                            .collect();
+                        format!("{} ({})", a.dominant.label(), top3.join(", "))
+                    })
+                    .unwrap_or_else(|| "None".into());
                 println!(
-                    "  [ENGINE T1 OK {:.1}s] score={} (p10={} p50={} p90={}) phase={:?} gate_sr={:?} gate_ss={:?} bimodal={} | center_parity={} night_phase={:?} sources={}",
+                    "  [ENGINE T1 OK {:.1}s] score={} (p10={:.0} p50={:.0} p90={:.0}) phase={:?} arch=[{}] bimodal={} | center_parity={} night_phase={:?} sources={}",
                     t0.elapsed().as_secs_f32(),
                     rep.verdict.light_quality_score,
                     rep.verdict.light_p10_pct,
                     rep.verdict.light_p50_pct,
                     rep.verdict.light_p90_pct,
                     rep.verdict.light_phase_mode,
-                    rep.hourly_sunrise_gate_trans_pct.get(rep.local_hour),
-                    rep.hourly_sunset_gate_trans_pct.get(rep.local_hour),
+                    arch_str,
                     rep.verdict.bimodal_split.is_some(),
                     scrub_same.light_quality_score == rep.verdict.light_quality_score,
                     scrub_night.light_phase_mode,
@@ -298,12 +353,17 @@ fn main() {
         }
     }
 
-    // 7. Regional Hunt live test (RadiusMiles around Boulder/Denver CO)
+    // 7. Regional Hunt live test (Masai Mara in --global mode, Boulder/Denver in US mode)
     println!("------------------------------------------------------------");
+    let (h_lat, h_lon, h_label) = if is_global {
+        (-1.4931, 35.1439, "Masai Mara / Serengeti (dynamic 100 mi)")
+    } else {
+        (40.0150, -105.2705, "Boulder / Front Range (100 mi)")
+    };
     let t0 = Instant::now();
     match run_regional_light_hunt(
-        40.0150,
-        -105.2705,
+        h_lat,
+        h_lon,
         HuntScope::RadiusMiles(100),
         &date_str,
         HuntPhase::Sunset,
@@ -311,19 +371,25 @@ fn main() {
     ) {
         Ok(hunt) => {
             println!(
-                "[HUNT OK {:.1}s] scope={} spots={}",
+                "[HUNT OK {:.1}s] {} · scope={} spots={}",
                 t0.elapsed().as_secs_f32(),
+                h_label,
                 hunt.scope_label,
                 hunt.spots.len()
             );
             for s in hunt.spots.iter().take(5) {
+                let arch_lbl = s
+                    .dominant_archetype
+                    .map(|a| format!("{} {}%", a.short_label(), s.dominant_archetype_pct))
+                    .unwrap_or_else(|| "-".into());
                 println!(
-                    "  - {} ({:.0} mi): score={:.0} gate={:.0}% aod={:.2} alert={:?} | {}",
+                    "  - {} ({:.0} mi): score={:.0} gate={:.0}% aod={:.2} arch=[{}] alert={:?} | {}",
                     s.name,
                     s.distance_miles,
                     s.score,
                     s.corridor_gate_open_pct,
                     s.aod_550,
+                    arch_lbl,
                     s.active_alert,
                     s.phenomenon,
                 );

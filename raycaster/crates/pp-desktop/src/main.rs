@@ -44,7 +44,7 @@ use pp_trails::{
 use pp_weather::{
     api_client::{
         configured_api_base_url, fetch_field_report_summary_from_api, fetch_forecast_from_api,
-        fetch_geocode_from_api, fetch_hunt_from_api, fetch_webcams_from_api,
+        fetch_geocode_from_api, fetch_hunt_from_api_for_archetype, fetch_webcams_from_api,
         submit_field_report_to_api, FieldReportPayload,
     },
     cache::default_cache_dir,
@@ -54,13 +54,13 @@ use pp_weather::{
         write_field_card_file, FieldCardTrailRow, FieldReportSummary,
     },
     geocode::{search_places, PlaceSearchResult},
-    hunt::{run_regional_light_hunt, RegionalHuntReport},
+    hunt::{run_regional_light_hunt_for_archetype, RegionalHuntReport},
     webcams::{
         fetch_live_webcam_frame, find_nearest_webcams, LoadedWebcamFrame, WebcamCandidate,
     },
     append_verification_sample_with_lead, compute_five_minute_light_curve_with_optics,
-    ForecastQuantile, LightPhase, PeakCurvePoint, TroposphericCorridorSlab, WeatherEngine,
-    WeatherReport, WeatherVisualState,
+    ForecastQuantile, LightArchetypeId, LightPhase, PeakCurvePoint, TroposphericCorridorSlab,
+    WeatherEngine, WeatherReport, WeatherVisualState,
 };
 use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver};
@@ -177,6 +177,7 @@ fn parse_surface_style(s: &str) -> SurfaceStyle {
     match s.to_lowercase().as_str() {
         "topo" => SurfaceStyle::Topo,
         "relief" => SurfaceStyle::Relief,
+        "light" | "lightmap" | "light_map" => SurfaceStyle::LightMap,
         _ => SurfaceStyle::Photoreal,
     }
 }
@@ -1448,6 +1449,9 @@ struct PhotoPlannerApp {
     last_timelapse_tick: Instant,
     target_light_cutoff: Option<TerrainLightCutoff>,
     cached_cutoff_sig: Option<(u64, i64, i64, String)>,
+    cached_horizon_ring: Option<(u64, i64, i64, Vec<f32>)>,
+    cached_hourly_archetypes: Vec<(usize, LightArchetypeId, u8)>,
+    cached_hourly_arch_sig: Option<(u64, u64, bool, i64, i64)>,
     saved_shots: Vec<SavedShot>,
     loaded_offline_pack_note: Option<String>,
     pending_shot_to_apply: Option<SavedShot>,
@@ -1627,6 +1631,9 @@ impl PhotoPlannerApp {
             last_timelapse_tick: now,
             target_light_cutoff: None,
             cached_cutoff_sig: None,
+            cached_horizon_ring: None,
+            cached_hourly_archetypes: Vec::new(),
+            cached_hourly_arch_sig: None,
             saved_shots: load_saved_shots(),
             loaded_offline_pack_note: None,
             pending_shot_to_apply: None,
@@ -1859,28 +1866,65 @@ impl PhotoPlannerApp {
         self.spot_inspection = Some(rep);
     }
 
-    /// Computes & caches 3D terrain True First Light & True Light Cutoff for the active subject
-    /// target ONLY when `(req_seq, target_lat, target_lon, date_str)` changes (0% idle overhead).
+    /// Computes & caches 3D terrain True First Light, True Light Cutoff, and 360° DEM horizon ring
+    /// for the active subject target, attaching the horizon ring onto `weather_report` and keeping
+    /// the 24-hour light-archetype scrubber ribbon synced (0% idle overhead).
     fn ensure_target_light_cutoff_cached(&mut self, utc_off: Option<i32>) {
-        let Some(ref sc) = self.scene_arc else {
+        let (t_lat, t_lon, _) = self.active_target_coords();
+        let lat_q = (t_lat * 10000.0).round() as i64;
+        let lon_q = (t_lon * 10000.0).round() as i64;
+
+        let mut ring_attached_or_changed = false;
+        if let Some(ref sc) = self.scene_arc {
+            let sig = (self.req_seq, lat_q, lon_q, self.date_str.clone());
+            if self.cached_cutoff_sig.as_ref() != Some(&sig) {
+                let cutoff =
+                    sc.compute_light_cutoff(t_lat, t_lon, &self.date_str, utc_off, self.local_hour);
+                self.target_light_cutoff = Some(cutoff);
+                self.cached_cutoff_sig = Some(sig);
+                self.load_tracker.mark_cutoff_done(Instant::now());
+            }
+
+            let need_ring = match &self.cached_horizon_ring {
+                Some((r_seq, r_lat, r_lon, _)) => {
+                    *r_seq != self.req_seq || *r_lat != lat_q || *r_lon != lon_q
+                }
+                None => true,
+            };
+            if need_ring {
+                let ring = sc.compute_horizon_ring_360(t_lat, t_lon);
+                self.cached_horizon_ring = Some((self.req_seq, lat_q, lon_q, ring));
+                ring_attached_or_changed = true;
+            }
+        } else {
             self.target_light_cutoff = None;
             self.cached_cutoff_sig = None;
-            return;
-        };
-        let (t_lat, t_lon, _) = self.active_target_coords();
-        let sig = (
-            self.req_seq,
-            (t_lat * 10000.0).round() as i64,
-            (t_lon * 10000.0).round() as i64,
-            self.date_str.clone(),
-        );
-        if self.cached_cutoff_sig.as_ref() == Some(&sig) {
-            return;
+            self.cached_horizon_ring = None;
         }
-        let cutoff = sc.compute_light_cutoff(t_lat, t_lon, &self.date_str, utc_off, self.local_hour);
-        self.target_light_cutoff = Some(cutoff);
-        self.cached_cutoff_sig = Some(sig);
-        self.load_tracker.mark_cutoff_done(Instant::now());
+
+        if let Some(ref mut rep) = self.weather_report {
+            if let Some((_, _, _, ref ring)) = self.cached_horizon_ring {
+                if rep.terrain_horizon_ring_deg.len() < 360 || ring_attached_or_changed {
+                    rep.attach_terrain_horizon_ring(ring.clone());
+                    self.cached_hourly_arch_sig = None;
+                }
+            }
+            let arch_sig = (
+                self.weather_req_seq,
+                rep.tier as u64,
+                self.use_satellite_nowcast,
+                lat_q,
+                lon_q,
+            );
+            if self.cached_hourly_arch_sig != Some(arch_sig) {
+                self.cached_hourly_archetypes =
+                    rep.hourly_archetype_strip(self.use_satellite_nowcast);
+                self.cached_hourly_arch_sig = Some(arch_sig);
+            }
+        } else if !self.cached_hourly_archetypes.is_empty() {
+            self.cached_hourly_archetypes.clear();
+            self.cached_hourly_arch_sig = None;
+        }
     }
 
     /// Assembles the 6-stage Live Data Pipeline Checklist snapshot with real per-source telemetry.
@@ -2942,21 +2986,34 @@ impl PhotoPlannerApp {
         let lon = self.lon;
         let scope = self.hud.hunt_scope;
         let phase = self.hud.hunt_phase;
+        let target_archetype = self.hud.hunt_target_archetype;
         let date_str = self.date_str.clone();
         let tx = self.bg_tx.clone();
         let ctx_bg = self.egui_ctx.clone();
         std::thread::spawn(move || {
             let res = api_url
                 .as_deref()
-                .and_then(|u| fetch_hunt_from_api(u, lat, lon, scope, &date_str, phase).ok())
-                .map(Ok)
-                .unwrap_or_else(|| {
-                    run_regional_light_hunt(
+                .and_then(|u| {
+                    fetch_hunt_from_api_for_archetype(
+                        u,
                         lat,
                         lon,
                         scope,
                         &date_str,
                         phase,
+                        target_archetype,
+                    )
+                    .ok()
+                })
+                .map(Ok)
+                .unwrap_or_else(|| {
+                    run_regional_light_hunt_for_archetype(
+                        lat,
+                        lon,
+                        scope,
+                        &date_str,
+                        phase,
+                        target_archetype,
                         &default_cache_dir(),
                     )
                     .map_err(|e| e.to_string())
@@ -4405,6 +4462,7 @@ impl eframe::App for PhotoPlannerApp {
             offline_packs: &self.offline_packs,
             offline_pack_saving: self.offline_pack_saving,
             offline_pack_status: self.offline_pack_status.as_deref(),
+            hourly_archetypes: &self.cached_hourly_archetypes,
         };
         let prev_pov_pan_tilt = (self.hud.pov_yaw_offset_deg, self.hud.pov_sky_tilt_deg);
         let actions = draw_hud(&ctx, &mut self.hud, &mut hc);

@@ -421,6 +421,57 @@ impl TerrainSceneData {
         sun_el_deg > 0.1 && self.shadow_ridge_hit_m(lat, lon, sun_az_deg, sun_el_deg).is_none()
     }
 
+    /// Computes a full 360-degree DEM horizon elevation ring (`1°` azimuth bins `0..360°`)
+    /// from `(lat, lon)` with curved-Earth refraction drop (`R_eff = 7,323 km`) in `< 2 ms`.
+    /// Each bin stores the maximum terrain horizon elevation angle in degrees along that azimuth.
+    pub fn compute_horizon_ring_360(&self, lat: f64, lon: f64) -> Vec<f32> {
+        const R_EFF_M: f64 = 6_371_000.0 / (1.0 - 0.13);
+        let m_per_lon = meters_per_deg_lon(self.origin_lat).max(100.0);
+        let e0 = (lon - self.origin_lon) * m_per_lon;
+        let n0 = (lat - self.origin_lat) * METERS_PER_DEG_LAT;
+        let z0 = self.sample_elev_m(e0, n0) as f64 + 2.0;
+        let half = self.span_m * 0.48;
+        let max_dist = (self.span_m * 0.48).min(28_000.0);
+
+        let mut ring = vec![-2.0_f32; 360];
+        for az_deg in 0..360usize {
+            let az_rad = (az_deg as f64).to_radians();
+            let dir_e = az_rad.sin();
+            let dir_n = az_rad.cos();
+            let mut max_el = -2.0_f64;
+            let mut dist = 60.0_f64;
+            while dist <= max_dist {
+                let e = e0 + dir_e * dist;
+                let n = n0 + dir_n * dist;
+                if e.abs() > half || n.abs() > half {
+                    break;
+                }
+                let terr_z = self.sample_elev_m(e, n) as f64;
+                let curv_drop = (dist * dist) / (2.0 * R_EFF_M);
+                let el_deg = ((terr_z - z0 - curv_drop) / dist).atan().to_degrees();
+                if el_deg > max_el {
+                    max_el = el_deg;
+                }
+                dist += (dist * 0.08).clamp(50.0, 320.0);
+            }
+            ring[az_deg] = max_el.clamp(-4.0, 80.0) as f32;
+        }
+        ring
+    }
+}
+
+/// Smooth visible fraction `[0.0 ..= 1.0]` of the solar disk (`±0.267°` radius) above a
+/// terrain horizon elevation angle (`deg`).
+#[inline]
+pub fn terrain_disk_visibility(sun_el_deg: f32, horizon_el_deg: f32) -> f32 {
+    const SOLAR_RADIUS_DEG: f32 = 0.267;
+    let t = ((sun_el_deg - (horizon_el_deg - SOLAR_RADIUS_DEG)) / (2.0 * SOLAR_RADIUS_DEG))
+        .clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
+}
+
+impl TerrainSceneData {
+
     /// Computes hyper-local **True First Light** & **True Light Cutoff** for `(lat, lon)` on `date_str`
     /// by raycasting the 3D terrain DEM against the exact solar path (6-min coarse + 1-min fine, `< 0.8 ms`).
     pub fn compute_light_cutoff(
@@ -1104,6 +1155,35 @@ mod tests {
         assert!(
             cutoff.sunset_ridge_dist_mi.unwrap_or(0.0) > 0.5,
             "Expected realistic ridge distance in miles"
+        );
+
+        let ring = scene.compute_horizon_ring_360(37.7456, -119.5383);
+        assert_eq!(ring.len(), 360);
+        // Due west (270 deg) hits the 1,250 m wall ~2 km away -> >20 deg elevation angle!
+        assert!(
+            ring[270] > 20.0,
+            "Expected steep western ridge in horizon ring, got {:.2}°",
+            ring[270]
+        );
+        // Due east (90 deg) is flat valley floor -> near 0 deg
+        assert!(
+            ring[90] < 1.0,
+            "Expected flat eastern horizon, got {:.2}°",
+            ring[90]
+        );
+
+        // Smooth disk visibility monotonicity across ±0.267 deg solar radius
+        let v_below = terrain_disk_visibility(10.0, 11.0);
+        let v_edge = terrain_disk_visibility(11.0, 11.0);
+        let v_above = terrain_disk_visibility(12.0, 11.0);
+        assert!(v_below <= 1e-5, "Sun below ridge should be 0.0, got {v_below}");
+        assert!(
+            (v_edge - 0.5).abs() < 0.05,
+            "Sun centered on ridge should be ~0.5, got {v_edge}"
+        );
+        assert!(
+            (v_above - 1.0).abs() < 1e-5,
+            "Sun above ridge should be 1.0, got {v_above}"
         );
     }
 }

@@ -198,6 +198,15 @@ pub struct RegionalHuntSpot {
     pub aod_550: f32,
     #[serde(default)]
     pub active_alert: Option<String>,
+    /// Dominant photographic light archetype at this spot for the target window
+    #[serde(default)]
+    pub dominant_archetype: Option<crate::archetypes::LightArchetypeId>,
+    /// Probability (%) of the dominant archetype (`0..=100`)
+    #[serde(default)]
+    pub dominant_archetype_pct: u8,
+    /// Full 7-archetype probability breakdown `(id, pct)` summing to 100%
+    #[serde(default)]
+    pub archetype_scores: Vec<(crate::archetypes::LightArchetypeId, u8)>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -206,6 +215,8 @@ pub struct RegionalHuntReport {
     pub phase: HuntPhase,
     pub scope_label: String,
     pub fetch_ms: u64,
+    #[serde(default)]
+    pub target_archetype: Option<crate::archetypes::LightArchetypeId>,
     pub spots: Vec<RegionalHuntSpot>,
 }
 
@@ -552,6 +563,67 @@ pub fn run_regional_light_hunt(
     phase: HuntPhase,
     cache_dir: &Path,
 ) -> Result<RegionalHuntReport> {
+    run_regional_light_hunt_for_archetype(origin_lat, origin_lon, scope, date_str, phase, None, cache_dir)
+}
+
+/// Re-ranks hunt spots in place for a requested `LightArchetypeId` (e.g., `GiantSoftbox` or
+/// `ClearingStorm`), leaving spots sorted by best match for that photographic light regime.
+pub fn apply_target_archetype_ranking(
+    spots: &mut [RegionalHuntSpot],
+    target_archetype: Option<crate::archetypes::LightArchetypeId>,
+) {
+    let Some(target) = target_archetype else {
+        spots.sort_by(|a, b| b.score.total_cmp(&a.score));
+        return;
+    };
+    for sp in spots.iter_mut() {
+        let arch_prob = sp
+            .archetype_scores
+            .iter()
+            .find(|(id, _)| *id == target)
+            .map(|(_, p)| *p as f64)
+            .unwrap_or(0.0);
+        // For calm overcast/mist archetypes, don't penalize spots just because a sunset-biased base score
+        // grades overcast low — judge calm wind & hazard safety instead!
+        let base_adj = match target {
+            crate::archetypes::LightArchetypeId::GiantSoftbox
+            | crate::archetypes::LightArchetypeId::AtmosphericDiffusion => {
+                let alert_pen = if sp.active_alert.is_some() { 20.0 } else { 0.0 };
+                let wind_pen = (sp.wind_mph - 12.0).max(0.0) * 0.9;
+                (76.0 - alert_pen - wind_pen).clamp(15.0, 88.0)
+            }
+            _ => sp.score,
+        };
+        sp.score = (0.68 * arch_prob + 0.32 * base_adj).round().clamp(1.0, 99.0);
+    }
+    spots.sort_by(|a, b| {
+        let pa = a
+            .archetype_scores
+            .iter()
+            .find(|(id, _)| *id == target)
+            .map(|(_, p)| *p)
+            .unwrap_or(0);
+        let pb = b
+            .archetype_scores
+            .iter()
+            .find(|(id, _)| *id == target)
+            .map(|(_, p)| *p)
+            .unwrap_or(0);
+        b.score.total_cmp(&a.score).then_with(|| pb.cmp(&pa))
+    });
+}
+
+/// Archetype-aware regional light hunt: computes every spot's 7-archetype probability distribution
+/// and optionally re-ranks spots to surface the strongest match for `target_archetype`.
+pub fn run_regional_light_hunt_for_archetype(
+    origin_lat: f64,
+    origin_lon: f64,
+    scope: HuntScope,
+    date_str: &str,
+    phase: HuntPhase,
+    target_archetype: Option<crate::archetypes::LightArchetypeId>,
+    cache_dir: &Path,
+) -> Result<RegionalHuntReport> {
     if cache::validate_iso_date(date_str).is_none() {
         return Err(anyhow!("Invalid ISO date '{}'", date_str));
     }
@@ -585,12 +657,14 @@ pub fn run_regional_light_hunt(
         HuntScope::Region(r) => format!("reg_{}", r.code()),
         HuntScope::RadiusMiles(m) => format!("rad_{}_{:.1}_{:.1}", m, origin_lat, origin_lon),
     };
-    let cache_key = format!("hunt_v4_{}_{}_{}", scope_key, date_str, phase.label());
+    let cache_key = format!("hunt_v5_{}_{}_{}", scope_key, date_str, phase.label());
     if let Some(mut cached) = cache::get_json::<RegionalHuntReport>(cache_dir, &cache_key, 1200) {
         for sp in &mut cached.spots {
             let d = haversine_miles(origin_lat, origin_lon, sp.lat, sp.lon);
             sp.distance_miles = (d * 10.0).round() / 10.0;
         }
+        cached.target_archetype = target_archetype;
+        apply_target_archetype_ranking(&mut cached.spots, target_archetype);
         return Ok(cached);
     }
 
@@ -911,6 +985,63 @@ pub fn run_regional_light_hunt(
             active_alert,
         );
 
+        // Compute full 7-archetype photographic light distribution for this spot's golden-hour window
+        let high_canvas = crate::troposphere::smooth_high_cloud_canvas(c_high as f32);
+        let mid_canvas = crate::troposphere::smooth_mid_cloud_canvas(c_mid as f32);
+        let gate_f = (corridor_gate_open as f32 / 100.0).clamp(0.0, 1.0);
+        let canvas_glow =
+            ((high_canvas * 0.58 + mid_canvas * 0.42) * 100.0 * (0.35 + 0.65 * gate_f))
+                .clamp(0.0, 100.0);
+        let is_coastal_spot = spec.archetype.starts_with("coastal");
+        let p50_est = if pmm >= 0.3 || snow >= 0.15 {
+            (corridor_gate_open as f32 * 0.25).min(18.0)
+        } else {
+            corridor_gate_open as f32
+        };
+        let half_spread = if phenomenon.contains("Clearing Storm") || (c_mid >= 30.0 && c_mid <= 70.0 && corridor_gate_open >= 35.0) {
+            24.0
+        } else if c_low >= 75.0 && corridor_gate_open < 30.0 {
+            8.0
+        } else {
+            13.0
+        };
+        let arch_prof = crate::archetypes::compute_light_archetypes(
+            &crate::archetypes::LightArchetypeInputs {
+                sun_el_deg: 2.5,
+                p10_pct: (p50_est - half_spread).clamp(0.0, 100.0),
+                p50_pct: p50_est.clamp(0.0, 100.0),
+                p90_pct: (p50_est + half_spread).clamp(0.0, 100.0),
+                cloud_low_pct: c_low as f32,
+                cloud_mid_pct: c_mid as f32,
+                cloud_high_pct: c_high as f32,
+                fog_pct: if vis_m < 4500.0 {
+                    Some(((5000.0 - vis_m) / 45.0).clamp(20.0, 95.0) as f32)
+                } else {
+                    None
+                },
+                fog_top_m: if is_coastal_spot && c_low >= 45.0 {
+                    pbl_top_asl_m as f32
+                } else {
+                    0.0
+                },
+                target_elev_m: spec.elev_m as f32,
+                canvas_glow_score: canvas_glow,
+                aod_550,
+                high_optical_depth: None,
+                inversion_delta_t_c: if is_coastal_spot && c_low >= 45.0 { 1.8 } else { 0.0 },
+                visibility_m: vis_m as f32,
+                rh_pct: if pmm >= 0.2 || vis_m < 5000.0 { 90.0 } else { 58.0 },
+                direct_beam_pct: Some(p50_est),
+                terrain_disk_fraction: 1.0,
+                is_coastal: is_coastal_spot,
+            },
+        );
+        let archetype_scores: Vec<(crate::archetypes::LightArchetypeId, u8)> = arch_prof
+            .ranked
+            .iter()
+            .map(|e| (e.id, e.prob_pct))
+            .collect();
+
         spots.push(RegionalHuntSpot {
             id: spec.id.clone(),
             name: spec.name.clone(),
@@ -934,19 +1065,29 @@ pub fn run_regional_light_hunt(
             corridor_gate_open_pct: corridor_gate_open.round() as f32,
             aod_550,
             active_alert: active_alert.map(|s| s.to_string()),
+            dominant_archetype: Some(arch_prof.dominant),
+            dominant_archetype_pct: arch_prof.dominant_prob_pct,
+            archetype_scores,
         });
     }
 
     spots.sort_by(|a, b| b.score.total_cmp(&a.score));
 
-    let report = RegionalHuntReport {
+    // Cache the base unfiltered report (with full per-spot archetype distributions) so switching
+    // archetype filters in HUD or API is instantaneous with zero extra upstream requests!
+    let base_report = RegionalHuntReport {
         date_str: date_str.to_string(),
         phase,
         scope_label,
         fetch_ms: t0.elapsed().as_millis() as u64,
+        target_archetype: None,
         spots,
     };
-    cache::put_json(cache_dir, &cache_key, &report);
+    cache::put_json(cache_dir, &cache_key, &base_report);
+
+    let mut report = base_report;
+    report.target_archetype = target_archetype;
+    apply_target_archetype_ranking(&mut report.spots, target_archetype);
     Ok(report)
 }
 
@@ -1045,5 +1186,52 @@ mod tests {
                 actual
             );
         }
+    }
+
+    #[test]
+    fn test_archetype_filter_ranks_giant_softbox_first() {
+        use crate::archetypes::LightArchetypeId;
+        let mk = |id: &str, base_score: f64, dom: LightArchetypeId, softbox_pct: u8, gold_pct: u8| {
+            RegionalHuntSpot {
+                id: id.into(),
+                name: id.into(),
+                state: "WA".into(),
+                lat: 47.0,
+                lon: -121.0,
+                elev_m: 1200.0,
+                distance_miles: 25.0,
+                score: base_score,
+                phenomenon: "Test".into(),
+                weather_icon: "☁".into(),
+                temp_f: 52.0,
+                cloud_pct: 90.0,
+                precip_prob_pct: 10.0,
+                wind_mph: 6.0,
+                causal_note: String::new(),
+                target_hour_local: 17,
+                signature_hike_name: String::new(),
+                signature_hike_rt_mi: 0.0,
+                signature_gain_ft: 0,
+                corridor_gate_open_pct: 20.0,
+                aod_550: 0.08,
+                active_alert: None,
+                dominant_archetype: Some(dom),
+                dominant_archetype_pct: softbox_pct.max(gold_pct),
+                archetype_scores: vec![
+                    (LightArchetypeId::GiantSoftbox, softbox_pct),
+                    (LightArchetypeId::FilteredGold, gold_pct),
+                ],
+            }
+        };
+        let mut spots = vec![
+            mk("golden_peak", 90.0, LightArchetypeId::FilteredGold, 4, 82),
+            mk("mossy_forest_overcast", 28.0, LightArchetypeId::GiantSoftbox, 84, 5),
+        ];
+        apply_target_archetype_ranking(&mut spots, Some(LightArchetypeId::GiantSoftbox));
+        assert_eq!(
+            spots[0].id, "mossy_forest_overcast",
+            "Hunting for GiantSoftbox must rank the overcast softbox spot #1: {spots:?}"
+        );
+        assert!(spots[0].score > spots[1].score + 30.0);
     }
 }

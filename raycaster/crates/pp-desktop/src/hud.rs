@@ -36,8 +36,9 @@ use pp_weather::{
     hunt::{HuntPhase, HuntRegion, HuntScope, RegionalHuntReport},
     webcams::{LoadedWebcamFrame, WebcamCandidate},
     ActionableVerdict, ConfidenceTier, ForecastQuantile, GoesNowcastReport, HazardSeverity,
-    LightPhase, LightPhaseMode, PeakCurvePoint, PeakMomentKind, PrecipKind, SunsetQualityGrade,
-    TroposphericCorridorSlab, WeatherReport, WeatherVisualState, GOES_HALF_SPAN_KM,
+    LightArchetypeId, LightPhase, LightPhaseMode, PeakCurvePoint, PeakMomentKind, PrecipKind,
+    SunsetQualityGrade, TroposphericCorridorSlab, WeatherReport, WeatherVisualState,
+    GOES_HALF_SPAN_KM,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -228,6 +229,8 @@ pub struct HudState {
     pub trail_crowd_filter: TrailCrowdFilter,
     pub hunt_phase: HuntPhase,
     pub hunt_scope: HuntScope,
+    /// Optional photographic light-archetype target filter for Regional Hunt (`None` = Any)
+    pub hunt_target_archetype: Option<LightArchetypeId>,
     pub field_report_outcome: &'static str,
     pub field_report_crowd: &'static str,
     pub field_card_status: Option<String>,
@@ -260,6 +263,7 @@ impl Default for HudState {
             trail_crowd_filter: TrailCrowdFilter::All,
             hunt_phase: HuntPhase::Sunset,
             hunt_scope: HuntScope::RadiusMiles(150),
+            hunt_target_archetype: None,
             field_report_outcome: "epic",
             field_report_crowd: "empty",
             field_card_status: None,
@@ -416,6 +420,8 @@ pub struct HudContext<'a> {
     pub offline_packs: &'a [OfflineRegionPackManifest],
     pub offline_pack_saving: bool,
     pub offline_pack_status: Option<&'a str>,
+    /// Cached 24-hour dominant photographic light-archetype strip `(hour, id, pct)` for timeline ribbon
+    pub hourly_archetypes: &'a [(usize, LightArchetypeId, u8)],
 }
 
 fn glass_frame() -> Frame {
@@ -1515,6 +1521,25 @@ pub fn draw_hud(ctx: &egui::Context, hud: &mut HudState, hc: &mut HudContext<'_>
                         }
                     }
 
+                    // 24-Hour Photographic Light-Type Color Ribbon along top edge of scrubber track
+                    if !hc.hourly_archetypes.is_empty() {
+                        let ribbon_h = 3.5;
+                        for &(hr, arch_id, _pct) in hc.hourly_archetypes {
+                            let x0 = x_of(hr as f32);
+                            let x1 = x_of((hr + 1).min(24) as f32);
+                            let [r, g, b] = arch_id.rgb_accent();
+                            let seg = Rect::from_min_max(
+                                Pos2::new(x0, track_rect.top()),
+                                Pos2::new(x1, track_rect.top() + ribbon_h),
+                            );
+                            p.rect_filled(
+                                seg,
+                                CornerRadius::ZERO,
+                                Color32::from_rgba_unmultiplied(r, g, b, 225),
+                            );
+                        }
+                    }
+
                     // Subtle 6a / 12p / 6p scale reference ticks & faint labels inside track
                     for (tick_h, lbl) in [(6.0, "6a"), (12.0, "12p"), (18.0, "6p")] {
                         let tx = x_of(tick_h);
@@ -1688,12 +1713,61 @@ pub fn draw_hud(ctx: &egui::Context, hud: &mut HudState, hc: &mut HudContext<'_>
                         (SurfaceStyle::Photoreal, "Sat"),
                         (SurfaceStyle::Topo, "Topo"),
                         (SurfaceStyle::Relief, "Relief"),
+                        (SurfaceStyle::LightMap, "Light"),
                     ] {
-                        if pill_button(ui, lbl, *hc.surface_style == st).clicked() {
+                        let resp = pill_button(ui, lbl, *hc.surface_style == st);
+                        let resp = if st == SurfaceStyle::LightMap {
+                            resp.on_hover_text(
+                                "3D Photographic Light Quality Map: Gold=Raking · Rose=Alpenglow · Cyan=Mist · Slate=Softbox · Indigo=Ridge Shadow",
+                            )
+                        } else {
+                            resp
+                        };
+                        if resp.clicked() {
                             *hc.surface_style = st;
                         }
                     }
                 });
+
+                if *hc.surface_style == SurfaceStyle::LightMap {
+                    ui.add_space(2.0);
+                    Frame::NONE
+                        .fill(Color32::from_rgba_unmultiplied(15, 23, 42, 205))
+                        .stroke(Stroke::new(
+                            0.7,
+                            Color32::from_rgba_unmultiplied(245, 158, 11, 95),
+                        ))
+                        .corner_radius(CornerRadius::same(6))
+                        .inner_margin(Margin::symmetric(6, 3))
+                        .show(ui, |ui| {
+                            ui.horizontal_wrapped(|ui| {
+                                ui.spacing_mut().item_spacing = Vec2::new(6.0, 2.0);
+                                for (col, lbl) in [
+                                    (Color32::from_rgb(251, 191, 36), "Raking Gold"),
+                                    (Color32::from_rgb(251, 113, 133), "Alpenglow"),
+                                    (Color32::from_rgb(56, 189, 248), "Mist/Breakout"),
+                                    (Color32::from_rgb(148, 163, 184), "Softbox"),
+                                    (Color32::from_rgb(99, 102, 241), "Ridge Shadow"),
+                                    (Color32::from_rgb(186, 230, 253), "Harsh Sun"),
+                                ] {
+                                    ui.horizontal(|ui| {
+                                        ui.spacing_mut().item_spacing.x = 3.0;
+                                        let (dot_r, _) = ui.allocate_exact_size(
+                                            Vec2::new(7.0, 7.0),
+                                            egui::Sense::hover(),
+                                        );
+                                        ui.painter()
+                                            .circle_filled(dot_r.center(), 3.3, col);
+                                        ui.label(
+                                            egui::RichText::new(lbl)
+                                                .size(8.8)
+                                                .color(Color32::from_rgb(226, 232, 240)),
+                                        );
+                                    });
+                                }
+                            });
+                        });
+                }
 
                 ui.separator();
 
@@ -4521,6 +4595,113 @@ fn draw_brief_tab(
                         });
                     }
 
+                    // Photographic Light Archetype Card (Dominant regime + Top-3 breakdown + Field Guide)
+                    if let Some(ref arch) = v.light_archetypes {
+                        let [ar, ag, ab] = arch.dominant.rgb_accent();
+                        let dom_col = Color32::from_rgb(ar, ag, ab);
+                        let fg = arch.dominant.field_guide();
+                        ui.add_space(3.5);
+                        Frame::NONE
+                            .fill(Color32::from_rgba_unmultiplied(15, 23, 42, 185))
+                            .stroke(Stroke::new(0.8, dom_col.gamma_multiply(0.75)))
+                            .corner_radius(CornerRadius::same(6))
+                            .inner_margin(Margin::symmetric(6, 4))
+                            .show(ui, |ui| {
+                                ui.horizontal(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 5.0;
+                                    Frame::NONE
+                                        .fill(Color32::from_rgba_unmultiplied(ar, ag, ab, 40))
+                                        .stroke(Stroke::new(0.7, dom_col))
+                                        .corner_radius(CornerRadius::same(4))
+                                        .inner_margin(Margin::symmetric(5, 1))
+                                        .show(ui, |ui| {
+                                            ui.label(
+                                                egui::RichText::new(format!(
+                                                    "{} {}%",
+                                                    arch.dominant.label(),
+                                                    arch.dominant_prob_pct
+                                                ))
+                                                .strong()
+                                                .size(9.3)
+                                                .color(dom_col),
+                                            );
+                                        });
+                                    ui.label(
+                                        egui::RichText::new(arch.dominant.subtitle())
+                                            .size(8.9)
+                                            .color(Color32::from_rgb(203, 213, 225)),
+                                    );
+                                });
+                                // Top-3 stacked probability bar
+                                let top3 = arch.top_n(3);
+                                let total_w = ui.available_width().clamp(180.0, 330.0);
+                                let (bar_r, _) = ui.allocate_exact_size(
+                                    Vec2::new(total_w, 5.0),
+                                    egui::Sense::hover(),
+                                );
+                                let p = ui.painter_at(bar_r);
+                                p.rect_filled(
+                                    bar_r,
+                                    CornerRadius::same(2),
+                                    Color32::from_rgba_unmultiplied(30, 41, 59, 200),
+                                );
+                                let mut cursor_x = bar_r.left();
+                                for entry in top3 {
+                                    if entry.prob_pct == 0 {
+                                        continue;
+                                    }
+                                    let seg_w =
+                                        (entry.prob_pct as f32 / 100.0) * bar_r.width();
+                                    let [r, g, b] = entry.id.rgb_accent();
+                                    let seg_r = Rect::from_min_max(
+                                        Pos2::new(cursor_x, bar_r.top()),
+                                        Pos2::new((cursor_x + seg_w).min(bar_r.right()), bar_r.bottom()),
+                                    );
+                                    p.rect_filled(
+                                        seg_r,
+                                        CornerRadius::same(2),
+                                        Color32::from_rgb(r, g, b),
+                                    );
+                                    cursor_x += seg_w;
+                                }
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.spacing_mut().item_spacing = Vec2::new(6.0, 1.0);
+                                    for entry in top3 {
+                                        if entry.prob_pct < 5 {
+                                            continue;
+                                        }
+                                        let [r, g, b] = entry.id.rgb_accent();
+                                        ui.label(
+                                            egui::RichText::new(format!(
+                                                "{} {}%",
+                                                entry.id.short_label(),
+                                                entry.prob_pct
+                                            ))
+                                            .size(8.4)
+                                            .color(Color32::from_rgb(r, g, b)),
+                                        );
+                                    }
+                                    ui.label(
+                                        egui::RichText::new(format!(
+                                            "· {} · {}",
+                                            fg.shadow_edge, fg.contrast
+                                        ))
+                                        .size(8.3)
+                                        .color(Color32::from_rgb(148, 163, 184)),
+                                    );
+                                });
+                                ui.label(
+                                    egui::RichText::new(&arch.field_tip)
+                                        .size(8.6)
+                                        .color(if arch.in_terrain_shadow {
+                                            Color32::from_rgb(165, 180, 252)
+                                        } else {
+                                            Color32::from_rgb(226, 232, 240)
+                                        }),
+                                );
+                            });
+                    }
+
                     // Continuous Multi-Model Probabilistic Distribution (`p10 — p50* — p90`)
                     let pf = &v.probabilistic;
                     ui.add_space(3.0);
@@ -5179,6 +5360,27 @@ fn draw_brief_tab(
                                                 .size(10.5)
                                                 .color(sc_col),
                                         );
+                                        if let Some(dom_arch) = w.dominant_archetype {
+                                            let [ar, ag, ab] = dom_arch.rgb_accent();
+                                            let a_col = Color32::from_rgb(ar, ag, ab);
+                                            Frame::NONE
+                                                .fill(Color32::from_rgba_unmultiplied(ar, ag, ab, 28))
+                                                .stroke(Stroke::new(0.6, a_col.gamma_multiply(0.65)))
+                                                .corner_radius(CornerRadius::same(4))
+                                                .inner_margin(Margin::symmetric(4, 1))
+                                                .show(ui, |ui| {
+                                                    ui.label(
+                                                        egui::RichText::new(format!(
+                                                            "{} {}%",
+                                                            dom_arch.short_label(),
+                                                            w.dominant_archetype_pct
+                                                        ))
+                                                        .strong()
+                                                        .size(8.6)
+                                                        .color(a_col),
+                                                    );
+                                                });
+                                        }
                                         ui.label(
                                             egui::RichText::new(&w.phenomenon)
                                                 .size(9.8)
@@ -6623,6 +6825,38 @@ fn draw_hunt_tab(
         }
     });
 
+    ui.add_space(3.0);
+    // Target Light Archetype Filter (`Any | Gold | Storm | Softbox | Mist | Scrim`)
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = Vec2::new(3.5, 2.5);
+        ui.label(
+            egui::RichText::new("Light:")
+                .size(9.4)
+                .color(Color32::from_rgb(148, 163, 184)),
+        );
+        for (arch_opt, lbl) in [
+            (None, "Any"),
+            (Some(LightArchetypeId::FilteredGold), "Gold"),
+            (Some(LightArchetypeId::ClearingStorm), "Storm"),
+            (Some(LightArchetypeId::GiantSoftbox), "Softbox"),
+            (Some(LightArchetypeId::AtmosphericDiffusion), "Mist"),
+            (Some(LightArchetypeId::HighThinVeil), "Scrim"),
+        ] {
+            let active = hud.hunt_target_archetype == arch_opt;
+            if pill_button(ui, lbl, active)
+                .on_hover_text(
+                    arch_opt
+                        .map(|a| format!("Rank destinations for {} ({})", a.label(), a.subtitle()))
+                        .unwrap_or_else(|| "Rank destinations by overall golden-hour score".into()),
+                )
+                .clicked()
+            {
+                hud.hunt_target_archetype = arch_opt;
+                actions.run_hunt = true;
+            }
+        }
+    });
+
     ui.add_space(4.0);
     if let Some(err) = hc.hunt_error {
         ui.horizontal(|ui| {
@@ -6647,11 +6881,16 @@ fn draw_hunt_tab(
                         .contains_round_trip(s.signature_hike_rt_mi)
             })
             .collect();
+        let arch_hdr = rep
+            .target_archetype
+            .map(|a| format!(" · Hunting {}", a.label()))
+            .unwrap_or_default();
         ui.label(
             egui::RichText::new(format!(
-                "{} · {} ({} · {} matches · {} ms)",
+                "{} · {}{} ({} · {} matches · {} ms)",
                 rep.scope_label,
                 rep.phase.label(),
+                arch_hdr,
                 rep.date_str,
                 matched.len(),
                 rep.fetch_ms
@@ -6731,12 +6970,43 @@ fn draw_hunt_tab(
                                 .size(10.3)
                                 .color(score_col),
                             );
-                            if spot.corridor_gate_open_pct > 0.0
+                            if spot.dominant_archetype.is_some()
+                                || spot.corridor_gate_open_pct > 0.0
                                 || spot.aod_550 >= 0.22
                                 || spot.active_alert.is_some()
                             {
                                 ui.horizontal_wrapped(|ui| {
                                     ui.spacing_mut().item_spacing = Vec2::new(5.0, 2.0);
+                                    if let Some(badge_arch) = rep
+                                        .target_archetype
+                                        .or(spot.dominant_archetype)
+                                    {
+                                        let badge_pct = spot
+                                            .archetype_scores
+                                            .iter()
+                                            .find(|(id, _)| *id == badge_arch)
+                                            .map(|(_, p)| *p)
+                                            .unwrap_or(spot.dominant_archetype_pct);
+                                        let [ar, ag, ab] = badge_arch.rgb_accent();
+                                        let a_col = Color32::from_rgb(ar, ag, ab);
+                                        Frame::NONE
+                                            .fill(Color32::from_rgba_unmultiplied(ar, ag, ab, 34))
+                                            .stroke(Stroke::new(0.6, a_col.gamma_multiply(0.7)))
+                                            .corner_radius(CornerRadius::same(4))
+                                            .inner_margin(Margin::symmetric(5, 1))
+                                            .show(ui, |ui| {
+                                                ui.label(
+                                                    egui::RichText::new(format!(
+                                                        "{} {}%",
+                                                        badge_arch.label(),
+                                                        badge_pct
+                                                    ))
+                                                    .strong()
+                                                    .size(8.8)
+                                                    .color(a_col),
+                                                );
+                                            });
+                                    }
                                     if spot.corridor_gate_open_pct > 0.0 {
                                         let g_col = if spot.corridor_gate_open_pct >= 62.0 {
                                             Color32::from_rgb(52, 211, 153)

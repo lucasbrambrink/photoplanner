@@ -106,6 +106,18 @@ pub fn fetch_hunt_from_api(
     date_str: &str,
     phase: HuntPhase,
 ) -> Result<RegionalHuntReport> {
+    fetch_hunt_from_api_for_archetype(base_url, lat, lon, scope, date_str, phase, None)
+}
+
+pub fn fetch_hunt_from_api_for_archetype(
+    base_url: &str,
+    lat: f64,
+    lon: f64,
+    scope: HuntScope,
+    date_str: &str,
+    phase: HuntPhase,
+    target_archetype: Option<crate::archetypes::LightArchetypeId>,
+) -> Result<RegionalHuntReport> {
     let scope_q = match scope {
         HuntScope::RadiusMiles(mi) => format!("radius:{}", mi),
         HuntScope::Region(r) => format!("region:{}", r.code()),
@@ -114,7 +126,7 @@ pub fn fetch_hunt_from_api(
         HuntPhase::Sunrise => "sunrise",
         HuntPhase::Sunset => "sunset",
     };
-    let url = format!(
+    let mut url = format!(
         "{}/v1/hunt?lat={:.5}&lon={:.5}&scope={}&date={}&phase={}",
         base_url.trim_end_matches('/'),
         lat,
@@ -123,6 +135,10 @@ pub fn fetch_hunt_from_api(
         url_enc(date_str),
         phase_q
     );
+    if let Some(arch) = target_archetype {
+        url.push_str("&archetype=");
+        url.push_str(arch.code());
+    }
     let resp = get_with_retry(&url)?;
     let bytes = cache::read_bounded(resp.into_reader(), 4 * 1024 * 1024)?;
     let report: RegionalHuntReport = serde_json::from_slice(&bytes)

@@ -111,6 +111,46 @@ pub const RAOB_STATIONS: &[RaobStation] = &[
     RaobStation { id: "PABR", spc_id: "PABR", wmo_id: "70026", name: "Utqiagvik, AK", lat: 71.29, lon: -156.78, elev_m: 12.0, is_coastal: true },
     RaobStation { id: "PHLI", spc_id: "PHLI", wmo_id: "91165", name: "Lihue, HI", lat: 21.98, lon: -159.35, elev_m: 36.0, is_coastal: true },
     RaobStation { id: "PHTO", spc_id: "PHTO", wmo_id: "91285", name: "Hilo, HI", lat: 19.72, lon: -155.07, elev_m: 11.0, is_coastal: true },
+    // East & Southern Africa (Safari / Rift Valley / Namib / Cape)
+    RaobStation { id: "HKNC", spc_id: "", wmo_id: "63741", name: "Nairobi Dagoretti, Kenya", lat: -1.30, lon: 36.75, elev_m: 1798.0, is_coastal: false },
+    RaobStation { id: "HTDA", spc_id: "", wmo_id: "63894", name: "Dar es Salaam, Tanzania", lat: -6.87, lon: 39.20, elev_m: 55.0, is_coastal: true },
+    RaobStation { id: "HAAB", spc_id: "", wmo_id: "63450", name: "Addis Ababa Bole, Ethiopia", lat: 8.98, lon: 38.80, elev_m: 2354.0, is_coastal: false },
+    RaobStation { id: "FAUP", spc_id: "", wmo_id: "68424", name: "Upington, South Africa", lat: -28.40, lon: 21.26, elev_m: 848.0, is_coastal: false },
+    RaobStation { id: "FAOR", spc_id: "", wmo_id: "68263", name: "Irene / Pretoria, South Africa", lat: -25.91, lon: 28.21, elev_m: 1524.0, is_coastal: false },
+    RaobStation { id: "FACT", spc_id: "", wmo_id: "68816", name: "Cape Town, South Africa", lat: -33.97, lon: 18.60, elev_m: 46.0, is_coastal: true },
+    RaobStation { id: "FYWH", spc_id: "", wmo_id: "68110", name: "Windhoek, Namibia", lat: -22.57, lon: 17.10, elev_m: 1719.0, is_coastal: false },
+    RaobStation { id: "FBSK", spc_id: "", wmo_id: "68032", name: "Maun / Okavango, Botswana", lat: -19.98, lon: 23.42, elev_m: 945.0, is_coastal: false },
+    // Europe / Alps / Nordics / Iceland / UK
+    RaobStation { id: "LIPI", spc_id: "", wmo_id: "16044", name: "Udine Rivolto (Dolomites), Italy", lat: 45.98, lon: 13.05, elev_m: 53.0, is_coastal: false },
+    RaobStation { id: "LIML", spc_id: "", wmo_id: "16080", name: "Milan Linate, Italy", lat: 45.43, lon: 9.28, elev_m: 103.0, is_coastal: false },
+    RaobStation { id: "EDDM", spc_id: "", wmo_id: "10868", name: "Munich Oberschleissheim, Germany", lat: 48.25, lon: 11.55, elev_m: 489.0, is_coastal: false },
+    RaobStation { id: "LOWW", spc_id: "", wmo_id: "11035", name: "Wien Hohe Warte, Austria", lat: 48.25, lon: 16.36, elev_m: 200.0, is_coastal: false },
+    RaobStation { id: "LSMP", spc_id: "", wmo_id: "06610", name: "Payerne (Swiss Alps), Switzerland", lat: 46.82, lon: 6.95, elev_m: 491.0, is_coastal: false },
+    RaobStation { id: "BIKF", spc_id: "", wmo_id: "04018", name: "Keflavik, Iceland", lat: 63.97, lon: -22.60, elev_m: 54.0, is_coastal: true },
+    RaobStation { id: "ENBO", spc_id: "", wmo_id: "01152", name: "Bodo (Lofoten), Norway", lat: 67.27, lon: 14.37, elev_m: 13.0, is_coastal: true },
+    RaobStation { id: "ENZV", spc_id: "", wmo_id: "01415", name: "Stavanger Sola, Norway", lat: 58.87, lon: 5.67, elev_m: 14.0, is_coastal: true },
+    RaobStation { id: "EGPB", spc_id: "", wmo_id: "03005", name: "Lerwick (Shetland), UK", lat: 60.13, lon: -1.18, elev_m: 84.0, is_coastal: true },
+    RaobStation { id: "EGQS", spc_id: "", wmo_id: "03238", name: "Albemarle (North UK), UK", lat: 55.02, lon: -1.88, elev_m: 146.0, is_coastal: false },
+    RaobStation { id: "EIDW", spc_id: "", wmo_id: "03953", name: "Valentia, Ireland", lat: 51.93, lon: -10.25, elev_m: 30.0, is_coastal: true },
+    RaobStation { id: "LEMD", spc_id: "", wmo_id: "08221", name: "Madrid Barajas, Spain", lat: 40.47, lon: -3.55, elev_m: 633.0, is_coastal: false },
+    RaobStation { id: "EFSO", spc_id: "", wmo_id: "02836", name: "Sodankyla (Lapland), Finland", lat: 67.37, lon: 26.63, elev_m: 179.0, is_coastal: false },
+    // Patagonia / Andes / South America
+    RaobStation { id: "SCCI", spc_id: "", wmo_id: "85934", name: "Punta Arenas (Patagonia), Chile", lat: -53.00, lon: -70.85, elev_m: 37.0, is_coastal: true },
+    RaobStation { id: "SAVC", spc_id: "", wmo_id: "87860", name: "Comodoro Rivadavia, Argentina", lat: -45.78, lon: -67.50, elev_m: 46.0, is_coastal: true },
+    RaobStation { id: "SAME", spc_id: "", wmo_id: "87418", name: "Mendoza Aero (Andes), Argentina", lat: -32.83, lon: -68.78, elev_m: 704.0, is_coastal: false },
+    RaobStation { id: "SCSN", spc_id: "", wmo_id: "85586", name: "Santo Domingo, Chile", lat: -33.65, lon: -71.61, elev_m: 75.0, is_coastal: true },
+    RaobStation { id: "SCTE", spc_id: "", wmo_id: "85799", name: "Puerto Montt, Chile", lat: -41.43, lon: -73.09, elev_m: 86.0, is_coastal: true },
+    RaobStation { id: "SCFA", spc_id: "", wmo_id: "85442", name: "Antofagasta (Atacama), Chile", lat: -23.43, lon: -70.44, elev_m: 135.0, is_coastal: true },
+    // New Zealand / Australia / Japan / Asia-Pacific
+    RaobStation { id: "NZNV", spc_id: "", wmo_id: "93844", name: "Invercargill (Fiordland), NZ", lat: -46.42, lon: 168.33, elev_m: 4.0, is_coastal: true },
+    RaobStation { id: "NZPP", spc_id: "", wmo_id: "93417", name: "Paraparaumu, NZ", lat: -40.90, lon: 174.98, elev_m: 12.0, is_coastal: true },
+    RaobStation { id: "NZWP", spc_id: "", wmo_id: "93112", name: "Whenuapai Auckland, NZ", lat: -36.78, lon: 174.63, elev_m: 27.0, is_coastal: true },
+    RaobStation { id: "YMHB", spc_id: "", wmo_id: "94975", name: "Hobart Airport (Tasmania), Australia", lat: -42.83, lon: 147.50, elev_m: 27.0, is_coastal: true },
+    RaobStation { id: "YMML", spc_id: "", wmo_id: "94866", name: "Melbourne Airport, Australia", lat: -37.67, lon: 144.83, elev_m: 132.0, is_coastal: true },
+    RaobStation { id: "YBAS", spc_id: "", wmo_id: "94326", name: "Alice Springs (Red Centre), Australia", lat: -23.80, lon: 133.89, elev_m: 547.0, is_coastal: false },
+    RaobStation { id: "RJCO", spc_id: "", wmo_id: "47412", name: "Sapporo (Hokkaido), Japan", lat: 43.06, lon: 141.33, elev_m: 26.0, is_coastal: true },
+    RaobStation { id: "RJTT", spc_id: "", wmo_id: "47646", name: "Tateno (Mt Fuji / Kanto), Japan", lat: 36.06, lon: 140.13, elev_m: 31.0, is_coastal: false },
+    RaobStation { id: "RJFF", spc_id: "", wmo_id: "47807", name: "Fukuoka (Kyushu), Japan", lat: 33.58, lon: 130.38, elev_m: 15.0, is_coastal: true },
 ];
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -417,51 +457,198 @@ pub fn fetch_nearest_raob(
     }
 
     let ts_iso = cycle_utc.format("%Y-%m-%dT%H:%M:%SZ").to_string();
-    let mut urls: Vec<String> = vec![format!(
-        "https://www.spc.noaa.gov/exper/soundings/{}_OBS/{}.txt",
-        cycle_utc.format("%y%m%d%H"),
-        st.spc_id
-    )];
-    // Also try 3-letter suffix for AK/HI if 4-letter fails on SPC
-    if st.spc_id.len() == 4 {
-        urls.push(format!(
-            "https://www.spc.noaa.gov/exper/soundings/{}_OBS/{}.txt",
-            cycle_utc.format("%y%m%d%H"),
-            &st.spc_id[1..]
+    let mut urls: Vec<(String, &'static str)> = Vec::new();
+    if !st.spc_id.is_empty() {
+        urls.push((
+            format!(
+                "https://www.spc.noaa.gov/exper/soundings/{}_OBS/{}.txt",
+                cycle_utc.format("%y%m%d%H"),
+                st.spc_id
+            ),
+            "spc",
         ));
+        // Also try 3-letter suffix for AK/HI if 4-letter fails on SPC
+        if st.spc_id.len() == 4 {
+            urls.push((
+                format!(
+                    "https://www.spc.noaa.gov/exper/soundings/{}_OBS/{}.txt",
+                    cycle_utc.format("%y%m%d%H"),
+                    &st.spc_id[1..]
+                ),
+                "spc",
+            ));
+        }
     }
-    if !cache::is_commercial_mode() {
-        urls.push(format!(
-            "https://mesonet.agron.iastate.edu/json/raob.py?station={}&ts={}",
-            st.id, ts_iso
+    // International WMO stations (or non-commercial fallback): query IEM & University of Wyoming
+    if st.spc_id.is_empty() || !cache::is_commercial_mode() {
+        if !st.wmo_id.is_empty() {
+            let ddhh = cycle_utc.format("%d%H");
+            urls.push((
+                format!(
+                    "https://weather.uwyo.edu/cgi-bin/sounding?TYPE=TEXT%3ALIST&YEAR={}&MONTH={}&FROM={}&TO={}&STNM={}",
+                    cycle_utc.format("%Y"),
+                    cycle_utc.format("%m"),
+                    ddhh,
+                    ddhh,
+                    st.wmo_id
+                ),
+                "uwyo",
+            ));
+        }
+        urls.push((
+            format!(
+                "https://mesonet.agron.iastate.edu/json/raob.py?station={}&ts={}",
+                st.id, ts_iso
+            ),
+            "iem",
         ));
     }
 
     let agent = cache::http_client();
-    for url in urls {
+    for (url, kind) in urls {
         let Ok(resp) = agent.get(&url).call() else {
             continue;
         };
         let Ok(bytes) = cache::read_bounded(resp.into_reader(), 1024 * 1024) else {
             continue;
         };
-        if url.ends_with(".txt") {
-            if let Ok(text) = std::str::from_utf8(&bytes) {
-                if let Some(sounding) =
-                    parse_spc_raob_txt(text, st, dist_km, cycle_utc, obs_ref_utc)
-                {
-                    cache::put_json(cache_dir, &cache_key, &sounding);
-                    return Some(sounding);
+        match kind {
+            "spc" => {
+                if let Ok(text) = std::str::from_utf8(&bytes) {
+                    if let Some(sounding) =
+                        parse_spc_raob_txt(text, st, dist_km, cycle_utc, obs_ref_utc)
+                    {
+                        cache::put_json(cache_dir, &cache_key, &sounding);
+                        return Some(sounding);
+                    }
                 }
             }
-        } else if let Ok(v) = serde_json::from_slice::<serde_json::Value>(&bytes) {
-            if let Some(sounding) = parse_raob_json(&v, st, dist_km, cycle_utc, obs_ref_utc) {
-                cache::put_json(cache_dir, &cache_key, &sounding);
-                return Some(sounding);
+            "uwyo" => {
+                if let Ok(text) = std::str::from_utf8(&bytes) {
+                    if let Some(sounding) =
+                        parse_uwyo_raob_txt(text, st, dist_km, cycle_utc, obs_ref_utc)
+                    {
+                        cache::put_json(cache_dir, &cache_key, &sounding);
+                        return Some(sounding);
+                    }
+                }
+            }
+            _ => {
+                if let Ok(v) = serde_json::from_slice::<serde_json::Value>(&bytes) {
+                    if let Some(sounding) =
+                        parse_raob_json(&v, st, dist_km, cycle_utc, obs_ref_utc)
+                    {
+                        cache::put_json(cache_dir, &cache_key, &sounding);
+                        return Some(sounding);
+                    }
+                }
             }
         }
     }
     None
+}
+
+/// Parses University of Wyoming `TEXT:LIST` global WMO upper-air soundings
+/// (`PRES HGHT TEMP DWPT RELH MIXR DRCT SKNT ...`).
+pub fn parse_uwyo_raob_txt(
+    text: &str,
+    st: RaobStation,
+    dist_km: f64,
+    valid_utc: DateTime<Utc>,
+    ref_utc: DateTime<Utc>,
+) -> Option<RaobSounding> {
+    let mut levels = Vec::new();
+    let mut in_table = false;
+    for line in text.lines() {
+        let t = line.trim();
+        if t.contains("PRES") && t.contains("HGHT") && t.contains("TEMP") {
+            in_table = true;
+            continue;
+        }
+        if !in_table {
+            continue;
+        }
+        if t.starts_with("</PRE>") || t.starts_with("Station information") {
+            break;
+        }
+        if t.is_empty() || t.starts_with("---") || t.starts_with("hPa") {
+            continue;
+        }
+        let cols: Vec<&str> = t.split_whitespace().collect();
+        if cols.len() < 4 {
+            continue;
+        }
+        let (Ok(p), Ok(z), Ok(tc)) = (
+            cols[0].parse::<f32>(),
+            cols[1].parse::<f32>(),
+            cols[2].parse::<f32>(),
+        ) else {
+            continue;
+        };
+        if !p.is_finite()
+            || !z.is_finite()
+            || !tc.is_finite()
+            || p <= 0.0
+            || p > 1100.0
+            || z < -500.0
+            || tc < -120.0
+            || tc > 70.0
+        {
+            continue;
+        }
+        let td: Option<f32> = cols
+            .get(3)
+            .and_then(|s| s.parse::<f32>().ok())
+            .filter(|&d| d.is_finite() && d > -120.0 && d <= tc + 0.5);
+        let dir: Option<f64> = cols
+            .get(6)
+            .and_then(|s| s.parse::<f64>().ok())
+            .filter(|&d| (0.0..=360.0).contains(&d));
+        let kts: Option<f64> = cols
+            .get(7)
+            .and_then(|s| s.parse::<f64>().ok())
+            .filter(|&k| (0.0..=300.0).contains(&k));
+        let (u, vw) = match (kts, dir) {
+            (Some(k), Some(d)) => {
+                let spd = k * 0.514444;
+                let rad = d.to_radians();
+                (Some((-spd * rad.sin()) as f32), Some((-spd * rad.cos()) as f32))
+            }
+            _ => (None, None),
+        };
+        levels.push(RaobLevel {
+            pressure_hpa: p,
+            alt_asl_m: z,
+            temp_c: tc,
+            dewpoint_c: td,
+            wind_east_ms: u,
+            wind_north_ms: vw,
+        });
+    }
+    if levels.len() < 4 {
+        return None;
+    }
+    levels.sort_by(|a, b| a.alt_asl_m.total_cmp(&b.alt_asl_m));
+    let (inv_base, inv_top, inv_dt, is_moist_cap) =
+        detect_inversion_from_levels_detailed(&levels, st.elev_m);
+    let age_h = ((ref_utc - valid_utc).num_minutes().max(0) as f32) / 60.0;
+    Some(RaobSounding {
+        station_id: st.id.to_string(),
+        station_name: st.name.to_string(),
+        distance_km: dist_km as f32,
+        station_elev_m: st.elev_m,
+        valid_utc: valid_utc.to_rfc3339(),
+        age_hours: age_h,
+        inversion_base_asl_m: inv_base,
+        inversion_top_asl_m: inv_top,
+        inversion_strength_k: inv_dt,
+        is_moist_capping_inversion: is_moist_cap,
+        steering_wind_850_ms: find_wind_near(&levels, 850.0),
+        steering_wind_700_ms: find_wind_near(&levels, 700.0),
+        steering_wind_500_ms: find_wind_near(&levels, 500.0),
+        steering_wind_300_ms: find_wind_near(&levels, 300.0),
+        levels,
+    })
 }
 
 /// Parses NOAA SPC public-domain `%RAW%` upper-air sounding text (`PRES, HGHT, TEMP, DWPT, WDIR, WSPD`),
@@ -600,5 +787,50 @@ mod tests {
         assert!(parsed.levels[2].dewpoint_c.is_none(), "missing -9999 dewpoint must stay None");
         assert_eq!(parsed.inversion_base_asl_m, Some(480.0));
         assert!(parsed.steering_wind_700_ms.is_some());
+    }
+
+    #[test]
+    fn test_global_raob_station_selection_and_uwyo_parse() {
+        // Masai Mara -> Nairobi Dagoretti (HKNC, WMO 63741)
+        let (mara_st, mara_dist) =
+            select_best_raob_station(-1.4931, 35.1439, false, 450.0).expect("Nairobi RAOB");
+        assert_eq!(mara_st.wmo_id, "63741");
+        assert!(mara_st.spc_id.is_empty());
+        assert!(mara_dist < 220.0);
+
+        // Seceda / Dolomites -> Udine Rivolto (LIPI, WMO 16044)
+        let (dolo_st, _) =
+            select_best_raob_station(46.6003, 11.7244, false, 450.0).expect("Udine RAOB");
+        assert_eq!(dolo_st.wmo_id, "16044");
+
+        // Torres del Paine -> Punta Arenas (SCCI, WMO 85934)
+        let (tdp_st, _) =
+            select_best_raob_station(-50.9423, -73.4068, false, 450.0).expect("Punta Arenas RAOB");
+        assert_eq!(tdp_st.wmo_id, "85934");
+
+        // Kirkjufell Iceland -> Keflavik (BIKF, WMO 04018)
+        let (ice_st, _) =
+            select_best_raob_station(64.9245, -23.3122, true, 450.0).expect("Keflavik RAOB");
+        assert_eq!(ice_st.wmo_id, "04018");
+
+        // UWyo TEXT:LIST parse test
+        let uwyo = "\
+<PRE>
+-----------------------------------------------------------------------------
+   PRES   HGHT   TEMP   DWPT   RELH   MIXR   DRCT   SKNT   THTA   THTE   THTV
+    hPa     m      C      C      %    g/kg    deg   knot     K      K      K
+-----------------------------------------------------------------------------
+  824.0   1798   18.4   12.4     68   10.9     95      8  308.4  341.0  310.4
+  750.0   2580   13.0    9.5     79    9.9    105     12  311.2  341.4  313.1
+  700.0   3155    9.8    1.8     57    6.2    110     16  314.0  333.2  315.1
+  500.0   5860   -5.7  -18.7     35    1.8    260     24  326.5  332.6  326.9
+</PRE>
+";
+        let t = Utc.with_ymd_and_hms(2026, 6, 15, 14, 0, 0).unwrap();
+        let cyc = latest_available_raob_cycle(t);
+        let parsed = parse_uwyo_raob_txt(uwyo, mara_st, mara_dist, cyc, t).expect("UWyo parse");
+        assert_eq!(parsed.levels.len(), 4);
+        assert!(parsed.steering_wind_700_ms.is_some());
+        assert!(parsed.steering_wind_500_ms.is_some());
     }
 }

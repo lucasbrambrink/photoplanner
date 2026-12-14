@@ -10,6 +10,7 @@
 
 pub mod air_quality;
 pub mod api_client;
+pub mod archetypes;
 pub mod cache;
 pub mod calendar;
 pub mod calibration;
@@ -49,6 +50,11 @@ use std::time::Instant;
 pub use air_quality::{
     fetch_air_quality, fetch_air_quality_for_target_utc, AirQualityBundle, HourlyAirQuality,
     SmokeRegime,
+};
+pub use archetypes::{
+    compute_light_archetypes, parse_archetype_code, terrain_disk_visibility_from_horizon,
+    ArchetypeProbability, FieldGuideRef, LightArchetypeId, LightArchetypeInputs,
+    LightArchetypeProfile, ARCHETYPE_ORDER,
 };
 pub use calibration::{
     calibrate_inversion_clearance_pct, calibrate_transmittance, is_coastal_marine_zone,
@@ -170,7 +176,22 @@ pub struct WeatherReport {
     /// License-compliant data-source attribution strings (NOAA, ECMWF CC-BY-4.0, MET Norway, etc.)
     #[serde(default)]
     pub source_attributions: Vec<String>,
+    /// Optional 360-degree 3D DEM terrain horizon elevation ring (`deg` per 1° azimuth `0..360°`)
+    #[serde(default)]
+    pub terrain_horizon_ring_deg: Vec<f32>,
     pub verdict: ActionableVerdict,
+}
+
+/// Linearly samples a 360-bin (`1°` azimuth) terrain horizon elevation ring (`deg`).
+pub fn sample_horizon_ring(ring: &[f32], azimuth_deg: f64) -> Option<f32> {
+    if ring.len() < 360 {
+        return None;
+    }
+    let az = azimuth_deg.rem_euclid(360.0);
+    let i0 = (az.floor() as usize) % 360;
+    let i1 = (i0 + 1) % 360;
+    let frac = (az - az.floor()) as f32;
+    Some(ring[i0] * (1.0 - frac) + ring[i1] * frac)
 }
 
 /// Computes lead hours between the forecast valid timestamp and the actual METAR observation time
@@ -315,6 +336,12 @@ impl WeatherReport {
             (None, None, None, None, None)
         };
 
+        let terrain_horizon_el_deg =
+            sample_horizon_ring(&self.terrain_horizon_ring_deg, sp.azimuth_deg);
+        let terrain_disk_fraction = terrain_horizon_el_deg.map(|hor_el| {
+            terrain_disk_visibility_from_horizon(sp.apparent_elevation_deg as f32, hor_el)
+        });
+
         let extras = SynthesisExtras {
             goes: advected_goes.as_ref(),
             metar: self.metar.as_ref(),
@@ -336,6 +363,8 @@ impl WeatherReport {
                 .raob
                 .as_ref()
                 .is_some_and(|r| r.is_moist_capping_inversion),
+            terrain_horizon_el_deg,
+            terrain_disk_fraction,
         };
 
         let v = synthesize_verdict_full(
@@ -360,6 +389,53 @@ impl WeatherReport {
             &extras,
         );
         (pt, v)
+    }
+
+    /// Attaches a 360-degree 3D DEM terrain horizon elevation ring (`deg` per 1° azimuth) to this
+    /// report, immediately re-evaluating `self.verdict` and enriching `self.seven_day_light_windows`
+    /// with each day's exact solar-azimuth terrain horizon elevation!
+    pub fn attach_terrain_horizon_ring(&mut self, ring_360: Vec<f32>) {
+        if ring_360.len() < 360 {
+            return;
+        }
+        self.terrain_horizon_ring_deg = ring_360;
+        let (_, updated_verdict) = self.verdict_for_hour(self.local_hour);
+        self.verdict = updated_verdict;
+
+        let lat = self.lat;
+        let lon = self.lon;
+        let utc_off = self.utc_offset_seconds as i64;
+        let elev_m = self.target_elev_m as f32;
+        for w in &mut self.seven_day_light_windows {
+            if let Ok(naive) = NaiveDate::parse_from_str(&w.date_str, "%Y-%m-%d") {
+                if let Some(ndt) = naive.and_hms_opt(0, 0, 0) {
+                    let dt = Utc.from_utc_datetime(&ndt)
+                        + chrono::Duration::seconds(
+                            (w.peak_hour_local as f64 * 3600.0).round() as i64 - utc_off,
+                        );
+                    let sp = solar_position(lat, lon, dt);
+                    if let Some(hor_el) =
+                        sample_horizon_ring(&self.terrain_horizon_ring_deg, sp.azimuth_deg)
+                    {
+                        w.apply_terrain_horizon_el(hor_el, elev_m);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Computes a lightweight 24-hour (`0..23`) dominant photographic light-archetype strip
+    /// `(local_hour, dominant_archetype, dominant_prob_pct)` for timeline color ribbons.
+    pub fn hourly_archetype_strip(&self, use_satellite: bool) -> Vec<(usize, LightArchetypeId, u8)> {
+        let n = self.hourly.len().clamp(1, 24);
+        let mut strip = Vec::with_capacity(n);
+        for hr in 0..n {
+            let (_, v) = self.verdict_for_hour_with_sat(hr, use_satellite);
+            if let Some(ref prof) = v.light_archetypes {
+                strip.push((hr, prof.dominant, prof.dominant_prob_pct));
+            }
+        }
+        strip
     }
 
     /// Returns the real 8-level tropospheric isobaric sounding (`925..250 hPa`) for `local_hour`.
@@ -1492,6 +1568,7 @@ impl WeatherEngine {
             is_moist_capping_inversion: raob_res
                 .as_ref()
                 .is_some_and(|r| r.is_moist_capping_inversion),
+            ..Default::default()
         };
 
         let verdict = synthesize_verdict_full(
@@ -1557,6 +1634,7 @@ impl WeatherEngine {
             raob: raob_res,
             consensus_diagnostics,
             source_attributions,
+            terrain_horizon_ring_deg: Vec::new(),
             verdict,
         })
     }
@@ -1700,6 +1778,11 @@ impl WeatherEngine {
             report.target_elev_m,
             is_coastal,
         );
+        let terrain_horizon_el_deg =
+            sample_horizon_ring(&report.terrain_horizon_ring_deg, report.sun_azimuth_deg);
+        let terrain_disk_fraction = terrain_horizon_el_deg.map(|hor_el| {
+            terrain_disk_visibility_from_horizon(report.sun_elevation_deg as f32, hor_el)
+        });
         let extras = SynthesisExtras {
             goes: report.goes_nowcast.as_ref(),
             metar: report.metar.as_ref(),
@@ -1721,6 +1804,8 @@ impl WeatherEngine {
                 .raob
                 .as_ref()
                 .is_some_and(|r| r.is_moist_capping_inversion),
+            terrain_horizon_el_deg,
+            terrain_disk_fraction,
         };
         report.verdict = synthesize_verdict_full(
             &report.surface,
@@ -2295,6 +2380,7 @@ mod tests {
             raob: None,
             consensus_diagnostics: None,
             source_attributions: Vec::new(),
+            terrain_horizon_ring_deg: Vec::new(),
             verdict,
         };
 
@@ -2303,6 +2389,10 @@ mod tests {
         assert_eq!(
             v_center.light_quality_score, report.verdict.light_quality_score,
             "verdict_for_hour(local_hour) must match report.verdict exactly!"
+        );
+        assert!(
+            v_center.light_archetypes.is_some(),
+            "ActionableVerdict must populate light_archetypes"
         );
 
         let (_, v_blocked) = report.verdict_for_hour_with_sat(8, false);
@@ -2326,6 +2416,24 @@ mod tests {
             v_smoke.visual_state.aod_550
         );
         assert!(v_smoke.light_quality_score + 15 < v_open.light_quality_score);
+
+        // Attach a steep 22 deg western mountain wall and confirm 24h scrub reacts dynamically!
+        let mut coupled = report.clone();
+        let mut ring = vec![0.0_f32; 360];
+        for az in 200..280 {
+            ring[az] = 22.0;
+        }
+        coupled.attach_terrain_horizon_ring(ring);
+        let (_, v_shadowed) = coupled.verdict_for_hour_with_sat(16, false);
+        assert!(
+            v_shadowed
+                .why_score
+                .primary_driver
+                .contains("local ridge shadow"),
+            "Expected local ridge shadow in primary_driver, got '{}'",
+            v_shadowed.why_score.primary_driver
+        );
+        assert_eq!(coupled.hourly_archetype_strip(false).len(), 24);
     }
 
     #[test]
