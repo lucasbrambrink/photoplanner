@@ -833,6 +833,21 @@
       "use_physics_fallback": true,
       "oof_brier_physics_prior": 0.0556,
       "skill_gate_note": "Shrunk to unbiased Gaussian physics prior (n_unique_events=1 < 15 or single class)."
+    },
+    "archetype_calibration": {
+      "temperature": 0.9,
+      "class_multipliers": [
+        0.95,
+        0.9,
+        1.25,
+        0.9,
+        0.8,
+        1.0,
+        0.8
+      ],
+      "fit_samples": 120,
+      "oos_brier_before": 0.77287,
+      "oos_brier_after": 0.73418
     }
   },
   "elapsed_seconds": 0.4

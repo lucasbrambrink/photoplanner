@@ -2826,6 +2826,7 @@ mod tests {
             consensus_diagnostics: None,
             source_attributions: Vec::new(),
             terrain_horizon_ring_deg: Vec::new(),
+            orographic_adjustment: None,
             verdict,
         };
 

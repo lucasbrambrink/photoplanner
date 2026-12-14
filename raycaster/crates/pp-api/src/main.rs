@@ -1787,6 +1787,7 @@ mod tests {
             consensus_diagnostics: None,
             source_attributions: vec!["NOAA GFS (Public Domain)".into()],
             terrain_horizon_ring_deg: vec![4.5; 360],
+            orographic_adjustment: None,
             verdict,
         };
         let compact = make_compact_report(&rep);

@@ -784,11 +784,27 @@ pub fn fetch_open_meteo_corridor_at_elev(
         key_q
     );
 
-    // Parallel 4-model ORTHOGONAL ensemble query (ECMWF IFS, NOAA GFS, DWD ICON, ECCC GEM) —
-    // drops `best_match` to avoid double-counting GFS/IFS/ICON in ensemble spread!
+    // Parallel ORTHOGONAL ensemble query (ECMWF IFS, NOAA GFS, DWD ICON, ECCC GEM) +
+    // automatic regional kilometer-scale convective models (ICON-D2 2.2km Alps/EU, AROME 1.3km France/Alps, JMA MSM 5km Japan)!
+    let mut spread_models = vec!["ecmwf_ifs025", "gfs_seamless", "icon_seamless", "gem_seamless"];
+    if (43.0..=56.0).contains(&lat) && (-4.0..=20.0).contains(&lon) {
+        spread_models.push("icon_d2");
+    }
+    if (41.0..=51.5).contains(&lat) && (-5.5..=11.5).contains(&lon) {
+        spread_models.push("meteofrance_arome_france_hd");
+    }
+    if (24.0..=46.5).contains(&lat) && (122.0..=149.0).contains(&lon) {
+        spread_models.push("jma_msm");
+    }
     let spread_url = format!(
-        "{}?latitude={:.4}&longitude={:.4}&hourly=cloud_cover,cloud_cover_low,cloud_cover_mid,cloud_cover_high,precipitation&models=ecmwf_ifs025,gfs_seamless,icon_seamless,gem_seamless&start_date={}&end_date={}&timezone=auto{}",
-        base, lat, lon, date_str, date_str, key_q
+        "{}?latitude={:.4}&longitude={:.4}&hourly=cloud_cover,cloud_cover_low,cloud_cover_mid,cloud_cover_high,precipitation&models={}&start_date={}&end_date={}&timezone=auto{}",
+        base,
+        lat,
+        lon,
+        spread_models.join(","),
+        date_str,
+        date_str,
+        key_q
     );
 
     // Parallel 7-day 3-point batched daily + 168h sunrise/sunset 70 km horizon light-gate query!
@@ -1110,6 +1126,9 @@ pub fn fetch_open_meteo_corridor_at_elev(
                 ("gfs_seamless", "NOAA GFS"),
                 ("icon_seamless", "DWD ICON"),
                 ("gem_seamless", "ECCC GEM"),
+                ("icon_d2", "DWD ICON-D2 2.2km"),
+                ("meteofrance_arome_france_hd", "Météo-France AROME 1.3km"),
+                ("jma_msm", "JMA MSM 5km"),
             ] {
                 let ck = format!("cloud_cover_{}", suffix);
                 let lk = format!("cloud_cover_low_{}", suffix);

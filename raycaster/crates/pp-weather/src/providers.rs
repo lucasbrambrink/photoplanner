@@ -31,6 +31,9 @@ pub enum ModelFamily {
     EcccHrdps,
     EcccGemGlobal,
     DwdIcon,
+    DwdIconD2,
+    MeteoFranceArome,
+    JmaMsm,
     MetNorway,
     OpenMeteoCommercial,
 }
@@ -48,6 +51,9 @@ impl ModelFamily {
             Self::EcccHrdps => "ECCC HRDPS 2.5km",
             Self::EcccGemGlobal => "ECCC GEM Global",
             Self::DwdIcon => "DWD ICON",
+            Self::DwdIconD2 => "DWD ICON-D2 2.2km",
+            Self::MeteoFranceArome => "Météo-France AROME 1.3km",
+            Self::JmaMsm => "JMA MSM 5km",
             Self::MetNorway => "MET Norway",
             Self::OpenMeteoCommercial => "Open-Meteo",
         }
@@ -63,7 +69,9 @@ impl ModelFamily {
             Self::NoaaGfs | Self::NoaaGefs => "ncep_gfs",
             Self::EcmwfIfs | Self::EcmwfAifs => "ecmwf_ifs",
             Self::EcccHrdps | Self::EcccGemGlobal => "eccc_gem",
-            Self::DwdIcon => "dwd_icon",
+            Self::DwdIcon | Self::DwdIconD2 => "dwd_icon",
+            Self::MeteoFranceArome => "meteofrance_arome",
+            Self::JmaMsm => "jma_msm",
             Self::MetNorway => "met_no",
             Self::OpenMeteoCommercial => "open_meteo",
         }
@@ -78,7 +86,9 @@ impl ModelFamily {
             Self::EcccHrdps | Self::EcccGemGlobal => {
                 "ECCC MSC Open Data (Open Government Licence – Canada)"
             }
-            Self::DwdIcon => "DWD Open Data (CC BY 4.0)",
+            Self::DwdIcon | Self::DwdIconD2 => "DWD Open Data (CC BY 4.0)",
+            Self::MeteoFranceArome => "Météo-France Open Data (Etalab 2.0)",
+            Self::JmaMsm => "JMA / Open-Meteo (CC BY 4.0)",
             Self::MetNorway => "MET Norway (CC BY 4.0)",
             Self::OpenMeteoCommercial => "Open-Meteo (CC BY 4.0)",
         }

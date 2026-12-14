@@ -126,6 +126,15 @@ pub fn prior_crps_skill(
         (ModelFamily::EcccHrdps, VariableDomain::LowStratus | VariableDomain::InversionLid) => {
             8.2 + 0.13 * h.min(48.0)
         }
+        (ModelFamily::DwdIconD2, VariableDomain::LowStratus | VariableDomain::InversionLid) => {
+            7.7 + 0.13 * h.min(48.0)
+        }
+        (ModelFamily::MeteoFranceArome, VariableDomain::LowStratus | VariableDomain::InversionLid) => {
+            7.4 + 0.14 * h.min(42.0)
+        }
+        (ModelFamily::JmaMsm, VariableDomain::LowStratus | VariableDomain::InversionLid) => {
+            8.4 + 0.12 * h.min(39.0)
+        }
         // NBM is NOAA's statistically calibrated multi-model blend (strong anchor for precip & sky)
         (ModelFamily::NoaaNbm, VariableDomain::Precip) => 7.2 + 0.05 * h,
         (ModelFamily::NoaaNbm, _) => 9.0 + 0.06 * h,
@@ -149,6 +158,9 @@ pub fn prior_crps_skill(
         (ModelFamily::NoaaHrrr, _) => 9.4 + 0.16 * h,
         (ModelFamily::NoaaNamNest, _) => 10.0 + 0.14 * h,
         (ModelFamily::EcccHrdps, _) => 9.6 + 0.14 * h,
+        (ModelFamily::DwdIconD2, _) => 9.2 + 0.13 * h,
+        (ModelFamily::MeteoFranceArome, _) => 9.1 + 0.14 * h,
+        (ModelFamily::JmaMsm, _) => 9.7 + 0.13 * h,
         (ModelFamily::OpenMeteoCommercial, _) => 10.5 + 0.065 * h,
     };
 
@@ -158,7 +170,13 @@ pub fn prior_crps_skill(
     {
         if matches!(
             family,
-            ModelFamily::NoaaHrrr | ModelFamily::NoaaNamNest | ModelFamily::EcccHrdps | ModelFamily::NoaaNbm
+            ModelFamily::NoaaHrrr
+                | ModelFamily::NoaaNamNest
+                | ModelFamily::EcccHrdps
+                | ModelFamily::DwdIconD2
+                | ModelFamily::MeteoFranceArome
+                | ModelFamily::JmaMsm
+                | ModelFamily::NoaaNbm
         ) {
             err *= 0.85;
         } else {

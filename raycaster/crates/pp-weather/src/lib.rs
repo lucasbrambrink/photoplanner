@@ -25,6 +25,7 @@ pub mod hunt;
 pub mod metar;
 pub mod nws;
 pub mod open_meteo;
+pub mod orographic;
 pub mod providers;
 pub mod raob;
 pub mod troposphere;
@@ -81,6 +82,10 @@ pub use open_meteo::{
     fetch_open_meteo_corridor, fetch_open_meteo_corridor_at_elev, DailyForecastDay,
     HourlySurfacePoint, ModelConsensus, OpenMeteoCorridorBundle, TroposphericLevel,
     CORRIDOR_BACKOFF_KM, TROPOSPHERIC_PRESSURE_HPA,
+};
+pub use orographic::{
+    evaluate_orographic_from_profile, evaluate_orographic_terrain, OrographicAdjustment,
+    OrographicRegime,
 };
 pub use providers::{
     fetch_commercial_ensemble_members, fetch_commercial_ensemble_members_at_elev,
@@ -179,6 +184,9 @@ pub struct WeatherReport {
     /// Optional 360-degree 3D DEM terrain horizon elevation ring (`deg` per 1° azimuth `0..360°`)
     #[serde(default)]
     pub terrain_horizon_ring_deg: Vec<f32>,
+    /// 3D Wind × Terrain orographic cap-cloud / Foehn clearing / lenticular wave adjustment
+    #[serde(default)]
+    pub orographic_adjustment: Option<OrographicAdjustment>,
     pub verdict: ActionableVerdict,
 }
 
@@ -634,8 +642,14 @@ fn open_meteo_consensus_to_members(
             ModelFamily::EcmwfIfs
         } else if name.contains("GFS") {
             ModelFamily::NoaaGfs
+        } else if name.contains("ICON-D2") {
+            ModelFamily::DwdIconD2
         } else if name.contains("ICON") {
             ModelFamily::DwdIcon
+        } else if name.contains("AROME") {
+            ModelFamily::MeteoFranceArome
+        } else if name.contains("JMA") || name.contains("MSM") {
+            ModelFamily::JmaMsm
         } else if name.contains("HRDPS") {
             ModelFamily::EcccHrdps
         } else if name.contains("GEM") {
@@ -660,8 +674,11 @@ fn open_meteo_consensus_to_members(
             family,
             model_name: name.clone(),
             resolution_km: match family {
-                ModelFamily::NoaaHrrr => 3.0,
+                ModelFamily::MeteoFranceArome => 1.3,
+                ModelFamily::DwdIconD2 => 2.2,
                 ModelFamily::EcccHrdps => 2.5,
+                ModelFamily::NoaaHrrr => 3.0,
+                ModelFamily::JmaMsm => 5.0,
                 ModelFamily::DwdIcon => 13.0,
                 ModelFamily::EcccGemGlobal => 15.0,
                 ModelFamily::EcmwfIfs => 25.0,
@@ -714,8 +731,14 @@ fn infer_family_from_name(name: &str) -> Option<ModelFamily> {
         Some(ModelFamily::EcccHrdps)
     } else if name.contains("GEM") {
         Some(ModelFamily::EcccGemGlobal)
+    } else if name.contains("ICON-D2") {
+        Some(ModelFamily::DwdIconD2)
     } else if name.contains("ICON") {
         Some(ModelFamily::DwdIcon)
+    } else if name.contains("AROME") {
+        Some(ModelFamily::MeteoFranceArome)
+    } else if name.contains("JMA") || name.contains("MSM") {
+        Some(ModelFamily::JmaMsm)
     } else if name.contains("MET") {
         Some(ModelFamily::MetNorway)
     } else {
@@ -1548,11 +1571,53 @@ impl WeatherEngine {
         let inversion_top_m =
             estimate_inversion_top_m(raob_res.as_ref(), &surface, target_elev_m, is_coastal);
 
+        // 3D Wind × Terrain Orographic Cap-Cloud / Leeward Foehn Clearing / Standing Lenticular Physics
+        let orographic_adjustment = terrain_ref.map(|t| {
+            // Prefer 700–850 hPa tropospheric ridge-level flow when available, else surface wind
+            let ridge_lvl = tropo_now
+                .iter()
+                .find(|l| (700..=850).contains(&l.pressure_hpa));
+            let (w_kmh, w_dir, rh) = if let Some(rl) = ridge_lvl {
+                let spd_ms = (rl.wind_east_ms as f64).hypot(rl.wind_north_ms as f64);
+                // Meteorological wind direction FROM which wind blows (0° = from North, 270° = from West)
+                let from_deg = ((-rl.wind_east_ms as f64).atan2(-rl.wind_north_ms as f64))
+                    .to_degrees()
+                    .rem_euclid(360.0);
+                (spd_ms * 3.6, from_deg, rl.rh_pct as f64)
+            } else {
+                (surface.wind_speed_kmh, surface.wind_dir_deg, surface.rh_pct)
+            };
+            orographic::evaluate_orographic_terrain(
+                t,
+                lat,
+                lon,
+                target_elev_m,
+                w_kmh,
+                w_dir,
+                rh,
+            )
+        });
+        let mut surface_eff = surface.clone();
+        let mut gate_eff = om.hourly_gate_trans_pct.get(h_idx).copied();
+        if let Some(ref oro) = orographic_adjustment {
+            if oro.regime != orographic::OrographicRegime::Neutral {
+                surface_eff.cloud_low_pct =
+                    (surface_eff.cloud_low_pct + oro.low_cloud_delta_pct as f64).clamp(0.0, 100.0);
+                surface_eff.cloud_mid_pct =
+                    (surface_eff.cloud_mid_pct + oro.mid_cloud_delta_pct as f64).clamp(0.0, 100.0);
+                surface_eff.cloud_high_pct =
+                    (surface_eff.cloud_high_pct + oro.high_cloud_delta_pct as f64).clamp(0.0, 100.0);
+                if let Some(ref mut g) = gate_eff {
+                    *g = (*g + oro.gate_boost_pct).clamp(0.0, 100.0);
+                }
+            }
+        }
+
         let extras = SynthesisExtras {
             goes: goes_nowcast.as_ref(),
             metar: metar_res.as_ref(),
             metar_lead_hours,
-            hourly_gate_trans_pct: om.hourly_gate_trans_pct.get(h_idx).copied(),
+            hourly_gate_trans_pct: gate_eff,
             corridor_blocker_km: om
                 .hourly_corridor_blocker_km
                 .get(h_idx)
@@ -1572,7 +1637,7 @@ impl WeatherEngine {
         };
 
         let verdict = synthesize_verdict_full(
-            &surface,
+            &surface_eff,
             target_elev_m,
             corridor_ray.as_ref(),
             sky_dome_fire.as_ref(),
@@ -1611,7 +1676,7 @@ impl WeatherEngine {
                 .unwrap_or(used_nested_grid),
             hrrr_cycle,
             hrrr_bracket_count: if hrrr_surface.is_some() { 1 } else { 0 },
-            surface,
+            surface: surface_eff,
             hourly: om.target_hourly,
             daily_outlook: om.daily_outlook,
             seven_day_light_windows: om.seven_day_light_windows,
@@ -1635,6 +1700,7 @@ impl WeatherEngine {
             consensus_diagnostics,
             source_attributions,
             terrain_horizon_ring_deg: Vec::new(),
+            orographic_adjustment,
             verdict,
         })
     }
@@ -2381,6 +2447,7 @@ mod tests {
             consensus_diagnostics: None,
             source_attributions: Vec::new(),
             terrain_horizon_ring_deg: Vec::new(),
+            orographic_adjustment: None,
             verdict,
         };
 
