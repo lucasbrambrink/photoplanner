@@ -29,8 +29,8 @@ use pp_render::{
     open_terrain_for_location, render_headless_scene_and_pip, update_offline_pack_manifest,
     CameraMode, CanopyHorizonReport, CompositionCone, CompositionMini3D, CompositionTelemetry,
     FrameParams, OfflineRegionPackManifest, OsmBuildingFootprint, PhotoRenderer, SceneCamera,
-    SurfaceStyle, TerrainHit, TerrainLightCutoff, TerrainSceneData, TerrariumElevationSurface,
-    TilePyramidCache, DEFAULT_TERRAIN_SPAN_M, PIP_HEIGHT, PIP_WIDTH,
+    SubjectLightScript, SurfaceStyle, TerrainHit, TerrainLightCutoff, TerrainSceneData,
+    TerrariumElevationSurface, TilePyramidCache, DEFAULT_TERRAIN_SPAN_M, PIP_HEIGHT, PIP_WIDTH,
 };
 use pp_solar::{
     best_milky_way_hour_for_date, compute_day_sky_arcs, find_composition_alignments,
@@ -1449,6 +1449,7 @@ struct PhotoPlannerApp {
     timelapse_range: (f32, f32),
     last_timelapse_tick: Instant,
     target_light_cutoff: Option<TerrainLightCutoff>,
+    subject_light_script: Option<SubjectLightScript>,
     cached_cutoff_sig: Option<(u64, i64, i64, String)>,
     cached_horizon_ring: Option<(u64, i64, i64, Vec<f32>)>,
     cached_hourly_archetypes: Vec<(usize, LightArchetypeId, u8)>,
@@ -1631,6 +1632,7 @@ impl PhotoPlannerApp {
             timelapse_range: (15.5, 18.0),
             last_timelapse_tick: now,
             target_light_cutoff: None,
+            subject_light_script: None,
             cached_cutoff_sig: None,
             cached_horizon_ring: None,
             cached_hourly_archetypes: Vec::new(),
@@ -1787,6 +1789,46 @@ impl PhotoPlannerApp {
             eff_arch_override,
             Some(&active_vis),
         );
+        self.refresh_subject_light_script();
+    }
+
+    /// Recomputes the per-minute 3D `SubjectLightScript` for the active `(vantage -> subject)` pair.
+    fn refresh_subject_light_script(&mut self) {
+        let Some(ref scene) = self.scene_arc else {
+            self.subject_light_script = None;
+            return;
+        };
+        let (t_lat, t_lon, _) = self.active_target_coords();
+        let (v_lat, v_lon) = if let Some(cone) = self.composition_cone {
+            (cone.origin_lat, cone.origin_lon)
+        } else if let Some(hit) = self.clicked_hit {
+            (hit.lat, hit.lon)
+        } else if let Some(gem) = self.hidden_gems.first() {
+            (gem.lat, gem.lon)
+        } else {
+            (t_lat - 2_000.0 / METERS_PER_DEG_LAT, t_lon)
+        };
+        let utc_off = self.weather_report.as_ref().map(|r| r.utc_offset_seconds);
+        let cirrus_likely = self.weather_report.as_ref().is_some_and(|r| {
+            let v = &r.verdict;
+            v.light_archetypes.as_ref().is_some_and(|la| {
+                matches!(
+                    la.dominant,
+                    LightArchetypeId::FilteredGold
+                        | LightArchetypeId::ClearingStorm
+                        | LightArchetypeId::HighThinVeil
+                )
+            }) || r.hourly.iter().any(|h| h.cloud_high_pct >= 22.0)
+        });
+        self.subject_light_script = Some(scene.compute_subject_light_script(
+            v_lat,
+            v_lon,
+            t_lat,
+            t_lon,
+            &self.date_str,
+            utc_off,
+            cirrus_likely,
+        ));
     }
 
     /// Recomputes (when requested) per-vertex 3D subject visibility along every trail and uploads
@@ -2402,6 +2444,7 @@ impl PhotoPlannerApp {
         self.last_pip_fingerprint = None;
         self.refresh_composition_cone_mesh();
         self.refresh_composition_alignments();
+        self.refresh_subject_light_script();
     }
 
     /// Computes upcoming 365-day Sun & bright Moon (`>= 65%`) alignments behind the active composition aim point `T`.
@@ -4642,6 +4685,7 @@ impl eframe::App for PhotoPlannerApp {
                 _ => "1×",
             },
             target_light_cutoff: self.target_light_cutoff.as_ref(),
+            subject_light_script: self.subject_light_script.as_ref(),
             saved_shots: &self.saved_shots,
             loaded_offline_pack_note: self.loaded_offline_pack_note.as_deref(),
             clicked_hit: self.clicked_hit,

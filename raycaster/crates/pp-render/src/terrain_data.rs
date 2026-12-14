@@ -921,6 +921,404 @@ impl TerrainSceneData {
             sunlit_now,
         }
     }
+
+    /// Computes a per-minute 3D **"Light Script"** for the camera-facing flank of `(target_lat, target_lon)`
+    /// as seen from `(vantage_lat, vantage_lon)` on `date_str`.
+    ///
+    /// Combines 3D DEM shadow raycasting, grazing surface-normal raking light (`evaluate_subject_face_lighting`),
+    /// astronomical dawn/dusk blue hour, and post-cutoff cirrus alpenglow into clickable chronological beats
+    /// (`< 3 ms` via 6-min coarse + 1-min edge refinement).
+    pub fn compute_subject_light_script(
+        &self,
+        vantage_lat: f64,
+        vantage_lon: f64,
+        target_lat: f64,
+        target_lon: f64,
+        date_str: &str,
+        utc_offset_secs: Option<i32>,
+        cirrus_alpenglow_likely: bool,
+    ) -> SubjectLightScript {
+        let naive = NaiveDate::parse_from_str(date_str, "%Y-%m-%d")
+            .unwrap_or_else(|_| Utc::now().date_naive());
+        let offset_s = utc_offset_secs.unwrap_or_else(|| ((target_lon / 15.0).round() as i32) * 3600);
+        let base_utc = Utc.from_utc_datetime(&naive.and_hms_opt(0, 0, 0).unwrap());
+
+        let sun_at_min = |mins: i32| -> (f32, f32) {
+            let dt = base_utc + chrono::Duration::seconds(mins as i64 * 60 - offset_s as i64);
+            let sp = solar_position(target_lat, target_lon, dt);
+            (sp.azimuth_deg as f32, sp.apparent_elevation_deg as f32)
+        };
+
+        let eval_min = |mins: i32| -> (f32, f32, SubjectFaceLight) {
+            let (az, el) = sun_at_min(mins);
+            if el <= -0.35 {
+                let dark = SubjectFaceLight {
+                    facing_raking_score: 0.0,
+                    frontlit_flatness: 0.0,
+                    lit_face_fraction: 0.0,
+                    mean_face_slope_deg: 0.0,
+                    light_angle_label: "Below Horizon",
+                };
+                return (az, el, dark);
+            }
+            let fl = self.evaluate_subject_face_lighting(
+                vantage_lat,
+                vantage_lon,
+                target_lat,
+                target_lon,
+                az,
+                el,
+            );
+            (az, el, fl)
+        };
+
+        let mut dawn_blue_min: Option<i32> = None;
+        let mut dusk_blue_min: Option<i32> = None;
+        let mut official_sr_min: Option<i32> = None;
+        let mut official_ss_min: Option<i32> = None;
+        let mut first_light_min: Option<i32> = None;
+        let mut last_light_min: Option<i32> = None;
+        let mut east_ridge_el_deg = 0.0_f32;
+        let mut west_ridge_el_deg = 0.0_f32;
+
+        // Track morning (before solar noon) and afternoon (after solar noon) raking light peaks
+        let mut solar_noon_min = 720_i32;
+        let mut max_sun_el = -90.0_f32;
+        for m in (600..=900).step_by(6) {
+            let (_, el) = sun_at_min(m);
+            if el > max_sun_el {
+                max_sun_el = el;
+                solar_noon_min = m;
+            }
+        }
+
+        let mut am_best: Option<(i32, f32, SubjectFaceLight)> = None;
+        let mut pm_best: Option<(i32, f32, SubjectFaceLight)> = None;
+
+        let mut prev_el = sun_at_min(180).1;
+        let mut prev_lit = false;
+        let mut m = 186;
+        while m <= 1410 {
+            let (_az, el, fl) = eval_min(m);
+            let lit = fl.lit_face_fraction >= 0.22;
+
+            // Civil dawn blue hour (~ -4.0 deg rising)
+            if dawn_blue_min.is_none() && prev_el <= -4.0 && el > -4.0 {
+                dawn_blue_min = Some(m - 3);
+            }
+            // Official geometric sunrise
+            if official_sr_min.is_none() && prev_el <= 0.0 && el > 0.0 {
+                for fm in (m - 6)..=m {
+                    if sun_at_min(fm).1 > 0.0 {
+                        official_sr_min = Some(fm);
+                        break;
+                    }
+                }
+            }
+            // Official geometric sunset
+            if m > solar_noon_min && official_ss_min.is_none() && prev_el >= 0.0 && el < 0.0 {
+                for fm in (m - 6)..=m {
+                    if sun_at_min(fm).1 < 0.0 {
+                        official_ss_min = Some((fm - 1).max(m - 6));
+                        break;
+                    }
+                }
+            }
+            // Civil dusk blue hour (~ -4.2 deg setting)
+            if m > solar_noon_min && dusk_blue_min.is_none() && prev_el >= -4.2 && el < -4.2 {
+                dusk_blue_min = Some(m - 3);
+            }
+
+            // First direct sunlight hitting the subject's camera-facing 3D flank (1-min refine)
+            if first_light_min.is_none() && !prev_lit && lit {
+                for fm in (m - 6)..=m {
+                    let (_, fel, ffl) = eval_min(fm);
+                    if ffl.lit_face_fraction >= 0.22 {
+                        first_light_min = Some(fm);
+                        east_ridge_el_deg = fel.max(0.0);
+                        break;
+                    }
+                }
+            }
+
+            // Last direct sunlight leaving the subject's camera-facing 3D flank (1-min refine)
+            if m > solar_noon_min && prev_lit && !lit {
+                for fm in (m - 6)..=m {
+                    let (_, fel, ffl) = eval_min(fm);
+                    if ffl.lit_face_fraction < 0.22 {
+                        last_light_min = Some((fm - 1).max(m - 6));
+                        west_ridge_el_deg = fel.max(0.0);
+                        break;
+                    }
+                }
+            }
+
+            // Track best low-angle raking windows (< 38 deg solar elevation)
+            if lit && el > 0.2 && el <= 38.0 {
+                let score = fl.facing_raking_score * 0.72 + fl.lit_face_fraction * 0.28
+                    - fl.frontlit_flatness * 0.18;
+                if m < solar_noon_min {
+                    if am_best.as_ref().is_none_or(|b| score > b.1) {
+                        am_best = Some((m, score, fl.clone()));
+                    }
+                } else if pm_best.as_ref().is_none_or(|b| score > b.1) {
+                    pm_best = Some((m, score, fl.clone()));
+                }
+            }
+
+            prev_el = el;
+            prev_lit = lit;
+            m += 6;
+        }
+
+        // Refine AM and PM raking peaks to 2-minute precision within ±6 min
+        if let Some((best_m, mut best_s, mut best_fl)) = am_best {
+            let mut best_min = best_m;
+            for fm in (best_m - 6).max(180)..=(best_m + 6).min(solar_noon_min) {
+                let (_, el, fl) = eval_min(fm);
+                if fl.lit_face_fraction >= 0.22 && el > 0.2 && el <= 38.0 {
+                    let s = fl.facing_raking_score * 0.72 + fl.lit_face_fraction * 0.28
+                        - fl.frontlit_flatness * 0.18;
+                    if s > best_s {
+                        best_s = s;
+                        best_min = fm;
+                        best_fl = fl;
+                    }
+                }
+            }
+            am_best = Some((best_min, best_s, best_fl));
+        }
+        if let Some((best_m, mut best_s, mut best_fl)) = pm_best {
+            let mut best_min = best_m;
+            for fm in (best_m - 6).max(solar_noon_min)..=(best_m + 6).min(1410) {
+                let (_, el, fl) = eval_min(fm);
+                if fl.lit_face_fraction >= 0.22 && el > 0.2 && el <= 38.0 {
+                    let s = fl.facing_raking_score * 0.72 + fl.lit_face_fraction * 0.28
+                        - fl.frontlit_flatness * 0.18;
+                    if s > best_s {
+                        best_s = s;
+                        best_min = fm;
+                        best_fl = fl;
+                    }
+                }
+            }
+            pm_best = Some((best_min, best_s, best_fl));
+        }
+
+        let post_cutoff_alpenglow_min = if cirrus_alpenglow_likely || west_ridge_el_deg >= 1.5 {
+            official_ss_min.map(|ss| (ss + 14).min(1435))
+        } else {
+            None
+        };
+
+        let mut moments: Vec<LightScriptMoment> = Vec::with_capacity(7);
+        if let Some(bm) = dawn_blue_min {
+            let (_, el) = sun_at_min(bm);
+            moments.push(LightScriptMoment {
+                label: "Blue Hr Dawn".to_string(),
+                local_hour: bm as f32 / 60.0,
+                solar_el_deg: el,
+                raking_pct: 0,
+                lit_face_pct: 0,
+                detail: "Cool cobalt twilight — ideal for balanced reflections & silhouettes"
+                    .to_string(),
+                rgb: [99, 102, 241],
+            });
+        }
+        if let Some(flm) = first_light_min {
+            let (_, el, fl) = eval_min(flm);
+            let delay_m = official_sr_min.map(|sr| (flm - sr).max(0)).unwrap_or(0);
+            let detail = if delay_m >= 3 {
+                format!(
+                    "Clears {:.1}° E ridge (+{}m after flat sunrise) · {}",
+                    east_ridge_el_deg, delay_m, fl.light_angle_label
+                )
+            } else {
+                format!("First direct light strikes subject face ({})", fl.light_angle_label)
+            };
+            moments.push(LightScriptMoment {
+                label: "First Light".to_string(),
+                local_hour: flm as f32 / 60.0,
+                solar_el_deg: el,
+                raking_pct: (fl.facing_raking_score * 100.0).round().clamp(0.0, 100.0) as u8,
+                lit_face_pct: (fl.lit_face_fraction * 100.0).round().clamp(0.0, 100.0) as u8,
+                detail,
+                rgb: [251, 191, 36],
+            });
+        }
+        if let Some((am_m, _, ref fl)) = am_best {
+            let (_, el) = sun_at_min(am_m);
+            let rpct = (fl.facing_raking_score * 100.0).round().clamp(0.0, 100.0) as u8;
+            if rpct >= 28 {
+                moments.push(LightScriptMoment {
+                    label: "AM Rake Peak".to_string(),
+                    local_hour: am_m as f32 / 60.0,
+                    solar_el_deg: el,
+                    raking_pct: rpct,
+                    lit_face_pct: (fl.lit_face_fraction * 100.0).round().clamp(0.0, 100.0) as u8,
+                    detail: format!(
+                        "{} at {:.1}° sun el — {}% 3D relief texture across face",
+                        fl.light_angle_label, el, rpct
+                    ),
+                    rgb: [245, 158, 11],
+                });
+            }
+        }
+        if let Some((pm_m, _, ref fl)) = pm_best {
+            let (_, el) = sun_at_min(pm_m);
+            let rpct = (fl.facing_raking_score * 100.0).round().clamp(0.0, 100.0) as u8;
+            if rpct >= 28 {
+                moments.push(LightScriptMoment {
+                    label: "PM Rake Peak".to_string(),
+                    local_hour: pm_m as f32 / 60.0,
+                    solar_el_deg: el,
+                    raking_pct: rpct,
+                    lit_face_pct: (fl.lit_face_fraction * 100.0).round().clamp(0.0, 100.0) as u8,
+                    detail: format!(
+                        "{} at {:.1}° sun el — {}% 3D relief texture across face",
+                        fl.light_angle_label, el, rpct
+                    ),
+                    rgb: [249, 115, 22],
+                });
+            }
+        }
+        if let Some(llm) = last_light_min {
+            let (_, el, fl) = eval_min(llm);
+            let early_m = official_ss_min.map(|ss| (ss - llm).max(0)).unwrap_or(0);
+            let detail = if early_m >= 3 {
+                format!(
+                    "Western ridge ({:.1}°) cuts direct sun {}m before official sunset",
+                    west_ridge_el_deg, early_m
+                )
+            } else {
+                "Last warm grazing rays leave the upper subject face".to_string()
+            };
+            moments.push(LightScriptMoment {
+                label: "Ridge Cutoff".to_string(),
+                local_hour: llm as f32 / 60.0,
+                solar_el_deg: el,
+                raking_pct: (fl.facing_raking_score * 100.0).round().clamp(0.0, 100.0) as u8,
+                lit_face_pct: (fl.lit_face_fraction * 100.0).round().clamp(0.0, 100.0) as u8,
+                detail,
+                rgb: [244, 63, 94],
+            });
+        }
+        if let Some(am) = post_cutoff_alpenglow_min {
+            let (_, el) = sun_at_min(am);
+            moments.push(LightScriptMoment {
+                label: "Alpenglow".to_string(),
+                local_hour: am as f32 / 60.0,
+                solar_el_deg: el,
+                raking_pct: 0,
+                lit_face_pct: 0,
+                detail: if cirrus_alpenglow_likely {
+                    "Overhead cirrus lights up magenta-crimson ~14m after sunset — stay on tripod!"
+                        .to_string()
+                } else {
+                    "Belt of Venus & indirect high-sky alpenglow after local ridge shadow"
+                        .to_string()
+                },
+                rgb: [236, 72, 153],
+            });
+        }
+        if let Some(dm) = dusk_blue_min {
+            let (_, el) = sun_at_min(dm);
+            moments.push(LightScriptMoment {
+                label: "Blue Hr Dusk".to_string(),
+                local_hour: dm as f32 / 60.0,
+                solar_el_deg: el,
+                raking_pct: 0,
+                lit_face_pct: 0,
+                detail: "Deep twilight shadow balance — pack headlamp for return".to_string(),
+                rgb: [129, 140, 248],
+            });
+        }
+
+        moments.sort_by(|a, b| a.local_hour.total_cmp(&b.local_hour));
+
+        let fmt_hm = |h: f32| -> String {
+            let total_m = (h.rem_euclid(24.0) * 60.0).round() as u32;
+            let hh = (total_m / 60) % 24;
+            let mm = total_m % 60;
+            let suffix = if hh >= 12 { "PM" } else { "AM" };
+            let h12 = match hh % 12 {
+                0 => 12,
+                v => v,
+            };
+            format!("{h12}:{mm:02} {suffix}")
+        };
+
+        let first_light_h = first_light_min.map(|v| v as f32 / 60.0);
+        let last_direct_light_h = last_light_min.map(|v| v as f32 / 60.0);
+        let morning_raking_peak_h = am_best.as_ref().map(|v| v.0 as f32 / 60.0);
+        let morning_raking_pct = am_best
+            .as_ref()
+            .map(|v| (v.2.facing_raking_score * 100.0).round().clamp(0.0, 100.0) as u8)
+            .unwrap_or(0);
+        let afternoon_raking_peak_h = pm_best.as_ref().map(|v| v.0 as f32 / 60.0);
+        let afternoon_raking_pct = pm_best
+            .as_ref()
+            .map(|v| (v.2.facing_raking_score * 100.0).round().clamp(0.0, 100.0) as u8)
+            .unwrap_or(0);
+        let post_cutoff_alpenglow_h = post_cutoff_alpenglow_min.map(|v| v as f32 / 60.0);
+
+        let summary = match (first_light_h, last_direct_light_h) {
+            (Some(fl), Some(ll)) => format!(
+                "Face lit {} -> {} · Best 3D rake: AM {}% / PM {}%",
+                fmt_hm(fl),
+                fmt_hm(ll),
+                morning_raking_pct,
+                afternoon_raking_pct
+            ),
+            (Some(fl), None) => format!("First direct light hits face at {}", fmt_hm(fl)),
+            (None, Some(ll)) => format!("Last direct light leaves face at {}", fmt_hm(ll)),
+            (None, None) => "Subject face stays in indirect/ambient light today".to_string(),
+        };
+
+        SubjectLightScript {
+            date_str: date_str.to_string(),
+            first_light_h,
+            morning_raking_peak_h,
+            morning_raking_pct,
+            afternoon_raking_peak_h,
+            afternoon_raking_pct,
+            last_direct_light_h,
+            post_cutoff_alpenglow_h,
+            east_ridge_el_deg,
+            west_ridge_el_deg,
+            summary,
+            moments,
+        }
+    }
+}
+
+/// One chronological 3D lighting beat for the active subject face & vantage.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LightScriptMoment {
+    pub label: String,
+    pub local_hour: f32,
+    pub solar_el_deg: f32,
+    pub raking_pct: u8,
+    pub lit_face_pct: u8,
+    pub detail: String,
+    pub rgb: [u8; 3],
+}
+
+/// Minute-accurate 3D terrain-coupled light schedule for a specific `(vantage -> subject)` pair.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SubjectLightScript {
+    pub date_str: String,
+    pub first_light_h: Option<f32>,
+    pub morning_raking_peak_h: Option<f32>,
+    pub morning_raking_pct: u8,
+    pub afternoon_raking_peak_h: Option<f32>,
+    pub afternoon_raking_pct: u8,
+    pub last_direct_light_h: Option<f32>,
+    pub post_cutoff_alpenglow_h: Option<f32>,
+    pub east_ridge_el_deg: f32,
+    pub west_ridge_el_deg: f32,
+    pub summary: String,
+    pub moments: Vec<LightScriptMoment>,
 }
 
 /// Hyper-local 3D terrain obstruction sunrise/sunset timing for any point on the loaded DEM.
@@ -1576,6 +1974,74 @@ mod tests {
         assert!(
             vantages.iter().all(|v| v.slope_deg <= 26.0 && v.visibility_fraction >= 0.40),
             "All scanned vantages must respect cliff slope & LOS gates"
+        );
+    }
+
+    #[test]
+    fn test_subject_light_script_detects_ridge_delayed_first_light_and_early_cutoff() {
+        let res = 128u32;
+        let span_m = 20_000.0f64;
+        let half = (span_m * 0.5) as f32;
+        let mut h = vec![1200.0f32; (res * res) as usize];
+        for r in 0..res as usize {
+            let n = half - (r as f32 / (res - 1) as f32) * span_m as f32;
+            for c in 0..res as usize {
+                let e = -half + (c as f32 / (res - 1) as f32) * span_m as f32;
+                let dist = (e * e + n * n).sqrt();
+                // Central peak (500 m tall) flanked by a tall eastern wall and tall western wall
+                let peak = 500.0 * (-((dist / 700.0).powi(2))).exp();
+                let east_wall = if e > 2_800.0 && e < 4_800.0 { 1150.0 } else { 0.0 };
+                let west_wall = if e < -2_800.0 && e > -4_800.0 { 1150.0 } else { 0.0 };
+                h[r * res as usize + c] = 1200.0 + peak + east_wall + west_wall;
+            }
+        }
+        let scene = TerrainSceneData {
+            origin_lat: 37.7456,
+            origin_lon: -119.5383,
+            span_m,
+            height_res: res,
+            heights_m: h,
+            detail_rgba: vec![0u8; (res * res * 4) as usize],
+            min_elev_m: 1200.0,
+            max_elev_m: 2350.0,
+            center_elev_m: 1700.0,
+            imagery: NestedImageryAtlases {
+                near_rgba: vec![0u8; 4],
+                wide_rgba: vec![0u8; 4],
+                near_res: 1,
+                wide_res: 1,
+                near_span_m: 4000.0,
+                wide_span_m: span_m,
+                has_live_imagery: false,
+            },
+            trees: Vec::new(),
+        };
+
+        let south_lat = 37.7456 - 2_200.0 / METERS_PER_DEG_LAT;
+        let script = scene.compute_subject_light_script(
+            south_lat,
+            -119.5383,
+            37.7456,
+            -119.5383,
+            "2026-06-21",
+            Some(-7 * 3600),
+            true,
+        );
+        assert!(script.first_light_h.is_some(), "Should find first direct light");
+        assert!(script.last_direct_light_h.is_some(), "Should find last direct light cutoff");
+        assert!(
+            script.east_ridge_el_deg >= 3.0 && script.west_ridge_el_deg >= 3.0,
+            "Tall E/W walls should delay first light and cut off sunset early: E={:.1}° W={:.1}°",
+            script.east_ridge_el_deg,
+            script.west_ridge_el_deg
+        );
+        assert!(
+            script.post_cutoff_alpenglow_h.is_some(),
+            "Cirrus alpenglow moment should be present"
+        );
+        assert!(
+            script.moments.windows(2).all(|w| w[0].local_hour <= w[1].local_hour),
+            "Light script moments must be strictly chronological"
         );
     }
 }

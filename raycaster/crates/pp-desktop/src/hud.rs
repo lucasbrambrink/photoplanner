@@ -15,8 +15,8 @@ use crate::icons::{
 };
 use crate::landmarks::{LandmarkPreset, PRESET_LANDMARKS};
 use crate::trails::{
-    HiddenGemRecommendation, HikeDistanceRange, HikingPace, PhotoTrail, SpotInspectionReport,
-    TrailHikeProfile,
+    compute_hike_transit_plan, HiddenGemRecommendation, HikeDistanceRange, HikingPace, PhotoTrail,
+    SpotInspectionReport, TrailHikeProfile,
 };
 use crate::trip_packs::SavedShot;
 use egui::{Align2, Color32, CornerRadius, Frame, Margin, Pos2, Rect, Stroke, Vec2};
@@ -25,7 +25,8 @@ use pp_raycast::{CorridorCrossSectionSample, SkyDomeFireReport};
 use pp_render::{
     canopy::interp_ring_deg, CameraMode, CanopyHorizonReport, CanopyStatus, CompositionCone,
     CompositionMini3D, CompositionTelemetry, LensTrioPreset, OfflineRegionPackManifest,
-    SceneCamera, SurfaceStyle, TerrainHit, TerrainLightCutoff, NESTED_CONE_COLORS_RGB,
+    SceneCamera, SubjectLightScript, SurfaceStyle, TerrainHit, TerrainLightCutoff,
+    NESTED_CONE_COLORS_RGB,
 };
 use pp_solar::{CelestialAlignmentMatch, CelestialBody, SkyArcPoint};
 use pp_trails::{CrowdTier, CustomTripodAnalysisReport, LightCategory};
@@ -376,6 +377,7 @@ pub struct HudContext<'a> {
     pub timelapse_playing: bool,
     pub timelapse_speed_label: &'a str,
     pub target_light_cutoff: Option<&'a TerrainLightCutoff>,
+    pub subject_light_script: Option<&'a SubjectLightScript>,
     pub saved_shots: &'a [SavedShot],
     pub loaded_offline_pack_note: Option<&'a str>,
     pub clicked_hit: Option<TerrainHit>,
@@ -5285,6 +5287,12 @@ fn draw_brief_tab(
                 draw_goes_corridor_radar(ui, goes, hc.goes_radar_texture, hc.sun_az_deg, true);
             }
 
+            // PER-MINUTE 3D SUBJECT LIGHT SCRIPT + AUTO-DEPARTURE PLANNER
+            if let Some(script) = hc.subject_light_script {
+                ui.add_space(6.5);
+                draw_subject_light_script_card(ui, script, hc, actions);
+            }
+
             // WHERE TO STAND FOR THIS LIGHT (3D Vantage Solver: Trails + DEM Ridges!)
             if !hc.hidden_gems.is_empty() {
                 ui.add_space(7.0);
@@ -5616,6 +5624,139 @@ fn draw_brief_tab(
     } else {
         ui.label("Loading live NOAA NWS + 7-day & 3 km HRRR forecast...");
     }
+}
+
+fn draw_subject_light_script_card(
+    ui: &mut egui::Ui,
+    script: &SubjectLightScript,
+    hc: &HudContext<'_>,
+    actions: &mut HudActions,
+) {
+    Frame::NONE
+        .fill(Color32::from_rgba_unmultiplied(15, 23, 42, 210))
+        .stroke(Stroke::new(
+            0.9,
+            Color32::from_rgba_unmultiplied(251, 191, 36, 115),
+        ))
+        .corner_radius(CornerRadius::same(8))
+        .inner_margin(Margin::symmetric(8, 6))
+        .show(ui, |ui| {
+            ui.spacing_mut().item_spacing.y = 3.0;
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 4.5;
+                draw_icon(ui, UiIcon::Sunrise, 12.0);
+                ui.label(
+                    egui::RichText::new("3D SUBJECT LIGHT SCRIPT (PER-MINUTE)")
+                        .strong()
+                        .size(9.8)
+                        .color(Color32::from_rgb(253, 224, 71)),
+                );
+            });
+            ui.label(
+                egui::RichText::new(&script.summary)
+                    .size(9.6)
+                    .color(Color32::from_rgb(226, 232, 240)),
+            );
+
+            // Clickable chronological beats (Blue Hr -> First Light -> AM/PM Rake -> Ridge Cutoff -> Alpenglow)
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = Vec2::new(4.0, 3.0);
+                for m in &script.moments {
+                    let accent = Color32::from_rgb(m.rgb[0], m.rgb[1], m.rgb[2]);
+                    let active = (*hc.local_hour - m.local_hour).abs() < 0.14;
+                    let fill = if active {
+                        Color32::from_rgba_unmultiplied(m.rgb[0], m.rgb[1], m.rgb[2], 68)
+                    } else {
+                        Color32::from_rgba_unmultiplied(30, 41, 59, 200)
+                    };
+                    let btn = egui::Button::new(
+                        egui::RichText::new(format!("{} {}", m.label, fmt_hour_hhmm(m.local_hour)))
+                            .strong()
+                            .size(9.0)
+                            .color(if active {
+                                Color32::WHITE
+                            } else {
+                                accent
+                            }),
+                    )
+                    .fill(fill)
+                    .stroke(Stroke::new(
+                        if active { 1.1 } else { 0.7 },
+                        accent.gamma_multiply(if active { 1.0 } else { 0.72 }),
+                    ))
+                    .corner_radius(CornerRadius::same(5));
+                    if ui
+                        .add(btn)
+                        .on_hover_text(format!(
+                            "Click to jump to {} (Sun {:.1}°)\n{}",
+                            fmt_hour_hhmm(m.local_hour),
+                            m.solar_el_deg,
+                            m.detail
+                        ))
+                        .clicked()
+                    {
+                        actions.jump_hour = Some(m.local_hour);
+                    }
+                }
+            });
+
+            // Auto-Departure Planner coupled directly to real 3D subject-face timing + top vantage hike!
+            if let Some(gem) = hc.hidden_gems.first() {
+                if gem.vantage_source == "Trail" && gem.distance_from_trailhead_mi >= 0.08 {
+                    let is_am = gem.best_phase == LightPhase::Sunrise;
+                    let (win_start, win_end, beat_name) = if is_am {
+                        let fl = script.first_light_h.unwrap_or(gem.peak_hour);
+                        let end = script
+                            .morning_raking_peak_h
+                            .map(|p| (p + 0.30).max(fl + 0.45))
+                            .unwrap_or(fl + 0.55);
+                        (fl, end, "First Light")
+                    } else {
+                        let start = script
+                            .afternoon_raking_peak_h
+                            .unwrap_or((gem.peak_hour - 0.35).max(12.5));
+                        let end = script
+                            .post_cutoff_alpenglow_h
+                            .or(script.last_direct_light_h)
+                            .unwrap_or(gem.peak_hour + 0.25);
+                        (start, end.max(start + 0.30), "PM Rake")
+                    };
+                    let off_sr = hc
+                        .target_light_cutoff
+                        .and_then(|c| c.official_sunrise_h)
+                        .unwrap_or(6.2);
+                    let off_ss = hc
+                        .target_light_cutoff
+                        .and_then(|c| c.official_sunset_h)
+                        .unwrap_or(19.0);
+                    let transit = compute_hike_transit_plan(
+                        gem.distance_from_trailhead_mi,
+                        gem.gain_to_spot_ft,
+                        win_start,
+                        win_end,
+                        off_sr,
+                        off_ss,
+                        hc.hiking_pace,
+                    );
+                    let dep_col = if transit.headlamp_needed {
+                        Color32::from_rgb(251, 191, 36)
+                    } else {
+                        Color32::from_rgb(110, 231, 183)
+                    };
+                    ui.label(
+                        egui::RichText::new(format!(
+                            "Auto-Depart ({}): {} · On tripod 15m before {} ({})",
+                            gem.trail_name,
+                            transit.summary_line,
+                            beat_name,
+                            fmt_hour_hhmm(win_start)
+                        ))
+                        .size(9.1)
+                        .color(dep_col),
+                    );
+                }
+            }
+        });
 }
 
 fn draw_hidden_gems_section(
