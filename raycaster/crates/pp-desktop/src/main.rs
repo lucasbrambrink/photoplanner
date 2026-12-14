@@ -5,6 +5,7 @@
 //! - Optional Thin Rust Edge API backend (`PHOTOPLANNER_API_URL`) with instant `<50 ms` forecasts and
 //!   seamless client-direct fallback.
 
+mod geo_import;
 mod hud;
 mod icons;
 mod landmarks;
@@ -103,6 +104,9 @@ struct Cli {
     /// Optional custom longitude (overrides --landmark for any US/global coordinate!)
     #[arg(long, allow_hyphen_values = true)]
     lon: Option<f64>,
+    /// Optional photoplanner:// deep link or Google/Apple Maps URL to open directly
+    #[arg(long)]
+    url: Option<String>,
     /// Terrain streaming viewport span in kilometers (default 28 km; try 52 or 80 for wide ranges)
     #[arg(long)]
     span_km: Option<f64>,
@@ -1507,6 +1511,7 @@ struct PhotoPlannerApp {
     trip_matrix: Option<TripMatrixSnapshot>,
     trip_scanning: bool,
     trip_req_seq: u64,
+    last_trip_watch_scan: Option<Instant>,
 
     bg_tx: mpsc::Sender<BgMessage>,
     bg_rx: Receiver<BgMessage>,
@@ -1694,6 +1699,7 @@ impl PhotoPlannerApp {
             trip_matrix: None,
             trip_scanning: false,
             trip_req_seq: 0,
+            last_trip_watch_scan: None,
             bg_tx,
             bg_rx,
         };
@@ -3386,6 +3392,55 @@ impl PhotoPlannerApp {
         });
     }
 
+    fn import_geo_data(&mut self, data: geo_import::ImportedGeoData, src_label: &str) {
+        let mut added_stops = 0usize;
+        let first_stop = data.stops.first().cloned();
+        for stop in data.stops {
+            if self.trip_stops.len() >= 12 {
+                break;
+            }
+            let dup = self.trip_stops.iter().any(|s| {
+                (s.lat - stop.lat).abs() < 0.01 && (s.lon - stop.lon).abs() < 0.01
+            });
+            if !dup {
+                self.trip_stops.push(stop);
+                added_stops += 1;
+            }
+        }
+        let mut added_tracks = 0usize;
+        for (tname, pts) in data.tracks {
+            if pts.len() >= 2 && !self.trails.iter().any(|t| t.name == tname) {
+                let mut tr = geo_import::imported_track_to_photo_trail(tname, pts);
+                if let Some(ref sc) = self.scene_arc {
+                    compute_trail_visibilities(std::slice::from_mut(&mut tr), sc, self.lat, self.lon);
+                }
+                self.trails.insert(0, tr);
+                added_tracks += 1;
+            }
+        }
+        if added_stops > 0 {
+            let _ = save_trip_stops(&self.trip_stops);
+            self.start_trip_matrix_scan();
+        }
+        if added_tracks > 0 {
+            self.show_trails = true;
+            self.rebuild_shaded_trails(false);
+        }
+        if let Some(st) = first_stop {
+            if approx_distance_km(self.lat, self.lon, st.lat, st.lon) > 15.0 {
+                self.start_location_load(st.lat, st.lon, None, Some(st.name), Some(st.region));
+            }
+        }
+        self.hud.trip_import_status = Some(format!(
+            "Imported {} ({} stop{}, {} track{})",
+            src_label,
+            added_stops,
+            if added_stops == 1 { "" } else { "s" },
+            added_tracks,
+            if added_tracks == 1 { "" } else { "s" },
+        ));
+    }
+
     fn start_astro_calendar(&mut self) {
         let Some(terrain) = self.terrain_arc.clone() else {
             return;
@@ -3851,8 +3906,22 @@ impl PhotoPlannerApp {
                 }
                 BgMessage::TripMatrixReady { req_id, raw } if req_id == self.trip_req_seq => {
                     self.trip_scanning = false;
+                    self.last_trip_watch_scan = Some(Instant::now());
                     self.trip_raw_windows = raw;
                     self.rebuild_trip_matrix_view();
+                    if self.hud.trip_watch_enabled {
+                        if let Some(ref mat) = self.trip_matrix {
+                            let today_s = Local::now().format("%Y-%m-%d").to_string();
+                            let fired = geo_import::dispatch_trip_watch_alerts(mat, &today_s);
+                            if !fired.is_empty() {
+                                self.hud.trip_watch_status = Some(format!(
+                                    "Light Watch Alert ({} new in 48h): {}",
+                                    fired.len(),
+                                    fired[0]
+                                ));
+                            }
+                        }
+                    }
                 }
                 BgMessage::AstroCalendarReady { req_id, report }
                     if req_id == self.astro_req_seq =>
@@ -4953,7 +5022,86 @@ impl eframe::App for PhotoPlannerApp {
             trip_scanning: self.trip_scanning,
         };
         let prev_pov_pan_tilt = (self.hud.pov_yaw_offset_deg, self.hud.pov_sky_tilt_deg);
-        let actions = draw_hud(&ctx, &mut self.hud, &mut hc);
+        // Native macOS keyboard-first shortcuts (Cmd+K palette, Space timelapse, [ / ] ±10m, Cmd+S save, Cmd+E shot sheet)
+        let wants_kb = ctx.egui_wants_keyboard_input();
+        let (cmd_k, key_space, key_prev_10m, key_next_10m, cmd_s, cmd_e, dropped_files) =
+            ctx.input(|i| {
+                let ck = i.modifiers.command && i.key_pressed(egui::Key::K);
+                let sp = !wants_kb && i.key_pressed(egui::Key::Space);
+                let p10 = !wants_kb && i.key_pressed(egui::Key::OpenBracket);
+                let n10 = !wants_kb && i.key_pressed(egui::Key::CloseBracket);
+                let cs = !wants_kb && i.modifiers.command && i.key_pressed(egui::Key::S);
+                let ce = !wants_kb && i.modifiers.command && i.key_pressed(egui::Key::E);
+                (ck, sp, p10, n10, cs, ce, i.raw.dropped_files.clone())
+            });
+        if cmd_k {
+            self.hud.show_command_palette = !self.hud.show_command_palette;
+            if self.hud.show_command_palette {
+                self.hud.command_query.clear();
+            }
+        }
+        let mut actions = draw_hud(&ctx, &mut self.hud, &mut hc);
+        if key_space {
+            actions.toggle_timelapse = true;
+        }
+        if key_prev_10m {
+            self.local_hour = (self.local_hour - (10.0 / 60.0)).rem_euclid(24.0);
+            self.user_scrubbed_time = true;
+            self.timelapse_playing = false;
+        }
+        if key_next_10m {
+            self.local_hour = (self.local_hour + (10.0 / 60.0)).rem_euclid(24.0);
+            self.user_scrubbed_time = true;
+            self.timelapse_playing = false;
+        }
+        if cmd_s {
+            if self.composition_cone.is_some() {
+                actions.save_current_shot = Some(format!(
+                    "{} ({:.0}mm)",
+                    self.active_name, self.camera.focal_length_mm
+                ));
+            } else {
+                self.hud.active_drawer = Some(HudDrawer::Shots);
+            }
+        }
+        if cmd_e {
+            actions.export_shot_sheet = true;
+        }
+        for df in dropped_files {
+            let path = df.path();
+            if path.as_os_str().is_empty() {
+                continue;
+            }
+            let fname = path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("file")
+                .to_string();
+            match geo_import::import_geo_file(path) {
+                Ok(data) if !data.stops.is_empty() || !data.tracks.is_empty() => {
+                    self.import_geo_data(data, &fname);
+                    self.hud.active_drawer = Some(HudDrawer::Trip);
+                }
+                Ok(_) => {
+                    self.hud.trip_import_status =
+                        Some(format!("No GPX/KML waypoints found in {}", fname));
+                }
+                Err(e) => {
+                    self.hud.trip_import_status =
+                        Some(format!("Import error ({}): {}", fname, e));
+                }
+            }
+        }
+        // Background Trip Watch: silently re-scan trip stops every 30 min when enabled
+        if self.hud.trip_watch_enabled && !self.trip_stops.is_empty() && !self.trip_scanning {
+            let due = match self.last_trip_watch_scan {
+                None => self.start_instant.elapsed().as_secs() >= 15,
+                Some(t) => t.elapsed().as_secs() >= 1800,
+            };
+            if due {
+                self.start_trip_matrix_scan();
+            }
+        }
         if (self.hud.pov_yaw_offset_deg - prev_pov_pan_tilt.0).abs() > 1e-3
             || (self.hud.pov_sky_tilt_deg - prev_pov_pan_tilt.1).abs() > 1e-3
         {
@@ -5217,6 +5365,42 @@ impl eframe::App for PhotoPlannerApp {
                     self.hud.field_card_status = Some(msg);
                 }
             }
+        }
+        if let Some(raw_geo) = actions.import_geo_text {
+            if let Some((la, lo, maybe_name)) = geo_import::parse_geo_url_or_coords(&raw_geo) {
+                let nm = maybe_name.unwrap_or_else(|| format!("Pin {:.3}, {:.3}", la, lo));
+                let data = geo_import::ImportedGeoData {
+                    stops: vec![TripStop::new(nm.clone(), "URL Import".to_string(), la, lo, 1000.0)],
+                    tracks: Vec::new(),
+                };
+                self.import_geo_data(data, &nm);
+            } else {
+                let p = std::path::PathBuf::from(raw_geo.trim().trim_matches('"'));
+                if p.exists() {
+                    let fname = p
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or("file")
+                        .to_string();
+                    match geo_import::import_geo_file(&p) {
+                        Ok(data) => self.import_geo_data(data, &fname),
+                        Err(e) => {
+                            self.hud.trip_import_status = Some(format!("Import error: {}", e));
+                        }
+                    }
+                } else {
+                    self.hud.trip_import_status = Some(
+                        "Unrecognized Maps URL / coordinates — try Google/Apple Maps link or lat, lon"
+                            .to_string(),
+                    );
+                }
+            }
+        }
+        if actions.test_trip_notification {
+            let sub = format!("{} · Light Watch Ready", self.active_name);
+            let body = "macOS Notification Center alerts active for 48h high-score light windows.";
+            geo_import::fire_macos_notification("PhotoPlanner Light Watch", &sub, body);
+            self.hud.trip_watch_status = Some(format!("Sent macOS test alert ({})", self.active_name));
         }
         if actions.request_astro_calendar {
             self.start_astro_calendar();
@@ -5854,6 +6038,11 @@ fn main() -> Result<()> {
     }
 
     let start_preset = find_preset(&cli.landmark);
+    let initial_override: Option<(f64, f64, Option<String>)> = cli
+        .url
+        .as_deref()
+        .and_then(geo_import::parse_geo_url_or_coords)
+        .or_else(|| cli.lat.zip(cli.lon).map(|(la, lo)| (la, lo, None)));
     let _ = PRESET_LANDMARKS;
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
@@ -5867,7 +6056,13 @@ fn main() -> Result<()> {
     eframe::run_native(
         "LightFinder Desktop",
         options,
-        Box::new(move |cc| Ok(Box::new(PhotoPlannerApp::new(cc, start_preset)))),
+        Box::new(move |cc| {
+            let mut app = PhotoPlannerApp::new(cc, start_preset);
+            if let Some((la, lo, maybe_name)) = initial_override {
+                app.start_location_load(la, lo, None, maybe_name, Some("Deep Link".to_string()));
+            }
+            Ok(Box::new(app))
+        }),
     )
     .map_err(|e| anyhow::anyhow!("eframe error: {}", e))
 }

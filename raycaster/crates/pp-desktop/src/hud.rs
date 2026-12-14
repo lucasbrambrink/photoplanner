@@ -251,6 +251,12 @@ pub struct HudState {
     pub trip_target_archetype: Option<LightArchetypeId>,
     pub trip_alert_threshold: u8,
     pub ics_export_status: Option<String>,
+    pub show_command_palette: bool,
+    pub command_query: String,
+    pub trip_watch_enabled: bool,
+    pub trip_import_input: String,
+    pub trip_import_status: Option<String>,
+    pub trip_watch_status: Option<String>,
     pub field_report_outcome: &'static str,
     pub field_report_crowd: &'static str,
     pub field_card_status: Option<String>,
@@ -295,6 +301,12 @@ impl Default for HudState {
             trip_target_archetype: None,
             trip_alert_threshold: 72,
             ics_export_status: None,
+            show_command_palette: false,
+            command_query: String::new(),
+            trip_watch_enabled: true,
+            trip_import_input: String::new(),
+            trip_import_status: None,
+            trip_watch_status: None,
             field_report_outcome: "epic",
             field_report_crowd: "empty",
             field_card_status: None,
@@ -363,6 +375,8 @@ pub struct HudActions {
     pub refresh_trip_matrix_filter: bool,
     pub jump_to_trip_window: Option<(String, f64, f64, String, f32)>,
     pub export_ics_shoot: Option<CalendarShootExport>,
+    pub import_geo_text: Option<String>,
+    pub test_trip_notification: bool,
 }
 
 pub struct HudContext<'a> {
@@ -1357,6 +1371,7 @@ pub fn draw_hud(ctx: &egui::Context, hud: &mut HudState, hc: &mut HudContext<'_>
 
     draw_viewfinder_overlay(ctx, hud, hc, &mut actions);
     draw_sky_arc_overlay(ctx, hc, &mut actions);
+    draw_command_palette(ctx, hud, hc, &mut actions);
 
     let active_v = hc.scrubbed_verdict.or_else(|| hc.weather.map(|r| &r.verdict));
     let screen_h = ctx.content_rect().height().max(520.0);
@@ -1452,6 +1467,13 @@ pub fn draw_hud(ctx: &egui::Context, hud: &mut HudState, hc: &mut HudContext<'_>
                                 hud.custom_lon_str = format!("{:.4}", hc.lon);
                             }
                         }
+                    }
+
+                    if pill_button(ui, "⌘K", hud.show_command_palette)
+                        .on_hover_text("Spotlight Command Palette (⌘K): jump to presets, trip stops, shots, trails, or paste Google/Apple Maps links")
+                        .clicked()
+                    {
+                        hud.show_command_palette = !hud.show_command_palette;
                     }
 
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -9049,7 +9071,57 @@ fn draw_trip_tab(
                 actions.run_trip_matrix_scan = true;
             }
         }
+        let watch_lbl = if hud.trip_watch_enabled {
+            "Watch: ON"
+        } else {
+            "Watch: Off"
+        };
+        if pill_button(ui, watch_lbl, hud.trip_watch_enabled)
+            .on_hover_text("Auto-scan trip stops every 30 min & send macOS Notification Center alerts for 48h high-score light windows")
+            .clicked()
+        {
+            hud.trip_watch_enabled = !hud.trip_watch_enabled;
+        }
+        if pill_button(ui, "Test Alert", false)
+            .on_hover_text("Send a sample macOS Notification Center alert right now")
+            .clicked()
+        {
+            actions.test_trip_notification = true;
+        }
     });
+
+    // 1b. Quick Import Bar: Paste Google Maps / Apple Maps / photoplanner:// URL or Drop .gpx / .kml onto window
+    ui.add_space(3.0);
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 4.0;
+        let resp = ui.add(
+            egui::TextEdit::singleline(&mut hud.trip_import_input)
+                .desired_width(210.0)
+                .hint_text("Paste Maps URL / lat,lon (or drop .gpx/.kml)"),
+        );
+        let submit = (resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)))
+            || pill_button(ui, "+ Import", false)
+                .on_hover_text("Import Google Maps / Apple Maps / photoplanner:// URL or lat,lon into Trip Planner")
+                .clicked();
+        if submit && !hud.trip_import_input.trim().is_empty() {
+            actions.import_geo_text = Some(hud.trip_import_input.trim().to_string());
+            hud.trip_import_input.clear();
+        }
+    });
+    if let Some(ref st) = hud.trip_import_status {
+        ui.label(
+            egui::RichText::new(st)
+                .size(9.0)
+                .color(Color32::from_rgb(125, 211, 252)),
+        );
+    }
+    if let Some(ref st) = hud.trip_watch_status {
+        ui.label(
+            egui::RichText::new(st)
+                .size(9.0)
+                .color(Color32::from_rgb(253, 224, 71)),
+        );
+    }
 
     if let Some(ref st) = hud.ics_export_status {
         ui.add_space(3.0);
@@ -9417,6 +9489,265 @@ fn draw_trip_tab(
             });
         ui.add_space(2.5);
     }
+}
+
+/// Spotlight-style `⌘K` Command Palette searching Presets, Trip Stops, Saved Shots, Trails,
+/// Quick Actions, and pasted Google Maps / Apple Maps / `photoplanner://` URLs.
+fn draw_command_palette(
+    ctx: &egui::Context,
+    hud: &mut HudState,
+    hc: &mut HudContext<'_>,
+    actions: &mut HudActions,
+) {
+    if !hud.show_command_palette {
+        return;
+    }
+    if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+        hud.show_command_palette = false;
+        return;
+    }
+
+    egui::Area::new(egui::Id::unique("pp_cmd_palette_modal"))
+        .anchor(Align2::CENTER_TOP, Vec2::new(0.0, 92.0))
+        .order(egui::Order::Foreground)
+        .show(ctx, |ui| {
+            Frame::NONE
+                .fill(Color32::from_rgba_unmultiplied(10, 16, 30, 246))
+                .stroke(Stroke::new(
+                    1.2,
+                    Color32::from_rgba_unmultiplied(251, 191, 36, 150),
+                ))
+                .corner_radius(CornerRadius::same(12))
+                .inner_margin(Margin::same(12))
+                .show(ui, |ui| {
+                    ui.set_width(470.0);
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            egui::RichText::new("⌘K")
+                                .strong()
+                                .monospace()
+                                .size(12.0)
+                                .color(Color32::from_rgb(253, 224, 71)),
+                        );
+                        let resp = ui.add(
+                            egui::TextEdit::singleline(&mut hud.command_query)
+                                .desired_width(370.0)
+                                .hint_text("Jump to landmark, trip stop, shot, command, or paste Maps URL..."),
+                        );
+                        resp.request_focus();
+                        if pill_button(ui, "Esc", false).clicked() {
+                            hud.show_command_palette = false;
+                        }
+                    });
+                    ui.add_space(6.0);
+                    let q = hud.command_query.trim().to_lowercase();
+                    let enter = ui.input(|i| i.key_pressed(egui::Key::Enter));
+                    let mut ran_enter = false;
+
+                    // Direct Maps URL / photoplanner:// / lat,lon detection!
+                    if let Some((la, lo, maybe_name)) =
+                        crate::geo_import::parse_geo_url_or_coords(hud.command_query.trim())
+                    {
+                        let lbl = format!(
+                            "Jump to {} ({:.4}, {:.4})",
+                            maybe_name.as_deref().unwrap_or("Coordinates"),
+                            la,
+                            lo
+                        );
+                        if ui.button(egui::RichText::new(lbl).strong().color(Color32::from_rgb(125, 211, 252))).clicked()
+                            || (enter && !ran_enter)
+                        {
+                            actions.switch_custom = Some((la, lo, maybe_name));
+                            hud.show_command_palette = false;
+                            hud.command_query.clear();
+                            ran_enter = true;
+                        }
+                    }
+
+                    egui::ScrollArea::vertical()
+                        .max_height(310.0)
+                        .show(ui, |ui| {
+                            // 1. Quick Actions
+                            let quick_actions: [(&str, &str, u8); 7] = [
+                                ("Toggle Ground Viewfinder Lens", "Mode", 0),
+                                ("Toggle 3D Depth-of-Field Sharp-Zone Overlay", "Lens", 1),
+                                ("Toggle Satellite IR Cloud-Top Terrain Overlay", "3D", 2),
+                                ("Export Field Shot-Sheet (PNG + HTML + .ics)", "Export", 3),
+                                ("Open Multi-Spot 7-Day Trip Planner & Scan", "Trip", 4),
+                                ("Play / Pause Golden-Hour Timelapse (Space)", "Time", 5),
+                                ("Jump to Peak Milky Way Alignment", "Astro", 6),
+                            ];
+                            for (title, tag, code) in quick_actions {
+                                if !q.is_empty()
+                                    && !title.to_lowercase().contains(&q)
+                                    && !tag.to_lowercase().contains(&q)
+                                {
+                                    continue;
+                                }
+                                let clicked = ui
+                                    .horizontal(|ui| {
+                                        ui.label(
+                                            egui::RichText::new(format!("[{tag}]"))
+                                                .monospace()
+                                                .size(9.5)
+                                                .color(Color32::from_rgb(251, 191, 36)),
+                                        );
+                                        ui.button(title).clicked()
+                                    })
+                                    .inner;
+                                if clicked || (enter && !q.is_empty() && !ran_enter) {
+                                    match code {
+                                        0 => {
+                                            let next = if hc.camera.mode == CameraMode::Viewfinder {
+                                                CameraMode::Orbit
+                                            } else {
+                                                CameraMode::Viewfinder
+                                            };
+                                            hc.camera.set_mode(next);
+                                        }
+                                        1 => hud.show_dof_band = !hud.show_dof_band,
+                                        2 => *hc.show_satellite_overlay = !*hc.show_satellite_overlay,
+                                        3 => actions.export_shot_sheet = true,
+                                        4 => {
+                                            hud.active_drawer = Some(HudDrawer::Trip);
+                                            actions.run_trip_matrix_scan = true;
+                                        }
+                                        5 => actions.toggle_timelapse = true,
+                                        6 => actions.jump_milky_way = true,
+                                        _ => {}
+                                    }
+                                    hud.show_command_palette = false;
+                                    hud.command_query.clear();
+                                    ran_enter = true;
+                                }
+                            }
+
+                            // 2. Presets
+                            for preset in PRESET_LANDMARKS {
+                                if !q.is_empty()
+                                    && !preset.name.to_lowercase().contains(&q)
+                                    && !preset.region.to_lowercase().contains(&q)
+                                {
+                                    continue;
+                                }
+                                let clicked = ui
+                                    .horizontal(|ui| {
+                                        ui.label(
+                                            egui::RichText::new("[Spot]")
+                                                .monospace()
+                                                .size(9.5)
+                                                .color(Color32::from_rgb(56, 189, 248)),
+                                        );
+                                        ui.button(format!("{} — {}", preset.name, preset.region))
+                                            .clicked()
+                                    })
+                                    .inner;
+                                if clicked || (enter && !q.is_empty() && !ran_enter) {
+                                    actions.switch_preset = Some(preset);
+                                    hud.show_command_palette = false;
+                                    hud.command_query.clear();
+                                    ran_enter = true;
+                                }
+                            }
+
+                            // 3. Trip Stops
+                            for stop in hc.trip_stops {
+                                if !q.is_empty() && !stop.name.to_lowercase().contains(&q) {
+                                    continue;
+                                }
+                                let clicked = ui
+                                    .horizontal(|ui| {
+                                        ui.label(
+                                            egui::RichText::new("[Trip]")
+                                                .monospace()
+                                                .size(9.5)
+                                                .color(Color32::from_rgb(52, 211, 153)),
+                                        );
+                                        ui.button(format!("{} ({})", stop.name, stop.region))
+                                            .clicked()
+                                    })
+                                    .inner;
+                                if clicked || (enter && !q.is_empty() && !ran_enter) {
+                                    actions.switch_custom =
+                                        Some((stop.lat, stop.lon, Some(stop.name.clone())));
+                                    hud.show_command_palette = false;
+                                    hud.command_query.clear();
+                                    ran_enter = true;
+                                }
+                            }
+
+                            // 4. Saved Shots
+                            for shot in hc.saved_shots {
+                                if !q.is_empty()
+                                    && !shot.name.to_lowercase().contains(&q)
+                                    && !shot.location_name.to_lowercase().contains(&q)
+                                {
+                                    continue;
+                                }
+                                let clicked = ui
+                                    .horizontal(|ui| {
+                                        ui.label(
+                                            egui::RichText::new("[Shot]")
+                                                .monospace()
+                                                .size(9.5)
+                                                .color(Color32::from_rgb(192, 132, 252)),
+                                        );
+                                        ui.button(format!(
+                                            "{} ({:.0}mm · {})",
+                                            shot.name, shot.focal_mm, shot.location_name
+                                        ))
+                                        .clicked()
+                                    })
+                                    .inner;
+                                if clicked || (enter && !q.is_empty() && !ran_enter) {
+                                    actions.load_saved_shot = Some(shot.clone());
+                                    hud.show_command_palette = false;
+                                    hud.command_query.clear();
+                                    ran_enter = true;
+                                }
+                            }
+
+                            // 5. Discovered Trails
+                            for tr in hc.trails.iter().take(12) {
+                                if !q.is_empty() && !tr.name.to_lowercase().contains(&q) {
+                                    continue;
+                                }
+                                let clicked = ui
+                                    .horizontal(|ui| {
+                                        ui.label(
+                                            egui::RichText::new("[Trail]")
+                                                .monospace()
+                                                .size(9.5)
+                                                .color(Color32::from_rgb(244, 114, 182)),
+                                        );
+                                        ui.button(format!(
+                                            "{} ({:.1} mi · {})",
+                                            tr.name,
+                                            tr.distance_mi,
+                                            tr.light_label()
+                                        ))
+                                        .clicked()
+                                    })
+                                    .inner;
+                                if clicked || (enter && !q.is_empty() && !ran_enter) {
+                                    actions.jump_to_trail_vantage =
+                                        Some((tr.vantage_lat, tr.vantage_lon));
+                                    hud.show_command_palette = false;
+                                    hud.command_query.clear();
+                                    ran_enter = true;
+                                }
+                            }
+                        });
+                    ui.add_space(4.0);
+                    ui.label(
+                        egui::RichText::new(
+                            "Shortcuts: ⌘K Palette · Space Timelapse · [ / ] ±10 min · ⌘S Save Shot · ⌘E Shot Sheet · Drop .gpx/.kml",
+                        )
+                        .size(8.7)
+                        .color(Color32::from_rgb(148, 163, 184)),
+                    );
+                });
+        });
 }
 
 #[cfg(test)]
