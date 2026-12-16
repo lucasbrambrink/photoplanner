@@ -18,7 +18,7 @@
   <title>LightFinder — 3D Light &amp; Lens Viewfinder</title>
   <meta name="description" content="LightFinder — 3D topographic terrain, 7-archetype probabilistic light engine, and 16–200mm lens viewfinder." />
   <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%23f59e0b' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Ccircle cx='12' cy='8' r='3.5'/%3E%3Cpath d='M3 20l6-8 4 5 3-4 5 7H3z'/%3E%3C/svg%3E" />
-  <link rel="stylesheet" href="/styles.css?v=20261130e" />
+  <link rel="stylesheet" href="/styles.css?v=20261216a" />
   <script type="importmap">
     {
       "imports": {
@@ -77,7 +77,7 @@
       </div>
     </div>
 
-    <!-- Global Full-Screen Scene Loading Overlay (blocks render reveal until DEM + live weather arrive) -->
+    <!-- Global Full-Screen Scene Loading Overlay -->
     <div class="viewport-loading" id="viewport-loading" role="status" aria-live="polite" aria-busy="true">
       <div class="viewport-loading-card">
         <div class="viewport-loading-header">
@@ -105,14 +105,15 @@
     </div>
 
     <!-- =====================================================================
-         TOP-LEFT: Floating Collapsible Photographer Sheet (Proposal A)
+         PLACE 1 (TOP-LEFT): Explorer Hub — All Non-Time Info in a Smooth Tree
+         Slim default root; click any branch to drill smoothly for more detail.
          ===================================================================== -->
-    <aside class="floating-sheet" id="planner-sheet" aria-label="Shoot Brief &amp; Planner">
-      <!-- Compact Brand + Location / Date / Phase Header -->
+    <aside class="floating-sheet explorer-hub" id="planner-sheet" aria-label="Spot Explorer &amp; Controls">
+      <!-- Slim Pinned Header: Brand, Spot Selector & 1-Line Live Light Status -->
       <div class="sheet-header">
         <div class="brand-row">
           <div class="brand-mark">
-            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
               <circle cx="12" cy="8" r="3.5" />
               <path d="M3 20l6-8 4 5 3-4 5 7H3z" />
             </svg>
@@ -120,7 +121,7 @@
           </div>
           <div class="sheet-header-right">
             <span class="elev-chip" id="summary-elevation">625 ft</span>
-            <button type="button" class="icon-btn icon-btn-xs" id="btn-toggle-sheet" aria-expanded="true" title="Collapse or expand brief panel">
+            <button type="button" class="icon-btn icon-btn-xs" id="btn-toggle-sheet" aria-expanded="true" title="Collapse or expand explorer">
               <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                 <polyline points="18 15 12 9 6 15" />
               </svg>
@@ -128,7 +129,7 @@
           </div>
         </div>
 
-        <form id="query-form" class="sheet-controls" aria-label="Subject and Date">
+        <form id="query-form" class="sheet-controls" aria-label="Photography Subject">
           <div class="spot-select-wrap">
             <label for="landmark-select" class="sr-only">Choose Park or Photography Subject</label>
             <select id="landmark-select" name="landmark" class="input-select spot-dropdown-select" aria-label="Choose Park or Photography Subject">
@@ -162,7 +163,7 @@
             </select>
           </div>
 
-          <!-- Hidden search hooks kept for compatibility -->
+          <!-- Hidden compatibility hooks -->
           <search class="spot-search-wrap" id="spot-search-wrap" hidden>
             <input
               type="search"
@@ -175,95 +176,173 @@
             />
             <div class="spot-search-dropdown" id="spot-search-results" role="listbox" hidden></div>
           </search>
-
-          <div class="sheet-date-phase-row">
-            <input type="date" id="shoot-date" class="input-date" name="date" value="2025-06-05" aria-label="Shoot Date" />
-            <div class="phase-switch" role="tablist" aria-label="Light Phase">
-              <button type="button" class="phase-btn" id="tab-corridor-sunrise" data-phase="sunrise">Sunrise</button>
-              <button type="button" class="phase-btn is-active" id="tab-corridor-sunset" data-phase="sunset">Sunset</button>
-            </div>
-          </div>
-
-          <!-- Hidden compatibility hooks -->
           <select id="max-miles" name="max_miles" hidden>
             <option value="10">10</option>
             <option value="16" selected>16</option>
             <option value="22">22</option>
           </select>
-          <span id="summary-title" hidden>Pedro Point Headlands</span>
+          <span id="summary-title" hidden>Montara Mountain</span>
           <span id="summary-subtitle" hidden></span>
         </form>
+
+        <!-- Compact 1-Line Live Light Status (Click to drill straight into Light Forecast) -->
+        <button type="button" class="live-status-pill" id="btn-live-status-drill" data-tree-goto="light" title="Click for light scenarios &amp; details">
+          <span class="live-status-left">
+            <span class="archetype-dot" id="archetype-active-dot" aria-hidden="true"></span>
+            <span class="archetype-mode-label" id="archetype-mode-label">Solving light…</span>
+          </span>
+          <span class="live-status-right">
+            <span class="live-cond-text" id="brief-temp-wind">--</span>
+          </span>
+        </button>
       </div>
 
-      <!-- Collapsible Body of Floating Sheet -->
+      <!-- Collapsible Tree Navigation Body -->
       <div class="sheet-body" id="sheet-body">
-        <!-- Pinned 2-Line Verdict Strip (Always Visible Across All Tabs) -->
-        <section class="verdict-compact" id="archetype-verdict-bar" aria-label="Active Light Summary">
-          <div class="verdict-compact-top">
-            <div class="archetype-status-wrap">
-              <span class="archetype-dot" id="archetype-active-dot" aria-hidden="true"></span>
-              <span class="archetype-mode-label" id="archetype-mode-label">Solving light…</span>
-            </div>
-            <div class="archetype-head-actions">
-              <span class="archetype-time-chip" id="archetype-time-chip">17:18</span>
-              <button type="button" class="archetype-auto-btn is-active" id="btn-archetype-auto" title="Reset to P50 expected atmosphere">
-                P50
+        <!-- Breadcrumb Back Bar (Only shown when drilled deeper than Root) -->
+        <div class="tree-nav-bar" id="tree-nav-bar" hidden>
+          <button type="button" class="tree-back-btn" id="btn-tree-back" aria-label="Go back">
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <polyline points="15 18 9 12 15 6" />
+            </svg>
+            <span id="tree-back-label">Back</span>
+          </button>
+          <span class="tree-current-title" id="tree-current-title">Light Forecast</span>
+        </div>
+
+        <!-- Scrollable Tree Views -->
+        <div class="sheet-panels-scroll tree-viewport" id="sheet-panels-scroll">
+
+          <!-- ===============================================================
+               LEVEL 0: SLIM DEFAULT ROOT (4 Clean Tree Branches)
+               =============================================================== -->
+          <section class="tree-node is-active" id="tree-node-root" data-tree-node="root" aria-label="Explorer Menu">
+            <div class="tree-list" role="list">
+              <button type="button" class="tree-row" data-tree-goto="light" role="listitem">
+                <span class="tree-row-icon" aria-hidden="true">
+                  <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+                    <circle cx="12" cy="12" r="4" />
+                    <path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41" />
+                  </svg>
+                </span>
+                <span class="tree-row-copy">
+                  <span class="tree-row-title">Light Forecast</span>
+                  <span class="tree-row-sub" id="tree-sub-light">P50 Expected · Scenarios &amp; mix</span>
+                </span>
+                <span class="tree-row-end">
+                  <svg class="tree-chevron" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="9 18 15 12 9 6" /></svg>
+                </span>
+              </button>
+
+              <button type="button" class="tree-row" data-tree-goto="trails" role="listitem">
+                <span class="tree-row-icon" aria-hidden="true">
+                  <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+                    <path d="M3 17l6-6 4 4 8-8" />
+                    <polyline points="17 7 21 7 21 11" />
+                  </svg>
+                </span>
+                <span class="tree-row-copy">
+                  <span class="tree-row-title">Trails &amp; Spots</span>
+                  <span class="tree-row-sub" id="tree-sub-trails">Viewpoints &amp; rock lighting</span>
+                </span>
+                <span class="tree-row-end">
+                  <span class="tab-count-pill" id="tab-trails-count" hidden></span>
+                  <svg class="tree-chevron" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="9 18 15 12 9 6" /></svg>
+                </span>
+              </button>
+
+              <button type="button" class="tree-row" data-tree-goto="explore" role="listitem">
+                <span class="tree-row-icon" aria-hidden="true">
+                  <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+                    <circle cx="12" cy="12" r="10" />
+                    <polygon points="16.24 7.76 14.12 14.12 7.76 16.24 9.88 9.88 16.24 7.76" />
+                  </svg>
+                </span>
+                <span class="tree-row-copy">
+                  <span class="tree-row-title">Explore &amp; Tools</span>
+                  <span class="tree-row-sub">Regional hunt · Pin · GPX · Alerts</span>
+                </span>
+                <span class="tree-row-end">
+                  <svg class="tree-chevron" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="9 18 15 12 9 6" /></svg>
+                </span>
+              </button>
+
+              <button type="button" class="tree-row" data-tree-goto="map" role="listitem">
+                <span class="tree-row-icon" aria-hidden="true">
+                  <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+                    <polygon points="12 2 2 7 12 12 22 7 12 2" />
+                    <polyline points="2 17 12 22 22 17" />
+                    <polyline points="2 12 12 17 22 12" />
+                  </svg>
+                </span>
+                <span class="tree-row-copy">
+                  <span class="tree-row-title">Map &amp; Lab</span>
+                  <span class="tree-row-sub" id="tree-sub-map">Satellite · Fog P50 · Overlays</span>
+                </span>
+                <span class="tree-row-end">
+                  <svg class="tree-chevron" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="9 18 15 12 9 6" /></svg>
+                </span>
               </button>
             </div>
-          </div>
+          </section>
 
-          <div class="brief-tri-stats">
-            <div class="tri-stat">
-              <span class="tri-label">Peak Light</span>
-              <strong class="tri-val" id="brief-peak-time">--:--</strong>
-            </div>
-            <div class="tri-stat">
-              <span class="tri-label">Fog Lid</span>
-              <strong class="tri-val" id="brief-fog-clearance">--</strong>
-            </div>
-            <div class="tri-stat">
-              <span class="tri-label">Conditions</span>
-              <strong class="tri-val" id="brief-temp-wind">--</strong>
-            </div>
-          </div>
-        </section>
-
-        <!-- 4 Focused Tabs Anchored Above the Scroll Area -->
-        <nav class="sheet-tabs" role="tablist" aria-label="Planner Views">
-          <button type="button" class="sheet-tab is-active" id="tab-sheet-brief" data-sheet-tab="brief" role="tab" aria-selected="true">
-            Brief
-          </button>
-          <button type="button" class="sheet-tab" id="tab-sheet-viewpoints" data-sheet-tab="viewpoints" role="tab" aria-selected="false">
-            Trails <span class="tab-count-pill" id="tab-trails-count" hidden></span>
-          </button>
-          <button type="button" class="sheet-tab" id="tab-sheet-hunt" data-sheet-tab="hunt" role="tab" aria-selected="false">
-            Hunt
-          </button>
-          <button type="button" class="sheet-tab" id="tab-sheet-trail" data-sheet-tab="trail" role="tab" aria-selected="false">
-            Trail &amp; Pin
-          </button>
-        </nav>
-
-        <!-- Scrollable Tab Content Area -->
-        <div class="sheet-panels-scroll" id="sheet-panels-scroll">
-          <!-- Tab 1: Light Brief (Chapters, Realizations, Field Reference & Breakdown) -->
-          <div class="sheet-panel is-active" id="panel-brief" role="tabpanel" aria-labelledby="tab-sheet-brief">
-            <section class="verdict-hero archetype-hero" id="archetype-brief-section" aria-label="Probabilistic Light Archetypes">
-              <!-- Time-Separated Solar Light Chapters (Dawn Blue -> AM Gold -> Midday -> PM Gold -> Dusk Blue) -->
-              <div class="light-chapters-block" id="light-chapters-block">
-                <div class="light-chapters-head">
-                  <span class="light-chapters-title">Day's Light Windows</span>
-                  <span class="light-chapters-range" id="active-chapter-window">Solving solar chapters…</span>
-                </div>
-                <div class="light-chapters-strip" id="light-chapters-strip" role="group" aria-label="Day's Light Chapters"></div>
+          <!-- ===============================================================
+               LEVEL 1A: LIGHT FORECAST
+               =============================================================== -->
+          <section class="tree-node" id="tree-node-light" data-tree-node="light" data-tree-parent="root" data-tree-title="Light Forecast" hidden>
+            <div class="tree-section">
+              <div class="tree-section-head">
+                <span class="block-caption">Forecast Scenarios</span>
+                <button type="button" class="archetype-auto-btn is-active" id="btn-archetype-auto" title="Reset to P50 expected atmosphere">P50</button>
               </div>
-
-              <!-- Clickable P10 / P50 / P90 Realization Cards + Telemetry + Provenance -->
               <div class="scenario-cards-list" id="scenario-cards-list" role="group" aria-label="Likely Light Scenarios">
-                <div class="scenario-card-skeleton">Solving 380 km solar corridor &amp; 4-layer cloud column…</div>
+                <div class="scenario-card-skeleton">Solving solar corridor &amp; cloud column…</div>
               </div>
+              <div class="tree-kv-row">
+                <span class="tree-kv-label">Fog Lid</span>
+                <strong class="tree-kv-val" id="brief-fog-clearance">--</strong>
+              </div>
+            </div>
 
-              <!-- Active Archetype Field Reference -->
+            <div class="tree-list tree-list-sub" role="list">
+              <button type="button" class="tree-row" data-tree-goto="light-notes" role="listitem">
+                <span class="tree-row-copy">
+                  <span class="tree-row-title">Field Notes</span>
+                  <span class="tree-row-sub">Shadow edge, contrast &amp; shooting lever</span>
+                </span>
+                <span class="tree-row-end">
+                  <svg class="tree-chevron" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="9 18 15 12 9 6" /></svg>
+                </span>
+              </button>
+
+              <button type="button" class="tree-row tree-row-mix" data-tree-goto="light-mix" role="listitem">
+                <span class="tree-row-copy">
+                  <span class="tree-row-title-row">
+                    <span class="tree-row-title">Light Mix</span>
+                    <span class="archetype-sum-pill" id="archetype-sum-label">100%</span>
+                  </span>
+                  <span class="archetype-stacked-bar" id="archetype-stacked-bar" aria-hidden="true"></span>
+                </span>
+                <span class="tree-row-end">
+                  <svg class="tree-chevron" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="9 18 15 12 9 6" /></svg>
+                </span>
+              </button>
+
+              <button type="button" class="tree-row" data-tree-goto="light-telemetry" role="listitem">
+                <span class="tree-row-copy">
+                  <span class="tree-row-title">Telemetry &amp; Sources</span>
+                  <span class="tree-row-sub">Beam, cloud layers, visibility &amp; NWP</span>
+                </span>
+                <span class="tree-row-end">
+                  <svg class="tree-chevron" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="9 18 15 12 9 6" /></svg>
+                </span>
+              </button>
+            </div>
+          </section>
+
+          <!-- LEVEL 2A: LIGHT -> FIELD NOTES -->
+          <section class="tree-node" id="tree-node-light-notes" data-tree-node="light-notes" data-tree-parent="light" data-tree-title="Field Notes" hidden>
+            <div class="tree-section">
               <div class="archetype-field-ref" id="archetype-field-ref" aria-label="Active Light Archetype Field Reference">
                 <div class="field-ref-grid">
                   <div class="field-ref-item">
@@ -288,184 +367,396 @@
                   <span class="field-ref-lever-text" id="ref-tactical-lever">Solving corridor physics…</span>
                 </div>
               </div>
+            </div>
+          </section>
 
-              <!-- Collapsible Holistic Light Mix Breakdown Bar -->
-              <details class="archetype-breakdown" id="archetype-breakdown-details">
-                <summary class="archetype-breakdown-summary">
-                  <div class="archetype-breakdown-top">
-                    <span>Light Mix Breakdown</span>
-                    <span class="archetype-sum-pill" id="archetype-sum-label">100%</span>
-                  </div>
-                  <div class="archetype-stacked-bar" id="archetype-stacked-bar" aria-hidden="true"></div>
+          <!-- LEVEL 2B: LIGHT -> 7-FACTOR LIGHT MIX -->
+          <section class="tree-node" id="tree-node-light-mix" data-tree-node="light-mix" data-tree-parent="light" data-tree-title="Light Mix" hidden>
+            <div class="tree-section">
+              <div class="archetype-all7-list" id="archetype-all7-list" role="group" aria-label="Full 7-Factor Light Mix Breakdown"></div>
+            </div>
+          </section>
+
+          <!-- LEVEL 2C: LIGHT -> TELEMETRY & PROVENANCE -->
+          <section class="tree-node" id="tree-node-light-telemetry" data-tree-node="light-telemetry" data-tree-parent="light" data-tree-title="Telemetry &amp; Sources" hidden>
+            <div class="tree-section" id="scenario-telemetry-panel">
+              <p class="empty-hint">Waiting for live atmospheric sounding…</p>
+            </div>
+          </section>
+
+          <!-- ===============================================================
+               LEVEL 1B: TRAILS & SPOTS
+               =============================================================== -->
+          <section class="tree-node" id="tree-node-trails" data-tree-node="trails" data-tree-parent="root" data-tree-title="Trails &amp; Spots" hidden>
+            <div class="tree-section">
+              <div class="sidebar-light-filter" id="sidebar-light-filter-bar" role="toolbar" focusgroup="toolbar wrap" aria-label="Filter recommended trails by rock lighting">
+                <div class="tsl-filter-group" role="group" aria-label="Rock lighting style">
+                  <button type="button" class="tsl-filter-btn" data-light-filter="all" aria-pressed="true">All</button>
+                  <button type="button" class="tsl-filter-btn" data-light-filter="alpenglow" aria-pressed="false"><i class="tsl-dot tsl-dot-alpenglow" aria-hidden="true"></i>Alpenglow</button>
+                  <button type="button" class="tsl-filter-btn" data-light-filter="split" aria-pressed="false"><i class="tsl-dot tsl-dot-split" aria-hidden="true"></i>Split</button>
+                  <button type="button" class="tsl-filter-btn" data-light-filter="backlit" aria-pressed="false"><i class="tsl-dot tsl-dot-backlit" aria-hidden="true"></i>Backlit</button>
+                </div>
+              </div>
+
+              <!-- Collapsible Solitude & Distance Filter (Hidden until clicked) -->
+              <details class="tree-inline-filter" id="trails-filter-disclosure">
+                <summary class="tree-inline-filter-summary">
+                  <span>Solitude &amp; Hike Distance</span>
+                  <span class="tree-inline-filter-hint">Filter</span>
                 </summary>
-                <div class="archetype-all7-list" id="archetype-all7-list" role="group" aria-label="Full 7-Factor Light Mix Breakdown"></div>
+                <div class="quiet-filter-bar" id="quiet-filter-bar">
+                  <div class="segmented quiet-tier-seg" id="quiet-tier-group" role="group" aria-label="Crowd Tier Filter">
+                    <button type="button" class="seg-btn is-active" data-crowd-filter="quiet_gem" aria-pressed="true">Quiet Gems</button>
+                    <button type="button" class="seg-btn" data-crowd-filter="low_crowd" aria-pressed="false">Low-Crowd</button>
+                    <button type="button" class="seg-btn" data-crowd-filter="all" aria-pressed="false">All</button>
+                  </div>
+                  <select id="quiet-max-miles" class="input-select input-select-xs" aria-label="Max Hike Distance">
+                    <option value="2.5">≤ 2.5 mi</option>
+                    <option value="6" selected>≤ 6 mi</option>
+                    <option value="14">≤ 14 mi</option>
+                  </select>
+                </div>
               </details>
 
-              <div class="hero-action-row">
-                <button type="button" class="btn-subtle btn-xs hero-alert-btn" id="btn-open-alert-popover" popovertarget="alert-popover">
-                  <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                    <path d="M18 8A6 6 0 0 0 6 8c0 7-3 9-3 9h18s-3-2-3-9" />
-                    <path d="M13.73 21a2 2 0 0 1-3.46 0" />
-                  </svg>
-                  <span>Alert Me</span>
-                </button>
-                <button type="button" class="btn-subtle btn-xs" id="btn-share-shoot" title="Copy shareable deep link for this spot, date &amp; lens">
-                  <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                    <circle cx="18" cy="5" r="3" /><circle cx="6" cy="12" r="3" /><circle cx="18" cy="19" r="3" />
-                    <line x1="8.59" y1="13.51" x2="15.42" y2="17.49" /><line x1="15.41" y1="6.51" x2="8.59" y2="10.49" />
-                  </svg>
-                  <span id="share-btn-label">Share</span>
-                </button>
-              </div>
-            </section>
-          </div>
-
-          <!-- Tab 2: Quiet Light Explorer & Recommended Viewpoints -->
-          <div class="sheet-panel" id="panel-viewpoints" role="tabpanel" aria-labelledby="tab-sheet-viewpoints" hidden>
-            <!-- 7-Day Best Light Strip -->
-            <div class="best-days-block" id="best-days-block">
-              <div class="best-days-head">
-                <span class="best-days-title">7-Day Best Light</span>
-                <span class="best-days-sub" id="best-days-sub">Scanning week…</span>
-              </div>
-              <div class="best-days-strip" id="best-days-strip" role="group" aria-label="7-Day Forecast Light Quality"></div>
+              <div class="quiet-status-line" id="quiet-status-line">Scanning mapped trails &amp; DEM cliff safety…</div>
+              <div id="recommended-trails-list" class="rec-trails-list" aria-label="Recommended Lighting Trails"></div>
             </div>
 
-            <!-- Lighting-Style Trail Filter Bar (two-way synced with 3D map legend) -->
-            <div class="sidebar-light-filter" id="sidebar-light-filter-bar" role="toolbar" focusgroup="toolbar wrap" aria-label="Filter recommended trails by rock lighting">
-              <div class="tsl-filter-group" role="group" aria-label="Rock lighting style">
-                <button type="button" class="tsl-filter-btn" data-light-filter="all" aria-pressed="true">All</button>
-                <button type="button" class="tsl-filter-btn" data-light-filter="alpenglow" aria-pressed="false"><i class="tsl-dot tsl-dot-alpenglow" aria-hidden="true"></i>Alpenglow</button>
-                <button type="button" class="tsl-filter-btn" data-light-filter="split" aria-pressed="false"><i class="tsl-dot tsl-dot-split" aria-hidden="true"></i>Split</button>
-                <button type="button" class="tsl-filter-btn" data-light-filter="backlit" aria-pressed="false"><i class="tsl-dot tsl-dot-backlit" aria-hidden="true"></i>Backlit</button>
-              </div>
-            </div>
+            <div class="tree-list tree-list-sub" role="list">
+              <button type="button" class="tree-row" data-tree-goto="trails-quiet" role="listitem">
+                <span class="tree-row-copy">
+                  <span class="tree-row-title">Park-Wide Quiet Spots</span>
+                  <span class="tree-row-sub">Safe reachable vantage points</span>
+                </span>
+                <span class="tree-row-end">
+                  <svg class="tree-chevron" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="9 18 15 12 9 6" /></svg>
+                </span>
+              </button>
 
-            <!-- Quiet Light Solitude & Hike Filter Bar -->
-            <div class="quiet-filter-bar" id="quiet-filter-bar">
-              <div class="segmented quiet-tier-seg" id="quiet-tier-group" role="group" aria-label="Crowd Tier Filter">
-                <button type="button" class="seg-btn is-active" data-crowd-filter="quiet_gem" aria-pressed="true">Quiet Gems</button>
-                <button type="button" class="seg-btn" data-crowd-filter="low_crowd" aria-pressed="false">Low-Crowd</button>
-                <button type="button" class="seg-btn" data-crowd-filter="all" aria-pressed="false">All</button>
-              </div>
-              <select id="quiet-max-miles" class="input-select input-select-xs" aria-label="Max Hike Distance">
-                <option value="2.5">≤ 2.5 mi</option>
-                <option value="6" selected>≤ 6 mi</option>
-                <option value="14">≤ 14 mi</option>
-              </select>
-            </div>
-            <div class="quiet-status-line" id="quiet-status-line">Scanning mapped trails &amp; DEM cliff safety…</div>
-            <div id="recommended-trails-list" class="rec-trails-list" aria-label="Recommended Lighting Trails"></div>
+              <button type="button" class="tree-row" data-tree-goto="trails-sightlines" role="listitem">
+                <span class="tree-row-copy">
+                  <span class="tree-row-title">Subject Sightlines</span>
+                  <span class="tree-row-sub">Top 3 calibrated tripod viewpoints</span>
+                </span>
+                <span class="tree-row-end">
+                  <svg class="tree-chevron" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="9 18 15 12 9 6" /></svg>
+                </span>
+              </button>
 
-            <details class="classic-vp-details" id="park-spots-details">
-              <summary class="classic-vp-summary">Park-Wide Quiet Spots</summary>
+              <button type="button" class="tree-row" data-tree-goto="trails-checkin" role="listitem">
+                <span class="tree-row-copy">
+                  <span class="tree-row-title">Post-Shoot Check-In</span>
+                  <span class="tree-row-sub">Log observed light &amp; crowd level</span>
+                </span>
+                <span class="tree-row-end">
+                  <svg class="tree-chevron" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="9 18 15 12 9 6" /></svg>
+                </span>
+              </button>
+            </div>
+          </section>
+
+          <!-- LEVEL 2D: TRAILS -> PARK-WIDE QUIET SPOTS -->
+          <section class="tree-node" id="tree-node-trails-quiet" data-tree-node="trails-quiet" data-tree-parent="trails" data-tree-title="Park-Wide Quiet Spots" hidden>
+            <div class="tree-section">
               <div id="quiet-vp-list" class="quiet-vp-list" aria-label="Safe Reachable Quiet Light Viewpoints"></div>
-            </details>
+            </div>
+          </section>
 
-            <details class="classic-vp-details" id="classic-vp-details">
-              <summary class="classic-vp-summary">Subject Trail Sightlines (Top 3)</summary>
+          <!-- LEVEL 2E: TRAILS -> SUBJECT SIGHTLINES -->
+          <section class="tree-node" id="tree-node-trails-sightlines" data-tree-node="trails-sightlines" data-tree-parent="trails" data-tree-title="Subject Sightlines" hidden>
+            <div class="tree-section">
               <div id="vp-cards-container" class="vp-cards-list"></div>
-            </details>
+            </div>
+          </section>
 
-            <!-- 1-Tap Post-Shoot Light + Crowd Ground-Truth Check-In -->
-            <div class="feedback-strip feedback-strip-dual" id="field-feedback-strip">
-              <div class="feedback-row">
-                <span class="feedback-label" id="feedback-status-label">Did it happen?</span>
-                <div class="feedback-btns" role="group" aria-label="Log observed light outcome">
-                  <button type="button" class="feedback-btn" data-report-outcome="epic">Epic</button>
-                  <button type="button" class="feedback-btn" data-report-outcome="partial">Partial</button>
-                  <button type="button" class="feedback-btn" data-report-outcome="bust">Bust</button>
+          <!-- LEVEL 2F: TRAILS -> POST-SHOOT CHECK-IN -->
+          <section class="tree-node" id="tree-node-trails-checkin" data-tree-node="trails-checkin" data-tree-parent="trails" data-tree-title="Post-Shoot Check-In" hidden>
+            <div class="tree-section">
+              <div class="feedback-strip feedback-strip-dual" id="field-feedback-strip">
+                <div class="feedback-row">
+                  <span class="feedback-label" id="feedback-status-label">Did it happen?</span>
+                  <div class="feedback-btns" role="group" aria-label="Log observed light outcome">
+                    <button type="button" class="feedback-btn" data-report-outcome="epic">Epic</button>
+                    <button type="button" class="feedback-btn" data-report-outcome="partial">Partial</button>
+                    <button type="button" class="feedback-btn" data-report-outcome="bust">Bust</button>
+                  </div>
+                </div>
+                <div class="feedback-row">
+                  <span class="feedback-label">Crowd level?</span>
+                  <div class="feedback-btns" role="group" aria-label="Select observed crowd level">
+                    <button type="button" class="feedback-btn" data-report-crowd="empty" aria-pressed="false">Empty</button>
+                    <button type="button" class="feedback-btn" data-report-crowd="moderate" aria-pressed="false">Moderate</button>
+                    <button type="button" class="feedback-btn" data-report-crowd="packed" aria-pressed="false">Packed</button>
+                  </div>
                 </div>
               </div>
-              <div class="feedback-row">
-                <span class="feedback-label">Crowd level?</span>
-                <div class="feedback-btns" role="group" aria-label="Select observed crowd level">
-                  <button type="button" class="feedback-btn" data-report-crowd="empty" aria-pressed="false">Empty</button>
-                  <button type="button" class="feedback-btn" data-report-crowd="moderate" aria-pressed="false">Moderate</button>
-                  <button type="button" class="feedback-btn" data-report-crowd="packed" aria-pressed="false">Packed</button>
+            </div>
+          </section>
+
+          <!-- ===============================================================
+               LEVEL 1C: EXPLORE & TOOLS
+               =============================================================== -->
+          <section class="tree-node" id="tree-node-explore" data-tree-node="explore" data-tree-parent="root" data-tree-title="Explore &amp; Tools" hidden>
+            <div class="tree-list" role="list">
+              <button type="button" class="tree-row" data-tree-goto="explore-hunt" role="listitem">
+                <span class="tree-row-copy">
+                  <span class="tree-row-title">Regional Light Hunt</span>
+                  <span class="tree-row-sub">Rank peaks &amp; ridges for tonight</span>
+                </span>
+                <span class="tree-row-end">
+                  <svg class="tree-chevron" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="9 18 15 12 9 6" /></svg>
+                </span>
+              </button>
+
+              <button type="button" class="tree-row" data-tree-goto="explore-pin" role="listitem">
+                <span class="tree-row-copy">
+                  <span class="tree-row-title">Pin &amp; Custom GPX</span>
+                  <span class="tree-row-sub">Click terrain · Upload GPX/GeoJSON</span>
+                </span>
+                <span class="tree-row-end">
+                  <svg class="tree-chevron" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="9 18 15 12 9 6" /></svg>
+                </span>
+              </button>
+
+              <button type="button" class="tree-row" id="btn-open-alert-popover" popovertarget="alert-popover" role="listitem">
+                <span class="tree-row-copy">
+                  <span class="tree-row-title">Light Alerts</span>
+                  <span class="tree-row-sub">Notify when target light clears odds</span>
+                </span>
+                <span class="tree-row-end">
+                  <svg class="tree-chevron" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="9 18 15 12 9 6" /></svg>
+                </span>
+              </button>
+
+              <button type="button" class="tree-row" data-tree-goto="explore-share" role="listitem">
+                <span class="tree-row-copy">
+                  <span class="tree-row-title">Export &amp; Share</span>
+                  <span class="tree-row-sub">Offline Field Card · Link · Guides</span>
+                </span>
+                <span class="tree-row-end">
+                  <svg class="tree-chevron" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="9 18 15 12 9 6" /></svg>
+                </span>
+              </button>
+            </div>
+          </section>
+
+          <!-- LEVEL 2G: EXPLORE -> REGIONAL HUNT -->
+          <section class="tree-node" id="tree-node-explore-hunt" data-tree-node="explore-hunt" data-tree-parent="explore" data-tree-title="Regional Hunt" hidden>
+            <div class="tree-section">
+              <div class="hunt-controls-row">
+                <select id="hunt-region-select" class="input-select input-select-sm" aria-label="Hunt Region">
+                  <option value="bay_area">Bay Area &amp; Marin</option>
+                  <option value="sierra">Sierra &amp; Yosemite</option>
+                  <option value="central_coast">Big Sur &amp; Central Coast</option>
+                  <option value="pnw">Pacific Northwest</option>
+                  <option value="rockies">Rocky Mountains</option>
+                  <option value="southwest">American Southwest</option>
+                  <option value="east_coast">East Coast &amp; Acadia</option>
+                </select>
+                <button type="button" class="btn-subtle btn-sm" id="btn-run-regional-hunt">
+                  Scan
+                </button>
+              </div>
+              <div id="regional-hunt-results" class="hunt-results-list">
+                <p class="empty-hint">
+                  Rank regional peaks, ridges &amp; alpine lakes for calibrated cloud-sea breakout, alpenglow, and reflections.
+                </p>
+              </div>
+            </div>
+          </section>
+
+          <!-- LEVEL 2H: EXPLORE -> PIN & CUSTOM GPX -->
+          <section class="tree-node" id="tree-node-explore-pin" data-tree-node="explore-pin" data-tree-parent="explore" data-tree-title="Pin &amp; Custom GPX" hidden>
+            <div class="tree-section">
+              <div class="trail-mode-block">
+                <div class="block-caption">Terrain Click Action</div>
+                <div class="segmented" id="hud-click-mode-group" role="group" aria-label="Terrain Click Action">
+                  <button type="button" class="seg-btn is-active" id="btn-click-tripod" data-click-mode="tripod">
+                    Drop Tripod Pin
+                  </button>
+                  <button type="button" class="seg-btn" id="btn-click-target" data-click-mode="target">
+                    Set Subject Target
+                  </button>
+                </div>
+                <p class="cursor-hint" id="cursor-coords-bar">
+                  Click any ridge or trail on the 3D terrain to inspect exact line-of-sight.
+                </p>
+              </div>
+
+              <div class="gpx-drop-block">
+                <div class="block-caption">Custom Route (.GPX / .GeoJSON)</div>
+                <label class="gpx-upload-zone" for="gpx-file-input">
+                  <input type="file" id="gpx-file-input" accept=".gpx,.geojson,.json" hidden />
+                  <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" />
+                    <polyline points="17 8 12 3 7 8" />
+                    <line x1="12" y1="3" x2="12" y2="15" />
+                  </svg>
+                  <span>Upload GPX or GeoJSON trail</span>
+                </label>
+                <div id="gpx-upload-results" class="gpx-results" hidden></div>
+              </div>
+            </div>
+          </section>
+
+          <!-- LEVEL 2I: EXPLORE -> EXPORT & SHARE -->
+          <section class="tree-node" id="tree-node-explore-share" data-tree-node="explore-share" data-tree-parent="explore" data-tree-title="Export &amp; Share" hidden>
+            <div class="tree-list" role="list">
+              <button type="button" class="tree-row" id="btn-export-field-card" role="listitem">
+                <span class="tree-row-copy">
+                  <span class="tree-row-title">Export Field Card</span>
+                  <span class="tree-row-sub">Offline printable backcountry sheet</span>
+                </span>
+                <span class="tree-row-end">
+                  <svg class="tree-chevron" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="9 18 15 12 9 6" /></svg>
+                </span>
+              </button>
+
+              <button type="button" class="tree-row" id="btn-share-shoot" role="listitem">
+                <span class="tree-row-copy">
+                  <span class="tree-row-title" id="share-btn-label">Copy Share Link</span>
+                  <span class="tree-row-sub">Deep link with spot, date &amp; lens</span>
+                </span>
+                <span class="tree-row-end">
+                  <svg class="tree-chevron" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="9 18 15 12 9 6" /></svg>
+                </span>
+              </button>
+
+              <a class="tree-row tree-row-link" href="/guides" role="listitem">
+                <span class="tree-row-copy">
+                  <span class="tree-row-title">Regional Guides</span>
+                  <span class="tree-row-sub">Curated photography locations</span>
+                </span>
+                <span class="tree-row-end">
+                  <svg class="tree-chevron" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="9 18 15 12 9 6" /></svg>
+                </span>
+              </a>
+
+              <a class="tree-row tree-row-link" href="/api/backtest-report" role="listitem">
+                <span class="tree-row-copy">
+                  <span class="tree-row-title">Forecast Accuracy</span>
+                  <span class="tree-row-sub">Calibration &amp; verification report</span>
+                </span>
+                <span class="tree-row-end">
+                  <svg class="tree-chevron" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="9 18 15 12 9 6" /></svg>
+                </span>
+              </a>
+            </div>
+          </section>
+
+          <!-- ===============================================================
+               LEVEL 1D: MAP & LAB
+               =============================================================== -->
+          <section class="tree-node" id="tree-node-map" data-tree-node="map" data-tree-parent="root" data-tree-title="Map &amp; Lab" hidden>
+            <div class="tree-section">
+              <div class="popover-block">
+                <div class="block-caption">Terrain Surface</div>
+                <div class="segmented" role="group" aria-label="Terrain Surface Style">
+                  <button type="button" class="seg-btn" id="btn-surf-granite" data-surface="0">Relief</button>
+                  <button type="button" class="seg-btn is-active" id="btn-surf-aerial" data-surface="1">Satellite</button>
+                  <button type="button" class="seg-btn" id="btn-surf-topo" data-surface="2">Topo</button>
+                </div>
+              </div>
+
+              <div class="popover-block">
+                <div class="tree-section-head">
+                  <span class="block-caption">Fog-Sea Lid</span>
+                  <button type="button" class="tree-mini-chip" id="btn-cycle-fog-band" title="Cycle 3D fog-sea lid">
+                    <span id="hud-fog-alt-readout">Fog P50</span>
+                  </button>
+                </div>
+                <div class="segmented" id="layers-fog-band-group" role="group" aria-label="Fog-Sea Elevation Band">
+                  <button type="button" class="seg-btn" data-fog-band="p10">P10</button>
+                  <button type="button" class="seg-btn is-active" data-fog-band="p50">P50</button>
+                  <button type="button" class="seg-btn" data-fog-band="p90">P90</button>
+                  <button type="button" class="seg-btn" data-fog-band="off">Off</button>
+                </div>
+              </div>
+
+              <div class="popover-block">
+                <div class="block-caption">Appearance</div>
+                <div class="segmented" id="layers-theme-group" role="group" aria-label="Color Theme">
+                  <button type="button" class="seg-btn is-active" data-set-theme="dark" aria-pressed="true">Dark Studio</button>
+                  <button type="button" class="seg-btn" data-set-theme="light" aria-pressed="false">Light Paper</button>
                 </div>
               </div>
             </div>
 
-            <div class="sheet-footer-links">
-              <button type="button" class="link-btn" id="btn-open-calendar" popovertarget="annual-calendar-popover">
-                365-Day Keyhole Dates
+            <div class="tree-list tree-list-sub" role="list">
+              <button type="button" class="tree-row" data-tree-goto="map-layers" role="listitem">
+                <span class="tree-row-copy">
+                  <span class="tree-row-title">3D Overlays &amp; Area</span>
+                  <span class="tree-row-sub">Terrain span, trail colors &amp; layers</span>
+                </span>
+                <span class="tree-row-end">
+                  <svg class="tree-chevron" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="9 18 15 12 9 6" /></svg>
+                </span>
               </button>
-              <a class="link-btn" href="/guides">Regional Guides</a>
-              <a class="link-btn" href="/api/backtest-report">Accuracy</a>
-            </div>
-          </div>
 
-          <!-- Tab 3: Regional "Where Tonight?" Light Hunter -->
-          <div class="sheet-panel" id="panel-hunt" role="tabpanel" aria-labelledby="tab-sheet-hunt" hidden>
-            <div class="hunt-controls-row">
-              <select id="hunt-region-select" class="input-select input-select-sm" aria-label="Hunt Region">
-                <option value="bay_area">Bay Area &amp; Marin</option>
-                <option value="sierra">Sierra &amp; Yosemite</option>
-                <option value="central_coast">Big Sur &amp; Central Coast</option>
-                <option value="pnw">Pacific Northwest</option>
-                <option value="rockies">Rocky Mountains</option>
-                <option value="southwest">American Southwest</option>
-                <option value="east_coast">East Coast &amp; Acadia</option>
-              </select>
-              <button type="button" class="btn-subtle btn-sm" id="btn-run-regional-hunt">
-                Scan Region
+              <button type="button" class="tree-row" id="btn-open-lab" aria-expanded="false" aria-controls="lab-drawer" role="listitem">
+                <span class="tree-row-copy">
+                  <span class="tree-row-title">Atmospheric Lab</span>
+                  <span class="tree-row-sub">Corridor NWP · Fluid Lab · Webcams</span>
+                </span>
+                <span class="tree-row-end">
+                  <svg class="tree-chevron" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="9 18 15 12 9 6" /></svg>
+                </span>
               </button>
             </div>
-            <div id="regional-hunt-results" class="hunt-results-list">
-              <p class="empty-hint">
-                Rank regional peaks, ridges &amp; alpine lakes for tonight's calibrated cloud-sea breakout, alpenglow, and mirror reflections.
-              </p>
-            </div>
-          </div>
+          </section>
 
-          <!-- Tab 4: Click-to-Inspect Terrain & GPX Trail Upload -->
-          <div class="sheet-panel" id="panel-trail" role="tabpanel" aria-labelledby="tab-sheet-trail" hidden>
-            <div class="trail-mode-block">
-              <div class="block-caption">Terrain Click Action</div>
-              <div class="segmented" id="hud-click-mode-group" role="group" aria-label="Terrain Click Action">
-                <button type="button" class="seg-btn is-active" id="btn-click-tripod" data-click-mode="tripod">
-                  Drop Tripod Pin
-                </button>
-                <button type="button" class="seg-btn" id="btn-click-target" data-click-mode="target">
-                  Set Subject Target
-                </button>
+          <!-- LEVEL 2J: MAP -> 3D OVERLAYS & AREA -->
+          <section class="tree-node" id="tree-node-map-layers" data-tree-node="map-layers" data-tree-parent="map" data-tree-title="3D Overlays &amp; Area" hidden>
+            <div class="tree-section">
+              <div class="popover-block">
+                <div class="block-caption">Terrain Area</div>
+                <div class="segmented" id="layers-terrain-span-group" role="group" aria-label="3D Terrain Square Span">
+                  <button type="button" class="seg-btn" data-terrain-span="12000" title="12 × 12 km — tight ridge detail">12 km</button>
+                  <button type="button" class="seg-btn is-active" data-terrain-span="28000" title="28 × 28 km — wide valley &amp; horizon">28 km</button>
+                  <button type="button" class="seg-btn" data-terrain-span="48000" title="48 × 48 km — panoramic telephoto">48 km</button>
+                </div>
               </div>
-              <p class="cursor-hint" id="cursor-coords-bar">
-                Click any ridge or trail on the 3D terrain to inspect exact line-of-sight.
-              </p>
-            </div>
 
-            <div class="gpx-drop-block">
-              <div class="block-caption">Custom Route (.GPX / .GeoJSON)</div>
-              <label class="gpx-upload-zone" for="gpx-file-input">
-                <input type="file" id="gpx-file-input" accept=".gpx,.geojson,.json" hidden />
-                <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                  <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" />
-                  <polyline points="17 8 12 3 7 8" />
-                  <line x1="12" y1="3" x2="12" y2="15" />
-                </svg>
-                <span>Upload GPX or GeoJSON trail</span>
-              </label>
-              <div id="gpx-upload-results" class="gpx-results" hidden></div>
+              <div class="popover-block">
+                <div class="block-caption">Trail Colors</div>
+                <div class="segmented" id="layers-trail-color-group" role="group" aria-label="Trail Coloring Mode">
+                  <button type="button" class="seg-btn is-active" data-trail-color="photo" aria-pressed="true">Photo Light</button>
+                  <button type="button" class="seg-btn" data-trail-color="difficulty" aria-pressed="false">Difficulty</button>
+                </div>
+              </div>
+
+              <div class="popover-block">
+                <div class="block-caption">3D Layers</div>
+                <div class="check-list">
+                  <label class="check-row"><input type="checkbox" id="toggle-park-trails" checked /><span>Mapped Trail Network</span></label>
+                  <label class="check-row"><input type="checkbox" id="toggle-quiet-pins" checked /><span>Quiet Light Pins</span></label>
+                  <label class="check-row"><input type="checkbox" id="toggle-sightlines" checked /><span>Trails &amp; Sightlines</span></label>
+                  <label class="check-row"><input type="checkbox" id="toggle-alpenglow-zone" checked /><span>Alpenglow Landing Zone</span></label>
+                  <label class="check-row"><input type="checkbox" id="toggle-viewshed" /><span>Unobstructed Viewshed</span></label>
+                  <label class="check-row"><input type="checkbox" id="toggle-sun-beams" checked /><span>Grazing Light Vectors</span></label>
+                  <label class="check-row"><input type="checkbox" id="toggle-light-field" checked /><span>Valley Ray Lattice</span></label>
+                  <label class="check-row"><input type="checkbox" id="toggle-atmosphere" checked /><span>3D Clouds &amp; Light Rays</span></label>
+                </div>
+              </div>
             </div>
-          </div>
+          </section>
+
         </div>
       </div>
     </aside>
 
     <!-- =====================================================================
-         TOP-RIGHT: Persistent Camera Mode Toggle + Monochrome Utility Icons
+         TOP-RIGHT: Ultra-Minimal Camera Perspective Toggle + North Compass
          ===================================================================== -->
-    <div class="top-right-controls" role="toolbar" aria-label="Viewport Tools">
+    <div class="top-right-controls" role="toolbar" aria-label="Camera View">
       <div class="camera-mode-switch" role="group" aria-label="Camera Perspective">
-        <button type="button" class="cam-mode-btn" id="btn-map2d-mode" data-mode="map2d" title="North-up 2D top-down trail &amp; Quiet Light explorer">
-          <span>2D Map</span>
+        <button type="button" class="cam-mode-btn" id="btn-map2d-mode" data-mode="map2d" title="North-up 2D top-down trail map">
+          <span>2D</span>
         </button>
-        <button type="button" class="cam-mode-btn is-active" id="btn-orbit-mode" data-mode="orbit" title="Aerial 3D terrain overview — orbit trails, ridges &amp; drop pins (Esc)">
-          <span>3D Map</span>
+        <button type="button" class="cam-mode-btn is-active" id="btn-orbit-mode" data-mode="orbit" title="3D aerial terrain orbit (Esc)">
+          <span>3D</span>
         </button>
-        <button type="button" class="cam-mode-btn" id="btn-enter-vp-vf" title="Stand at your tripod viewpoint &amp; preview 16–200 mm lenses">
+        <button type="button" class="cam-mode-btn" id="btn-enter-vp-vf" title="Stand at tripod &amp; preview 16–200 mm lenses">
           <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
             <path d="M23 19a2 2 0 0 1-2 2H3a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h4l2-3h6l2 3h4a2 2 0 0 1 2 2z" />
             <circle cx="12" cy="13" r="4" />
@@ -473,32 +764,6 @@
           <span>Tripod</span>
         </button>
       </div>
-
-      <button type="button" class="icon-btn" id="btn-open-layers" popovertarget="map-layers-popover" title="Map surface, Fog-Sea band &amp; 3D overlays" aria-label="Map Layers">
-        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-          <polygon points="12 2 2 7 12 12 22 7 12 2" />
-          <polyline points="2 17 12 22 22 17" />
-          <polyline points="2 12 12 17 22 12" />
-        </svg>
-      </button>
-
-      <button type="button" class="icon-btn" id="btn-export-field-card" title="Export Offline Backcountry Field Card (HTML / Print)" aria-label="Export Field Card">
-        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-          <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z" />
-          <polyline points="14 2 14 8 20 8" />
-          <line x1="12" y1="18" x2="12" y2="12" />
-          <polyline points="9 15 12 18 15 15" />
-        </svg>
-      </button>
-
-      <button type="button" class="icon-btn" id="btn-open-lab" aria-expanded="false" aria-controls="lab-drawer" title="Open Atmospheric Lab (NWP Models, GPU Fluid Lab, Webcam &amp; Verification)" aria-label="Atmospheric Lab">
-        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-          <line x1="4" y1="21" x2="4" y2="14" /><line x1="4" y1="10" x2="4" y2="3" />
-          <line x1="12" y1="21" x2="12" y2="12" /><line x1="12" y1="8" x2="12" y2="3" />
-          <line x1="20" y1="21" x2="20" y2="16" /><line x1="20" y1="12" x2="20" y2="3" />
-          <line x1="1" y1="14" x2="7" y2="14" /><line x1="9" y1="8" x2="15" y2="8" /><line x1="17" y1="16" x2="23" y2="16" />
-        </svg>
-      </button>
     </div>
 
     <!-- Live North Compass Indicator (Click to reset North-up) -->
@@ -579,84 +844,151 @@
       <p class="muted-note" id="webcam-snap-note">Matches Three.js horizontal FOV &amp; azimuth against scientific sky imagery.</p>
     </aside>
 
-    <!-- Compact Floating Live Trail Photo-Score Legend & Lighting Filter (2D/3D Map) -->
-    <div class="trail-score-legend" id="trail-score-legend" aria-label="Live Trail Photo Light Legend">
-      <span class="tsl-subject" id="tsl-subject-label">Trails → Subject</span>
-      <div class="tsl-filter-bar" id="trail-light-filter-bar" role="toolbar" focusgroup="toolbar wrap" aria-label="Filter trails by rock lighting">
+    <!-- Quiet Trail Hover Toast (Only visible when actively hovering a trail; zero clutter on default) -->
+    <div class="trail-score-legend trail-hover-toast" id="trail-score-legend" aria-label="Trail Hover Details">
+      <span class="tsl-subject" id="tsl-subject-label" hidden>Trails → Subject</span>
+      <div class="tsl-filter-bar" id="trail-light-filter-bar" role="toolbar" aria-label="Filter trails by rock lighting" hidden>
         <div class="tsl-filter-group" role="group" aria-label="Lighting style">
-          <button type="button" class="tsl-filter-btn" data-light-filter="all" aria-pressed="true" title="Show all visible lighting styles">All</button>
-          <button type="button" class="tsl-filter-btn" data-light-filter="alpenglow" aria-pressed="false" title="Front-lit warm alpenglow on rock"><i class="tsl-dot tsl-dot-alpenglow" aria-hidden="true"></i>Alpenglow</button>
-          <button type="button" class="tsl-filter-btn" data-light-filter="split" aria-pressed="false" title="Half alpenglow, half deep shadow (side relief)"><i class="tsl-dot tsl-dot-split" aria-hidden="true"></i>Split</button>
-          <button type="button" class="tsl-filter-btn" data-light-filter="backlit" aria-pressed="false" title="Backlit rim &amp; sun setting behind rock"><i class="tsl-dot tsl-dot-backlit" aria-hidden="true"></i>Backlit</button>
+          <button type="button" class="tsl-filter-btn" data-light-filter="all" aria-pressed="true">All</button>
+          <button type="button" class="tsl-filter-btn" data-light-filter="alpenglow" aria-pressed="false">Alpenglow</button>
+          <button type="button" class="tsl-filter-btn" data-light-filter="split" aria-pressed="false">Split</button>
+          <button type="button" class="tsl-filter-btn" data-light-filter="backlit" aria-pressed="false">Backlit</button>
         </div>
-        <span class="tsl-sep" role="separator" aria-orientation="vertical"></span>
-        <span class="tsl-item tsl-item-muted" title="Trail sections with no line of sight to subject"><i class="tsl-dot tsl-dot-blocked" aria-hidden="true"></i>No LOS</span>
       </div>
       <span class="tsl-hover" id="trail-hover-badge" hidden></span>
     </div>
 
-    <!-- Floating >= 20% Light Archetype Scenario Pills (Always Accessible in 3D Map & Tripod View) -->
+    <!-- Tripod-Only Light Scenario Pills (Hidden in 2D/3D map modes so canvas stays clean) -->
     <div class="viewport-scenario-pills" id="viewport-scenario-pills" role="group" aria-label="3D Light Archetype Scenarios"></div>
 
     <!-- =====================================================================
-         BOTTOM CENTER: Single Floating Hairline 24-Hour Timeline Pill
+         PLACE 2 (BOTTOM-CENTER): Unified Time Hub
+         Default: 1 ultra-slim floating pill. Click Date/Time to expand upward
+         into the full Time Tree (Date, Phase, Jumps, Solar, Windows, 7-Day, Annual).
          ===================================================================== -->
-    <div class="scrubber-dock" role="region" aria-label="24-Hour Light Timeline">
-      <div class="dock-row">
-        <button type="button" class="dock-play-btn" id="btn-play-sun" title="Play or pause 24-hour light animation" aria-label="Animate light">
-          ▶
-        </button>
+    <div class="scrubber-dock time-hub" id="time-hub" role="region" aria-label="Time &amp; Light Schedule">
+      <!-- Expandable Time Tree Tray (Rises smoothly above the slim dock pill) -->
+      <div class="time-tree-tray" id="time-tree-tray" hidden aria-label="Time Controls &amp; Schedule">
+        <div class="time-tray-header">
+          <div class="time-tray-title-group">
+            <span class="time-tray-title">Time &amp; Schedule</span>
+            <span class="time-tray-peak">Peak <strong id="brief-peak-time">--:--</strong></span>
+            <span id="archetype-time-chip" hidden>17:18</span>
+          </div>
+          <button type="button" class="icon-btn icon-btn-xs" id="btn-close-time-tray" aria-label="Collapse time schedule">
+            <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <polyline points="6 9 12 15 18 9" />
+            </svg>
+          </button>
+        </div>
 
-        <div class="dock-time-meta">
-          <output class="dock-time-output" id="time-scrubber-output" for="time-scrubber">17:18 · Sunset</output>
-          <span class="dock-angles">
+        <!-- Date Picker + Sunrise / Sunset Phase -->
+        <div class="time-date-phase-row">
+          <input type="date" id="shoot-date" class="input-date" name="date" value="2025-06-05" aria-label="Shoot Date" />
+          <div class="phase-switch" role="tablist" aria-label="Light Phase">
+            <button type="button" class="phase-btn" id="tab-corridor-sunrise" data-phase="sunrise">Sunrise</button>
+            <button type="button" class="phase-btn is-active" id="tab-corridor-sunset" data-phase="sunset">Sunset</button>
+          </div>
+        </div>
+
+        <!-- Quick Light Jumps + Solar Position Snapshot -->
+        <div class="time-jumps-solar-row">
+          <div class="dock-quick-jumps" role="group" aria-label="Quick Light Jumps">
+            <button type="button" class="dock-jump-btn" id="btn-jump-sunrise" title="Jump to Sunrise Golden Hour">Rise</button>
+            <button type="button" class="dock-jump-btn is-active" id="btn-jump-sunset" title="Jump to Sunset Golden Hour">Set</button>
+            <button type="button" class="dock-jump-btn" id="btn-jump-bluehour" title="Jump to Dusk Blue Hour">Blue</button>
+            <button type="button" class="dock-jump-btn" id="btn-jump-night" title="Jump to Astro / Milky Way Peak">Astro</button>
+            <button type="button" id="btn-jump-dawn-astro" hidden>02:00</button>
+          </div>
+          <span class="time-solar-readout">
             Az <strong id="hud-sun-az">259°</strong> · El <strong id="hud-sun-el">+0.1°</strong> · <strong id="hud-cliff-lit">96%</strong>
           </span>
           <span id="hud-local-time" hidden>17:18</span>
           <span id="hud-phase-badge" hidden>Sunset</span>
         </div>
 
-        <div class="slider-field dock-slider-wrap" id="dock-slider-wrap">
-          <div class="timeline-ribbon-shell">
-            <canvas
-              id="timeline-archetype-ribbon"
-              class="timeline-archetype-ribbon"
-              width="480"
-              height="28"
-              aria-hidden="true"
-            ></canvas>
-            <input
-              class="slider-input timeline-range"
-              id="time-scrubber"
-              type="range"
-              min="0"
-              max="1440"
-              value="1038"
-              step="1"
-              aria-label="24-Hour Light Archetype Timeline Scrubber"
-            />
-            <div class="timeline-hover-tip" id="timeline-hover-tip" hidden></div>
+        <!-- Tree-Like Time Disclosures (All collapsed by default — click for more) -->
+        <div class="time-tree-branches">
+          <details class="time-tree-branch" id="time-branch-windows">
+            <summary class="time-tree-summary">
+              <span class="time-tree-summary-copy">
+                <span class="time-tree-summary-title">Today's Light Windows</span>
+                <span class="time-tree-summary-sub" id="active-chapter-window">Dawn Blue → Dusk Blue</span>
+              </span>
+              <svg class="tree-chevron" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="9 18 15 12 9 6" /></svg>
+            </summary>
+            <div class="time-tree-body" id="light-chapters-block">
+              <div class="light-chapters-strip" id="light-chapters-strip" role="group" aria-label="Day's Light Chapters"></div>
+            </div>
+          </details>
+
+          <details class="time-tree-branch" id="time-branch-week">
+            <summary class="time-tree-summary">
+              <span class="time-tree-summary-copy">
+                <span class="time-tree-summary-title">7-Day Best Light</span>
+                <span class="time-tree-summary-sub" id="best-days-sub">Scanning week…</span>
+              </span>
+              <svg class="tree-chevron" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="9 18 15 12 9 6" /></svg>
+            </summary>
+            <div class="time-tree-body" id="best-days-block">
+              <div class="best-days-strip" id="best-days-strip" role="group" aria-label="7-Day Forecast Light Quality"></div>
+            </div>
+          </details>
+
+          <button type="button" class="time-tree-action" id="btn-open-calendar" popovertarget="annual-calendar-popover">
+            <span class="time-tree-summary-copy">
+              <span class="time-tree-summary-title">Annual Keyhole Dates</span>
+              <span class="time-tree-summary-sub">365-day terrain notch alignments</span>
+            </span>
+            <svg class="tree-chevron" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="9 18 15 12 9 6" /></svg>
+          </button>
+        </div>
+      </div>
+
+      <!-- Default Slim Floating Time Pill (Always visible, whisper-clean) -->
+      <div class="dock-pill">
+        <div class="dock-row">
+          <button type="button" class="dock-play-btn" id="btn-play-sun" title="Play or pause 24-hour light animation" aria-label="Animate light">
+            ▶
+          </button>
+
+          <button type="button" class="dock-time-trigger" id="btn-toggle-time-tray" aria-expanded="false" aria-controls="time-tree-tray" title="Click to open Date, Windows &amp; 7-Day Schedule">
+            <span class="dock-date-badge" id="dock-date-label">Jun 5</span>
+            <output class="dock-time-output" id="time-scrubber-output" for="time-scrubber">17:18 · Sunset</output>
+            <svg class="dock-expand-chevron" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <polyline points="18 15 12 9 6 15" />
+            </svg>
+          </button>
+
+          <div class="slider-field dock-slider-wrap" id="dock-slider-wrap">
+            <div class="timeline-ribbon-shell">
+              <canvas
+                id="timeline-archetype-ribbon"
+                class="timeline-archetype-ribbon"
+                width="480"
+                height="28"
+                aria-hidden="true"
+              ></canvas>
+              <input
+                class="slider-input timeline-range"
+                id="time-scrubber"
+                type="range"
+                min="0"
+                max="1440"
+                value="1038"
+                step="1"
+                aria-label="24-Hour Light Archetype Timeline Scrubber"
+              />
+              <div class="timeline-hover-tip" id="timeline-hover-tip" hidden></div>
+            </div>
+            <div class="timeline-ribbon-ticks" id="timeline-ribbon-ticks" aria-hidden="true"></div>
           </div>
-          <div class="timeline-ribbon-ticks" id="timeline-ribbon-ticks" aria-hidden="true"></div>
         </div>
-
-        <div class="dock-quick-jumps" role="group" aria-label="Quick Light Jumps">
-          <button type="button" class="dock-jump-btn" id="btn-jump-sunrise" title="Jump to Sunrise Golden Hour">Rise</button>
-          <button type="button" class="dock-jump-btn is-active" id="btn-jump-sunset" title="Jump to Sunset Golden Hour">Set</button>
-          <button type="button" class="dock-jump-btn" id="btn-jump-bluehour" title="Jump to Dusk Blue Hour">Blue</button>
-          <button type="button" class="dock-jump-btn" id="btn-jump-night" title="Jump to Astro / Milky Way Peak">Astro</button>
-          <button type="button" id="btn-jump-dawn-astro" hidden>02:00</button>
-        </div>
-
-        <button type="button" class="dock-fog-chip" id="btn-cycle-fog-band" title="Cycle 3D probabilistic fog-sea lid (P10 / P50 / P90 / Off)">
-          <span id="hud-fog-alt-readout">Fog P50</span>
-        </button>
       </div>
     </div>
 
     <!-- =====================================================================
          RIGHT SLIDE-OVER DRAWER: Opt-In Atmospheric Lab (Hidden by Default)
-         Holds all R&D meteorology, Fluid Lab sliders, Hindcasts & Webcams cleanly
          ===================================================================== -->
     <aside class="lab-drawer" id="lab-drawer" hidden aria-label="Atmospheric &amp; Verification Lab">
       <div class="lab-header">
@@ -914,73 +1246,8 @@
     </aside>
 
     <!-- =====================================================================
-         POPOVERS: Map Layers & 365-Day Keyhole Calendar (Native Popover API)
+         POPOVERS: 365-Day Keyhole Calendar & Light Alerts
          ===================================================================== -->
-    <div id="map-layers-popover" class="clean-popover" popover>
-      <div class="popover-head">
-        <h3>Map &amp; 3D Overlays</h3>
-        <button type="button" class="icon-btn icon-btn-xs" popovertarget="map-layers-popover" popovertargetaction="hide" aria-label="Close">✕</button>
-      </div>
-
-      <div class="popover-block">
-        <div class="block-caption">Terrain Surface</div>
-        <div class="segmented" role="group" aria-label="Terrain Surface Style">
-          <button type="button" class="seg-btn" id="btn-surf-granite" data-surface="0">Relief</button>
-          <button type="button" class="seg-btn is-active" id="btn-surf-aerial" data-surface="1">Satellite</button>
-          <button type="button" class="seg-btn" id="btn-surf-topo" data-surface="2">Topo</button>
-        </div>
-      </div>
-
-      <div class="popover-block">
-        <div class="block-caption">Terrain Area</div>
-        <div class="segmented" id="layers-terrain-span-group" role="group" aria-label="3D Terrain Square Span">
-          <button type="button" class="seg-btn" data-terrain-span="12000" title="12 × 12 km (7.5 mi) — tight ridge detail">12 km</button>
-          <button type="button" class="seg-btn is-active" data-terrain-span="28000" title="28 × 28 km (17.4 mi) — wide valley &amp; horizon">28 km</button>
-          <button type="button" class="seg-btn" data-terrain-span="48000" title="48 × 48 km (30 mi) — panoramic telephoto">48 km</button>
-        </div>
-      </div>
-
-      <div class="popover-block">
-        <div class="block-caption">Probabilistic Fog-Sea Lid</div>
-        <div class="segmented" id="layers-fog-band-group" role="group" aria-label="Fog-Sea Elevation Band">
-          <button type="button" class="seg-btn" data-fog-band="p10">P10</button>
-          <button type="button" class="seg-btn is-active" data-fog-band="p50">P50</button>
-          <button type="button" class="seg-btn" data-fog-band="p90">P90</button>
-          <button type="button" class="seg-btn" data-fog-band="off">Off</button>
-        </div>
-      </div>
-
-      <div class="popover-block">
-        <div class="block-caption">Appearance</div>
-        <div class="segmented" id="layers-theme-group" role="group" aria-label="Color Theme">
-          <button type="button" class="seg-btn is-active" data-set-theme="dark" aria-pressed="true">Dark Studio</button>
-          <button type="button" class="seg-btn" data-set-theme="light" aria-pressed="false">Light Paper</button>
-        </div>
-      </div>
-
-      <div class="popover-block">
-        <div class="block-caption">Trail Colors</div>
-        <div class="segmented" id="layers-trail-color-group" role="group" aria-label="Trail Coloring Mode">
-          <button type="button" class="seg-btn is-active" data-trail-color="photo" aria-pressed="true">Photo Light</button>
-          <button type="button" class="seg-btn" data-trail-color="difficulty" aria-pressed="false">Difficulty</button>
-        </div>
-      </div>
-
-      <div class="popover-block">
-        <div class="block-caption">3D Layers</div>
-        <div class="check-list">
-          <label class="check-row"><input type="checkbox" id="toggle-park-trails" checked /><span>Mapped Trail Network</span></label>
-          <label class="check-row"><input type="checkbox" id="toggle-quiet-pins" checked /><span>Quiet Light Pins</span></label>
-          <label class="check-row"><input type="checkbox" id="toggle-sightlines" checked /><span>Trails &amp; Sightlines</span></label>
-          <label class="check-row"><input type="checkbox" id="toggle-alpenglow-zone" checked /><span>Alpenglow Landing Zone</span></label>
-          <label class="check-row"><input type="checkbox" id="toggle-viewshed" /><span>Unobstructed Viewshed</span></label>
-          <label class="check-row"><input type="checkbox" id="toggle-sun-beams" checked /><span>Grazing Light Vectors</span></label>
-          <label class="check-row"><input type="checkbox" id="toggle-light-field" checked /><span>Valley Ray Lattice</span></label>
-          <label class="check-row"><input type="checkbox" id="toggle-atmosphere" checked /><span>3D Clouds &amp; Light Rays</span></label>
-        </div>
-      </div>
-    </div>
-
     <div id="annual-calendar-popover" class="clean-popover calendar-popover" popover>
       <div class="popover-head">
         <div>
@@ -1081,6 +1348,6 @@
     </div>
   </main>
 
-  <script type="module" src="/app.js?v=20261130e"></script>
+  <script type="module" src="/app.js?v=20261216a"></script>
 </body>
 </html>

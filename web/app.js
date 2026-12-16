@@ -5397,6 +5397,16 @@ function updateSunRaysAndShader() {
   if (timeOutput && timeOutput.title !== `${hhmm} · ${phaseLabel}`) {
     timeOutput.title = `${hhmm} · ${phaseLabel}`;
   }
+  const dockDateEl = document.getElementById("dock-date-label");
+  if (dockDateEl && state.date) {
+    const parts = String(state.date).split("-");
+    const months = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+    const mIdx = parseInt(parts[1], 10) - 1;
+    const dNum = parseInt(parts[2], 10);
+    const shortDate =
+      months[mIdx] && Number.isFinite(dNum) ? `${months[mIdx]} ${dNum}` : String(state.date);
+    setTextIfChanged(dockDateEl, "dockDateLbl", shortDate);
+  }
   updateQuietPinGlowForTime(state.currentMinutes);
   updateParkTrailShaderUniforms(sunDirWorld, elevationDeg);
   wakeRenderLoop(false);
@@ -6933,7 +6943,16 @@ function renderLightArchetypeScenarioUI(dist, activeId, hourlyMet = null, physSt
           <span>AOD <strong>${phys.aod550.toFixed(2)}</strong></span>
         </div>`;
 
-      cardsEl.innerHTML = `<div class="realization-grid">${cardsHtml}</div>${telemetryHtml}${provenanceHtml}`;
+      cardsEl.innerHTML = `<div class="realization-grid">${cardsHtml}</div>`;
+      const telPanel = document.getElementById("scenario-telemetry-panel");
+      if (telPanel) {
+        telPanel.innerHTML = `${telemetryHtml}${provenanceHtml}`;
+      }
+      const treeSubLight = document.getElementById("tree-sub-light");
+      if (treeSubLight) {
+        const subLbl = realKey === "p10" ? "P10 Thicker" : realKey === "p90" ? "P90 Clearer" : "P50 Expected";
+        treeSubLight.textContent = `${subLbl} · Beam ${phys.beamPct}%`;
+      }
     }
   }
 
@@ -9798,7 +9817,7 @@ window.addEventListener("storage", (e) => {
   }
 });
 
-// Escape key closes Atmospheric Lab Drawer first, or exits Viewfinder back to 3D Orbit
+// Escape key closes Atmospheric Lab Drawer, Time Tray, Explorer Tree depth, or exits Viewfinder
 window.addEventListener("keydown", (e) => {
   if (e.key !== "Escape") return;
   const labDrawer = document.getElementById("lab-drawer");
@@ -9810,11 +9829,20 @@ window.addEventListener("keydown", (e) => {
     updateSunRaysAndShader();
     return;
   }
+  const timeTray = document.getElementById("time-tree-tray");
+  if (timeTray && !timeTray.hidden) {
+    timeTray.hidden = true;
+    document.getElementById("time-hub")?.classList.remove("is-tray-open");
+    document.getElementById("btn-toggle-time-tray")?.setAttribute("aria-expanded", "false");
+    return;
+  }
+  const anyPopoverOpen = document.querySelector("[popover]:popover-open");
+  if (anyPopoverOpen) return;
+  if (typeof window.__lightfinderTreeBack === "function" && window.__lightfinderTreeBack()) {
+    return;
+  }
   if (state.cameraMode !== "orbit") {
-    const anyPopoverOpen = document.querySelector("[popover]:popover-open");
-    if (!anyPopoverOpen) {
-      setCameraMode("orbit");
-    }
+    setCameraMode("orbit");
   }
 });
 
@@ -10305,55 +10333,123 @@ function animate(nowMs = performance.now()) {
     wakeRenderLoop(true);
   });
 
-  // 2. Floating Sheet 4-Tab Switcher (Brief | Viewpoints | Hunt | Trail & Pin)
-  const SHEET_TAB_IDS = ["brief", "viewpoints", "hunt", "trail"];
+  // 2. Smooth Tree Navigator (Explorer Hub: Root -> Branches -> Leaves)
   let huntLoadedOnce = false;
-  if (viewportStageEl) viewportStageEl.dataset.sheetTab = "brief";
+  let currentTreeNodeId = "root";
+  const treeNavBar = document.getElementById("tree-nav-bar");
+  const btnTreeBack = document.getElementById("btn-tree-back");
+  const treeBackLabel = document.getElementById("tree-back-label");
+  const treeCurrentTitle = document.getElementById("tree-current-title");
+  const treeNodes = Array.from(document.querySelectorAll("[data-tree-node]"));
+  const treeNodeMap = new Map(treeNodes.map((el) => [el.dataset.treeNode, el]));
+  if (viewportStageEl) viewportStageEl.dataset.sheetTab = "root";
 
-  const sheetTabButtons = Array.from(document.querySelectorAll("[data-sheet-tab]"));
-  function activateSheetTab(target, focusTab = false) {
-    if (!SHEET_TAB_IDS.includes(target)) return;
-    sheetTabButtons.forEach((b) => {
-      const active = b.dataset.sheetTab === target;
-      b.classList.toggle("is-active", active);
-      b.setAttribute("aria-selected", String(active));
-      b.tabIndex = active ? 0 : -1;
-      if (active && focusTab) b.focus();
+  function navigateTreeTo(targetId, direction = "forward") {
+    const nextEl = treeNodeMap.get(targetId);
+    if (!nextEl) return;
+    if (sheetEl?.classList.contains("is-collapsed")) {
+      sheetEl.classList.remove("is-collapsed");
+      viewportStageEl?.classList.remove("is-sheet-collapsed");
+      toggleSheetBtn?.setAttribute("aria-expanded", "true");
+    }
+    if (targetId === currentTreeNodeId && !nextEl.hidden) return;
+
+    treeNodes.forEach((nodeEl) => {
+      const active = nodeEl === nextEl;
+      nodeEl.hidden = !active;
+      nodeEl.classList.toggle("is-active", active);
+      nodeEl.classList.remove("is-entering-forward", "is-entering-back");
     });
-    SHEET_TAB_IDS.forEach((id) => {
-      const panel = document.getElementById(`panel-${id}`);
-      if (panel) {
-        panel.hidden = id !== target;
-        panel.classList.toggle("is-active", id === target);
+
+    if (direction === "forward" || direction === "back") {
+      // Force reflow so directional slide animation replays cleanly
+      void nextEl.offsetWidth;
+      nextEl.classList.add(direction === "back" ? "is-entering-back" : "is-entering-forward");
+    }
+
+    currentTreeNodeId = targetId;
+    const parentId = nextEl.dataset.treeParent || "";
+    const isRoot = targetId === "root" || !parentId;
+    if (treeNavBar) treeNavBar.hidden = isRoot;
+    if (!isRoot) {
+      const parentEl = treeNodeMap.get(parentId);
+      if (treeBackLabel) {
+        treeBackLabel.textContent = parentId === "root" ? "Menu" : parentEl?.dataset.treeTitle || "Back";
       }
-    });
-    if (viewportStageEl) viewportStageEl.dataset.sheetTab = target;
+      if (treeCurrentTitle) {
+        treeCurrentTitle.textContent = nextEl.dataset.treeTitle || "";
+      }
+    }
+
+    if (viewportStageEl) viewportStageEl.dataset.sheetTab = targetId;
     const scrollEl = document.getElementById("sheet-panels-scroll");
     if (scrollEl) scrollEl.scrollTop = 0;
-    if (target === "hunt" && !huntLoadedOnce) {
+
+    if (targetId === "explore-hunt" && !huntLoadedOnce) {
       huntLoadedOnce = true;
       runRegionalLightHuntUI();
     }
   }
 
-  sheetTabButtons.forEach((btn, idx) => {
-    btn.tabIndex = btn.getAttribute("aria-selected") === "true" ? 0 : -1;
-    btn.addEventListener("click", () => activateSheetTab(btn.dataset.sheetTab));
-    btn.addEventListener("keydown", (e) => {
-      if (e.key === "ArrowRight") {
-        e.preventDefault();
-        activateSheetTab(sheetTabButtons[(idx + 1) % sheetTabButtons.length].dataset.sheetTab, true);
-      } else if (e.key === "ArrowLeft") {
-        e.preventDefault();
-        activateSheetTab(sheetTabButtons[(idx - 1 + sheetTabButtons.length) % sheetTabButtons.length].dataset.sheetTab, true);
-      } else if (e.key === "Home") {
-        e.preventDefault();
-        activateSheetTab(sheetTabButtons[0].dataset.sheetTab, true);
-      } else if (e.key === "End") {
-        e.preventDefault();
-        activateSheetTab(sheetTabButtons[sheetTabButtons.length - 1].dataset.sheetTab, true);
-      }
-    });
+  function stepBackTree() {
+    const curEl = treeNodeMap.get(currentTreeNodeId);
+    const parentId = curEl?.dataset.treeParent;
+    if (!parentId) return false;
+    navigateTreeTo(parentId, "back");
+    return true;
+  }
+
+  window.__lightfinderTreeNav = navigateTreeTo;
+  window.__lightfinderTreeBack = stepBackTree;
+
+  sheetEl?.addEventListener("click", (e) => {
+    const trigger = e.target.closest("[data-tree-goto]");
+    if (!trigger) return;
+    const dest = trigger.dataset.treeGoto;
+    if (dest) navigateTreeTo(dest, "forward");
+  });
+
+  btnTreeBack?.addEventListener("click", () => stepBackTree());
+
+  // 2b. Unified Time Hub Expandable Tray (Bottom-Center)
+  const timeHubEl = document.getElementById("time-hub");
+  const timeTrayEl = document.getElementById("time-tree-tray");
+  const btnToggleTimeTray = document.getElementById("btn-toggle-time-tray");
+  const btnCloseTimeTray = document.getElementById("btn-close-time-tray");
+
+  function setTimeTrayOpen(open) {
+    if (!timeTrayEl || !timeHubEl) return;
+    timeTrayEl.hidden = !open;
+    timeHubEl.classList.toggle("is-tray-open", Boolean(open));
+    btnToggleTimeTray?.setAttribute("aria-expanded", String(Boolean(open)));
+  }
+
+  btnToggleTimeTray?.addEventListener("click", (e) => {
+    e.stopPropagation();
+    setTimeTrayOpen(Boolean(timeTrayEl?.hidden));
+  });
+
+  btnCloseTimeTray?.addEventListener("click", () => setTimeTrayOpen(false));
+
+  document.addEventListener("pointerdown", (e) => {
+    if (!timeTrayEl || timeTrayEl.hidden) return;
+    if (timeHubEl?.contains(e.target)) return;
+    if (document.getElementById("annual-calendar-popover")?.contains(e.target)) return;
+    setTimeTrayOpen(false);
+  });
+
+  // Live root subtitle sync for Map & Lab
+  function syncMapTreeSubtitle() {
+    const subEl = document.getElementById("tree-sub-map");
+    if (!subEl) return;
+    const surfNames = ["Relief", "Satellite", "Topo"];
+    const surf = surfNames[state.surfaceStyle] || "Satellite";
+    const fogBand = (state.fogSliceBand || "p50").toUpperCase();
+    subEl.textContent = `${surf} · Fog ${fogBand} · Overlays`;
+  }
+  syncMapTreeSubtitle();
+  document.querySelectorAll("[data-surface], [data-fog-band]").forEach((btn) => {
+    btn.addEventListener("click", () => setTimeout(syncMapTreeSubtitle, 0));
   });
 
   // 3. Slide-Over Atmospheric Lab Drawer (Closed by Default)
@@ -10387,12 +10483,13 @@ function animate(nowMs = performance.now()) {
     });
   });
 
-  // 4. Bottom Dock Fog-Sea Band Quick Cycle (P50 -> P90 -> P10 -> Off)
+  // 4. Fog-Sea Band Quick Cycle (P50 -> P90 -> P10 -> Off)
   const fogCycleOrder = ["p50", "p90", "p10", "off"];
   document.getElementById("btn-cycle-fog-band")?.addEventListener("click", () => {
     const curIdx = fogCycleOrder.indexOf(state.fogSliceBand || "p50");
     const nextBand = fogCycleOrder[(curIdx + 1) % fogCycleOrder.length];
     setFogSliceBand(nextBand);
+    syncMapTreeSubtitle();
   });
 
   // 5. Regional "Where Tonight?" Light Hunter (/api/regional-hunt)
@@ -10891,7 +10988,7 @@ function animate(nowMs = performance.now()) {
       if (lbl) lbl.textContent = "URL Ready";
     }
     setTimeout(() => {
-      if (lbl) lbl.textContent = "Share";
+      if (lbl) lbl.textContent = "Copy Share Link";
     }, 1800);
   });
 
@@ -12554,6 +12651,13 @@ function renderRecommendedTrailsList() {
     countEl.textContent = displayList.length > 0 ? String(displayList.length) : "";
     countEl.hidden = displayList.length === 0;
   }
+  const treeSubTrails = document.getElementById("tree-sub-trails");
+  if (treeSubTrails) {
+    treeSubTrails.textContent =
+      displayList.length > 0
+        ? `${displayList.length} recommended lighting spots`
+        : "Viewpoints & rock lighting";
+  }
   if (statusEl && renderedTrailIndex.length > 0) {
     const subjName = state.shootReport?.target_landmark?.name || "subject";
     const styleTxt =
@@ -13044,6 +13148,7 @@ document.getElementById("btn-spot-find-vps")?.addEventListener("click", () => {
   loadParkExplorer({ lat: spot.lat, lon: spot.lon, name: label });
   const statusEl = document.getElementById("quiet-status-line");
   if (statusEl) statusEl.textContent = `Highlighting trail sections & quiet viewpoints framing ${label}…`;
+  window.__lightfinderTreeNav?.("trails", "forward");
   wakeRenderLoop(true);
 });
 
