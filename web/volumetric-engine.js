@@ -2421,7 +2421,7 @@ const VOLUMETRIC_TEMPORAL_RESOLVE_FRAGMENT_GLSL3 = /* glsl */ `
   }
 `;
 
-// Pass C: Full-Retina Depth-Aware Bilateral Upsampler + ACES Tone-Mapped Composite
+// Pass C: Full-Retina Depth-Aware Bilateral Upsampler + FXAA + CAS Sharpening + Solar Halation Bloom + Filmic Composite
 const COMPOSITE_FRAGMENT_GLSL3 = /* glsl */ `
   precision highp float;
 
@@ -2432,6 +2432,7 @@ const COMPOSITE_FRAGMENT_GLSL3 = /* glsl */ `
   uniform sampler2D uSceneDepthTex;
   uniform sampler2D uVolumetricTex;
   uniform vec2 uLowResTexel;
+  uniform vec2 uFullResTexel;
   uniform float uShowAtmosphere;
   uniform float uNear;
   uniform float uFar;
@@ -2441,20 +2442,114 @@ const COMPOSITE_FRAGMENT_GLSL3 = /* glsl */ `
     return (2.0 * uNear * uFar) / max(1e-4, uFar + uNear - z * (uFar - uNear));
   }
 
-  vec3 softHighlightCompress(vec3 col) {
+  float calcLuma(vec3 c) {
+    return dot(max(c, vec3(0.0)), vec3(0.299, 0.587, 0.114));
+  }
+
+  // Fast luma-guided FXAA + halo-free Contrast-Adaptive Sharpening (CAS) on the full-res scene buffer
+  vec3 sampleSceneAntialiasedSharp(vec2 uv, float centerDepth) {
+    vec2 px = uFullResTexel;
+    vec3 rgbM  = texture(uSceneColorTex, uv).rgb;
+    vec3 rgbNW = texture(uSceneColorTex, uv + vec2(-px.x,  px.y)).rgb;
+    vec3 rgbNE = texture(uSceneColorTex, uv + vec2( px.x,  px.y)).rgb;
+    vec3 rgbSW = texture(uSceneColorTex, uv + vec2(-px.x, -px.y)).rgb;
+    vec3 rgbSE = texture(uSceneColorTex, uv + vec2( px.x, -px.y)).rgb;
+
+    float lumaM  = calcLuma(rgbM);
+    float lumaNW = calcLuma(rgbNW);
+    float lumaNE = calcLuma(rgbNE);
+    float lumaSW = calcLuma(rgbSW);
+    float lumaSE = calcLuma(rgbSE);
+
+    float lumaMin = min(lumaM, min(min(lumaNW, lumaNE), min(lumaSW, lumaSE)));
+    float lumaMax = max(lumaM, max(max(lumaNW, lumaNE), max(lumaSW, lumaSE)));
+    float lumaRange = lumaMax - lumaMin;
+
+    vec3 col = rgbM;
+    if (lumaRange > max(0.032, lumaMax * 0.085)) {
+      vec2 dir;
+      dir.x = -((lumaNW + lumaNE) - (lumaSW + lumaSE));
+      dir.y =  ((lumaNW + lumaSW) - (lumaNE + lumaSE));
+      float dirReduce = max((lumaNW + lumaNE + lumaSW + lumaSE) * 0.03125, 1.0 / 128.0);
+      float rcpDirMin = 1.0 / (min(abs(dir.x), abs(dir.y)) + dirReduce);
+      dir = clamp(dir * rcpDirMin, vec2(-5.0), vec2(5.0)) * px;
+
+      vec3 rgbA = 0.5 * (
+        texture(uSceneColorTex, uv + dir * (1.0 / 3.0 - 0.5)).rgb +
+        texture(uSceneColorTex, uv + dir * (2.0 / 3.0 - 0.5)).rgb
+      );
+      vec3 rgbB = rgbA * 0.5 + 0.25 * (
+        texture(uSceneColorTex, uv + dir * -0.5).rgb +
+        texture(uSceneColorTex, uv + dir *  0.5).rgb
+      );
+      float lumaB = calcLuma(rgbB);
+      col = (lumaB < lumaMin || lumaB > lumaMax) ? rgbA : rgbB;
+    }
+
+    // Subtle halo-free CAS micro-sharpening on terrain geometry (skipped on sky so gradients stay silky)
+    if (centerDepth < 0.99992) {
+      vec3 cMin = min(col, min(min(rgbNW, rgbNE), min(rgbSW, rgbSE)));
+      vec3 cMax = max(col, max(max(rgbNW, rgbNE), max(rgbSW, rgbSE)));
+      vec3 avgDiag = 0.25 * (rgbNW + rgbNE + rgbSW + rgbSE);
+      vec3 sharp = col + (col - avgDiag) * 0.24;
+      col = clamp(sharp, cMin * 0.96, cMax * 1.04);
+    }
+    return col;
+  }
+
+  // Soft 8-tap wide optical halation bloom around bright sun disks, ocean glitter, and glowing cloud edges
+  vec3 computeOpticalBloom(vec2 uv) {
+    const vec2 dirs[8] = vec2[8](
+      vec2( 1.000,  0.000),
+      vec2( 0.707,  0.707),
+      vec2( 0.000,  1.000),
+      vec2(-0.707,  0.707),
+      vec2(-1.000,  0.000),
+      vec2(-0.707, -0.707),
+      vec2( 0.000, -1.000),
+      vec2( 0.707, -0.707)
+    );
+    vec2 r1 = uLowResTexel * 2.2;
+    vec2 r2 = uLowResTexel * 5.4;
+    vec3 bloom = vec3(0.0);
+    for (int i = 0; i < 8; i++) {
+      vec2 uv1 = clamp(uv + dirs[i] * r1, vec2(0.002), vec2(0.998));
+      vec2 uv2 = clamp(uv + dirs[i] * r2, vec2(0.002), vec2(0.998));
+      vec3 s1 = max(texture(uSceneColorTex, uv1).rgb, vec3(0.0));
+      vec3 s2 = max(texture(uSceneColorTex, uv2).rgb, vec3(0.0));
+      float b1 = smoothstep(0.76, 1.45, calcLuma(s1));
+      float b2 = smoothstep(0.84, 1.65, calcLuma(s2));
+      bloom += s1 * b1 * 0.085 + s2 * b2 * 0.045;
+    }
+    return bloom;
+  }
+
+  vec3 filmicToneMap(vec3 col) {
     vec3 x = max(vec3(0.0), col);
+    // Warm-preserving AgX-inspired ACES shoulder (prevents golden-hour orange clipping into flat yellow)
     vec3 mapped = (x * (2.51 * x + 0.03)) / (x * (2.43 * x + 0.59) + 0.14);
     float peak = max(x.r, max(x.g, x.b));
-    return mix(x, clamp(mapped, 0.0, 1.0), smoothstep(0.45, 1.25, peak));
+    vec3 res = mix(x, clamp(mapped, 0.0, 1.0), smoothstep(0.42, 1.22, peak));
+    // Subtle photographic micro-contrast S-toe (rich shadows without crushing detail)
+    float lum = calcLuma(res);
+    float toe = smoothstep(0.0, 0.22, lum);
+    res *= mix(0.94, 1.02, toe);
+    return clamp(res, 0.0, 1.0);
   }
 
   void main() {
-    vec4 sceneCol = texture(uSceneColorTex, vUv);
     float centerDepth = texture(uSceneDepthTex, vUv).r;
     gl_FragDepth = centerDepth;
+    vec3 sceneRgb = sampleSceneAntialiasedSharp(vUv, centerDepth);
+    vec3 bloomGlow = computeOpticalBloom(vUv);
+
+    // Whisper-subtle photographic lens vignette (draws focus cleanly to terrain & horizon)
+    vec2 vigUv = vUv * 2.0 - 1.0;
+    float vig = 1.0 - dot(vigUv, vigUv) * 0.055;
 
     if (uShowAtmosphere < 0.5) {
-      fragColor = vec4(softHighlightCompress(sceneCol.rgb), 1.0);
+      vec3 outCol = filmicToneMap(sceneRgb + bloomGlow * 0.42) * vig;
+      fragColor = vec4(outCol, 1.0);
       return;
     }
 
@@ -2495,8 +2590,10 @@ const COMPOSITE_FRAGMENT_GLSL3 = /* glsl */ `
     vec3 inScatter = rawScatter / (1.0 + 0.38 * scPeak);
     float trans = clamp(vol.a, 0.0, 1.0);
 
-    vec3 combined = sceneCol.rgb * trans + inScatter;
-    fragColor = vec4(softHighlightCompress(combined), 1.0);
+    // Subtle warm halation from bright sunlit cloud rims / god rays as well as terrain highlights
+    vec3 cloudHalo = inScatter * smoothstep(0.68, 1.35, calcLuma(rawScatter)) * 0.16;
+    vec3 combined = sceneRgb * trans + inScatter + bloomGlow * (0.28 + 0.24 * trans) + cloudHalo;
+    fragColor = vec4(filmicToneMap(combined) * vig, 1.0);
   }
 `;
 
@@ -3446,6 +3543,7 @@ export class VolumetricAtmosphereEngine {
         uSceneDepthTex: { value: this.sceneRT.depthTexture },
         uVolumetricTex: { value: this.volumetricHistRT[0].texture },
         uLowResTexel: { value: new THREE.Vector2(1.0 / vw, 1.0 / vh) },
+        uFullResTexel: { value: new THREE.Vector2(1.0 / w, 1.0 / h) },
         uShowAtmosphere: { value: 1.0 },
         uNear: { value: this.camera.near },
         uFar: { value: this.camera.far },
@@ -4278,6 +4376,7 @@ export class VolumetricAtmosphereEngine {
       this.temporalResolveMat.uniforms.uLowResTexel.value.set(1.0 / vw, 1.0 / vh);
     }
     this.compositeMat.uniforms.uLowResTexel.value.set(1.0 / vw, 1.0 / vh);
+    this.compositeMat.uniforms.uFullResTexel.value.set(1.0 / w, 1.0 / h);
   }
 
   requestCloudProbe(rayOrigin, rayDir, maxDistM = 116000.0, meta = null) {

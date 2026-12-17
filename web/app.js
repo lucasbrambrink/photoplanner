@@ -1,6 +1,6 @@
 import * as THREE from "three";
 import { OrbitControls } from "three/addons/controls/OrbitControls.js";
-import { VolumetricAtmosphereEngine } from "./volumetric-engine.js?v=20261129d";
+import { VolumetricAtmosphereEngine } from "./volumetric-engine.js?v=20261217b";
 
 // Conditional Popover API polyfill loader (content-first-noise-reduction)
 if (!Object.hasOwn(HTMLElement.prototype, "popover")) {
@@ -788,17 +788,18 @@ const renderer = new THREE.WebGLRenderer({
   powerPreference: "high-performance",
   stencil: false,
 });
-renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 1.5));
+renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2.0));
 renderer.setSize(container.clientWidth, container.clientHeight);
 container.appendChild(renderer.domElement);
 
 const controls = new OrbitControls(camera, renderer.domElement);
-controls.enableDamping = false;
+controls.enableDamping = true;
+controls.dampingFactor = 0.085;
 controls.maxDistance = 95000;
 controls.minDistance = 2.5;
 controls.screenSpacePanning = false;
 controls.panSpeed = 1.25;
-controls.rotateSpeed = 2.1;
+controls.rotateSpeed = 1.65;
 controls.zoomSpeed = 1.15;
 controls.mouseButtons = {
   LEFT: THREE.MOUSE.PAN,
@@ -839,6 +840,11 @@ let renderedTrailIndex = [];
 
 // Initialize GPU WebGL2 Volumetric Atmosphere (enabled & evolving by default)
 const volumetricEngine = new VolumetricAtmosphereEngine(renderer, camera);
+if (volumetricEngine.isSoftwareGpu) {
+  renderer.setPixelRatio(1.0);
+  renderer.setSize(container.clientWidth, container.clientHeight);
+  volumetricEngine.resize();
+}
 volumetricEngine.setQualityMode("balanced");
 volumetricEngine.evolveFluid = state.showAtmosphere;
 
@@ -1654,21 +1660,32 @@ const TERRAIN_FRAGMENT_SHADER = /* glsl */ `
     vec3 normalENU = normalize(vec3(-dzdx, -dzdy, 1.0));
     float slope = 1.0 - normalENU.z;
 
-    // Sub-meter procedural cliff-fracture & exfoliation micro-normal perturbation on steep slopes
-    float cliffMask = smoothstep(0.12, 0.48, slope);
+    // Distance-faded multi-scale micro-normal perturbation (crisp close-up rock fractures & canopy relief, zero distant aliasing)
+    float camDistPre = length(vWorldPos - cameraPosition);
+    float detailFade = 1.0 - smoothstep(1400.0, 9500.0, camDistPre);
+    float ultraCloseFade = 1.0 - smoothstep(320.0, 2400.0, camDistPre);
+    float cliffMask = smoothstep(0.11, 0.44, slope);
     vec2 microCoord = vec2(vWorldPos.x * 0.055 + z * 0.035, vWorldPos.z * 0.055 - z * 0.035);
     float f0 = rockFbm(microCoord);
     float fx = rockFbm(microCoord + vec2(0.35, 0.0));
     float fy = rockFbm(microCoord + vec2(0.0, 0.35));
-    vec2 microGrad = vec2(fx - f0, fy - f0) * cliffMask * 0.42;
+    // Secondary fine granite bedding / ridge texture up close (Tripod Viewfinder & close orbit)
+    vec2 fineCoord = vWorldPos.xz * 0.24 + vec2(z * 0.08, -z * 0.06);
+    float fFine0 = rockNoise(fineCoord);
+    float fFineX = rockNoise(fineCoord + vec2(0.45, 0.0));
+    float fFineY = rockNoise(fineCoord + vec2(0.0, 0.45));
+    vec2 cliffGrad = vec2(fx - f0, fy - f0) * cliffMask * (0.44 + 0.16 * detailFade);
+    vec2 slopeGrad = vec2(fFineX - fFine0, fFineY - fFine0) * (0.14 + 0.24 * cliffMask) * ultraCloseFade;
+    vec2 microGrad = cliffGrad + slopeGrad;
     normalENU = normalize(vec3(normalENU.x - microGrad.x, normalENU.y - microGrad.y, normalENU.z));
 
     // Curvature / Cavity AO: positive on exposed ridge crests, negative in couloirs/chutes
     float laplacian = (zN + zS + zE + zW - 4.0 * z) / max(stepWorld, 1.0);
-    float cavityAO = clamp(1.0 + laplacian * 0.48, 0.54, 1.32);
+    float cavityAO = clamp(1.0 + laplacian * 0.52, 0.52, 1.34);
 
-    // Multi-scale procedural granite/bluff striation on steep cliff walls
-    float rockGrain = ((f0 - 0.5) * 0.08 + (hash21(vWorldPos.xz * 0.22) - 0.5) * 0.04) * cliffMask;
+    // Multi-scale procedural granite/bluff striation & subtle close-up surface grain
+    float rockGrain =
+      ((f0 - 0.5) * 0.095 + (fFine0 - 0.5) * 0.055 * ultraCloseFade) * (0.28 + 0.72 * cliffMask) * (0.35 + 0.65 * detailFade);
 
     float ndotl = max(dot(normalENU, uSunDirENU), 0.0);
 
@@ -1692,9 +1709,9 @@ const TERRAIN_FRAGMENT_SHADER = /* glsl */ `
     rockBase = (rockBase + rockGrain) * cavityAO;
 
     if (uSurfaceStyle > 0.5 && uSurfaceStyle < 1.5 && uHasOrtho > 0.5) {
-      // 2.4K USGS National Map Orthoimagery blended with LiDAR micro-relief cavity AO
+      // 2.4K USGS National Map Orthoimagery blended with LiDAR micro-relief cavity AO & fine close-up grain
       vec3 orthoRgb = texture2D(uOrthoTex, vec2(vUv.x, vUv.y)).rgb;
-      rockBase = mix(rockBase, (orthoRgb + rockGrain * 0.45) * cavityAO * 1.14, 0.85);
+      rockBase = mix(rockBase, (orthoRgb + rockGrain * 0.55) * cavityAO * 1.12, 0.86);
     }
 
     // Coastal & Pacific Ocean Water Surface Shader (for sea-level terrain where uMinZ < 5.0 and z <= 2.2m)
@@ -1858,6 +1875,30 @@ const TERRAIN_FRAGMENT_SHADER = /* glsl */ `
 
     vec3 finalColor = mix(shadowColor, sunlitColor, litEffective);
 
+    // Precompute world-space view & solar vectors for micro-specular, backlit ridge rim, and 3D Fresnel water
+    vec3 viewVec = vWorldPos - cameraPosition;
+    float camDist = length(viewVec);
+    vec3 viewDir = viewVec / max(camDist, 1.0);
+    vec3 toCamW = -viewDir;
+    vec3 sunDirW = normalize(vec3(uSunDirENU.x, uSunDirENU.z, -uSunDirENU.y));
+    vec3 normalW = normalize(vec3(normalENU.x, normalENU.z, -normalENU.y));
+
+    // Physically-based granite micro-specular sheen & backlit atmospheric ridge rim-scatter
+    if (isOcean < 0.5) {
+      float clearSunAmt = smoothstep(-0.5, 4.5, sunElDeg) * cloudTransmittance * (1.0 - uOvercastGloom * 0.88);
+      vec3 halfW = normalize(sunDirW + toCamW);
+      float ndoth = max(dot(normalW, halfW), 0.0);
+      float rockSpec = pow(ndoth, mix(18.0, 42.0, cliffMask)) * (0.04 + 0.14 * cliffMask) * litEffective * clearSunAmt * uArchDirectWeight;
+      finalColor += warmSunColor * rockSpec * 0.42;
+
+      // Grazing backlit atmospheric rim light along silhouetted ridges & forested crests
+      float fresnelEdge = pow(1.0 - max(dot(normalW, toCamW), 0.0), 3.2);
+      float backAlign = pow(max(dot(viewDir, sunDirW), 0.0), 3.0);
+      float rimMask = fresnelEdge * backAlign * smoothstep(0.18, 0.85, relZ) * clearSunAmt;
+      vec3 rimRgb = mix(vec3(1.0, 0.86, 0.64), vec3(1.0, 0.58, 0.24), goldenFactor);
+      finalColor += rimRgb * rimMask * (0.22 + 0.28 * goldenFactor);
+    }
+
     // Realistic photographic exposure drop & cool muted gloom under heavy overcast / morning marine stratus
     if (uOvercastGloom > 0.01) {
       float gloomDim = mix(1.0, 0.48, clamp(uOvercastGloom, 0.0, 1.0));
@@ -1880,43 +1921,74 @@ const TERRAIN_FRAGMENT_SHADER = /* glsl */ `
       finalColor += vec3(0.18, 0.20, 0.46) * ridgeRim * twilightAmt * 0.38;
     }
 
-    // Blend Pacific Ocean water surface, live wind-advected swell ripples, coastal surf foam & crepuscular cloud-gap spotlights on water
+    // True Physically-Based 3D Pacific Ocean & Coastal Surf Water (Schlick Fresnel + Multi-Octave Wave Normals + 3D GGX Sun Glitter)
     if (isOcean > 0.01) {
-      float wavePhase = uCloudTime * 0.85;
-      float wave1 = sin(vWorldPos.x * 0.042 + vWorldPos.z * 0.026 - wavePhase) * 0.5 + 0.5;
-      float wave2 = cos(vWorldPos.x * 0.021 - vWorldPos.z * 0.048 + wavePhase * 0.72) * 0.5 + 0.5;
-      float swell = rockNoise(vWorldPos.xz * 0.015 - uWindDirENU * (uCloudTime * 0.12));
-      float waveRipple = mix(mix(wave1, wave2, 0.5), swell, 0.42);
-      vec3 oceanShadow = mix(vec3(0.02, 0.06, 0.14), uArchShadowTint * 0.42, 0.55);
-      vec3 oceanLitBase = mix(vec3(0.05, 0.18, 0.34), vec3(0.11, 0.34, 0.48), clamp((sunElDeg + 6.0) / 20.0, 0.0, 1.0));
-      vec3 oceanLit = mix(oceanLitBase, vec3(0.14, 0.40, 0.52), isSurfZone * 0.65 + waveRipple * 0.16) * (0.45 + 0.55 * cloudMod) * mix(vec3(1.0), uArchKeyTint, 0.45);
+      float waveDistFade = 1.0 - smoothstep(1800.0, 16000.0, camDist);
+      float tW = uCloudTime * 0.9;
+      vec2 windDrift = vec2(uWindDirENU.x, -uWindDirENU.y);
+      vec2 wP1 = vWorldPos.xz * 0.018 - windDrift * (tW * 0.14);
+      vec2 wP2 = vWorldPos.xz * 0.052 + vec2(-windDrift.y, windDrift.x) * (tW * 0.22);
+      float s0 = rockNoise(wP1);
+      float sx = rockNoise(wP1 + vec2(0.18, 0.0));
+      float sz = rockNoise(wP1 + vec2(0.0, 0.18));
+      float c0 = rockNoise(wP2);
+      float cx = rockNoise(wP2 + vec2(0.24, 0.0));
+      float cz = rockNoise(wP2 + vec2(0.0, 0.24));
+      float swellRipple = mix(s0, c0, 0.38);
 
-      // Glowing golden-amber crepuscular sunbeam spotlight patch on the dark ocean where a 3D cloud gap punches through!
-      vec3 waterSpotCol = mix(vec3(1.0, 0.78, 0.32), vec3(1.0, 0.54, 0.14), goldenFactor) * (0.55 + 0.45 * waveRipple);
-      oceanLit = mix(
-        oceanLit,
-        oceanLit * 1.55 + waterSpotCol * 0.68,
-        clamp(max(gapSpotlight * 0.88 + gapCoreBeam * 0.45, stormSpot * 0.82), 0.0, 0.96)
+      float bumpAmp = (0.14 + 0.18 * waveDistFade) * (1.0 - isSurfZone * 0.35);
+      vec2 waveSlope = ((vec2(sx - s0, sz - s0) * 1.15) + (vec2(cx - c0, cz - c0) * 0.65 * waveDistFade)) * bumpAmp;
+      vec3 waterNormalW = normalize(vec3(-waveSlope.x, 1.0, -waveSlope.y));
+
+      // Schlick Fresnel reflection (F0 = 0.02 for seawater)
+      float ndotvW = max(dot(waterNormalW, toCamW), 0.0);
+      float fresnelW = 0.02 + 0.98 * pow(1.0 - ndotvW, 5.0);
+
+      // Deep seawater absorption color vs. shallow turquoise coastal shelf
+      float dayLift = clamp((sunElDeg + 6.0) / 22.0, 0.0, 1.0);
+      vec3 deepWater = mix(vec3(0.012, 0.032, 0.072), vec3(0.025, 0.095, 0.165), dayLift);
+      vec3 shallowWater = mix(vec3(0.03, 0.10, 0.16), vec3(0.07, 0.24, 0.30), dayLift);
+      vec3 waterBody = mix(deepWater, shallowWater, isSurfZone * 0.72 + swellRipple * 0.10);
+      waterBody *= (0.42 + 0.58 * litEffective * cloudMod) * mix(1.0, 0.56, uOvercastGloom);
+
+      // Sky & golden-hour horizon mirror reflection along reflect(-toCamW, waterNormalW)
+      vec3 reflDir = reflect(-toCamW, waterNormalW);
+      float reflHoriz = pow(1.0 - clamp(reflDir.y, 0.0, 1.0), 2.4);
+      vec3 skyReflZenith = mix(vec3(0.06, 0.11, 0.22), vec3(0.18, 0.34, 0.56), dayLift);
+      vec3 skyReflHoriz = mix(uSceneFogColor * 1.08, mix(vec3(1.0, 0.68, 0.36), vec3(0.95, 0.84, 0.72), smoothstep(2.0, 16.0, sunElDeg)), goldenFactor * 0.72 * cloudTransmittance);
+      vec3 skyRefl = mix(skyReflZenith, skyReflHoriz, reflHoriz);
+      skyRefl = mix(skyRefl, uSceneFogColor * 0.72, uOvercastGloom * 0.78);
+      vec3 oceanCol = mix(waterBody, skyRefl, clamp(fresnelW * 0.92, 0.04, 0.92));
+
+      // Glowing golden-amber crepuscular sunbeam spotlight patch on the ocean under cloud gaps
+      vec3 waterSpotCol = mix(vec3(1.0, 0.78, 0.32), vec3(1.0, 0.54, 0.14), goldenFactor) * (0.55 + 0.45 * swellRipple);
+      oceanCol = mix(
+        oceanCol,
+        oceanCol * 1.48 + waterSpotCol * 0.58,
+        clamp(max(gapSpotlight * 0.88 + gapCoreBeam * 0.45, stormSpot * 0.82), 0.0, 0.96) * (1.0 - uOvercastGloom * 0.75)
       );
 
-      // Illuminate shadow-producing grazing ray area & sharp terminator across the ocean surface
-      oceanLit = mix(
-        oceanLit,
-        oceanLit * 1.25 + grazingAreaCol * 0.30,
+      // Grazing shadow-ray bands across water
+      oceanCol = mix(
+        oceanCol,
+        oceanCol * 1.22 + grazingAreaCol * 0.26,
         clamp(grazingRayAreaBand * 0.62 + terminatorKnifeEdge * 0.82, 0.0, 0.92)
       );
-      vec3 oceanCol = mix(oceanShadow, oceanLit, litEffective);
 
-      // Solar specular glitter path across the sunlit Pacific toward uSunDirENU (occluded under thick clouds except in gaps)
-      vec2 sunHoriz = normalize(uSunDirENU.xy + vec2(1e-5));
-      vec2 pixHoriz = normalize(-posEN + vec2(1e-5));
-      float sunAlign = max(dot(sunHoriz, -pixHoriz), 0.0);
-      float glint = pow(sunAlign, 14.0) * (0.35 + 0.65 * waveRipple) * smoothstep(-2.0, 3.0, sunElDeg) * (0.05 + 0.95 * topoLit) * cloudTransmittance * smoothstep(0.25, 1.0, uArchDirectWeight);
-      vec3 glintCol = mix(vec3(1.0, 0.58, 0.24), vec3(1.0, 0.88, 0.55), clamp(sunElDeg / 10.0, 0.0, 1.0));
-      oceanCol += glintCol * glint * 0.92;
+      // True 3D View-Dependent GGX/Blinn-Phong Solar Glitter Path across the Pacific
+      vec3 waterHalfW = normalize(sunDirW + toCamW);
+      float specAlign = max(dot(waterNormalW, waterHalfW), 0.0);
+      float glitterCore = pow(specAlign, 180.0) * 1.65 + pow(specAlign, 28.0) * 0.32;
+      float glitterVis = smoothstep(-2.0, 3.0, sunElDeg) * (0.05 + 0.95 * topoLit) * cloudTransmittance * smoothstep(0.20, 0.95, uArchDirectWeight) * (1.0 - uOvercastGloom * 0.90);
+      vec3 glintCol = mix(vec3(1.0, 0.52, 0.18), vec3(1.0, 0.92, 0.72), clamp(sunElDeg / 12.0, 0.0, 1.0));
+      oceanCol += glintCol * glitterCore * glitterVis * (0.55 + 0.65 * fresnelW);
 
-      // Whitewater coastal surf line right where waves meet Pedro Point / Devil's Slide bluffs
-      oceanCol = mix(oceanCol, vec3(0.84, 0.92, 0.98) * (0.36 + 0.64 * litEffective * cloudMod), isSurfZone * (0.38 + 0.38 * wave1));
+      // Multi-band animated whitewater coastal surf foam where swells break on bluffs
+      float surfWave = sin(z * 4.5 - tW * 1.6 + s0 * 4.0) * 0.5 + 0.5;
+      float surfFoam = isSurfZone * smoothstep(0.32, 0.84, surfWave * 0.68 + c0 * 0.42);
+      vec3 foamCol = mix(vec3(0.76, 0.84, 0.92), vec3(0.95, 0.92, 0.88), goldenFactor * 0.35) * (0.34 + 0.66 * litEffective * cloudMod) * mix(1.0, 0.58, uOvercastGloom);
+      oceanCol = mix(oceanCol, foamCol, clamp(surfFoam * 0.82, 0.0, 0.85));
+
       finalColor = mix(finalColor, oceanCol, isOcean);
     }
 
@@ -1948,7 +2020,7 @@ const TERRAIN_FRAGMENT_SHADER = /* glsl */ `
       float aboveBase = smoothstep(uFogBaseM - 120.0, uFogBaseM + 20.0, z);
       float fogNoise = rockFbm(vWorldPos.xz * 0.0018 + vec2(1.7, -2.3));
       float fogVeil = belowTop * aboveBase * clamp(localFogStr * (0.72 + 0.45 * fogNoise), 0.0, 0.86);
-      vec3 fogLitCol = mix(uSceneFogColor * 1.06, vec3(0.98, 0.80, 0.62), goldenFactor * 0.68);
+      vec3 fogLitCol = mix(uSceneFogColor * 1.06, vec3(0.98, 0.80, 0.62), goldenFactor * 0.68 * (1.0 - uOvercastGloom * 0.8));
       finalColor = mix(finalColor, fogLitCol, fogVeil * mix(0.22, 0.56, uAerialLayerStrength));
 
       float topShore = exp(-pow((z - localFogTop) / 22.0, 2.0)) * (1.0 - isOcean);
@@ -1976,20 +2048,19 @@ const TERRAIN_FRAGMENT_SHADER = /* glsl */ `
       finalColor = mix(finalColor, vec3(0.95, 0.82, 0.55), contour200 * 0.18);
     }
 
-    // 4. Physically-Based Directional Rayleigh/Mie Aerial Perspective & Depth-Layer Ridge Mist
-    vec3 viewVec = vWorldPos - cameraPosition;
-    float camDist = length(viewVec);
-    vec3 viewDir = viewVec / max(camDist, 1.0);
-    vec3 sunDirW = normalize(vec3(uSunDirENU.x, uSunDirENU.z, -uSunDirENU.y));
+    // 4. Physically-Based Directional Rayleigh/Mie Aerial Perspective + Seamless Outer Patch Horizon Dissolve
     float sunViewAlign = max(0.0, dot(viewDir, sunDirW));
-    float mieForward = pow(sunViewAlign, 4.0) * smoothstep(-2.5, 6.0, sunElDeg);
+    float mieForward = pow(sunViewAlign, 4.0) * smoothstep(-2.5, 6.0, sunElDeg) * (1.0 - uOvercastGloom * 0.75);
     vec3 rayleighCool = uSceneFogColor * vec3(0.92, 0.98, 1.10);
     vec3 mieWarm = mix(vec3(1.0, 0.62, 0.34), vec3(1.0, 0.86, 0.64), smoothstep(0.0, 12.0, sunElDeg));
     vec3 aerialColor = mix(rayleighCool, mieWarm, clamp(mieForward * (0.42 + 0.48 * goldenFactor) * cloudTransmittance, 0.0, 0.85));
 
     float distFog = 1.0 - exp(-camDist * uSceneFogDensity);
     float valleyLayerBoost = (1.0 - smoothstep(0.10, 0.88, relZ)) * uAerialLayerStrength * 0.44 * smoothstep(400.0, 4800.0, camDist);
-    float totalAerial = clamp(distFog + valleyLayerBoost, 0.0, 0.90);
+    // Smoothly dissolve outer 7% perimeter of the terrain square into horizon mist so no hard slab edge shows
+    float edgeDist = max(abs(vUv.x - 0.5), abs(vUv.y - 0.5)) * 2.0;
+    float edgeHorizonFade = smoothstep(0.86, 0.995, edgeDist);
+    float totalAerial = clamp(max(distFog + valleyLayerBoost, edgeHorizonFade * 0.92), 0.0, 0.96);
     finalColor = mix(finalColor, aerialColor, totalAerial);
 
     gl_FragColor = vec4(finalColor, 1.0);
