@@ -1,6 +1,6 @@
 import * as THREE from "three";
 import { OrbitControls } from "three/addons/controls/OrbitControls.js";
-import { VolumetricAtmosphereEngine } from "./volumetric-engine.js?v=20261217b";
+import { VolumetricAtmosphereEngine } from "./volumetric-engine.js?v=20261217c";
 
 // Conditional Popover API polyfill loader (content-first-noise-reduction)
 if (!Object.hasOwn(HTMLElement.prototype, "popover")) {
@@ -1169,13 +1169,14 @@ ${CORRIDOR_LUT_GLSL1}
     float earthShadow = smoothstep(0.07, -0.02, y) * pow(antiSunCos, 1.2);
     skyCol = mix(skyCol, vec3(0.042, 0.088, 0.235), earthShadow * (tBlueHour * 0.75 + tGolden * 0.44) * clearSkyOpen);
 
-    // Circumsolar Mie forward scatter & horizon twilight glow (balanced so low sun never blinds terrain/horizon)
+    // Circumsolar Mie forward scatter & horizon twilight glow (extinguished under solid overcast gloom)
     float sunGlowVis = smoothstep(-6.5, 2.2, el);
     float mieCore = pow(max(sunCos, 0.0), 10.0) * exp(-abs(y) * 3.2);
     float mieBroad = pow(max(sunCos, 0.0), 2.4) * horizonFactor;
     vec3 dawnDuskGlow = mix(vec3(0.92, 0.32, 0.24), vec3(0.98, 0.70, 0.32), smoothstep(-2.5, 7.5, el));
     float corridorGlowFactor = 0.14 + 0.86 * clamp(uBeamTrans, 0.0, 1.0);
-    float overcastDamp = 1.0 - smoothstep(0.68, 0.96, uLowCloud) * (1.0 - uBeamSpread * 0.65);
+    float overcastDamp = (1.0 - smoothstep(0.68, 0.96, uLowCloud) * (1.0 - uBeamSpread * 0.65))
+                       * (1.0 - smoothstep(0.14, 0.65, uOvercastGloom) * 0.96);
     skyCol += dawnDuskGlow * (mieCore * 0.26 + mieBroad * (0.15 + 0.12 * uAodHaze)) * sunGlowVis * corridorGlowFactor * overcastDamp;
 
     // 2. Solar Disk & Veil Aureole (Beer-Lambert extinction across ALL cloud decks: low, mid, high cirrus veil)
@@ -1191,18 +1192,20 @@ ${CORRIDOR_LUT_GLSL1}
       float veilTau = uHighCloud * max(0.55, uHighTau) * 1.65;
       float tauDisk = uLowCloud * 6.8 + uMidCloud * 4.2 + veilTau;
       float beamGate = clamp(uBeamTrans, 0.0, 1.0);
+      float gloomSunKill = 1.0 - smoothstep(0.14, 0.52, uOvercastGloom);
+      float gloomAureoleKill = 1.0 - smoothstep(0.24, 0.70, uOvercastGloom);
 
       // Direct crisp solar disk vanishes smoothly under High Thin Veil (exp(-tau)) & disappears under overcast!
-      float sharpDiskVis = beamGate * exp(-tauDisk * 1.45) * (1.0 - smoothstep(0.55, 0.92, uLowCloud));
+      float sharpDiskVis = beamGate * exp(-tauDisk * 1.45) * (1.0 - smoothstep(0.55, 0.92, uLowCloud)) * gloomSunKill;
       float diskMask = 1.0 - smoothstep(0.24, 0.38, angDeg);
 
       // Controlled aureole so low horizon sun stays legible without washing out the sky or ridges
       float veilFactor = smoothstep(0.25, 0.80, uHighCloud) * (1.0 - smoothstep(0.45, 0.85, max(uLowCloud, uMidCloud)));
       float aureoleWidth = mix(1.05, 3.2, veilFactor);
-      float aureoleVis = beamGate * exp(-max(0.0, tauDisk - 1.35) * 0.58) * (1.0 - smoothstep(0.72, 0.96, max(uLowCloud, uMidCloud)));
+      float aureoleVis = beamGate * exp(-max(0.0, tauDisk - 1.35) * 0.58) * (1.0 - smoothstep(0.72, 0.96, max(uLowCloud, uMidCloud))) * gloomAureoleKill;
       float aureole = exp(-angDeg / aureoleWidth) * mix(0.26, 0.18, veilFactor)
                     + exp(-angDeg / 5.5) * (0.06 + 0.10 * uAodHaze + 0.10 * veilFactor);
-      float iceHalo22 = 0.055 * veilFactor * exp(-pow((angDeg - 22.0) / 2.6, 2.0)) * beamGate;
+      float iceHalo22 = 0.055 * veilFactor * exp(-pow((angDeg - 22.0) / 2.6, 2.0)) * beamGate * gloomAureoleKill;
       vec3 veilMilkyCol = mix(sunExt, vec3(0.96, 0.92, 0.86), veilFactor * 0.40);
 
       skyCol += sunExt * (diskMask * 1.45 * sharpDiskVis) * horizonCut;
@@ -1343,21 +1346,30 @@ ${CORRIDOR_LUT_GLSL1}
       }
     }
 
-    // 4b. Heavy overcast / marine stratus sky dimming even when 3D volumetric clouds own the sky
+    // 4b. Heavy overcast / marine stratus sky canopy backing (seals blue sky even when 3D volumetric clouds own foreground)
     if (uOvercastGloom > 0.02) {
       float gloomDay = smoothstep(-5.5, 5.0, el);
-      vec3 gloomySkySlate = mix(vec3(0.18, 0.23, 0.30), vec3(0.30, 0.36, 0.44), clamp(1.0 - y * 0.85, 0.0, 1.0)) * (0.14 + 0.86 * gloomDay);
-      skyCol = mix(skyCol, gloomySkySlate, clamp(uOvercastGloom * (0.46 + 0.32 * uVolumetricActive), 0.0, 0.84));
+      float gAmt = clamp(uOvercastGloom, 0.0, 1.0);
+      vec2 ovcUv = cloudShellUv(dir, 1.6) + uWindDirENU * (drift * 0.40);
+      float ovcTex = skyFbm(ovcUv * 0.44 + vec2(1.1, -0.8)) * 0.65 + skyFbm(ovcUv * 1.15 - vec2(0.4, 0.7)) * 0.35;
+      float ovcShade = smoothstep(0.20, 0.85, ovcTex);
+      vec3 ovcZenith = mix(vec3(0.22, 0.255, 0.305), vec3(0.38, 0.42, 0.475), ovcShade);
+      vec3 ovcHoriz  = mix(vec3(0.32, 0.365, 0.420), vec3(0.46, 0.505, 0.555), ovcShade);
+      vec3 gloomySkySlate = mix(ovcZenith, ovcHoriz, clamp(pow(max(1.0e-4, 1.0 - max(y, 0.0)), 1.45), 0.0, 1.0))
+                          * (0.18 + 0.82 * gloomDay);
+      float canopyBlend = clamp(smoothstep(0.04, 0.82, gAmt) * mix(0.86, 0.98, uVolumetricActive), 0.0, 0.98);
+      skyCol = mix(skyCol, gloomySkySlate, canopyBlend);
+      skyCloudOcc = max(skyCloudOcc, canopyBlend * 0.95);
     }
 
-    // 5. Local Coastal / Valley Fog & Atmospheric Diffusion Band rising from horizon
-    float mistStrength = clamp(uFogImmersion * 0.85 + uAodHaze * 0.35 + uOvercastGloom * 0.24, 0.0, 1.0);
+    // 5. Local Coastal / Valley Fog & Damp Atmospheric Diffusion Band rising from horizon
+    float mistStrength = clamp(uFogImmersion * 0.85 + uAodHaze * 0.35 + uOvercastGloom * 0.36, 0.0, 1.0);
     if (mistStrength > 0.04) {
-      float mistBand = pow(1.0 - clamp(y, 0.0, 1.0), 1.55);
-      vec3 mistDay = mix(vec3(0.72, 0.80, 0.88), vec3(0.86, 0.90, 0.94), mistBand) * mix(1.0, 0.45, uOvercastGloom);
+      float mistBand = pow(1.0 - clamp(y, 0.0, 1.0), 1.45);
+      vec3 mistDay = mix(vec3(0.72, 0.80, 0.88), vec3(0.86, 0.90, 0.94), mistBand) * mix(1.0, 0.54, clamp(uOvercastGloom, 0.0, 1.0));
       vec3 mistGold = mix(vec3(0.76, 0.60, 0.52), vec3(0.90, 0.74, 0.58), mistBand);
-      vec3 mistCol = mix(mistDay, mistGold, tGolden * uBeamTrans * 0.75 * (1.0 - uOvercastGloom * 0.85)) * (0.14 + 0.86 * smoothstep(-7.5, 4.0, el));
-      skyCol = mix(skyCol, mistCol, clamp(mistStrength * (0.15 + 0.72 * mistBand), 0.0, 0.90));
+      vec3 mistCol = mix(mistDay, mistGold, tGolden * uBeamTrans * 0.75 * (1.0 - uOvercastGloom * 0.92)) * (0.14 + 0.86 * smoothstep(-7.5, 4.0, el));
+      skyCol = mix(skyCol, mistCol, clamp(mistStrength * (0.18 + 0.76 * mistBand), 0.0, 0.92));
     }
 
     // 6. Seamless below-horizon atmospheric dissolve synced with scene.fog color
@@ -1594,6 +1606,7 @@ const TERRAIN_FRAGMENT_SHADER = /* glsl */ `
   uniform float uSceneFogDensity;
   uniform float uAerialLayerStrength;
   uniform float uOvercastGloom;
+  uniform float uDampness;
   ${CORRIDOR_LUT_GLSL1}
 
   varying vec2 vUv;
@@ -1829,15 +1842,19 @@ const TERRAIN_FRAGMENT_SHADER = /* glsl */ `
     float ndotlShaped = mix(0.62 + 0.38 * ndotl, ndotl, clamp(uArchShadowSharpness, 0.0, 1.0));
 
     // Ambient / Shadowed Umbra with realistic hemisphere sky-fill (attenuated under thick overcast gloom)
-    vec3 hemiFill = mix(uArchShadowTint, vec3(0.46, 0.54, 0.70), 0.35 * (1.0 - uOvercastGloom * 0.72));
-    vec3 shadowColor = archRockBase * hemiFill * (0.76 + 0.54 * uArchAmbientWeight) * (0.68 + 0.32 * relZ);
+    float gloomAmt = clamp(uOvercastGloom, 0.0, 1.0);
+    float dampAmt = clamp(uDampness, 0.0, 1.0);
+    // Physically-based damp/wet terrain albedo darkening (water film internal reflection deepens earth/rock/foliage)
+    vec3 dampRockBase = archRockBase * mix(1.0, 0.78, dampAmt * (1.0 - isOcean));
+    vec3 hemiFill = mix(uArchShadowTint, vec3(0.46, 0.54, 0.70), 0.35 * (1.0 - gloomAmt * 0.78));
+    vec3 shadowColor = dampRockBase * hemiFill * (0.76 + 0.54 * uArchAmbientWeight) * (0.68 + 0.32 * relZ);
     vec3 warmSunColor = uArchKeyTint * corrChromaTint;
-    float cloudMod = mix(1.0, effectiveCloudLight, clamp(uArchShadowSharpness * 0.65, 0.0, 0.85));
-    vec3 sunlitColor = archRockBase * (uArchAmbientWeight * 0.52 + uArchDirectWeight * (0.28 + 0.92 * ndotlShaped) * stormUmbraMask) * warmSunColor * cloudMod;
+    float cloudMod = mix(1.0, effectiveCloudLight, clamp(max(uArchShadowSharpness * 0.65, gloomAmt * 0.88), 0.0, 0.92));
+    vec3 sunlitColor = dampRockBase * (uArchAmbientWeight * 0.52 + uArchDirectWeight * (0.28 + 0.92 * ndotlShaped) * stormUmbraMask) * warmSunColor * cloudMod;
 
     // Dramatic molten-gold crepuscular spotlight patch where a storm break / god beam strikes the bluffs/ridges
     vec3 crepuscularGold = mix(vec3(1.0, 0.88, 0.46), vec3(1.0, 0.62, 0.18), goldenFactor);
-    float combinedSpot = clamp(max(gapSpotlight * 0.78 + gapCoreBeam * 0.35, stormSpot * 0.88), 0.0, 0.96);
+    float combinedSpot = clamp(max(gapSpotlight * 0.78 + gapCoreBeam * 0.35, stormSpot * 0.88), 0.0, 0.96) * (1.0 - gloomAmt * 0.92);
     sunlitColor = mix(
       sunlitColor,
       sunlitColor * 1.42 + crepuscularGold * 0.44 * (0.35 + 0.65 * ndotl),
@@ -1846,7 +1863,7 @@ const TERRAIN_FRAGMENT_SHADER = /* glsl */ `
 
     // Illuminate shadow-producing grazing rays & crisp terminator when direct beam contrast is active
     float isGrazingShadowRay = step(40.0, closestOccluderDist) * step(0.01, topoLit);
-    float grazingScale = smoothstep(0.22, 0.95, uArchShadowSharpness);
+    float grazingScale = smoothstep(0.22, 0.95, uArchShadowSharpness) * (1.0 - gloomAmt * 0.95);
     float grazingRayAreaBand = isGrazingShadowRay * (1.0 - smoothstep(0.0, 58.0, minClearance)) * cloudTransmittance * grazingScale;
     float terminatorKnifeEdge = isGrazingShadowRay * (1.0 - smoothstep(0.0, 4.5, minClearance)) * (0.25 + 0.75 * cloudTransmittance) * grazingScale;
     vec3 grazingAreaCol = mix(vec3(1.0, 0.90, 0.54), vec3(1.0, 0.62, 0.16), goldenFactor);
@@ -1856,9 +1873,10 @@ const TERRAIN_FRAGMENT_SHADER = /* glsl */ `
       clamp(grazingRayAreaBand * 0.62 + terminatorKnifeEdge * 0.78, 0.0, 0.90)
     );
 
-    // Highlight Golden-Hour Alpenglow vs. Deep Shadow Terminator directly on the target rock massif
-    if (uHighlightZone > 0.5 && isOcean < 0.5 && uArchDirectWeight > 0.35 && targetMask > 0.01) {
-      float rockMask = targetMask * smoothstep(0.28, 0.72, relZ);
+    // Highlight Golden-Hour Alpenglow vs. Deep Shadow Terminator directly on the target rock massif (suppressed in overcast gloom)
+    float highlightGloomGate = 1.0 - smoothstep(0.20, 0.55, gloomAmt);
+    if (uHighlightZone > 0.5 && isOcean < 0.5 && uArchDirectWeight > 0.35 && highlightGloomGate > 0.02 && targetMask > 0.01) {
+      float rockMask = targetMask * smoothstep(0.28, 0.72, relZ) * highlightGloomGate;
       if (topoLit > 0.02) {
         float cliffLanding = rockMask * (0.35 + 0.65 * ndotl) * (0.28 + 0.72 * cloudTransmittance);
         vec3 alpenglowCoral = vec3(1.00, 0.40, 0.16);
@@ -1867,13 +1885,15 @@ const TERRAIN_FRAGMENT_SHADER = /* glsl */ `
         sunlitColor = mix(sunlitColor, landingGlow, clamp(cliffLanding * 0.76 * (0.48 + 0.52 * goldenFactor), 0.0, 0.88));
 
         float rimRing = smoothstep(570.0, 610.0, distToTarget) * (1.0 - smoothstep(610.0, 650.0, distToTarget));
-        sunlitColor += vec3(1.0, 0.74, 0.22) * rimRing * 0.42 * (0.4 + 0.6 * goldenFactor);
+        sunlitColor += vec3(1.0, 0.74, 0.22) * rimRing * 0.42 * (0.4 + 0.6 * goldenFactor) * highlightGloomGate;
       }
       // Deepen cool indigo-slate contrast on the shadowed half of the target rock so lit vs. shadow split reads clearly
       shadowColor = mix(shadowColor, shadowColor * vec3(0.56, 0.62, 0.86), rockMask * (0.50 + 0.36 * goldenFactor));
     }
 
-    vec3 finalColor = mix(shadowColor, sunlitColor, litEffective);
+    // Flatten sunlit vs. umbra contrast cleanly under solid overcast so hills read shadowless & flat
+    vec3 flatOvercastCol = mix(shadowColor, sunlitColor, 0.22);
+    vec3 finalColor = mix(mix(shadowColor, sunlitColor, litEffective), flatOvercastCol, smoothstep(0.30, 0.90, gloomAmt) * 0.85);
 
     // Precompute world-space view & solar vectors for micro-specular, backlit ridge rim, and 3D Fresnel water
     vec3 viewVec = vWorldPos - cameraPosition;
@@ -1883,34 +1903,41 @@ const TERRAIN_FRAGMENT_SHADER = /* glsl */ `
     vec3 sunDirW = normalize(vec3(uSunDirENU.x, uSunDirENU.z, -uSunDirENU.y));
     vec3 normalW = normalize(vec3(normalENU.x, normalENU.z, -normalENU.y));
 
-    // Physically-based granite micro-specular sheen & backlit atmospheric ridge rim-scatter
+    // Physically-based granite micro-specular sheen, wet damp sky-sheen, & backlit ridge rim-scatter
     if (isOcean < 0.5) {
-      float clearSunAmt = smoothstep(-0.5, 4.5, sunElDeg) * cloudTransmittance * (1.0 - uOvercastGloom * 0.88);
+      float clearSunAmt = smoothstep(-0.5, 4.5, sunElDeg) * cloudTransmittance * (1.0 - smoothstep(0.12, 0.62, gloomAmt));
       vec3 halfW = normalize(sunDirW + toCamW);
       float ndoth = max(dot(normalW, halfW), 0.0);
       float rockSpec = pow(ndoth, mix(18.0, 42.0, cliffMask)) * (0.04 + 0.14 * cliffMask) * litEffective * clearSunAmt * uArchDirectWeight;
       finalColor += warmSunColor * rockSpec * 0.42;
 
-      // Grazing backlit atmospheric rim light along silhouetted ridges & forested crests
+      // Subtle cool wet-surface sky sheen on damp rock & slopes during misty overcast mornings
       float fresnelEdge = pow(1.0 - max(dot(normalW, toCamW), 0.0), 3.2);
+      if (dampAmt > 0.04) {
+        float wetUp = smoothstep(-0.1, 0.85, normalW.y);
+        vec3 wetSkyRefl = mix(uSceneFogColor * 0.88, vec3(0.34, 0.40, 0.48), 0.45);
+        finalColor += wetSkyRefl * fresnelEdge * wetUp * dampAmt * (0.10 + 0.14 * cliffMask) * smoothstep(-3.0, 5.0, sunElDeg);
+      }
+
+      // Grazing backlit atmospheric rim light along silhouetted ridges & forested crests
       float backAlign = pow(max(dot(viewDir, sunDirW), 0.0), 3.0);
       float rimMask = fresnelEdge * backAlign * smoothstep(0.18, 0.85, relZ) * clearSunAmt;
       vec3 rimRgb = mix(vec3(1.0, 0.86, 0.64), vec3(1.0, 0.58, 0.24), goldenFactor);
       finalColor += rimRgb * rimMask * (0.22 + 0.28 * goldenFactor);
     }
 
-    // Realistic photographic exposure drop & cool muted gloom under heavy overcast / morning marine stratus
-    if (uOvercastGloom > 0.01) {
-      float gloomDim = mix(1.0, 0.48, clamp(uOvercastGloom, 0.0, 1.0));
+    // Realistic photographic exposure drop (~1.8-2.2 stops) & cool muted gloom under heavy overcast / damp morning stratus
+    if (gloomAmt > 0.01) {
+      float gloomDim = mix(1.0, 0.62, pow(max(1.0e-4, gloomAmt), 0.85));
       float gloomLuma = dot(finalColor, vec3(0.299, 0.587, 0.114));
-      finalColor = mix(finalColor, vec3(gloomLuma) * vec3(0.92, 0.96, 1.04), clamp(uOvercastGloom * 0.24, 0.0, 0.28));
+      finalColor = mix(finalColor, vec3(gloomLuma) * vec3(0.90, 0.95, 1.04), clamp(gloomAmt * 0.34 + dampAmt * 0.10, 0.0, 0.42));
       finalColor *= gloomDim;
     }
 
     // Subtle glowing golden terminator edge right along the target monolith's light-to-shadow divide
-    if (uHighlightZone > 0.5 && isOcean < 0.5 && uArchDirectWeight > 0.35 && targetMask > 0.02) {
+    if (uHighlightZone > 0.5 && isOcean < 0.5 && uArchDirectWeight > 0.35 && highlightGloomGate > 0.02 && targetMask > 0.02) {
       float termBand = targetMask * smoothstep(0.32, 0.76, relZ) * (1.0 - abs(litEffective * 2.0 - 1.0));
-      float termLine = pow(clamp(termBand, 0.0, 1.0), 2.2) * smoothstep(-1.0, 12.0, sunElDeg);
+      float termLine = pow(clamp(termBand, 0.0, 1.0), 2.2) * smoothstep(-1.0, 12.0, sunElDeg) * highlightGloomGate;
       finalColor += mix(vec3(1.0, 0.78, 0.32), vec3(1.0, 0.44, 0.18), goldenFactor) * termLine * 0.28;
     }
 
@@ -1944,20 +1971,21 @@ const TERRAIN_FRAGMENT_SHADER = /* glsl */ `
       float ndotvW = max(dot(waterNormalW, toCamW), 0.0);
       float fresnelW = 0.02 + 0.98 * pow(1.0 - ndotvW, 5.0);
 
-      // Deep seawater absorption color vs. shallow turquoise coastal shelf
+      // Deep seawater absorption color vs. shallow turquoise coastal shelf (turns moody steel-slate under overcast)
       float dayLift = clamp((sunElDeg + 6.0) / 22.0, 0.0, 1.0);
       vec3 deepWater = mix(vec3(0.012, 0.032, 0.072), vec3(0.025, 0.095, 0.165), dayLift);
       vec3 shallowWater = mix(vec3(0.03, 0.10, 0.16), vec3(0.07, 0.24, 0.30), dayLift);
       vec3 waterBody = mix(deepWater, shallowWater, isSurfZone * 0.72 + swellRipple * 0.10);
-      waterBody *= (0.42 + 0.58 * litEffective * cloudMod) * mix(1.0, 0.56, uOvercastGloom);
+      waterBody = mix(waterBody, vec3(0.075, 0.102, 0.128) * (0.55 + 0.45 * dayLift), gloomAmt * 0.85);
+      waterBody *= (0.42 + 0.58 * litEffective * cloudMod) * mix(1.0, 0.64, gloomAmt);
 
       // Sky & golden-hour horizon mirror reflection along reflect(-toCamW, waterNormalW)
       vec3 reflDir = reflect(-toCamW, waterNormalW);
       float reflHoriz = pow(1.0 - clamp(reflDir.y, 0.0, 1.0), 2.4);
       vec3 skyReflZenith = mix(vec3(0.06, 0.11, 0.22), vec3(0.18, 0.34, 0.56), dayLift);
-      vec3 skyReflHoriz = mix(uSceneFogColor * 1.08, mix(vec3(1.0, 0.68, 0.36), vec3(0.95, 0.84, 0.72), smoothstep(2.0, 16.0, sunElDeg)), goldenFactor * 0.72 * cloudTransmittance);
+      vec3 skyReflHoriz = mix(uSceneFogColor * 1.08, mix(vec3(1.0, 0.68, 0.36), vec3(0.95, 0.84, 0.72), smoothstep(2.0, 16.0, sunElDeg)), goldenFactor * 0.72 * cloudTransmittance * (1.0 - gloomAmt * 0.92));
       vec3 skyRefl = mix(skyReflZenith, skyReflHoriz, reflHoriz);
-      skyRefl = mix(skyRefl, uSceneFogColor * 0.72, uOvercastGloom * 0.78);
+      skyRefl = mix(skyRefl, uSceneFogColor * 0.82, gloomAmt * 0.88);
       vec3 oceanCol = mix(waterBody, skyRefl, clamp(fresnelW * 0.92, 0.04, 0.92));
 
       // Glowing golden-amber crepuscular sunbeam spotlight patch on the ocean under cloud gaps
@@ -1965,7 +1993,7 @@ const TERRAIN_FRAGMENT_SHADER = /* glsl */ `
       oceanCol = mix(
         oceanCol,
         oceanCol * 1.48 + waterSpotCol * 0.58,
-        clamp(max(gapSpotlight * 0.88 + gapCoreBeam * 0.45, stormSpot * 0.82), 0.0, 0.96) * (1.0 - uOvercastGloom * 0.75)
+        clamp(max(gapSpotlight * 0.88 + gapCoreBeam * 0.45, stormSpot * 0.82), 0.0, 0.96) * (1.0 - gloomAmt * 0.92)
       );
 
       // Grazing shadow-ray bands across water
@@ -1979,23 +2007,23 @@ const TERRAIN_FRAGMENT_SHADER = /* glsl */ `
       vec3 waterHalfW = normalize(sunDirW + toCamW);
       float specAlign = max(dot(waterNormalW, waterHalfW), 0.0);
       float glitterCore = pow(specAlign, 180.0) * 1.65 + pow(specAlign, 28.0) * 0.32;
-      float glitterVis = smoothstep(-2.0, 3.0, sunElDeg) * (0.05 + 0.95 * topoLit) * cloudTransmittance * smoothstep(0.20, 0.95, uArchDirectWeight) * (1.0 - uOvercastGloom * 0.90);
+      float glitterVis = smoothstep(-2.0, 3.0, sunElDeg) * (0.05 + 0.95 * topoLit) * cloudTransmittance * smoothstep(0.20, 0.95, uArchDirectWeight) * (1.0 - smoothstep(0.15, 0.62, gloomAmt));
       vec3 glintCol = mix(vec3(1.0, 0.52, 0.18), vec3(1.0, 0.92, 0.72), clamp(sunElDeg / 12.0, 0.0, 1.0));
       oceanCol += glintCol * glitterCore * glitterVis * (0.55 + 0.65 * fresnelW);
 
       // Multi-band animated whitewater coastal surf foam where swells break on bluffs
       float surfWave = sin(z * 4.5 - tW * 1.6 + s0 * 4.0) * 0.5 + 0.5;
       float surfFoam = isSurfZone * smoothstep(0.32, 0.84, surfWave * 0.68 + c0 * 0.42);
-      vec3 foamCol = mix(vec3(0.76, 0.84, 0.92), vec3(0.95, 0.92, 0.88), goldenFactor * 0.35) * (0.34 + 0.66 * litEffective * cloudMod) * mix(1.0, 0.58, uOvercastGloom);
+      vec3 foamCol = mix(vec3(0.76, 0.84, 0.92), vec3(0.95, 0.92, 0.88), goldenFactor * 0.35 * (1.0 - gloomAmt)) * (0.34 + 0.66 * litEffective * cloudMod) * mix(1.0, 0.44, gloomAmt);
       oceanCol = mix(oceanCol, foamCol, clamp(surfFoam * 0.82, 0.0, 0.85));
 
       finalColor = mix(finalColor, oceanCol, isOcean);
     }
 
     // 2b. Positional Volumetric Marine Layer / Valley Inversion Fog Immersion + 15m Windward Topographic Damming
-    if (uFogStrength > 0.05 && uFogTopM > uMinZ + 15.0) {
-      float localFogTop = scHere.g > 0.01 ? mix(uFogTopM, scHere.g * 2500.0, 0.78) : uFogTopM;
-      float localFogStr = mix(uFogStrength, scHere.r, 0.80);
+    if ((uFogStrength > 0.05 || dampAmt > 0.25) && uFogTopM > uMinZ + 15.0) {
+      float localFogTop = scHere.g > 0.01 ? mix(uFogTopM, scHere.g * 2500.0, mix(0.78, 0.18, max(gloomAmt, dampAmt))) : uFogTopM;
+      float localFogStr = max(uFogStrength * max(gloomAmt, dampAmt) * 0.85, mix(uFogStrength, scHere.r, mix(0.80, 0.20, max(gloomAmt, dampAmt))));
 
       // March 4 steps upwind (-uWindDirENU) on 15m DEM to detect mountain ridge fog damming (e.g. Montara Mountain)
       float maxUpwindZ = 0.0;
@@ -2008,8 +2036,8 @@ const TERRAIN_FRAGMENT_SHADER = /* glsl */ `
       }
       if (maxUpwindZ > localFogTop + 16.0) {
         float damBlock = clamp((maxUpwindZ - localFogTop) / 140.0, 0.0, 1.0);
-        localFogStr *= (1.0 - 0.82 * damBlock);
-        localFogTop -= 60.0 * damBlock;
+        localFogStr *= (1.0 - 0.82 * damBlock * (1.0 - gloomAmt * 0.65));
+        localFogTop -= 60.0 * damBlock * (1.0 - gloomAmt * 0.65);
       }
 
       // Windward orographic fog pile-up against coastal bluffs
@@ -2020,11 +2048,11 @@ const TERRAIN_FRAGMENT_SHADER = /* glsl */ `
       float aboveBase = smoothstep(uFogBaseM - 120.0, uFogBaseM + 20.0, z);
       float fogNoise = rockFbm(vWorldPos.xz * 0.0018 + vec2(1.7, -2.3));
       float fogVeil = belowTop * aboveBase * clamp(localFogStr * (0.72 + 0.45 * fogNoise), 0.0, 0.86);
-      vec3 fogLitCol = mix(uSceneFogColor * 1.06, vec3(0.98, 0.80, 0.62), goldenFactor * 0.68 * (1.0 - uOvercastGloom * 0.8));
-      finalColor = mix(finalColor, fogLitCol, fogVeil * mix(0.22, 0.56, uAerialLayerStrength));
+      vec3 fogLitCol = mix(uSceneFogColor * mix(1.06, 0.82, gloomAmt), vec3(0.98, 0.80, 0.62), goldenFactor * 0.68 * (1.0 - gloomAmt * 0.92));
+      finalColor = mix(finalColor, fogLitCol, fogVeil * mix(0.22, 0.62, max(uAerialLayerStrength, dampAmt * 0.85)));
 
       float topShore = exp(-pow((z - localFogTop) / 22.0, 2.0)) * (1.0 - isOcean);
-      finalColor = mix(finalColor, fogLitCol * 1.08, topShore * localFogStr * 0.26);
+      finalColor = mix(finalColor, fogLitCol * 1.06, topShore * localFogStr * 0.26 * (1.0 - gloomAmt * 0.5));
     }
 
     // 3. GPU-Baked 360-deg Viewshed Heatmap Overlay (bakedViewshedLos from uTerrainBakeTex — 1 fetch vs 77 steps!)
@@ -2609,6 +2637,7 @@ function buildTerrainMesh() {
       uSceneFogDensity: { value: 0.000014 },
       uAerialLayerStrength: { value: 0.25 },
       uOvercastGloom: { value: 0.0 },
+      uDampness: { value: 0.0 },
       ...volumetricEngine.getCorridorUniforms(),
     },
   });
@@ -4851,12 +4880,19 @@ function computePhysicalAtmosphereState(minutes, elevationDeg, hourlyMet, realiz
   const canvasGlow = _lfClamp((baseCanvas / 100) * (0.30 + 0.70 * beamTrans), 0, 1);
 
   const clearanceFt = fogTopFt > 0 ? lmElevFt - fogTopFt : 9999;
-  const aboveFogSea = fogTopFt > 0 && clearanceFt >= 240 && beamTrans >= 0.42;
+  const aboveFogSea = fogTopFt > 0 && clearanceFt >= 420 && lowCloud < 0.88 && beamTrans >= 0.62;
   const lowOverhead = aboveFogSea && (inv.is_coastal || (inv.inversion_delta_t_f ?? 0) >= 1.2) ? lowCloud * 0.28 : lowCloud;
   const opaqueOverhead = 1.0 - (1.0 - lowOverhead) * (1.0 - midCloud);
   const lowMidCover = Math.max(lowCloud, midCloud * 0.75);
 
-  // Local fog immersion & aerosol Mie haze
+  // Physical cloud-to-beam consistency: solid OVC/BKN low or mid clouds overhead cannot pass bright direct sun
+  const effBeamTrans = _lfClamp(
+    Math.min(beamTrans, 1.0 - _lfSmoothstep(0.68, 0.95, opaqueOverhead) * 0.88),
+    0.02,
+    1.0
+  );
+
+  // Local fog immersion, aerosol Mie haze, & coastal surface/air dampness
   const visFog = _lfSmoothstep(10.0, 1.2, visMi);
   const buriedFog = fogTopFt > 0 ? _lfSmoothstep(220, -220, clearanceFt) * (fogPct / 100) : 0;
   const fogImmersion = _lfClamp(Math.max(visFog * 0.92, buriedFog * 0.88), 0, 1);
@@ -4874,20 +4910,29 @@ function computePhysicalAtmosphereState(minutes, elevationDeg, hourlyMet, realiz
   const tDay = _lfSmoothstep(7.0, 20.0, el);
 
   // Continuous physical regimes (no hardcoded snaps — every mix blends smoothly!)
-  const overcastWrap = _lfSmoothstep(0.50, 0.92, opaqueOverhead) * (1.0 - _lfSmoothstep(0.28, 0.72, beamTrans));
-  // Slant-path overcast darkening: low morning/winter sun (el < 22 deg) traversing thick marine
+  const overcastWrap = _lfSmoothstep(0.46, 0.88, opaqueOverhead) * (1.0 - _lfSmoothstep(0.24, 0.68, effBeamTrans));
+  // Slant-path overcast darkening: low morning/winter sun (el < 24 deg) traversing thick marine
   // stratus suffers 2.5–4.0 stops of real luminance loss compared to clear sky.
-  const lowSunSlantAmp = 1.0 + 0.48 * _lfSmoothstep(26.0, 6.0, el) * _lfSmoothstep(-3.0, 2.5, el);
+  const lowSunSlantAmp = 1.0 + 0.52 * _lfSmoothstep(28.0, 6.0, el) * _lfSmoothstep(-3.0, 2.0, el);
   const overcastGloom = _lfClamp(
-    (overcastWrap * 0.86 + _lfSmoothstep(0.62, 0.96, opaqueOverhead) * (1.0 - beamTrans) * 0.36 + fogImmersion * 0.25) *
+    (overcastWrap * 0.92 + _lfSmoothstep(0.58, 0.94, opaqueOverhead) * (1.0 - effBeamTrans) * 0.42 + fogImmersion * 0.28) *
       lowSunSlantAmp *
-      _lfSmoothstep(-4.5, 2.0, el),
+      _lfSmoothstep(-4.5, 1.5, el),
+    0.0,
+    1.0
+  );
+  // Dampness (0..1): high coastal RH + overcast/misty ceiling -> wet darkened terrain & cool damp air
+  const rhWet = _lfSmoothstep(68.0, 92.0, baseRh);
+  const dampness = _lfClamp(
+    rhWet * (0.35 + 0.65 * Math.max(overcastWrap, fogImmersion, _lfSmoothstep(0.55, 0.92, lowCloud))) +
+      overcastGloom * 0.24 +
+      fogImmersion * 0.35,
     0.0,
     1.0
   );
 
   // Physical photographic Exposure Value at ISO 100 (EV100):
-  // Clear midday ~14.7, clear 8:30am winter ~12.5, heavy gloomy SF morning stratus ~8.8–9.8
+  // Clear midday ~14.7, clear 8:30am winter ~12.5, heavy gloomy SF morning stratus ~8.5–9.5
   let clearEv100;
   if (el >= 2.0) {
     clearEv100 = 10.6 + 4.35 * Math.pow(Math.sin((Math.min(78.0, el) * Math.PI) / 180), 0.58);
@@ -4898,26 +4943,27 @@ function computePhysicalAtmosphereState(minutes, elevationDeg, hourlyMet, realiz
   }
   const cloudEvDrop =
     el > -4.0
-      ? (overcastWrap * 2.55 + Math.max(0, opaqueOverhead - 0.35) * (1.0 - beamTrans) * 1.15 + fogImmersion * 0.65) *
-        (0.82 + 0.38 * _lfSmoothstep(28.0, 6.0, el))
+      ? (overcastWrap * 2.85 + Math.max(0, opaqueOverhead - 0.32) * (1.0 - effBeamTrans) * 1.25 + fogImmersion * 0.65) *
+        (0.84 + 0.40 * _lfSmoothstep(28.0, 6.0, el))
       : 0.0;
   const sceneEv100 = Math.round((clearEv100 - cloudEvDrop) * 10) / 10;
 
   const cirrusScrim = _lfSmoothstep(0.24, 0.75, highCloud) * (1.0 - _lfSmoothstep(3.2, 6.5, highTau)) * (1.0 - overcastWrap);
   const brokenStorm =
     _lfSmoothstep(0.16, 0.50, lowMidCover) *
-    (1.0 - _lfSmoothstep(0.84, 0.98, lowCloud * (1.0 - beamSpread * 0.45))) *
-    _lfSmoothstep(0.14, 0.48, beamTrans) *
+    (1.0 - _lfSmoothstep(0.82, 0.96, lowCloud * (1.0 - beamSpread * 0.45))) *
+    _lfSmoothstep(0.14, 0.48, effBeamTrans) *
     _lfSmoothstep(-1.0, 4.0, el) *
-    (0.35 + 0.65 * beamSpread);
+    (0.35 + 0.65 * beamSpread) *
+    (1.0 - overcastGloom * 0.85);
 
   // 1. Direct Key Solar Color (physical Kelvin progression from crimson-amber horizon to crisp 5500K midday)
   const keyTint = _lerpColorHex(0xff6b35, 0xffa84c, _lfSmoothstep(-1.0, 5.5, el));
   keyTint.lerp(new THREE.Color(0xfff5e6), _lfSmoothstep(5.5, 16.0, el));
   keyTint.lerp(new THREE.Color(0xffffff), _lfSmoothstep(16.0, 32.0, el));
   // In thick overcast or Blue Hour, direct key shifts cool, dim & diffuse
-  keyTint.lerp(new THREE.Color(0x7c8d9e), overcastWrap * 0.78);
-  keyTint.lerp(new THREE.Color(0x526172), overcastGloom * 0.48);
+  keyTint.lerp(new THREE.Color(0x6c7d90), overcastWrap * 0.86);
+  keyTint.lerp(new THREE.Color(0x3a4756), overcastGloom * 0.68);
   keyTint.lerp(new THREE.Color(0x5c7be0), tBlueHour * (1.0 - tGolden * 0.65));
 
   // 2. Diffuse Sky & Cloud-Canvas Shadow Fill Color (coupled to what the sky is actually doing!)
@@ -4925,64 +4971,65 @@ function computePhysicalAtmosphereState(minutes, elevationDeg, hourlyMet, realiz
   shadowTint.lerp(new THREE.Color(0x283e6a), tGolden * 0.75);
   shadowTint.lerp(new THREE.Color(0x3a547d), tDay * 0.85);
   // Warm rose/crimson/violet sky-bounce when mid/high sunset clouds are burning overhead!
-  const sunsetCloudBounce = tGolden * canvasGlow * _lfSmoothstep(0.12, 0.65, midCloud + highCloud * 0.85) * beamTrans;
+  const sunsetCloudBounce = tGolden * canvasGlow * _lfSmoothstep(0.12, 0.65, midCloud + highCloud * 0.85) * effBeamTrans;
   shadowTint.lerp(new THREE.Color(0x5c3a5e), _lfClamp(sunsetCloudBounce * 0.75, 0, 0.68));
   // Soft scrim warm-neutral fill
   shadowTint.lerp(new THREE.Color(0x6c7c8e), cirrusScrim * tDay * 0.45);
   // Thick uniform overcast wrap: cool brooding slate-grey (flat & shadowless, NOT brighter than sunlit terrain!)
-  const overcastSlate = _lerpColorHex(0x5c6d80, 0x354250, overcastGloom);
-  shadowTint.lerp(overcastSlate, overcastWrap * (0.45 + 0.55 * _lfSmoothstep(-4.0, 6.0, el)) * 0.86);
+  const overcastSlate = _lerpColorHex(0x66788a, 0x465464, overcastGloom);
+  shadowTint.lerp(overcastSlate, overcastWrap * (0.50 + 0.50 * _lfSmoothstep(-4.0, 5.0, el)) * 0.90);
   // Fog diffusion fill (subdued cool mist when overcast gloom is active)
-  const fogFillCol = _lerpColorHex(0x7d95ab, 0x485666, overcastGloom);
+  const fogFillCol = _lerpColorHex(0x7d95ab, 0x526172, overcastGloom);
   shadowTint.lerp(fogFillCol, fogImmersion * (0.30 + 0.70 * _lfSmoothstep(-4.0, 6.0, el)) * 0.72);
 
   // 3. Direct vs. Ambient Ratio, Shadow Penumbra Sharpness, Micro-Contrast & Broken Cloud Spotlight Drama
   const sunAbove = _lfSmoothstep(-1.4, 2.6, el);
   const directWeight = _lfClamp(
-    sunAbove * (0.12 + 1.18 * beamTrans * (1.0 - overcastWrap * 0.84) * (1.0 - cirrusScrim * 0.24) * (1.0 - fogImmersion * 0.52)),
-    0.05,
+    sunAbove * (0.04 + 1.24 * effBeamTrans * (1.0 - overcastWrap * 0.92) * (1.0 - overcastGloom * 0.45) * (1.0 - cirrusScrim * 0.24) * (1.0 - fogImmersion * 0.56)),
+    0.04,
     1.40
   );
   const ambientWeight = _lfClamp(
     0.24 +
-      0.22 * overcastWrap * (1.0 - 0.35 * overcastGloom) +
+      0.28 * overcastWrap * (1.0 - 0.16 * overcastGloom) +
       0.26 * cirrusScrim +
-      0.24 * fogImmersion * (1.0 - 0.35 * overcastGloom) +
+      0.24 * fogImmersion * (1.0 - 0.22 * overcastGloom) +
       0.52 * tBlueHour * (1.0 - sunAbove * 0.5) +
       0.16 * sunsetCloudBounce,
     0.18,
     0.78
   );
   const shadowSharpness = _lfClamp(
-    (1.18 - 0.96 * overcastWrap - 0.48 * cirrusScrim - 0.64 * fogImmersion) * sunAbove + 0.14 * (1.0 - sunAbove),
-    0.08,
+    (1.18 - 1.04 * overcastWrap - 0.48 * cirrusScrim - 0.64 * fogImmersion) * sunAbove + 0.10 * (1.0 - sunAbove),
+    0.05,
     1.32
   );
-  const microContrast = _lfClamp(1.04 + 0.18 * overcastWrap + 0.18 * tGolden * beamTrans, 0.96, 1.32);
+  const microContrast = _lfClamp(1.04 + 0.14 * overcastWrap + 0.18 * tGolden * effBeamTrans, 0.96, 1.32);
   const spotlightDrama = _lfClamp(brokenStorm * 0.92, 0.0, 0.92);
   const warmth = _lfClamp(
-    tGolden * (0.35 + 0.65 * beamTrans) * (1.0 - overcastGloom * 0.8) - tBlueHour * 0.55 - overcastWrap * 0.35,
-    -0.55,
+    tGolden * (0.35 + 0.65 * effBeamTrans) * (1.0 - overcastGloom * 0.92) - tBlueHour * 0.55 - overcastWrap * 0.42,
+    -0.60,
     1.0
   );
 
   // 4. Seamless Horizon / Scene Fog Color & Aerial Depth
   const fogColor = _lerpColorHex(0x131e38, 0x283a72, tBlueHour);
-  fogColor.lerp(new THREE.Color(0x6e4d46), tGolden * (0.35 + 0.65 * beamTrans) * (1.0 - overcastWrap * 0.78));
-  fogColor.lerp(new THREE.Color(0x527aa6), tDay * (1.0 - overcastWrap * 0.68));
-  const overcastFogCol = _lerpColorHex(0x637384, 0x384554, overcastGloom);
-  fogColor.lerp(overcastFogCol, overcastWrap * (0.28 + 0.72 * _lfSmoothstep(-4.0, 6.0, el)) * 0.88);
-  const immFogCol = _lerpColorHex(0x889eb2, 0x4b5968, overcastGloom);
+  fogColor.lerp(new THREE.Color(0x6e4d46), tGolden * (0.35 + 0.65 * effBeamTrans) * (1.0 - overcastWrap * 0.88));
+  fogColor.lerp(new THREE.Color(0x527aa6), tDay * (1.0 - overcastWrap * 0.84));
+  const overcastFogCol = _lerpColorHex(0x68798b, 0x4a5766, overcastGloom);
+  fogColor.lerp(overcastFogCol, overcastWrap * (0.38 + 0.62 * _lfSmoothstep(-4.0, 5.0, el)) * 0.94);
+  const immFogCol = _lerpColorHex(0x889eb2, 0x546373, overcastGloom);
   fogColor.lerp(immFogCol, fogImmersion * (0.25 + 0.75 * _lfSmoothstep(-4.0, 6.0, el)) * 0.85);
-  fogColor.lerp(new THREE.Color(0x7c8d9e), aodHaze * tDay * 0.36 * (1.0 - overcastGloom * 0.5));
+  fogColor.lerp(new THREE.Color(0x7c8d9e), aodHaze * tDay * 0.36 * (1.0 - overcastGloom * 0.65));
 
   const fogDensity =
     0.000011 +
-    fogImmersion * 0.000062 +
-    aodHaze * 0.000024 +
+    fogImmersion * 0.000058 +
+    aodHaze * 0.000022 +
     overcastWrap * 0.000018 +
-    overcastGloom * 0.000014;
-  const aerialLayerStrength = _lfClamp(0.20 + fogImmersion * 0.72 + aodHaze * 0.32 + overcastWrap * 0.22 + overcastGloom * 0.14, 0.18, 0.95);
+    overcastGloom * 0.000014 +
+    dampness * 0.000012;
+  const aerialLayerStrength = _lfClamp(0.20 + fogImmersion * 0.72 + aodHaze * 0.32 + overcastWrap * 0.26 + overcastGloom * 0.20 + dampness * 0.16, 0.18, 0.96);
 
   // 5. Compute the honest Light Mix translation for this realization (used for Field Reference & Mix Readout)
   let lightMix = null;
@@ -4995,11 +5042,12 @@ function computePhysicalAtmosphereState(minutes, elevationDeg, hourlyMet, realiz
     }
   }
   if (!lightMix) {
+    const effBeamPct = Math.round(effBeamTrans * 100);
     lightMix = computeClientLightArchetypes({
       sunElDeg: elevationDeg,
-      p10Pct: realKey === "p10" ? Math.max(0, beamPct - 10) : realKey === "p90" ? Math.max(0, beamPct - 14) : baseP10,
-      p50Pct: beamPct,
-      p90Pct: realKey === "p10" ? Math.min(100, beamPct + 14) : realKey === "p90" ? Math.min(100, beamPct + 8) : baseP90,
+      p10Pct: realKey === "p10" ? Math.max(0, effBeamPct - 10) : realKey === "p90" ? Math.max(0, effBeamPct - 14) : Math.min(baseP10, effBeamPct),
+      p50Pct: effBeamPct,
+      p90Pct: realKey === "p10" ? Math.min(100, effBeamPct + 14) : realKey === "p90" ? Math.min(100, effBeamPct + 8) : Math.min(baseP90, effBeamPct + 20),
       cloudLowPct: lowPct,
       cloudMidPct: midPct,
       cloudHighPct: highPct,
@@ -5012,7 +5060,7 @@ function computePhysicalAtmosphereState(minutes, elevationDeg, hourlyMet, realiz
       inversionDeltaTF: inv.inversion_delta_t_f ?? 0,
       visibilityMiles: visMi,
       rhPct: baseRh,
-      directBeamPct: beamPct,
+      directBeamPct: effBeamPct,
       isCoastal: Boolean(inv.is_coastal),
     });
   }
@@ -5020,8 +5068,8 @@ function computePhysicalAtmosphereState(minutes, elevationDeg, hourlyMet, realiz
   return {
     hasWeather,
     realization: realKey,
-    beamPct: Math.round(beamPct),
-    beamTrans,
+    beamPct: Math.round(effBeamTrans * 100),
+    beamTrans: effBeamTrans,
     beamSpread,
     lowPct: Math.round(lowPct),
     midPct: Math.round(midPct),
@@ -5039,6 +5087,7 @@ function computePhysicalAtmosphereState(minutes, elevationDeg, hourlyMet, realiz
     canvasGlow,
     overcastWrap,
     overcastGloom,
+    dampness,
     sceneEv100,
     cirrusScrim,
     brokenStorm,
@@ -5099,6 +5148,7 @@ function updateSunRaysAndShader() {
     tu.uSceneFogDensity.value = phys.fogDensity;
     tu.uAerialLayerStrength.value = phys.aerialLayerStrength;
     tu.uOvercastGloom.value = phys.overcastGloom ?? 0.0;
+    tu.uDampness.value = phys.dampness ?? 0.0;
     volumetricEngine.updateTerrainBakeUniforms({
       sunDirENU: tu.uSunDirENU.value,
       showViewshed: state.showViewshed,
@@ -5200,6 +5250,7 @@ function updateSunRaysAndShader() {
       aodHaze: phys.aodHaze,
       beamTrans: phys.beamTrans,
       overcastGloom: phys.overcastGloom,
+      dampness: phys.dampness,
       isScrubbing: isScrubbingTime || state.isPlayingSun,
     });
 

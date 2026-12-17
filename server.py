@@ -1781,7 +1781,7 @@ def compute_weather_and_alpenglow(
         sim_dt = dt.datetime.fromisoformat(sim_now_utc_str.replace("Z", "+00:00"))
 
     cache_key = (
-        f"weather_corridor_v8:{lat:.3f}:{lon:.3f}:{resolved_date}:{phase.lower()}:"
+        f"weather_corridor_v9:{lat:.3f}:{lon:.3f}:{resolved_date}:{phase.lower()}:"
         f"{sun_az_deg:.1f}:{sun_el_deg:.1f}:{target_elev_m:.0f}:{model_engine}:"
         f"{replay_mode}:{sim_now_utc_str or 'live'}"
     )

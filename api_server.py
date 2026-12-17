@@ -644,7 +644,7 @@ def api_weather_forecast(
     az_bucket = round(sun_az * 2.0) / 2.0
     el_bucket = round(sun_el * 2.0) / 2.0
     cache_key = (
-        f"wx_g005:{cell_lat:.4f}:{cell_lon:.4f}:{elev_bucket}:{resolved_date}:"
+        f"wx_g006:{cell_lat:.4f}:{cell_lon:.4f}:{elev_bucket}:{resolved_date}:"
         f"{phase.lower()}:{az_bucket:.1f}:{el_bucket:.1f}:{engine.lower()}:"
         f"{replay_mode.lower()}:{sim_now_utc or 'live'}:lut={int(include_lut)}"
     )

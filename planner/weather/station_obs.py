@@ -620,6 +620,40 @@ def _build_nws_obs_record(
     }
 
 
+def _is_icao_metar_station(sid: str) -> bool:
+    """True for 4-letter ICAO airport ASOS/AWOS stations (e.g. KSFO, KOAK, KHAF, KDVO) with ceilometers."""
+    s = (sid or "").strip().upper()
+    return len(s) == 4 and s.isalpha() and s[0] in ("K", "P", "C", "T")
+
+
+def _prioritize_asos_station_features(
+    features: list[dict[str, Any]],
+    lat: float,
+    lon: float,
+    max_distance_km: float,
+    limit: int = 6,
+) -> list[tuple[dict[str, Any], float]]:
+    """
+    Filters NWS observationStations features within `max_distance_km` and ranks 4-letter ICAO
+    ASOS/METAR airport stations ahead of 5-char RAWS/mesonet/buoy sensors (which lack ceilometers).
+    """
+    ranked: list[tuple[int, float, dict[str, Any]]] = []
+    for feat in features[:18]:
+        props = feat.get("properties") or {}
+        sid = props.get("stationIdentifier")
+        if not sid:
+            continue
+        coords = (feat.get("geometry") or {}).get("coordinates") or [lon, lat]
+        st_lon, st_lat = float(coords[0]), float(coords[1])
+        dist_km = _haversine_km(lat, lon, st_lat, st_lon)
+        if dist_km > max_distance_km:
+            continue
+        tier = 0 if _is_icao_metar_station(sid) else 1
+        ranked.append((tier, dist_km, feat))
+    ranked.sort(key=lambda item: (item[0], item[1]))
+    return [(feat, dist_km) for _, dist_km, feat in ranked[:limit]]
+
+
 def fetch_nearest_station_observation(
     lat: float,
     lon: float,
@@ -647,14 +681,14 @@ def fetch_nearest_station_observation(
     if not (18.0 <= lat <= 72.0 and -170.0 <= lon <= -64.0):
         return None
 
-    cache_key = f"nws_v2:{lat:.2f}:{lon:.2f}"
+    cache_key = f"nws_v3:{lat:.2f}:{lon:.2f}"
     now_mono = time.monotonic()
     cached_mem = _mem_cache_get(cache_key, now_mono)
     if cached_mem is not None:
         return cached_mem
 
     OBS_CACHE_DIR.mkdir(parents=True, exist_ok=True)
-    disk_file = OBS_CACHE_DIR / f"obs_v2_{lat:.2f}_{lon:.2f}.json"
+    disk_file = OBS_CACHE_DIR / f"obs_v3_{lat:.2f}_{lon:.2f}.json"
     if disk_file.exists():
         age_s = time.time() - disk_file.stat().st_mtime
         if age_s < _MEM_TTL_SECONDS:
@@ -675,22 +709,17 @@ def fetch_nearest_station_observation(
         features = st_collection.get("features") or []
         now_utc = dt.datetime.now(dt.timezone.utc)
 
-        # Inspect up to 4 nearest stations and prefer ASOS/METAR stations reporting actual
-        # ceilometer/cloud layers (or visibility) over a closer temp-only RAWS/buoy sensor.
+        # Rank 4-letter ICAO ASOS/METAR airport stations ahead of closer temp-only RAWS/buoy sensors
         fallback_result: dict[str, Any] | None = None
         fallback_rank: tuple[int, float] = (-1, 1e9)
 
-        for feat in features[:4]:
+        for feat, dist_km in _prioritize_asos_station_features(features, lat, lon, max_distance_km, limit=6):
             props = feat.get("properties") or {}
             sid = props.get("stationIdentifier")
             if not sid:
                 continue
             coords = (feat.get("geometry") or {}).get("coordinates") or [lon, lat]
             st_lon, st_lat = float(coords[0]), float(coords[1])
-            dist_km = _haversine_km(lat, lon, st_lat, st_lon)
-            if dist_km > max_distance_km:
-                continue
-
             st_elev_m = _extract_val(props.get("elevation")) or 0.0
             try:
                 obs_doc = _get_json(
@@ -766,14 +795,14 @@ def fetch_today_hourly_station_observations(
     if req_date != today_local:
         return {}
 
-    cache_key = f"nws_today_hr:{lat:.2f}:{lon:.2f}:{req_date.isoformat()}"
+    cache_key = f"nws_today_hr_v2:{lat:.2f}:{lon:.2f}:{req_date.isoformat()}"
     now_mono = time.monotonic()
     cached_mem = _mem_cache_get(cache_key, now_mono)
     if cached_mem is not None:
         return {int(k): v for k, v in cached_mem.items()}
 
     OBS_CACHE_DIR.mkdir(parents=True, exist_ok=True)
-    disk_file = OBS_CACHE_DIR / f"obs_today_hr_{lat:.2f}_{lon:.2f}_{req_date.isoformat()}.json"
+    disk_file = OBS_CACHE_DIR / f"obs_today_hr_v2_{lat:.2f}_{lon:.2f}_{req_date.isoformat()}.json"
     if disk_file.exists():
         age_s = time.time() - disk_file.stat().st_mtime
         if age_s < _MEM_TTL_SECONDS:
@@ -800,16 +829,13 @@ def fetch_today_hourly_station_observations(
         best_hourly: dict[int, dict[str, Any]] = {}
         best_rank: tuple[int, int, float] = (-1, -1, -1e9)
 
-        for feat in features[:4]:
+        for feat, dist_km in _prioritize_asos_station_features(features, lat, lon, max_distance_km, limit=6):
             props = feat.get("properties") or {}
             sid = props.get("stationIdentifier")
             if not sid:
                 continue
             coords = (feat.get("geometry") or {}).get("coordinates") or [lon, lat]
             st_lon, st_lat = float(coords[0]), float(coords[1])
-            dist_km = _haversine_km(lat, lon, st_lat, st_lon)
-            if dist_km > max_distance_km:
-                continue
             st_elev_m = _extract_val(props.get("elevation")) or 0.0
 
             try:

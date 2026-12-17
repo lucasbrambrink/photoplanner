@@ -491,11 +491,11 @@ def _blend_nowcast_into_station(
             obs_t = float(station_obs["temp_c"]) - 0.0065 * (elev_m - st_elev_obs)
             st["temp_2m_c"] = round((1.0 - w_obs) * st["temp_2m_c"] + w_obs * obs_t, 2)
             rs["surface_temp_c"] = st["temp_2m_c"]
-        if station_obs.get("rh_pct") is not None and obs_dist_km <= 25.0 and elev_diff_m <= 240.0:
+        if station_obs.get("rh_pct") is not None and obs_dist_km <= 45.0 and elev_diff_m <= 650.0:
             st["rh_2m_pct"] = round(
                 (1.0 - w_obs) * st["rh_2m_pct"] + w_obs * float(station_obs["rh_pct"]), 1
             )
-        if station_obs.get("visibility_m") is not None and elev_diff_m <= 380.0:
+        if station_obs.get("visibility_m") is not None and elev_diff_m <= 480.0:
             obs_vis_m = float(station_obs["visibility_m"])
             if obs_vis_m < 15_250.0 or st["visibility_m"] < obs_vis_m:
                 st["visibility_m"] = round(
@@ -507,28 +507,29 @@ def _blend_nowcast_into_station(
                 + 0.55 * w_obs * float(station_obs["aod_550nm_proxy"]),
                 3,
             )
-        if station_obs.get("lcl_asl_m") is not None and obs_dist_km <= 25.0 and elev_diff_m <= 280.0:
+        if station_obs.get("lcl_asl_m") is not None and obs_dist_km <= 35.0 and elev_diff_m <= 420.0:
             st["lcl_asl_m"] = round(
                 (1.0 - w_obs) * st["lcl_asl_m"] + w_obs * float(station_obs["lcl_asl_m"]), 1
             )
         # When GOES is unavailable OR inactive for this hour (e.g. same-day past hourly METAR
         # history at 8am/9am when it's 10:30am), assimilate nearby ASOS cloud layers, ceiling
         # base/top, and Rust raycaster `cloud_bands` directly into NWP!
-        if (goes_data is None or w_nowcast <= 0.02) and obs_dist_km <= 45.0:
+        if (goes_data is None or w_nowcast <= 0.02) and obs_dist_km <= 65.0:
+            txt_desc = (station_obs.get("text_description") or "").strip().lower()
+            obs_vis_raw = station_obs.get("visibility_m")
             has_sky = bool(
                 station_obs.get("cloud_layers")
-                or station_obs.get("visibility_m") is not None
-                or (station_obs.get("text_description") or "").strip().lower()
-                in ("clear", "sunny", "fair", "mostly clear", "few clouds")
+                or txt_desc in ("clear", "sunny", "fair", "mostly clear", "few clouds", "overcast", "mostly cloudy", "cloudy", "fog", "fog/mist")
+                or (obs_vis_raw is not None and float(obs_vis_raw) < 4000.0)
             )
             if has_sky:
                 obs_low_pct = float(station_obs.get("low_cloud_fraction", 0.0)) * 100.0
                 obs_mid_pct = float(station_obs.get("mid_cloud_fraction", 0.0)) * 100.0
                 obs_high_pct = float(station_obs.get("high_cloud_fraction", 0.0)) * 100.0
                 obs_fog_pct = float(
-                    station_obs.get("fog_cloud_fraction", station_obs.get("low_cloud_fraction", 0.0) * 0.70)
+                    station_obs.get("fog_cloud_fraction", station_obs.get("low_cloud_fraction", 0.0) * 0.75)
                 ) * 100.0
-                w_lo_asos = min(0.92, (0.95 if station_obs.get("cloud_layers") else 0.70) * w_obs)
+                w_lo_asos = min(0.95, (0.96 if station_obs.get("cloud_layers") else 0.72) * w_obs)
                 st["cloud_low_pct"] = max(
                     0, min(100, int(round((1.0 - w_lo_asos) * st["cloud_low_pct"] + w_lo_asos * obs_low_pct)))
                 )
@@ -541,8 +542,9 @@ def _blend_nowcast_into_station(
                         0, min(100, int(round((1.0 - 0.45 * w_lo_asos) * st["cloud_high_pct"] + 0.45 * w_lo_asos * obs_high_pct)))
                     )
 
-                # Update `rs["cloud_bands"]` & inversion top so Rust corridor transmittance and
-                # frontend fog/stratus deck reflect the actual observed ceilometer ceiling!
+                # Update `rs["cloud_bands"]` & inversion top using the exact Rust `CloudLayerBand`
+                # schema (`base_asl_m`, `top_asl_m`, `optical_depth_vertical`, `ice_fraction`) so
+                # corridor raycasting and 3D volumetric clouds accurately reflect observed OVC ceilings!
                 low_cf_obs = st["cloud_low_pct"] / 100.0
                 ceil_obs_m = station_obs.get("lowest_ceiling_asl_m") or station_obs.get("fog_base_asl_m")
                 if low_cf_obs >= 0.08:
@@ -551,15 +553,15 @@ def _blend_nowcast_into_station(
                         if ceil_obs_m is not None
                         else float(st.get("stratus_base_asl_m") or st.get("lcl_asl_m") or 220.0)
                     )
-                    # Marine stratus / overcast deck has ~350-500 m physical depth above ceilometer base
-                    min_depth_m = 420.0 if obs_low_pct >= 75.0 else 280.0
+                    # Solid OVC marine stratus typically spans ~550-750 m vertically above ceilometer base
+                    min_depth_m = 650.0 if obs_low_pct >= 85.0 else (450.0 if obs_low_pct >= 60.0 else 300.0)
                     top_m = max(base_m + min_depth_m, float(st.get("inv_top_asl_m") or (base_m + min_depth_m)))
                     st["stratus_base_asl_m"] = round(base_m, 1)
                     st["inv_top_asl_m"] = round(top_m, 1)
                     is_fog_band = bool(obs_fog_pct >= 25.0 or base_m < 650.0)
                     band_label = "fog" if is_fog_band else "low"
                     obs_tau = round(
-                        (11.5 if obs_low_pct >= 85.0 else 6.8) * low_cf_obs,
+                        (16.0 if obs_low_pct >= 85.0 else 8.5) * low_cf_obs,
                         2,
                     )
                     kept_bands = [
@@ -569,11 +571,14 @@ def _blend_nowcast_into_station(
                     kept_bands.insert(
                         0,
                         {
-                            "base_m": round(base_m, 1),
-                            "top_m": round(top_m, 1),
-                            "cloud_fraction": round(low_cf_obs, 3),
-                            "optical_depth": max(0.8, obs_tau),
                             "label": band_label,
+                            "base_asl_m": round(base_m, 1),
+                            "top_asl_m": round(top_m, 1),
+                            "cloud_fraction": round(low_cf_obs, 3),
+                            "optical_depth_vertical": round(max(0.8, obs_tau), 2),
+                            "aspect_ratio_h_over_d": 0.08 if is_fog_band else 0.24,
+                            "characteristic_cell_km": 14.0 if obs_low_pct >= 75.0 else 7.0,
+                            "ice_fraction": 0.0,
                         },
                     )
                     rs["cloud_bands"] = kept_bands
@@ -902,15 +907,24 @@ def _build_fluid_params_from_sounding(
         is_deep_frontal = float(st0.get("precip_mm", 0.0)) >= 0.2 or (
             float(st0.get("cloud_mid_pct", 0.0)) >= 70.0 and float(st0.get("cloud_low_pct", 0.0)) >= 50.0
         )
-        cu_pct = (
-            (round(float(st0["cloud_low_pct"]) * 0.78, 1) if is_deep_frontal else 0.0)
-            if fog_band is not None
-            else float(st0["cloud_low_pct"])
-        )
-        min_cu_base = max(fog_top_m + 180.0, elev_m + 180.0) if fog_band is not None else (elev_m + 220.0)
-        low_base_m = round(max(min_cu_base, float(st0.get("lcl_asl_m", 1100.0))), 1)
-        conv_boost_m = min(1600.0, math.sqrt(max(0.0, float(st0.get("cape_j_kg", 0.0)))) * 40.0)
-        low_top_m = round(max(low_base_m + 520.0, low_base_m + 450.0 + conv_boost_m), 1)
+        is_solid_stratus_deck = fog_band is not None and fog_pct >= 65.0
+        if is_deep_frontal:
+            cu_pct = round(float(st0["cloud_low_pct"]) * 0.85, 1)
+        elif is_solid_stratus_deck:
+            # Heavy overcast marine stratus builds a thick multi-level low stratocumulus ceiling overhead
+            cu_pct = round(min(100.0, max(fog_pct * 0.88, float(st0["cloud_low_pct"]) * 0.85)), 1)
+        elif fog_band is not None:
+            cu_pct = 0.0
+        else:
+            cu_pct = float(st0["cloud_low_pct"])
+        if is_solid_stratus_deck:
+            low_base_m = round(max(fog_base_m + 90.0, fog_top_m - 160.0), 1)
+            low_top_m = round(max(low_base_m + 580.0, fog_top_m + 520.0, 1350.0), 1)
+        else:
+            min_cu_base = max(fog_top_m + 180.0, elev_m + 180.0) if fog_band is not None else (elev_m + 220.0)
+            low_base_m = round(max(min_cu_base, float(st0.get("lcl_asl_m", 1100.0))), 1)
+            conv_boost_m = min(1600.0, math.sqrt(max(0.0, float(st0.get("cape_j_kg", 0.0)))) * 40.0)
+            low_top_m = round(max(low_base_m + 520.0, low_base_m + 450.0 + conv_boost_m), 1)
 
     mid_pct = round(float(mid_band["cloud_fraction"]) * 100.0, 1) if mid_band else float(st0["cloud_mid_pct"])
     mid_base_m = round(float(mid_band["base_asl_m"]), 1) if mid_band else round(max(low_top_m + 350.0, elev_m + 1100.0, 3150.0), 1)
@@ -2831,7 +2845,7 @@ def solve_weather_and_corridor(
             snd = _blend_nowcast_into_station(
                 snd,
                 goes_data,
-                obs_for_hr if (idx_pt == 0 or pdist_km <= 35.0) else None,
+                obs_for_hr if (idx_pt == 0 or pdist_km <= (85.0 if hr_past_obs is not None else 35.0)) else None,
                 max(0.0, hr_lead_hr * 60.0),
                 w_hr_now,
                 raob_obs=raob_obs,
@@ -3842,6 +3856,28 @@ def solve_weather_and_corridor(
         else:
             hc_p10, hc_p50, hc_p90 = float(h_p10), float(h_p50), float(h_p90)
             arch_p10, arch_p50, arch_p90 = float(h_p10), float(h_p50), float(h_p90)
+
+        # Physical overcast guard: under solid BKN/OVC low stratus or mid overcast (when the
+        # target is not high above a shallow valley fog sea), direct solar beam transmittance
+        # cannot survive at sunny values (preventing OOS calibration or clear distant stations
+        # from making an observed OVC morning look sunny).
+        hr_low_f = float(snd_h["cloud_low_pct"])
+        hr_mid_f = float(snd_h["cloud_mid_pct"])
+        under_low_deck = hr_fog_top_ft >= (float(target_elev_ft) - 350.0) or hr_low_f >= 90.0
+        eff_ovc_pct = max(hr_low_f if under_low_deck else 0.0, hr_mid_f * 0.95)
+        if eff_ovc_pct >= 78.0 and hr_sun_el > -1.0:
+            ovc_t = min(1.0, max(0.0, (eff_ovc_pct - 78.0) / 18.0))
+            max_p50 = round(34.0 - 22.0 * ovc_t, 1)  # 78% -> 34%, 96%+ OVC -> 12%
+            max_p90 = round(54.0 - 28.0 * ovc_t, 1)
+            h_p50 = min(int(h_p50), int(round(max_p50)))
+            h_exp_pct = min(int(h_exp_pct), int(round(max_p50 + 3.0)))
+            h_prob_pct = min(int(h_prob_pct), int(round(max_p50 + 4.0)))
+            h_p90 = min(int(h_p90), int(round(max_p90)))
+            h_p10 = min(int(h_p10), h_p50)
+            hc_p50 = min(float(hc_p50), max_p50)
+            hc_p90 = min(float(hc_p90), max_p90)
+            hc_p10 = min(float(hc_p10), hc_p50)
+            arch_p10, arch_p50, arch_p90 = hc_p10, hc_p50, hc_p90
 
         hr_light_archetypes = compute_light_archetypes(
             sun_el_deg=hr_sun_el,

@@ -282,9 +282,11 @@ const SPATIAL_CLOUD_FIELD_SAMPLER_GLSL3 = /* glsl */ `
     float advFogTopM  = max(110.0, mix(localFogTopM, advAltFog.r * 2550.0, 0.65));
     float advFogBaseM = clamp(mix(altLocal.g * 2550.0, advAltFog.g * 2550.0, 0.65), 20.0, advFogTopM - 65.0);
 
-    // Topographic ridge blocking: advected marine stratus cannot climb over ridges taller than its inversion lid!
+    // Topographic ridge blocking: advected marine stratus cannot climb over ridges taller than its inversion lid,
+    // EXCEPT when scrubbing far from a clear anchor into heavy overcast (where anchor alt texture is stale).
+    float staleAltRelax = smoothstep(0.18, 0.55, max(uScrubLayerAdd.x, uScrubLayerAdd.w));
     float ridgeBlock = (uHasMesoscaleAlt > 0.5)
-      ? smoothstep(advFogTopM + 95.0, advFogTopM - 85.0, localSfcElevM)
+      ? mix(smoothstep(advFogTopM + 95.0, advFogTopM - 85.0, localSfcElevM), 1.0, staleAltRelax)
       : 1.0;
 
     float lowCf  = clamp(rawLow  * uScrubLayerScale.x + uScrubLayerAdd.x, 0.0, 1.0);
@@ -292,8 +294,8 @@ const SPATIAL_CLOUD_FIELD_SAMPLER_GLSL3 = /* glsl */ `
     float highCf = clamp(rawHigh * uScrubLayerScale.z + uScrubLayerAdd.z, 0.0, 1.0);
     float fogCf  = clamp(rawFog  * uScrubLayerScale.w + uScrubLayerAdd.w, 0.0, 1.0) * ridgeBlock;
 
-    if (uHasMesoscaleAlt > 0.5 && rawFog > 0.35 && advFogTopM < localSfcElevM - 110.0) {
-      lowCf *= 0.22 + 0.78 * ridgeBlock;
+    if (uHasMesoscaleAlt > 0.5 && staleAltRelax < 0.45 && rawFog > 0.35 && advFogTopM < localSfcElevM - 110.0) {
+      lowCf *= mix(0.22 + 0.78 * ridgeBlock, 1.0, staleAltRelax * 2.0);
     }
 
     covOut = vec4(lowCf, midCf, highCf, fogCf);
@@ -550,9 +552,14 @@ const FLUID_INIT_FRAGMENT_GLSL3 = /* glsl */ `
     float fogTop = max(fogBase + 75.0, uFogTopAslM);
     float fogBand = smoothstep(fogBase - 45.0, fogBase + 35.0, zAsl)
                   * (1.0 - smoothstep(fogTop - 25.0, fogTop + 85.0, zAsl));
-    float fogThresh = 1.0 - fogCov * 0.82 - 0.05;
-    float fogCellMask = smoothstep(fogThresh, fogThresh + 0.20 + fogCov * 0.30, fogMacro);
-    float qcFog = fogCov * fogCellMask * fogBand * 0.00175;
+    float fogOvc = smoothstep(0.72, 0.96, fogCov);
+    float fogThresh = mix(1.0 - fogCov * 0.82 - 0.05, -0.18, fogOvc);
+    float fogCellMask = mix(
+      smoothstep(fogThresh, fogThresh + 0.20 + fogCov * 0.30, fogMacro),
+      0.72 + 0.28 * fogMacro,
+      fogOvc
+    );
+    float qcFog = fogCov * fogCellMask * fogBand * mix(0.00175, 0.00235, fogOvc);
 
     // Layer 2: Boundary-Layer Cumulus / Stratocumulus ([uLowBaseAslM, uLowTopAslM]) — coexists above fog!
     float cuCov = clamp(uLowCloudPct / 100.0, 0.0, 1.0);
@@ -560,14 +567,19 @@ const FLUID_INIT_FRAGMENT_GLSL3 = /* glsl */ `
                      * smoothstep(40.0, 260.0, zAsl - elevM)
                      * exp(-max(0.0, zAsl - elevM - 240.0) / 1150.0);
     float cuField = clamp(cellMacro + summitRoot * 0.24, 0.0, 1.0);
-    float cuThresh = 1.0 - cuCov * 0.78 - 0.05;
-    float cellStrength = smoothstep(cuThresh, 0.98, cuField);
+    float cuOvc = smoothstep(0.74, 0.96, cuCov);
+    float cuThresh = mix(1.0 - cuCov * 0.78 - 0.05, -0.14, cuOvc);
+    float cellStrength = mix(
+      smoothstep(cuThresh, 0.98, cuField),
+      0.66 + 0.34 * cuField,
+      cuOvc
+    );
     float cuBase = max(elevM + 55.0, uLowBaseAslM);
     float cuSpan = max(320.0, uLowTopAslM - cuBase);
-    float localCuTop = cuBase + 140.0 + cuSpan * pow(cellStrength, 1.28) * (0.58 + 0.56 * turretVar);
+    float localCuTop = cuBase + 140.0 + cuSpan * pow(max(1.0e-4, cellStrength), mix(1.28, 0.72, cuOvc)) * (0.58 + 0.56 * turretVar);
     float cumulusDome = smoothstep(cuBase - 45.0, cuBase + 75.0, zAsl)
                       * smoothstep(localCuTop + 120.0, localCuTop - 280.0, zAsl);
-    float qcCumulus = cuCov * cellStrength * cumulusDome * 0.00195;
+    float qcCumulus = cuCov * cellStrength * cumulusDome * mix(0.00195, 0.00240, cuOvc);
 
     float qcLow = max(qcFog, qcCumulus);
 
@@ -929,17 +941,18 @@ const FLUID_ADVECT_MICROPHYSICS_FRAGMENT_GLSL3 = /* glsl */ `
       vec2 enLocal = (uv - 0.5) * uDomainXyM;
       vec4 spCov, spAlt;
       sampleSpatialCloudField(enLocal, spCov, spAlt);
+      float anchorFresh = 1.0 - smoothstep(1200.0, 5400.0, abs(uScrubDeltaSec));
       float edgeBlend = smoothstep(0.28, 0.49, max(abs(uv.x - 0.5), abs(uv.y - 0.5)));
-      float coreWeight = (uUseSpatialInCore > 0.5) ? mix(0.84, 0.94, edgeBlend) : (edgeBlend * 0.72);
+      float coreWeight = ((uUseSpatialInCore > 0.5) ? mix(0.84, 0.94, edgeBlend) : (edgeBlend * 0.72)) * (0.22 + 0.78 * anchorFresh);
       if (uFogCloudPct > 1.0 || spCov.w > 0.12) {
         fogCov = mix(fogCov, spCov.w, coreWeight);
       }
-      cuCov = mix(cuCov, max(0.0, spCov.x - fogCov * 0.55), coreWeight);
+      cuCov = mix(cuCov, max(cuCov * (1.0 - anchorFresh), max(0.0, spCov.x - fogCov * 0.55)), coreWeight);
       midCov = mix(midCov, spCov.y, coreWeight);
       highCov = mix(highCov, spCov.z, coreWeight);
-      if (uUseSpatialInCore > 0.5 && uHasMesoscaleAlt > 0.5) {
-        fogBaseEnv = mix(fogBaseEnv, spAlt.g * 2550.0, 0.72);
-        fogTopEnv  = mix(fogTopEnv,  spAlt.r * 2550.0, 0.72);
+      if (uUseSpatialInCore > 0.5 && uHasMesoscaleAlt > 0.5 && anchorFresh > 0.05) {
+        fogBaseEnv = mix(fogBaseEnv, spAlt.g * 2550.0, 0.72 * anchorFresh);
+        fogTopEnv  = mix(fogTopEnv,  spAlt.r * 2550.0, 0.72 * anchorFresh);
       }
     }
 
@@ -948,22 +961,31 @@ const FLUID_ADVECT_MICROPHYSICS_FRAGMENT_GLSL3 = /* glsl */ `
     float fogTop = max(fogBase + 75.0, fogTopEnv);
     float fogBand = smoothstep(fogBase - 45.0, fogBase + 35.0, zAsl)
                   * (1.0 - smoothstep(fogTop - 25.0, fogTop + 85.0, zAsl));
-    float fogThresh = 1.0 - fogCov * 0.82 - 0.05;
-    float fogSupport = (fogCov > 0.02)
-      ? smoothstep(fogThresh, fogThresh + 0.20 + fogCov * 0.30, fogMacro) * fogBand
-      : 0.0;
+    float fogOvc = smoothstep(0.72, 0.96, fogCov);
+    float fogThresh = mix(1.0 - fogCov * 0.82 - 0.05, -0.18, fogOvc);
+    float fogCell = mix(
+      smoothstep(fogThresh, fogThresh + 0.20 + fogCov * 0.30, fogMacro),
+      0.72 + 0.28 * fogMacro,
+      fogOvc
+    );
+    float fogSupport = (fogCov > 0.02) ? (fogCell * fogBand) : 0.0;
 
     // Layer 2: Boundary-layer cumulus / stratocumulus ([uLowBaseAslM, uLowTopAslM])
     float summitRoot = clamp(promM / 280.0, 0.0, 1.0)
                      * smoothstep(40.0, 260.0, zAsl - elevM)
                      * exp(-max(0.0, zAsl - elevM - 240.0) / 1150.0);
     float cuField = clamp(cellWave + summitRoot * 0.24, 0.0, 1.0);
-    float cuThresh = 1.0 - cuCov * 0.78 - 0.05;
-    float cellStrength = smoothstep(cuThresh, 0.98, cuField);
+    float cuOvc = smoothstep(0.74, 0.96, cuCov);
+    float cuThresh = mix(1.0 - cuCov * 0.78 - 0.05, -0.14, cuOvc);
+    float cellStrength = mix(
+      smoothstep(cuThresh, 0.98, cuField),
+      0.66 + 0.34 * cuField,
+      cuOvc
+    );
     float turretVar = valueNoisePeriodic2D(drift850Uv + vec2(0.47, 0.23), 8.0);
     float cuBase = max(elevM + 55.0, uLowBaseAslM);
     float cuSpan = max(320.0, uLowTopAslM - cuBase);
-    float localCuTop = cuBase + 140.0 + cuSpan * pow(cellStrength, 1.28) * (0.58 + 0.56 * turretVar);
+    float localCuTop = cuBase + 140.0 + cuSpan * pow(max(1.0e-4, cellStrength), mix(1.28, 0.72, cuOvc)) * (0.58 + 0.56 * turretVar);
     float cumulusDome = smoothstep(cuBase - 45.0, cuBase + 75.0, zAsl)
                       * smoothstep(localCuTop + 120.0, localCuTop - 280.0, zAsl);
     float cuSupport = (cuCov > 0.02) ? (cellStrength * cumulusDome) : 0.0;
@@ -1490,9 +1512,10 @@ const SAMPLE_FLUID_VOLUME_HELPER_GLSL3 = /* glsl */ `
         float zAsl = sToAltitudeM(s);
         vec4 meso, mesoAlt;
         sampleSpatialCloudField(en, meso, mesoAlt); // R=low, G=mid, B=high, A=fog/inv
+        float anchorFresh = 1.0 - smoothstep(1200.0, 5400.0, abs(uScrubDeltaSec));
 
-        float fogBaseLoc = (uHasMesoscaleAlt > 0.5) ? mix(uFogBaseAslM, mesoAlt.g * 2550.0, 0.75) : uFogBaseAslM;
-        float fogTopLoc  = (uHasMesoscaleAlt > 0.5) ? mix(uFogTopAslM,  mesoAlt.r * 2550.0, 0.75) : uFogTopAslM;
+        float fogBaseLoc = (uHasMesoscaleAlt > 0.5) ? mix(uFogBaseAslM, mesoAlt.g * 2550.0, 0.75 * anchorFresh) : uFogBaseAslM;
+        float fogTopLoc  = (uHasMesoscaleAlt > 0.5) ? mix(uFogTopAslM,  mesoAlt.r * 2550.0, 0.75 * anchorFresh) : uFogTopAslM;
         float fogTop = max(fogBaseLoc + 75.0, fogTopLoc);
         float fogVert = smoothstep(fogBaseLoc - 55.0, fogBaseLoc + 35.0, zAsl)
                       * (1.0 - smoothstep(fogTop - 30.0, fogTop + 95.0, zAsl));
@@ -1507,10 +1530,15 @@ const SAMPLE_FLUID_VOLUME_HELPER_GLSL3 = /* glsl */ `
         float highVert = smoothstep(hiBase - 450.0, hiBase + 650.0, zAsl)
                        * (1.0 - smoothstep(hiTop - 250.0, hiTop + 750.0, zAsl));
 
-        float cellMod = clamp(0.48 + 0.92 * max(farFl.r, nearFl.r * 0.78), 0.38, 1.32);
+        float ovcBoost = smoothstep(0.70, 0.95, max(meso.r, meso.a));
+        float cellMod = mix(
+          clamp(0.48 + 0.92 * max(farFl.r, nearFl.r * 0.78), 0.38, 1.32),
+          clamp(0.84 + 0.34 * max(farFl.r, nearFl.r), 0.78, 1.24),
+          ovcBoost
+        );
         float iceMod  = clamp(0.48 + 0.92 * max(farFl.g, nearFl.g * 0.78), 0.38, 1.32);
         float fogActive = (uFogCloudPct > 1.0 || meso.a > 0.12) ? (meso.a * fogVert) : 0.0;
-        float cuActive = max(0.0, meso.r - fogActive * 0.55) * lowVert;
+        float cuActive = max(meso.r * ovcBoost * 0.85, max(0.0, meso.r - fogActive * 0.55)) * lowVert;
         float mesoLiq = sqrt(clamp((max(fogActive, cuActive) + meso.g * midVert) * cellMod, 0.0, 1.0));
         float mesoIce = sqrt(clamp(meso.b * highVert * iceMod, 0.0, 1.0));
         combinedCloud.x = mix(combinedCloud.x, mesoLiq, mesoBlend * 0.88);
@@ -1545,6 +1573,7 @@ const CLOUD_SHADOW_MAP_FRAGMENT_GLSL3 = /* glsl */ `
   uniform float uSimTime;
   uniform float uCloudDensityGain;
   uniform float uCirrusDensityGain;
+  uniform float uOvercastGloom;
   uniform vec2 uWindSfc;
   uniform vec2 uWind500;
   uniform vec2 uWindAdvectSfc;
@@ -1595,7 +1624,10 @@ const CLOUD_SHADOW_MAP_FRAGMENT_GLSL3 = /* glsl */ `
         tau += ext * dsKm;
       }
     }
-    float trans = clamp(exp(-tau), 0.07, 1.0);
+    float trans = clamp(exp(-tau), 0.05, 1.0);
+    // Solid overcast deck enforces uniform dark cloud shadow across terrain (never sunny patches under OVC)
+    float ovcTransCap = mix(1.0, 0.09, smoothstep(0.32, 0.92, clamp(uOvercastGloom, 0.0, 1.0)));
+    trans = min(trans, ovcTransCap);
     fragColor = vec4(trans, clamp(tau * 0.25, 0.0, 1.0), 0.0, 1.0);
   }
 `;
@@ -1627,6 +1659,7 @@ const VOLUMETRIC_EXTINCTION_CORE_GLSL3 = /* glsl */ `
   uniform float uAodHaze;
   uniform float uBeamTrans;
   uniform float uOvercastGloom;
+  uniform float uDampness;
   uniform float uShaftCloudGate;
 
   const float EARTH_R_EFF = 7350000.0;
@@ -1808,7 +1841,10 @@ const VOLUMETRIC_EXTINCTION_CORE_GLSL3 = /* glsl */ `
 
     float lowAirWeight = exp(-max(0.0, zAsl - uZBaseM) / 2600.0);
     float valleyAir = 0.000010 + (0.000085 * rhHaze + 0.000048 * uAodHaze) * lowAirWeight;
-    float sigmaHaze = valleyAir * uGodRayGain * farHorizonFade;
+    float dampMistWeight = exp(-max(0.0, zAsl - uZBaseM) / 1450.0);
+    float dampMist = (clamp(uDampness, 0.0, 1.0) * 0.000085 + clamp(uOvercastGloom, 0.0, 1.0) * 0.000042)
+                   * dampMistWeight * groundClear * farHorizonFade;
+    float sigmaHaze = valleyAir * uGodRayGain * farHorizonFade + dampMist;
 
     return vec4(sigmaLiq, sigmaIce, sigmaHaze, gossamerFrac);
   }
@@ -2066,7 +2102,9 @@ const VOLUMETRIC_RAYMARCH_FRAGMENT_GLSL3 = /* glsl */ `
         sunCol *= computeCorridorAtmoModulation(corr.rgb, zAsl);
       }
     }
-    return sunCol * limbVis * mix(1.0, 0.28, clamp(uOvercastGloom, 0.0, 1.0));
+    float gClamped = clamp(uOvercastGloom, 0.0, 1.0);
+    float gCurve = (gClamped > 1.0e-4) ? pow(gClamped, 0.85) : 0.0;
+    return sunCol * limbVis * mix(1.0, 0.14, gCurve);
   }
 
   void computeHemisphereIrradiance(float zAsl, out vec3 skyZenithIrr, out vec3 groundBounceIrr) {
@@ -2081,18 +2119,19 @@ const VOLUMETRIC_RAYMARCH_FRAGMENT_GLSL3 = /* glsl */ `
     vec3 nightSky = vec3(0.012, 0.020, 0.042) + vec3(0.026, 0.040, 0.070) * uMoonIllum * smoothstep(-2.0, 14.0, uMoonElDeg);
 
     skyZenithIrr = mix(duskSky, daySky, dayT);
-    skyZenithIrr = mix(skyZenithIrr, vec3(0.32 * warmGain, 0.36, 0.56), goldT * 0.65);
-    // Heavy marine stratus / overcast deck drops hemisphere skylight to brooding cool slate
-    skyZenithIrr = mix(skyZenithIrr, vec3(0.14, 0.17, 0.22), gloomT * dayT * 0.78);
+    skyZenithIrr = mix(skyZenithIrr, vec3(0.32 * warmGain, 0.36, 0.56), goldT * 0.65 * (1.0 - gloomT * 0.90));
+    // Heavy marine stratus / overcast deck drops hemisphere skylight to brooding cool Pacific slate
+    vec3 gloomyLeadSky = vec3(0.34, 0.38, 0.44) * (0.68 + 0.32 * smoothstep(-1.0, 14.0, uSunElDeg));
+    skyZenithIrr = mix(skyZenithIrr, gloomyLeadSky, gloomT * smoothstep(-4.5, 4.0, uSunElDeg) * 0.92);
     skyZenithIrr = mix(skyZenithIrr, nightSky, nightT);
 
-    // Subtle warm sunlit granite / coastal alpenglow bounce onto lower cloud bases
+    // Subtle warm sunlit granite / coastal alpenglow bounce onto lower cloud bases (muted cool slate in overcast)
     vec3 dayBounce = vec3(0.22, 0.21, 0.20);
     vec3 goldBounce = vec3(0.34 * warmGain, 0.24, 0.18 / max(0.90, warmGain));
     vec3 duskBounce = vec3(0.12, 0.09, 0.12);
     groundBounceIrr = mix(duskBounce, dayBounce, dayT);
-    groundBounceIrr = mix(groundBounceIrr, goldBounce, (goldT * 0.75 + smoothstep(8.0, 0.5, uSunElDeg) * dayT * 0.35) * (1.0 - gloomT * 0.85));
-    groundBounceIrr *= mix(1.0, 0.36, gloomT * dayT);
+    groundBounceIrr = mix(groundBounceIrr, goldBounce, (goldT * 0.75 + smoothstep(8.0, 0.5, uSunElDeg) * dayT * 0.35) * (1.0 - gloomT * 0.92));
+    groundBounceIrr *= mix(1.0, 0.46, gloomT * smoothstep(-4.0, 5.0, uSunElDeg));
     groundBounceIrr = mix(groundBounceIrr, nightSky * 0.35, nightT);
   }
 
@@ -2296,8 +2335,10 @@ const VOLUMETRIC_RAYMARCH_FRAGMENT_GLSL3 = /* glsl */ `
           );
 
           float skyVis = sampleSkyConeOcclusion(pos, zAsl);
+          float gloomAmt = clamp(uOvercastGloom, 0.0, 1.0);
+          float gloomyBelly = mix(1.0, 0.56 + 0.44 * skyVis, gloomAmt);
           float bounceReach = exp(-max(0.0, zAsl - uZBaseM) / 3000.0);
-          vec3 hemiAmbient = skyZenithIrr * mix(skyVis, 1.0, 0.38 * iceFrac) * 1.18
+          vec3 hemiAmbient = skyZenithIrr * mix(skyVis, 1.0, 0.38 * iceFrac) * mix(1.18, 1.08, gloomAmt) * gloomyBelly
                            + groundBounceIrr * (0.28 + 0.72 * (1.0 - skyVis)) * bounceReach * 0.52;
 
           vec3 cloudLum = directIrr * terrainVis * multiScatter * corePowder * silverVeilBoost * 2.65
@@ -2307,13 +2348,18 @@ const VOLUMETRIC_RAYMARCH_FRAGMENT_GLSL3 = /* glsl */ `
         }
 
         if (sigmas.z > 1.0e-7) {
-          float shaftShadow = terrainVis * exp(-cloudTauSun * 0.92) * clamp(0.20 + 0.80 * uBeamTrans, 0.0, 1.0);
+          float gloomH = clamp(uOvercastGloom, 0.0, 1.0);
+          float dampH = clamp(uDampness, 0.0, 1.0);
+          float shaftShadow = terrainVis * exp(-cloudTauSun * 0.92)
+                            * clamp(0.20 + 0.80 * uBeamTrans, 0.0, 1.0)
+                            * (1.0 - gloomH * 0.92);
           float lowSunRayBoost = 1.0 + 0.42 * smoothstep(22.0, 2.0, localSunEl) * smoothstep(-2.5, 1.0, localSunEl);
           float fwdShaftPhase = mix(phaseHaze, min(hgPhase(cosTheta, 0.66), 1.05), 0.34);
           vec3 rawShaft = directIrr * shaftShadow * fwdShaftPhase * (1.65 * lowSunRayBoost);
           // Soft knee prevents low-horizon valley air from blowing out to white glare
           float shaftPeak = max(rawShaft.r, max(rawShaft.g, rawShaft.b));
-          vec3 shaftLum = rawShaft / (1.0 + 0.55 * shaftPeak) + skyZenithIrr * 0.16;
+          float mistAmbGain = mix(0.16, 0.44, clamp(dampH * 0.85 + gloomH * 0.45, 0.0, 1.0));
+          vec3 shaftLum = rawShaft / (1.0 + 0.55 * shaftPeak) + skyZenithIrr * mistAmbGain;
           stepScatter += shaftLum * sigmas.z;
         }
 
@@ -2333,7 +2379,13 @@ const VOLUMETRIC_RAYMARCH_FRAGMENT_GLSL3 = /* glsl */ `
       }
     }
 
-    fragColor = vec4(accumLight, transmittance);
+    if (any(isnan(accumLight)) || any(isinf(accumLight))) {
+      accumLight = vec3(0.0);
+    }
+    if (isnan(transmittance) || isinf(transmittance)) {
+      transmittance = 1.0;
+    }
+    fragColor = vec4(max(vec3(0.0), accumLight), clamp(transmittance, 0.0, 1.0));
   }
 `;
 
@@ -3423,6 +3475,7 @@ export class VolumetricAtmosphereEngine {
         uSimTime: { value: 0.0 },
         uCloudDensityGain: { value: 1.0 },
         uCirrusDensityGain: { value: 1.05 },
+        uOvercastGloom: { value: 0.0 },
         uWindSfc: { value: new THREE.Vector2(5.2, -3.4) },
         uWind500: { value: new THREE.Vector2(18.0, 4.5) },
         uWindAdvectSfc: { value: new THREE.Vector2(0, 0) },
@@ -3479,6 +3532,7 @@ export class VolumetricAtmosphereEngine {
         uAodHaze: { value: 0.16 },
         uBeamTrans: { value: 0.72 },
         uOvercastGloom: { value: 0.0 },
+        uDampness: { value: 0.0 },
         uShaftCloudGate: { value: 0.0 },
         uQualitySteps: { value: 38.0 },
       },
@@ -3840,6 +3894,7 @@ export class VolumetricAtmosphereEngine {
     aodHaze = null,
     beamTrans = null,
     overcastGloom = null,
+    dampness = null,
     isScrubbing = false,
   }) {
     const vu = this.volumetricMat.uniforms;
@@ -3850,7 +3905,15 @@ export class VolumetricAtmosphereEngine {
       vu.uBeamTrans.value = Math.max(0.0, Math.min(1.0, beamTrans));
     }
     if (typeof overcastGloom === 'number' && Number.isFinite(overcastGloom)) {
-      vu.uOvercastGloom.value = Math.max(0.0, Math.min(1.0, overcastGloom));
+      const nextGloom = Math.max(0.0, Math.min(1.0, overcastGloom));
+      if (Math.abs(nextGloom - vu.uOvercastGloom.value) >= 0.025) {
+        this._needsShadowBake = true;
+      }
+      vu.uOvercastGloom.value = nextGloom;
+      this.shadowMat.uniforms.uOvercastGloom.value = nextGloom;
+    }
+    if (typeof dampness === 'number' && Number.isFinite(dampness)) {
+      vu.uDampness.value = Math.max(0.0, Math.min(1.0, dampness));
     }
     vu.uShaftCloudGate.value = (Number(lowPct || 0) + Number(midPct || 0)) > 4.0 ? 1.0 : 0.0;
     if (!this._hasLoadedMesoscaleGrid) return;
@@ -3866,11 +3929,11 @@ export class VolumetricAtmosphereEngine {
       const c = Math.max(0.0, Math.min(100.0, curPct)) / 100.0;
       const b = Math.max(0.0, Math.min(100.0, basePct ?? curPct)) / 100.0;
       if (b >= 0.08) {
-        const scale = Math.max(0.08, Math.min(2.15, c / b));
-        const add = Math.max(0.0, c - b * scale) * 0.55;
+        const scale = Math.max(0.08, Math.min(2.40, c / b));
+        const add = Math.max(0.0, c - b * scale) * 0.92;
         return [scale, add];
       }
-      return [1.0, Math.max(0.0, c - b) * 0.80];
+      return [1.0, Math.max(0.0, c - b)];
     };
 
     const [sL, aL] = computeMod(lowPct, anc.low);
@@ -4182,11 +4245,13 @@ export class VolumetricAtmosphereEngine {
 
     if (this.useGpuFluidSolver) {
       const su = this.simUniforms;
+      const curMidPct = p.midCloudPct ?? 20.0;
+      const curHighPct = p.highCloudPct ?? 48.0;
       su.uSurfaceTempC.value = p.surfaceTempC ?? 14.0;
       su.uSurfaceRhPct.value = p.surfaceRhPct ?? 82.0;
       su.uLowCloudPct.value = cuPct;
-      su.uMidCloudPct.value = p.midCloudPct ?? 20.0;
-      su.uHighCloudPct.value = p.highCloudPct ?? 48.0;
+      su.uMidCloudPct.value = curMidPct;
+      su.uHighCloudPct.value = curHighPct;
       su.uInversionBaseM.value = invBaseM;
       su.uInversionThicknessM.value = p.inversionThicknessM ?? 210.0;
       su.uInversionStrengthK.value = p.inversionStrengthK ?? 6.0;
@@ -4198,8 +4263,16 @@ export class VolumetricAtmosphereEngine {
       su.uOrographicWaveGain.value = p.orographicWaveGain ?? 1.2;
       su.uVorticityConfinement.value = p.vorticityConfinement ?? 1.2;
       su.uCirrusIceBoost.value = p.cirrusIceBoost ?? 1.05;
-      if (reseed) {
+
+      const prevSig = this._lastGpuCloudSig;
+      const cloudJump = prevSig
+        ? Math.abs(fogPct - prevSig.fog) + Math.abs(cuPct - prevSig.cu) + Math.abs(curMidPct - prevSig.mid) + Math.abs(curHighPct - prevSig.high) * 0.5
+        : 999.0;
+      const needsAutoReseed = !reseed && cloudJump >= 20.0;
+      if (reseed || needsAutoReseed) {
+        this._lastGpuCloudSig = { fog: fogPct, cu: cuPct, mid: curMidPct, high: curHighPct };
         this._reseedGpuFluid();
+        this._historyValid = false;
       } else {
         this._updateGpuTelemetry(false);
       }
