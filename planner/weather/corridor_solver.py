@@ -53,7 +53,10 @@ from .nwp_corridor import (
 from .calibration import load_calibration_bundle
 from .light_archetypes import ARCHETYPE_CATALOG, compute_light_archetypes
 from .raob_sounding import fetch_raob_sounding
-from .station_obs import fetch_nearest_station_observation
+from .station_obs import (
+    fetch_nearest_station_observation,
+    fetch_today_hourly_station_observations,
+)
 from .terrain_coupling import compute_lake_mirror_index, compute_probabilistic_fog_bands
 
 ROOT_DIR = Path(__file__).resolve().parents[2]
@@ -508,8 +511,10 @@ def _blend_nowcast_into_station(
             st["lcl_asl_m"] = round(
                 (1.0 - w_obs) * st["lcl_asl_m"] + w_obs * float(station_obs["lcl_asl_m"]), 1
             )
-        # When GOES is unavailable, still assimilate nearby ASOS low cloud cover & ceilometer base into NWP
-        if goes_data is None and obs_dist_km <= 45.0:
+        # When GOES is unavailable OR inactive for this hour (e.g. same-day past hourly METAR
+        # history at 8am/9am when it's 10:30am), assimilate nearby ASOS cloud layers, ceiling
+        # base/top, and Rust raycaster `cloud_bands` directly into NWP!
+        if (goes_data is None or w_nowcast <= 0.02) and obs_dist_km <= 45.0:
             has_sky = bool(
                 station_obs.get("cloud_layers")
                 or station_obs.get("visibility_m") is not None
@@ -518,10 +523,66 @@ def _blend_nowcast_into_station(
             )
             if has_sky:
                 obs_low_pct = float(station_obs.get("low_cloud_fraction", 0.0)) * 100.0
-                w_lo_asos = min(0.75, 0.65 * w_obs)
+                obs_mid_pct = float(station_obs.get("mid_cloud_fraction", 0.0)) * 100.0
+                obs_high_pct = float(station_obs.get("high_cloud_fraction", 0.0)) * 100.0
+                obs_fog_pct = float(
+                    station_obs.get("fog_cloud_fraction", station_obs.get("low_cloud_fraction", 0.0) * 0.70)
+                ) * 100.0
+                w_lo_asos = min(0.92, (0.95 if station_obs.get("cloud_layers") else 0.70) * w_obs)
                 st["cloud_low_pct"] = max(
                     0, min(100, int(round((1.0 - w_lo_asos) * st["cloud_low_pct"] + w_lo_asos * obs_low_pct)))
                 )
+                if obs_mid_pct > 0.0:
+                    st["cloud_mid_pct"] = max(
+                        0, min(100, int(round((1.0 - 0.65 * w_lo_asos) * st["cloud_mid_pct"] + 0.65 * w_lo_asos * obs_mid_pct)))
+                    )
+                if obs_high_pct > 0.0:
+                    st["cloud_high_pct"] = max(
+                        0, min(100, int(round((1.0 - 0.45 * w_lo_asos) * st["cloud_high_pct"] + 0.45 * w_lo_asos * obs_high_pct)))
+                    )
+
+                # Update `rs["cloud_bands"]` & inversion top so Rust corridor transmittance and
+                # frontend fog/stratus deck reflect the actual observed ceilometer ceiling!
+                low_cf_obs = st["cloud_low_pct"] / 100.0
+                ceil_obs_m = station_obs.get("lowest_ceiling_asl_m") or station_obs.get("fog_base_asl_m")
+                if low_cf_obs >= 0.08:
+                    base_m = (
+                        float(ceil_obs_m)
+                        if ceil_obs_m is not None
+                        else float(st.get("stratus_base_asl_m") or st.get("lcl_asl_m") or 220.0)
+                    )
+                    # Marine stratus / overcast deck has ~350-500 m physical depth above ceilometer base
+                    min_depth_m = 420.0 if obs_low_pct >= 75.0 else 280.0
+                    top_m = max(base_m + min_depth_m, float(st.get("inv_top_asl_m") or (base_m + min_depth_m)))
+                    st["stratus_base_asl_m"] = round(base_m, 1)
+                    st["inv_top_asl_m"] = round(top_m, 1)
+                    is_fog_band = bool(obs_fog_pct >= 25.0 or base_m < 650.0)
+                    band_label = "fog" if is_fog_band else "low"
+                    obs_tau = round(
+                        (11.5 if obs_low_pct >= 85.0 else 6.8) * low_cf_obs,
+                        2,
+                    )
+                    kept_bands = [
+                        b for b in (rs.get("cloud_bands") or [])
+                        if b.get("label") not in ("fog", "low")
+                    ]
+                    kept_bands.insert(
+                        0,
+                        {
+                            "base_m": round(base_m, 1),
+                            "top_m": round(top_m, 1),
+                            "cloud_fraction": round(low_cf_obs, 3),
+                            "optical_depth": max(0.8, obs_tau),
+                            "label": band_label,
+                        },
+                    )
+                    rs["cloud_bands"] = kept_bands
+                elif station_obs.get("cloud_layers") and obs_low_pct <= 5.0 and w_lo_asos >= 0.65:
+                    # Observed CLR/SKC clears spurious model low-cloud bands
+                    rs["cloud_bands"] = [
+                        b for b in (rs.get("cloud_bands") or [])
+                        if b.get("label") not in ("fog", "low")
+                    ]
 
     # 3. Assimilate 3-frame GOES-18/19 L2 (CCLC 5-layer + C13-C07 fog BTD + ACTP/ACHA/COD)
     if goes_data is not None and w_nowcast > 0.02:
@@ -559,10 +620,13 @@ def _blend_nowcast_into_station(
             obs_fog_pct = float(
                 station_obs.get("fog_cloud_fraction", station_obs.get("low_cloud_fraction", 0.0) * 0.65)
             ) * 100.0
+            has_solid_ceiling = bool(station_obs.get("lowest_ceiling_asl_m") and obs_low_pct >= 75.0)
             # Bottom-up laser ceilometer looks directly into the boundary layer without upper-cirrus/frontal masking
             if is_space_occluded:
                 base_asos_w = 0.56 + 0.32 * upper_shield
                 w_asos_used = base_asos_w * math.exp(-obs_dist_km / 48.0)
+            elif has_solid_ceiling and obs_dist_km <= 25.0:
+                w_asos_used = 0.76 * math.exp(-obs_dist_km / 48.0)
             else:
                 base_asos_w = 0.56 if (sat_high_pct >= 55.0 and not has_cclc_ml) else (0.48 if sat_high_pct >= 60.0 else 0.38)
                 w_asos_used = base_asos_w * math.exp(-obs_dist_km / 42.0)
@@ -2158,6 +2222,23 @@ def solve_weather_and_corridor(
             if should_query_live_obs
             else None
         )
+        should_query_today_hourly = bool(
+            (not is_historical)
+            and is_today_or_near
+            and req_date == now_utc.astimezone(tz_obj).date()
+        )
+        f_today_obs = (
+            pool.submit(
+                fetch_today_hourly_station_observations,
+                lat,
+                lon,
+                req_date,
+                tz_name,
+                65.0,
+            )
+            if should_query_today_hourly
+            else None
+        )
         f_goes = (
             pool.submit(
                 fetch_goes_corridor_nowcast,
@@ -2197,6 +2278,12 @@ def solve_weather_and_corridor(
             station_obs = f_obs.result(timeout=20.0) if f_obs else None
         except Exception:
             station_obs = None
+        try:
+            today_hourly_obs: dict[int, dict[str, Any]] = (
+                f_today_obs.result(timeout=15.0) if f_today_obs else {}
+            )
+        except Exception:
+            today_hourly_obs = {}
         try:
             goes_data = f_goes.result(timeout=35.0) if f_goes else None
         except Exception:
@@ -2632,6 +2719,21 @@ def solve_weather_and_corridor(
         else:
             w_hr_obs_fallback = 0.0
 
+        hr_past_obs = (
+            today_hourly_obs.get(hr)
+            if (today_hourly_obs and hr_lead_hr <= 0.55 and model_engine in ("ensemble", "nowcast"))
+            else None
+        )
+        obs_for_hr = hr_past_obs if hr_past_obs is not None else station_obs
+        if hr_past_obs is not None:
+            if hr_lead_hr < -0.45:
+                # Elapsed earlier hour of today (e.g. 8am/9am when it's 10:30am): use that exact
+                # hour's observed METAR/ASOS rather than smearing current GOES backward in time.
+                w_hr_now = 0.0
+                w_hr_obs_fallback = 0.92
+            else:
+                w_hr_obs_fallback = max(w_hr_obs_fallback, 0.88)
+
         h_left, h_right, h_alpha = (
             _interpolate_hrrr_bracket_dict(valid_hrrr_by_hr, hr)
             if use_hrrr_s3_sounding
@@ -2729,7 +2831,7 @@ def solve_weather_and_corridor(
             snd = _blend_nowcast_into_station(
                 snd,
                 goes_data,
-                station_obs if idx_pt == 0 else None,
+                obs_for_hr if (idx_pt == 0 or pdist_km <= 35.0) else None,
                 max(0.0, hr_lead_hr * 60.0),
                 w_hr_now,
                 raob_obs=raob_obs,
@@ -3686,6 +3788,11 @@ def solve_weather_and_corridor(
             hr_now_lmh = (mh_lo, mh_mi, mh_hi)
 
         hr_fluid_params = _build_fluid_params_from_sounding(snd_h, is_coastal, seed_int + hr)
+        hr_obs_prov = (
+            today_hourly_obs.get(hr)
+            if (today_hourly_obs and hr_lead <= 0.55 and model_engine in ("ensemble", "nowcast"))
+            else (station_obs if (w_hr > 0.04 or (has_any_surface_or_raob and min_hr_l <= hr_lead <= 4.5)) else None)
+        )
         hr_layers = _build_atmospheric_layers_provenance(
             snd_h,
             hr_fluid_params,
@@ -3693,9 +3800,9 @@ def solve_weather_and_corridor(
             is_historical=is_historical,
             lead_hours=hr_lead,
             w_nowcast=w_hr,
-            has_live_nowcast=bool(has_live_nowcast and w_hr > 0.04),
-            goes_data=goes_data if w_hr > 0.04 else None,
-            station_obs=station_obs if (w_hr > 0.04 or (has_any_surface_or_raob and min_hr_l <= hr_lead <= 4.5)) else None,
+            has_live_nowcast=bool((has_live_nowcast and w_hr > 0.04) or hr_obs_prov is not None),
+            goes_data=goes_data if (w_hr > 0.04 and hr_lead >= -0.45) else None,
+            station_obs=hr_obs_prov,
             raob_obs=raob_obs if (w_hr > 0.04 or (has_any_surface_or_raob and min_hr_l <= hr_lead <= 4.5)) else None,
             has_hrrr=ok_mh,
             hrrr_lmh=(mh_lo, mh_mi, mh_hi),

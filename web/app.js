@@ -997,6 +997,7 @@ const SKY_DOME_FRAGMENT = /* glsl */ `
   uniform float uAodHaze;        // 0..1 CAMS aerosol + humid Mie haze
   uniform float uCanvasGlow;     // 0..1 overhead cloud-canvas illumination potential
   uniform float uVolumetricActive; // 1.0 when real 3D HRRR/GOES volumetric raymarcher owns the clouds
+  uniform float uOvercastGloom;    // 0..1 thick overcast / low-sun stratus luminance attenuation
   uniform vec3 uHorizonTint;     // synced with scene.fog.color for seamless horizon dissolve
 ${CORRIDOR_LUT_GLSL1}
 
@@ -1322,25 +1323,34 @@ ${CORRIDOR_LUT_GLSL1}
         float silverRim = rimPowder * (0.35 + 1.95 * pow(max(sunCos, 0.0), 4.5) + 0.9 * hgPhase(sunCos, 0.76));
 
         vec3 bellyBlue = mix(vec3(0.11, 0.18, 0.30), vec3(0.32, 0.46, 0.64), smoothstep(-3.0, 14.0, el)) * dayAmbient;
-        vec3 overcastCol = mix(vec3(0.44, 0.51, 0.60), vec3(0.70, 0.76, 0.84), smoothstep(0.22, 0.82, billow)) * dayAmbient;
+        vec3 overcastDark = mix(vec3(0.44, 0.51, 0.60), vec3(0.17, 0.21, 0.27), uOvercastGloom);
+        vec3 overcastLight = mix(vec3(0.68, 0.74, 0.82), vec3(0.30, 0.36, 0.43), uOvercastGloom);
+        vec3 overcastCol = mix(overcastDark, overcastLight, smoothstep(0.22, 0.82, billow)) * dayAmbient;
         vec3 cumulusCol = mix(bellyBlue * (0.68 + 0.32 * (1.0 - lThick)), bellyBlue * 0.78 + lowSun * (0.95 + 1.45 * silverRim), clamp(0.18 + 0.82 * lowAccess, 0.0, 1.0));
-        vec3 lowCol = mix(cumulusCol, overcastCol, isUniformOvercast);
+        vec3 lowCol = mix(cumulusCol, overcastCol, max(isUniformOvercast, uOvercastGloom * 0.72));
 
         // Blend subtle foreground haze crepuscular in-scattering across lower sunlit cloud faces
-        lowCol += lowSun * crepShaftLight * 0.14 * (1.0 - isUniformOvercast);
+        lowCol += lowSun * crepShaftLight * 0.14 * (1.0 - isUniformOvercast) * (1.0 - uOvercastGloom * 0.85);
 
         skyCol = mix(skyCol, lowCol, clamp(lAlpha * 0.97, 0.0, 0.98));
         skyCloudOcc = max(skyCloudOcc, lAlpha);
       }
     }
 
+    // 4b. Heavy overcast / marine stratus sky dimming even when 3D volumetric clouds own the sky
+    if (uOvercastGloom > 0.02) {
+      float gloomDay = smoothstep(-5.5, 5.0, el);
+      vec3 gloomySkySlate = mix(vec3(0.18, 0.23, 0.30), vec3(0.30, 0.36, 0.44), clamp(1.0 - y * 0.85, 0.0, 1.0)) * (0.14 + 0.86 * gloomDay);
+      skyCol = mix(skyCol, gloomySkySlate, clamp(uOvercastGloom * (0.46 + 0.32 * uVolumetricActive), 0.0, 0.84));
+    }
+
     // 5. Local Coastal / Valley Fog & Atmospheric Diffusion Band rising from horizon
-    float mistStrength = clamp(uFogImmersion * 0.85 + uAodHaze * 0.35, 0.0, 1.0);
+    float mistStrength = clamp(uFogImmersion * 0.85 + uAodHaze * 0.35 + uOvercastGloom * 0.24, 0.0, 1.0);
     if (mistStrength > 0.04) {
       float mistBand = pow(1.0 - clamp(y, 0.0, 1.0), 1.55);
-      vec3 mistDay = mix(vec3(0.72, 0.80, 0.88), vec3(0.86, 0.90, 0.94), mistBand);
+      vec3 mistDay = mix(vec3(0.72, 0.80, 0.88), vec3(0.86, 0.90, 0.94), mistBand) * mix(1.0, 0.45, uOvercastGloom);
       vec3 mistGold = mix(vec3(0.76, 0.60, 0.52), vec3(0.90, 0.74, 0.58), mistBand);
-      vec3 mistCol = mix(mistDay, mistGold, tGolden * uBeamTrans * 0.75) * (0.14 + 0.86 * smoothstep(-7.5, 4.0, el));
+      vec3 mistCol = mix(mistDay, mistGold, tGolden * uBeamTrans * 0.75 * (1.0 - uOvercastGloom * 0.85)) * (0.14 + 0.86 * smoothstep(-7.5, 4.0, el));
       skyCol = mix(skyCol, mistCol, clamp(mistStrength * (0.15 + 0.72 * mistBand), 0.0, 0.90));
     }
 
@@ -1390,6 +1400,7 @@ const skyDomeMat = new THREE.ShaderMaterial({
     uAodHaze: { value: 0.22 },
     uCanvasGlow: { value: 0.55 },
     uVolumetricActive: { value: 1.0 },
+    uOvercastGloom: { value: 0.0 },
     uHorizonTint: { value: new THREE.Color(0x52647a) },
     ...volumetricEngine.corridorUniforms,
   },
@@ -1576,6 +1587,7 @@ const TERRAIN_FRAGMENT_SHADER = /* glsl */ `
   uniform vec3 uSceneFogColor;
   uniform float uSceneFogDensity;
   uniform float uAerialLayerStrength;
+  uniform float uOvercastGloom;
   ${CORRIDOR_LUT_GLSL1}
 
   varying vec2 vUv;
@@ -1799,8 +1811,8 @@ const TERRAIN_FRAGMENT_SHADER = /* glsl */ `
     float litEffective = mix(0.55 + 0.45 * topoLit, pow(clamp(topoLit, 0.0, 1.0), mix(0.65, 1.45, clamp(uArchShadowSharpness * 0.75, 0.0, 1.0))), clamp(uArchShadowSharpness, 0.0, 1.0));
     float ndotlShaped = mix(0.62 + 0.38 * ndotl, ndotl, clamp(uArchShadowSharpness, 0.0, 1.0));
 
-    // Ambient / Shadowed Umbra with realistic hemisphere sky-fill (prevents crushed pitch-black backlit cliffs)
-    vec3 hemiFill = mix(uArchShadowTint, vec3(0.46, 0.54, 0.70), 0.35);
+    // Ambient / Shadowed Umbra with realistic hemisphere sky-fill (attenuated under thick overcast gloom)
+    vec3 hemiFill = mix(uArchShadowTint, vec3(0.46, 0.54, 0.70), 0.35 * (1.0 - uOvercastGloom * 0.72));
     vec3 shadowColor = archRockBase * hemiFill * (0.76 + 0.54 * uArchAmbientWeight) * (0.68 + 0.32 * relZ);
     vec3 warmSunColor = uArchKeyTint * corrChromaTint;
     float cloudMod = mix(1.0, effectiveCloudLight, clamp(uArchShadowSharpness * 0.65, 0.0, 0.85));
@@ -1846,6 +1858,14 @@ const TERRAIN_FRAGMENT_SHADER = /* glsl */ `
 
     vec3 finalColor = mix(shadowColor, sunlitColor, litEffective);
 
+    // Realistic photographic exposure drop & cool muted gloom under heavy overcast / morning marine stratus
+    if (uOvercastGloom > 0.01) {
+      float gloomDim = mix(1.0, 0.48, clamp(uOvercastGloom, 0.0, 1.0));
+      float gloomLuma = dot(finalColor, vec3(0.299, 0.587, 0.114));
+      finalColor = mix(finalColor, vec3(gloomLuma) * vec3(0.92, 0.96, 1.04), clamp(uOvercastGloom * 0.24, 0.0, 0.28));
+      finalColor *= gloomDim;
+    }
+
     // Subtle glowing golden terminator edge right along the target monolith's light-to-shadow divide
     if (uHighlightZone > 0.5 && isOcean < 0.5 && uArchDirectWeight > 0.35 && targetMask > 0.02) {
       float termBand = targetMask * smoothstep(0.32, 0.76, relZ) * (1.0 - abs(litEffective * 2.0 - 1.0));
@@ -1853,9 +1873,9 @@ const TERRAIN_FRAGMENT_SHADER = /* glsl */ `
       finalColor += mix(vec3(1.0, 0.78, 0.32), vec3(1.0, 0.44, 0.18), goldenFactor) * termLine * 0.28;
     }
 
-    // Subtle twilight cobalt rim-glow on high ridges during Blue Hour
-    if (uArchWarmth < -0.1) {
-      float twilightAmt = clamp(-uArchWarmth * 2.4, 0.0, 1.0);
+    // Subtle twilight cobalt rim-glow on high ridges during Blue Hour (only at twilight elevations)
+    if (uArchWarmth < -0.1 && sunElDeg < 3.0) {
+      float twilightAmt = clamp(-uArchWarmth * 2.4, 0.0, 1.0) * smoothstep(3.0, -2.0, sunElDeg);
       float ridgeRim = smoothstep(0.35, 0.92, relZ) * (0.35 + 0.65 * max(dot(normalENU.xy, horizSun), 0.0));
       finalColor += vec3(0.18, 0.20, 0.46) * ridgeRim * twilightAmt * 0.38;
     }
@@ -2517,6 +2537,7 @@ function buildTerrainMesh() {
       uSceneFogColor: { value: new THREE.Color(0x2d466e) },
       uSceneFogDensity: { value: 0.000014 },
       uAerialLayerStrength: { value: 0.25 },
+      uOvercastGloom: { value: 0.0 },
       ...volumetricEngine.getCorridorUniforms(),
     },
   });
@@ -4759,8 +4780,8 @@ function computePhysicalAtmosphereState(minutes, elevationDeg, hourlyMet, realiz
   const canvasGlow = _lfClamp((baseCanvas / 100) * (0.30 + 0.70 * beamTrans), 0, 1);
 
   const clearanceFt = fogTopFt > 0 ? lmElevFt - fogTopFt : 9999;
-  const aboveFogSea = fogTopFt > 0 && clearanceFt >= 120;
-  const lowOverhead = aboveFogSea && (inv.is_coastal || (inv.inversion_delta_t_f ?? 0) >= 1.2) ? lowCloud * 0.22 : lowCloud;
+  const aboveFogSea = fogTopFt > 0 && clearanceFt >= 240 && beamTrans >= 0.42;
+  const lowOverhead = aboveFogSea && (inv.is_coastal || (inv.inversion_delta_t_f ?? 0) >= 1.2) ? lowCloud * 0.28 : lowCloud;
   const opaqueOverhead = 1.0 - (1.0 - lowOverhead) * (1.0 - midCloud);
   const lowMidCover = Math.max(lowCloud, midCloud * 0.75);
 
@@ -4782,7 +4803,35 @@ function computePhysicalAtmosphereState(minutes, elevationDeg, hourlyMet, realiz
   const tDay = _lfSmoothstep(7.0, 20.0, el);
 
   // Continuous physical regimes (no hardcoded snaps — every mix blends smoothly!)
-  const overcastWrap = _lfSmoothstep(0.55, 0.94, opaqueOverhead) * (1.0 - _lfSmoothstep(0.28, 0.70, beamTrans));
+  const overcastWrap = _lfSmoothstep(0.50, 0.92, opaqueOverhead) * (1.0 - _lfSmoothstep(0.28, 0.72, beamTrans));
+  // Slant-path overcast darkening: low morning/winter sun (el < 22 deg) traversing thick marine
+  // stratus suffers 2.5–4.0 stops of real luminance loss compared to clear sky.
+  const lowSunSlantAmp = 1.0 + 0.48 * _lfSmoothstep(26.0, 6.0, el) * _lfSmoothstep(-3.0, 2.5, el);
+  const overcastGloom = _lfClamp(
+    (overcastWrap * 0.86 + _lfSmoothstep(0.62, 0.96, opaqueOverhead) * (1.0 - beamTrans) * 0.36 + fogImmersion * 0.25) *
+      lowSunSlantAmp *
+      _lfSmoothstep(-4.5, 2.0, el),
+    0.0,
+    1.0
+  );
+
+  // Physical photographic Exposure Value at ISO 100 (EV100):
+  // Clear midday ~14.7, clear 8:30am winter ~12.5, heavy gloomy SF morning stratus ~8.8–9.8
+  let clearEv100;
+  if (el >= 2.0) {
+    clearEv100 = 10.6 + 4.35 * Math.pow(Math.sin((Math.min(78.0, el) * Math.PI) / 180), 0.58);
+  } else if (el >= -6.0) {
+    clearEv100 = 10.6 + (el - 2.0) * 0.95;
+  } else {
+    clearEv100 = Math.max(-3.0, 3.0 + (el + 6.0) * 0.85);
+  }
+  const cloudEvDrop =
+    el > -4.0
+      ? (overcastWrap * 2.55 + Math.max(0, opaqueOverhead - 0.35) * (1.0 - beamTrans) * 1.15 + fogImmersion * 0.65) *
+        (0.82 + 0.38 * _lfSmoothstep(28.0, 6.0, el))
+      : 0.0;
+  const sceneEv100 = Math.round((clearEv100 - cloudEvDrop) * 10) / 10;
+
   const cirrusScrim = _lfSmoothstep(0.24, 0.75, highCloud) * (1.0 - _lfSmoothstep(3.2, 6.5, highTau)) * (1.0 - overcastWrap);
   const brokenStorm =
     _lfSmoothstep(0.16, 0.50, lowMidCover) *
@@ -4795,8 +4844,9 @@ function computePhysicalAtmosphereState(minutes, elevationDeg, hourlyMet, realiz
   const keyTint = _lerpColorHex(0xff6b35, 0xffa84c, _lfSmoothstep(-1.0, 5.5, el));
   keyTint.lerp(new THREE.Color(0xfff5e6), _lfSmoothstep(5.5, 16.0, el));
   keyTint.lerp(new THREE.Color(0xffffff), _lfSmoothstep(16.0, 32.0, el));
-  // In thick overcast or Blue Hour, direct key shifts cool & diffuse
-  keyTint.lerp(new THREE.Color(0xb8c8dc), overcastWrap * 0.68);
+  // In thick overcast or Blue Hour, direct key shifts cool, dim & diffuse
+  keyTint.lerp(new THREE.Color(0x7c8d9e), overcastWrap * 0.78);
+  keyTint.lerp(new THREE.Color(0x526172), overcastGloom * 0.48);
   keyTint.lerp(new THREE.Color(0x5c7be0), tBlueHour * (1.0 - tGolden * 0.65));
 
   // 2. Diffuse Sky & Cloud-Canvas Shadow Fill Color (coupled to what the sky is actually doing!)
@@ -4808,55 +4858,60 @@ function computePhysicalAtmosphereState(minutes, elevationDeg, hourlyMet, realiz
   shadowTint.lerp(new THREE.Color(0x5c3a5e), _lfClamp(sunsetCloudBounce * 0.75, 0, 0.68));
   // Soft scrim warm-neutral fill
   shadowTint.lerp(new THREE.Color(0x6c7c8e), cirrusScrim * tDay * 0.45);
-  // Thick uniform overcast wrap (cool 6800K shadowless softbox)
-  shadowTint.lerp(new THREE.Color(0x8fa3ba), overcastWrap * (0.45 + 0.55 * _lfSmoothstep(-4.0, 6.0, el)) * 0.82);
-  // Luminous fog diffusion fill
-  shadowTint.lerp(new THREE.Color(0x88a0b6), fogImmersion * (0.30 + 0.70 * _lfSmoothstep(-4.0, 6.0, el)) * 0.72);
+  // Thick uniform overcast wrap: cool brooding slate-grey (flat & shadowless, NOT brighter than sunlit terrain!)
+  const overcastSlate = _lerpColorHex(0x5c6d80, 0x354250, overcastGloom);
+  shadowTint.lerp(overcastSlate, overcastWrap * (0.45 + 0.55 * _lfSmoothstep(-4.0, 6.0, el)) * 0.86);
+  // Fog diffusion fill (subdued cool mist when overcast gloom is active)
+  const fogFillCol = _lerpColorHex(0x7d95ab, 0x485666, overcastGloom);
+  shadowTint.lerp(fogFillCol, fogImmersion * (0.30 + 0.70 * _lfSmoothstep(-4.0, 6.0, el)) * 0.72);
 
   // 3. Direct vs. Ambient Ratio, Shadow Penumbra Sharpness, Micro-Contrast & Broken Cloud Spotlight Drama
   const sunAbove = _lfSmoothstep(-1.4, 2.6, el);
   const directWeight = _lfClamp(
-    sunAbove * (0.14 + 1.18 * beamTrans * (1.0 - overcastWrap * 0.78) * (1.0 - cirrusScrim * 0.24) * (1.0 - fogImmersion * 0.52)),
-    0.08,
+    sunAbove * (0.12 + 1.18 * beamTrans * (1.0 - overcastWrap * 0.84) * (1.0 - cirrusScrim * 0.24) * (1.0 - fogImmersion * 0.52)),
+    0.05,
     1.40
   );
   const ambientWeight = _lfClamp(
     0.24 +
-      0.56 * overcastWrap +
-      0.28 * cirrusScrim +
-      0.38 * fogImmersion +
+      0.22 * overcastWrap * (1.0 - 0.35 * overcastGloom) +
+      0.26 * cirrusScrim +
+      0.24 * fogImmersion * (1.0 - 0.35 * overcastGloom) +
       0.52 * tBlueHour * (1.0 - sunAbove * 0.5) +
       0.16 * sunsetCloudBounce,
-    0.20,
-    0.88
+    0.18,
+    0.78
   );
   const shadowSharpness = _lfClamp(
     (1.18 - 0.96 * overcastWrap - 0.48 * cirrusScrim - 0.64 * fogImmersion) * sunAbove + 0.14 * (1.0 - sunAbove),
     0.08,
     1.32
   );
-  const microContrast = _lfClamp(1.04 + 0.24 * overcastWrap + 0.18 * tGolden * beamTrans, 0.96, 1.32);
+  const microContrast = _lfClamp(1.04 + 0.18 * overcastWrap + 0.18 * tGolden * beamTrans, 0.96, 1.32);
   const spotlightDrama = _lfClamp(brokenStorm * 0.92, 0.0, 0.92);
   const warmth = _lfClamp(
-    tGolden * (0.35 + 0.65 * beamTrans) - tBlueHour * 0.55 - overcastWrap * 0.35,
+    tGolden * (0.35 + 0.65 * beamTrans) * (1.0 - overcastGloom * 0.8) - tBlueHour * 0.55 - overcastWrap * 0.35,
     -0.55,
     1.0
   );
 
   // 4. Seamless Horizon / Scene Fog Color & Aerial Depth
   const fogColor = _lerpColorHex(0x131e38, 0x283a72, tBlueHour);
-  fogColor.lerp(new THREE.Color(0x6e4d46), tGolden * (0.35 + 0.65 * beamTrans) * (1.0 - overcastWrap * 0.75));
-  fogColor.lerp(new THREE.Color(0x527aa6), tDay * (1.0 - overcastWrap * 0.6));
-  fogColor.lerp(new THREE.Color(0x7c8b9c), overcastWrap * (0.25 + 0.75 * _lfSmoothstep(-4.0, 6.0, el)) * 0.85);
-  fogColor.lerp(new THREE.Color(0x9cb3c6), fogImmersion * (0.25 + 0.75 * _lfSmoothstep(-4.0, 6.0, el)) * 0.85);
-  fogColor.lerp(new THREE.Color(0x8899aa), aodHaze * tDay * 0.42);
+  fogColor.lerp(new THREE.Color(0x6e4d46), tGolden * (0.35 + 0.65 * beamTrans) * (1.0 - overcastWrap * 0.78));
+  fogColor.lerp(new THREE.Color(0x527aa6), tDay * (1.0 - overcastWrap * 0.68));
+  const overcastFogCol = _lerpColorHex(0x637384, 0x384554, overcastGloom);
+  fogColor.lerp(overcastFogCol, overcastWrap * (0.28 + 0.72 * _lfSmoothstep(-4.0, 6.0, el)) * 0.88);
+  const immFogCol = _lerpColorHex(0x889eb2, 0x4b5968, overcastGloom);
+  fogColor.lerp(immFogCol, fogImmersion * (0.25 + 0.75 * _lfSmoothstep(-4.0, 6.0, el)) * 0.85);
+  fogColor.lerp(new THREE.Color(0x7c8d9e), aodHaze * tDay * 0.36 * (1.0 - overcastGloom * 0.5));
 
   const fogDensity =
     0.000011 +
     fogImmersion * 0.000062 +
     aodHaze * 0.000024 +
-    overcastWrap * 0.000014;
-  const aerialLayerStrength = _lfClamp(0.20 + fogImmersion * 0.72 + aodHaze * 0.32 + overcastWrap * 0.18, 0.18, 0.95);
+    overcastWrap * 0.000018 +
+    overcastGloom * 0.000014;
+  const aerialLayerStrength = _lfClamp(0.20 + fogImmersion * 0.72 + aodHaze * 0.32 + overcastWrap * 0.22 + overcastGloom * 0.14, 0.18, 0.95);
 
   // 5. Compute the honest Light Mix translation for this realization (used for Field Reference & Mix Readout)
   let lightMix = null;
@@ -4912,6 +4967,8 @@ function computePhysicalAtmosphereState(minutes, elevationDeg, hourlyMet, realiz
     aodHaze,
     canvasGlow,
     overcastWrap,
+    overcastGloom,
+    sceneEv100,
     cirrusScrim,
     brokenStorm,
     keyTint,
@@ -4970,6 +5027,7 @@ function updateSunRaysAndShader() {
     tu.uSceneFogColor.value.copy(phys.fogColor);
     tu.uSceneFogDensity.value = phys.fogDensity;
     tu.uAerialLayerStrength.value = phys.aerialLayerStrength;
+    tu.uOvercastGloom.value = phys.overcastGloom ?? 0.0;
     volumetricEngine.updateTerrainBakeUniforms({
       sunDirENU: tu.uSunDirENU.value,
       showViewshed: state.showViewshed,
@@ -5021,6 +5079,7 @@ function updateSunRaysAndShader() {
   su.uAodHaze.value = phys.aodHaze;
   su.uCanvasGlow.value = phys.canvasGlow;
   su.uVolumetricActive.value = state.showAtmosphere ? 1.0 : 0.0;
+  su.uOvercastGloom.value = phys.overcastGloom ?? 0.0;
   su.uHorizonTint.value.copy(phys.fogColor);
 
   // Crepuscular scattering now emerges physically in the 3D volumetric raymarcher — disable legacy geometric cones on terrain
@@ -5069,6 +5128,7 @@ function updateSunRaysAndShader() {
       fogPct: phys.fogPct,
       aodHaze: phys.aodHaze,
       beamTrans: phys.beamTrans,
+      overcastGloom: phys.overcastGloom,
       isScrubbing: isScrubbingTime || state.isPlayingSun,
     });
 
@@ -6935,9 +6995,17 @@ function renderLightArchetypeScenarioUI(dist, activeId, hourlyMet = null, physSt
           <span class="prov-models">${escapeHtmlText(provBadge)}</span>
         </div>`;
 
+      const evStr = Number.isFinite(phys.sceneEv100) ? `EV ${phys.sceneEv100.toFixed(1)}` : "";
+      const gloomTag =
+        phys.overcastGloom >= 0.62
+          ? " · Dim Gloom"
+          : phys.overcastGloom >= 0.34
+            ? " · Overcast"
+            : "";
       const telemetryHtml = `
         <div class="atmo-telemetry-strip" title="Continuous physical parameters driving the live 3D volumetric clouds &amp; terrain shader">
           <span>Beam <strong>${phys.beamPct}%</strong></span>
+          <span>Light <strong>${evStr || "--"}${gloomTag}</strong></span>
           <span>Clouds <strong>${phys.lowPct}L · ${phys.midPct}M · ${phys.highPct}H</strong></span>
           <span>Vis <strong>${phys.visMi}mi</strong></span>
           <span>AOD <strong>${phys.aod550.toFixed(2)}</strong></span>
@@ -6951,7 +7019,9 @@ function renderLightArchetypeScenarioUI(dist, activeId, hourlyMet = null, physSt
       const treeSubLight = document.getElementById("tree-sub-light");
       if (treeSubLight) {
         const subLbl = realKey === "p10" ? "P10 Thicker" : realKey === "p90" ? "P90 Clearer" : "P50 Expected";
-        treeSubLight.textContent = `${subLbl} · Beam ${phys.beamPct}%`;
+        treeSubLight.textContent = evStr
+          ? `${subLbl} · ${evStr}${gloomTag}`
+          : `${subLbl} · Beam ${phys.beamPct}%`;
       }
     }
   }
@@ -7034,7 +7104,7 @@ function renderLightArchetypeScenarioUI(dist, activeId, hourlyMet = null, physSt
     vpPillsEl.innerHTML = pillsHtml + mixChipHtml;
   }
 
-  // Live conditions update when scrubbing hourly timeline (include live cloud deck % so overcast/rain is unmistakable)
+  // Live conditions update when scrubbing hourly timeline (include live cloud deck % + EV so overcast gloom is unmistakable)
   const condEl = document.getElementById("brief-temp-wind");
   if (condEl) {
     if (!state.weatherReport) {
@@ -7044,7 +7114,11 @@ function renderLightArchetypeScenarioUI(dist, activeId, hourlyMet = null, physSt
         Math.max(hourlyMet.cloudLowPct || 0, hourlyMet.cloudMidPct || 0, hourlyMet.cloudHighPct || 0)
       );
       const skyTag = maxCloud >= 75 ? `☁ ${maxCloud}%` : maxCloud >= 30 ? `⛅ ${maxCloud}%` : `☀ ${maxCloud}%`;
-      condEl.textContent = `${skyTag} · ${hourlyMet.tempF}°F · ${hourlyMet.windMph} mph`;
+      const evChip =
+        elevationDeg > -3.0 && Number.isFinite(phys.sceneEv100)
+          ? `EV ${phys.sceneEv100.toFixed(1)}`
+          : `${hourlyMet.windMph} mph`;
+      condEl.textContent = `${skyTag} · ${evChip} · ${hourlyMet.tempF}°F`;
     }
   }
 }

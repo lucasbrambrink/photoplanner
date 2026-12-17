@@ -1626,6 +1626,7 @@ const VOLUMETRIC_EXTINCTION_CORE_GLSL3 = /* glsl */ `
   uniform float uGodRayGain;
   uniform float uAodHaze;
   uniform float uBeamTrans;
+  uniform float uOvercastGloom;
   uniform float uShaftCloudGate;
 
   const float EARTH_R_EFF = 7350000.0;
@@ -2065,7 +2066,7 @@ const VOLUMETRIC_RAYMARCH_FRAGMENT_GLSL3 = /* glsl */ `
         sunCol *= computeCorridorAtmoModulation(corr.rgb, zAsl);
       }
     }
-    return sunCol * limbVis;
+    return sunCol * limbVis * mix(1.0, 0.28, clamp(uOvercastGloom, 0.0, 1.0));
   }
 
   void computeHemisphereIrradiance(float zAsl, out vec3 skyZenithIrr, out vec3 groundBounceIrr) {
@@ -2073,6 +2074,7 @@ const VOLUMETRIC_RAYMARCH_FRAGMENT_GLSL3 = /* glsl */ `
     float goldT = smoothstep(-6.0, -0.2, uSunElDeg) * (1.0 - smoothstep(3.5, 13.0, uSunElDeg));
     float nightT = 1.0 - smoothstep(-9.0, -2.2, uSunElDeg);
     float warmGain = clamp(uCorridorWarmth, 0.82, 1.22);
+    float gloomT = clamp(uOvercastGloom, 0.0, 1.0);
 
     vec3 daySky = vec3(0.38, 0.52, 0.74) * (0.88 + 0.22 * clamp(zAsl / 10000.0, 0.0, 1.0));
     vec3 duskSky = vec3(0.28, 0.32, 0.52) + vec3(0.16 * warmGain, 0.08, 0.14) * clamp(zAsl / 9500.0, 0.0, 1.15);
@@ -2080,6 +2082,8 @@ const VOLUMETRIC_RAYMARCH_FRAGMENT_GLSL3 = /* glsl */ `
 
     skyZenithIrr = mix(duskSky, daySky, dayT);
     skyZenithIrr = mix(skyZenithIrr, vec3(0.32 * warmGain, 0.36, 0.56), goldT * 0.65);
+    // Heavy marine stratus / overcast deck drops hemisphere skylight to brooding cool slate
+    skyZenithIrr = mix(skyZenithIrr, vec3(0.14, 0.17, 0.22), gloomT * dayT * 0.78);
     skyZenithIrr = mix(skyZenithIrr, nightSky, nightT);
 
     // Subtle warm sunlit granite / coastal alpenglow bounce onto lower cloud bases
@@ -2087,7 +2091,8 @@ const VOLUMETRIC_RAYMARCH_FRAGMENT_GLSL3 = /* glsl */ `
     vec3 goldBounce = vec3(0.34 * warmGain, 0.24, 0.18 / max(0.90, warmGain));
     vec3 duskBounce = vec3(0.12, 0.09, 0.12);
     groundBounceIrr = mix(duskBounce, dayBounce, dayT);
-    groundBounceIrr = mix(groundBounceIrr, goldBounce, goldT * 0.75 + smoothstep(8.0, 0.5, uSunElDeg) * dayT * 0.35);
+    groundBounceIrr = mix(groundBounceIrr, goldBounce, (goldT * 0.75 + smoothstep(8.0, 0.5, uSunElDeg) * dayT * 0.35) * (1.0 - gloomT * 0.85));
+    groundBounceIrr *= mix(1.0, 0.36, gloomT * dayT);
     groundBounceIrr = mix(groundBounceIrr, nightSky * 0.35, nightT);
   }
 
@@ -3376,6 +3381,7 @@ export class VolumetricAtmosphereEngine {
         uGodRayGain: { value: 1.15 },
         uAodHaze: { value: 0.16 },
         uBeamTrans: { value: 0.72 },
+        uOvercastGloom: { value: 0.0 },
         uShaftCloudGate: { value: 0.0 },
         uQualitySteps: { value: 38.0 },
       },
@@ -3735,6 +3741,7 @@ export class VolumetricAtmosphereEngine {
     fogPct,
     aodHaze = null,
     beamTrans = null,
+    overcastGloom = null,
     isScrubbing = false,
   }) {
     const vu = this.volumetricMat.uniforms;
@@ -3743,6 +3750,9 @@ export class VolumetricAtmosphereEngine {
     }
     if (typeof beamTrans === 'number' && Number.isFinite(beamTrans)) {
       vu.uBeamTrans.value = Math.max(0.0, Math.min(1.0, beamTrans));
+    }
+    if (typeof overcastGloom === 'number' && Number.isFinite(overcastGloom)) {
+      vu.uOvercastGloom.value = Math.max(0.0, Math.min(1.0, overcastGloom));
     }
     vu.uShaftCloudGate.value = (Number(lowPct || 0) + Number(midPct || 0)) > 4.0 ? 1.0 : 0.0;
     if (!this._hasLoadedMesoscaleGrid) return;

@@ -15,11 +15,13 @@ import datetime as dt
 import json
 import math
 import os
+import re
 import threading
 import time
 import urllib.request
 from pathlib import Path
 from typing import Any
+from zoneinfo import ZoneInfo
 
 ROOT_DIR = Path(__file__).resolve().parents[2]
 OBS_CACHE_DIR = ROOT_DIR / "data" / "weather_cache" / "nws_obs"
@@ -462,6 +464,162 @@ def _parse_nws_cloud_layers(
     )
 
 
+_RAW_METAR_SKY_RE = re.compile(
+    r"\b(FEW|SCT|BKN|OVC|VV)(\d{3}|///)(?:CB|TCU)?\b|\b(CLR|SKC|NCD|NSC|CAVOK)\b"
+)
+_RAW_METAR_WX_FOG_RE = re.compile(r"\b(?:[-+]|VC)?(?:MI|PR|BC|DR|BL|SH|TS|FZ)?(FG|BR|DZ|RA)\b")
+
+
+def _parse_raw_metar_clouds(raw_message: str) -> tuple[list[dict[str, Any]], set[str]]:
+    """
+    Fallback parser for raw METAR strings when `api.weather.gov` omits `cloudLayers`.
+    Only inspects the main METAR body (before `RMK`) so remark groups don't pollute sky layers.
+    Returns `(synthetic_nws_cloud_layers, wx_codes)`.
+    """
+    if not raw_message:
+        return [], set()
+    body = raw_message.split(" RMK", 1)[0].strip().upper()
+    layers: list[dict[str, Any]] = []
+    for m in _RAW_METAR_SKY_RE.finditer(body):
+        if m.group(3):
+            tok = m.group(3)
+            amt = "CLR" if tok in ("CLR", "SKC", "NCD", "NSC", "CAVOK") else tok
+            layers.append({"amount": amt, "base": {"value": None}})
+        else:
+            amt = m.group(1)
+            h_tok = m.group(2)
+            base_m = (int(h_tok) * 100.0 * 0.3048) if (h_tok and h_tok.isdigit()) else None
+            layers.append({"amount": amt, "base": {"value": base_m}})
+    wx_codes = {m.group(1) for m in _RAW_METAR_WX_FOG_RE.finditer(body) if m.group(1)}
+    return layers, wx_codes
+
+
+def _build_nws_obs_record(
+    op: dict[str, Any],
+    props: dict[str, Any],
+    sid: str,
+    st_lat: float,
+    st_lon: float,
+    st_elev_m: float,
+    dist_km: float,
+    now_utc: dt.datetime,
+    max_age_min: float | None = 180.0,
+) -> dict[str, Any] | None:
+    ts_str = op.get("timestamp")
+    if not ts_str:
+        return None
+    try:
+        obs_dt = dt.datetime.fromisoformat(ts_str.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+
+    age_min = (now_utc - obs_dt).total_seconds() / 60.0
+    if max_age_min is not None and age_min > max_age_min:
+        return None
+
+    temp_c = _extract_val(op.get("temperature"))
+    dew_c = _extract_val(op.get("dewpoint"))
+    rh_pct = _extract_val(op.get("relativeHumidity"))
+    vis_m = _extract_val(op.get("visibility"))
+    wind_dir = _extract_val(op.get("windDirection"))
+    wind_val = _extract_val(op.get("windSpeed"))
+    wind_unit = ((op.get("windSpeed") or {}).get("unitCode") or "").lower()
+    if wind_val is not None:
+        if "km_h" in wind_unit or "km/h" in wind_unit:
+            wind_ms = wind_val / 3.6
+        elif "kt" in wind_unit or "knot" in wind_unit:
+            wind_ms = wind_val * 0.514444
+        else:
+            wind_ms = wind_val
+    else:
+        wind_ms = None
+
+    baro_pa = _extract_val(op.get("barometricPressure")) or _extract_val(
+        op.get("seaLevelPressure")
+    )
+    pressure_hpa = (baro_pa / 100.0) if (baro_pa and baro_pa > 20000.0) else None
+
+    # Parse ceilometer cloud layers, falling back to raw METAR sky tokens when NWS omits cloudLayers
+    raw_layers = op.get("cloudLayers") or []
+    raw_msg = str(op.get("rawMessage") or "")
+    raw_metar_layers, wx_codes = _parse_raw_metar_clouds(raw_msg)
+    if not raw_layers and raw_metar_layers:
+        raw_layers = raw_metar_layers
+
+    (
+        parsed_layers,
+        fog_frac,
+        low_frac,
+        mid_frac,
+        high_frac,
+        fog_base_asl_m,
+        lowest_ceiling_asl_m,
+    ) = _parse_nws_cloud_layers(raw_layers, st_elev_m)
+
+    if temp_c is None and vis_m is None and not parsed_layers:
+        return None
+
+    if rh_pct is None and temp_c is not None and dew_c is not None:
+        es = 6.112 * math.exp((17.67 * temp_c) / (temp_c + 243.5))
+        e = 6.112 * math.exp((17.67 * dew_c) / (dew_c + 243.5))
+        rh_pct = max(2.0, min(100.0, 100.0 * e / max(0.01, es)))
+
+    lcl_asl_m: float | None = None
+    if temp_c is not None and dew_c is not None:
+        lcl_agl_m = max(40.0, 125.0 * max(0.0, temp_c - dew_c))
+        lcl_asl_m = round(st_elev_m + lcl_agl_m, 1)
+
+    vis_miles = round(vis_m / 1609.344, 2) if vis_m is not None else None
+    if vis_miles is not None and vis_miles < 2.5 and (rh_pct is None or rh_pct >= 86.0):
+        vis_fog = min(1.0, max(0.35, (2.5 - vis_miles) / 2.2))
+        fog_frac = max(fog_frac, vis_fog)
+        low_frac = max(low_frac, vis_fog)
+        if fog_base_asl_m is None:
+            fog_base_asl_m = round(st_elev_m + 35.0, 1)
+
+    if "FG" in wx_codes:
+        fog_frac = max(fog_frac, 0.92)
+        low_frac = max(low_frac, 0.95)
+        if fog_base_asl_m is None:
+            fog_base_asl_m = round(st_elev_m + 30.0, 1)
+    elif "BR" in wx_codes or "DZ" in wx_codes:
+        fog_frac = max(fog_frac, 0.60)
+        low_frac = max(low_frac, 0.72)
+
+    aod_proxy = _compute_koschmieder_aod_proxy(vis_m, rh_pct)
+
+    return {
+        "station_id": sid,
+        "station_name": props.get("name") or sid,
+        "station_lat": round(st_lat, 4),
+        "station_lon": round(st_lon, 4),
+        "station_elevation_m": round(st_elev_m, 1),
+        "distance_km": round(dist_km, 1),
+        "timestamp_utc": obs_dt.isoformat(),
+        "age_minutes": round(max(0.0, age_min), 1),
+        "text_description": op.get("textDescription") or "",
+        "temp_c": round(temp_c, 2) if temp_c is not None else None,
+        "dewpoint_c": round(dew_c, 2) if dew_c is not None else None,
+        "rh_pct": round(rh_pct, 1) if rh_pct is not None else None,
+        "visibility_m": round(vis_m, 0) if vis_m is not None else None,
+        "visibility_miles": vis_miles,
+        "wind_speed_ms": round(wind_ms, 2) if wind_ms is not None else None,
+        "wind_dir_deg": round(wind_dir, 0) if wind_dir is not None else None,
+        "pressure_hpa": round(pressure_hpa, 1) if pressure_hpa is not None else None,
+        "lcl_asl_m": lcl_asl_m,
+        "fog_base_asl_m": round(fog_base_asl_m, 1) if fog_base_asl_m is not None else None,
+        "lowest_ceiling_asl_m": round(lowest_ceiling_asl_m, 1)
+        if lowest_ceiling_asl_m is not None
+        else None,
+        "fog_cloud_fraction": round(fog_frac, 3),
+        "low_cloud_fraction": round(low_frac, 3),
+        "mid_cloud_fraction": round(mid_frac, 3),
+        "high_cloud_fraction": round(high_frac, 3),
+        "aod_550nm_proxy": aod_proxy,
+        "cloud_layers": parsed_layers,
+    }
+
+
 def fetch_nearest_station_observation(
     lat: float,
     lon: float,
@@ -489,14 +647,14 @@ def fetch_nearest_station_observation(
     if not (18.0 <= lat <= 72.0 and -170.0 <= lon <= -64.0):
         return None
 
-    cache_key = f"nws:{lat:.2f}:{lon:.2f}"
+    cache_key = f"nws_v2:{lat:.2f}:{lon:.2f}"
     now_mono = time.monotonic()
     cached_mem = _mem_cache_get(cache_key, now_mono)
     if cached_mem is not None:
         return cached_mem
 
     OBS_CACHE_DIR.mkdir(parents=True, exist_ok=True)
-    disk_file = OBS_CACHE_DIR / f"obs_{lat:.2f}_{lon:.2f}.json"
+    disk_file = OBS_CACHE_DIR / f"obs_v2_{lat:.2f}_{lon:.2f}.json"
     if disk_file.exists():
         age_s = time.time() - disk_file.stat().st_mtime
         if age_s < _MEM_TTL_SECONDS:
@@ -543,111 +701,14 @@ def fetch_nearest_station_observation(
                 continue
 
             op = obs_doc.get("properties") or {}
-            ts_str = op.get("timestamp")
-            if not ts_str:
-                continue
-            try:
-                obs_dt = dt.datetime.fromisoformat(ts_str.replace("Z", "+00:00"))
-            except ValueError:
-                continue
-
-            age_min = (now_utc - obs_dt).total_seconds() / 60.0
-            if age_min > 180.0:
-                continue
-
-            temp_c = _extract_val(op.get("temperature"))
-            dew_c = _extract_val(op.get("dewpoint"))
-            rh_pct = _extract_val(op.get("relativeHumidity"))
-            vis_m = _extract_val(op.get("visibility"))
-            wind_dir = _extract_val(op.get("windDirection"))
-            wind_val = _extract_val(op.get("windSpeed"))
-            wind_unit = ((op.get("windSpeed") or {}).get("unitCode") or "").lower()
-            if wind_val is not None:
-                if "km_h" in wind_unit or "km/h" in wind_unit:
-                    wind_ms = wind_val / 3.6
-                elif "kt" in wind_unit or "knot" in wind_unit:
-                    wind_ms = wind_val * 0.514444
-                else:
-                    wind_ms = wind_val
-            else:
-                wind_ms = None
-
-            baro_pa = _extract_val(op.get("barometricPressure")) or _extract_val(
-                op.get("seaLevelPressure")
+            result = _build_nws_obs_record(
+                op, props, sid, st_lat, st_lon, st_elev_m, dist_km, now_utc, max_age_min=180.0
             )
-            pressure_hpa = (baro_pa / 100.0) if (baro_pa and baro_pa > 20000.0) else None
-
-            # Parse ceilometer cloud layers (AGL above station -> ASL)
-            raw_layers = op.get("cloudLayers") or []
-            (
-                parsed_layers,
-                fog_frac,
-                low_frac,
-                mid_frac,
-                high_frac,
-                fog_base_asl_m,
-                lowest_ceiling_asl_m,
-            ) = _parse_nws_cloud_layers(raw_layers, st_elev_m)
-
-            if temp_c is None and vis_m is None and not parsed_layers:
+            if result is None:
                 continue
 
-            if rh_pct is None and temp_c is not None and dew_c is not None:
-                # Magnus formula RH
-                es = 6.112 * math.exp((17.67 * temp_c) / (temp_c + 243.5))
-                e = 6.112 * math.exp((17.67 * dew_c) / (dew_c + 243.5))
-                rh_pct = max(2.0, min(100.0, 100.0 * e / max(0.01, es)))
-
-            lcl_asl_m: float | None = None
-            if temp_c is not None and dew_c is not None:
-                lcl_agl_m = max(40.0, 125.0 * max(0.0, temp_c - dew_c))
-                lcl_asl_m = round(st_elev_m + lcl_agl_m, 1)
-
-            vis_miles = round(vis_m / 1609.344, 2) if vis_m is not None else None
-            if vis_miles is not None and vis_miles < 2.5 and (rh_pct is None or rh_pct >= 86.0):
-                vis_fog = min(1.0, max(0.35, (2.5 - vis_miles) / 2.2))
-                fog_frac = max(fog_frac, vis_fog)
-                low_frac = max(low_frac, vis_fog)
-                if fog_base_asl_m is None:
-                    fog_base_asl_m = round(st_elev_m + 35.0, 1)
-
-            aod_proxy = _compute_koschmieder_aod_proxy(vis_m, rh_pct)
-
-            result: dict[str, Any] = {
-                "station_id": sid,
-                "station_name": props.get("name") or sid,
-                "station_lat": round(st_lat, 4),
-                "station_lon": round(st_lon, 4),
-                "station_elevation_m": round(st_elev_m, 1),
-                "distance_km": round(dist_km, 1),
-                "timestamp_utc": obs_dt.isoformat(),
-                "age_minutes": round(max(0.0, age_min), 1),
-                "text_description": op.get("textDescription") or "",
-                "temp_c": round(temp_c, 2) if temp_c is not None else None,
-                "dewpoint_c": round(dew_c, 2) if dew_c is not None else None,
-                "rh_pct": round(rh_pct, 1) if rh_pct is not None else None,
-                "visibility_m": round(vis_m, 0) if vis_m is not None else None,
-                "visibility_miles": vis_miles,
-                "wind_speed_ms": round(wind_ms, 2) if wind_ms is not None else None,
-                "wind_dir_deg": round(wind_dir, 0) if wind_dir is not None else None,
-                "pressure_hpa": round(pressure_hpa, 1) if pressure_hpa is not None else None,
-                "lcl_asl_m": lcl_asl_m,
-                "fog_base_asl_m": round(fog_base_asl_m, 1)
-                if fog_base_asl_m is not None
-                else None,
-                "lowest_ceiling_asl_m": round(lowest_ceiling_asl_m, 1)
-                if lowest_ceiling_asl_m is not None
-                else None,
-                "fog_cloud_fraction": round(fog_frac, 3),
-                "low_cloud_fraction": round(low_frac, 3),
-                "mid_cloud_fraction": round(mid_frac, 3),
-                "high_cloud_fraction": round(high_frac, 3),
-                "aod_550nm_proxy": aod_proxy,
-                "cloud_layers": parsed_layers,
-            }
-
-            has_ceil = bool(parsed_layers)
-            has_vis = vis_m is not None
+            has_ceil = bool(result.get("cloud_layers"))
+            has_vis = result.get("visibility_m") is not None
             # Immediately accept the nearest station if it reports ceilometer/cloud layers + visibility
             if has_ceil and has_vis:
                 _mem_cache_put(cache_key, now_mono, result)
@@ -675,3 +736,144 @@ def fetch_nearest_station_observation(
         return None
 
     return None
+
+
+def fetch_today_hourly_station_observations(
+    lat: float,
+    lon: float,
+    req_date: dt.date,
+    tz_name: str,
+    max_distance_km: float = 65.0,
+) -> dict[int, dict[str, Any]]:
+    """
+    Fetches today's elapsed hourly METAR/ASOS observations (`00:00` local through now)
+    from `api.weather.gov` so scrubbing back to earlier hours of today (e.g. 8am/9am
+    morning marine stratus gloom when it is 10:30am) reflects real observed ceilometer
+    and visibility conditions rather than un-assimilated NWP forecasts.
+
+    Returns `{local_hour_int: obs_dict}` with `rawMessage` sky-layer fallback enabled.
+    """
+    if not (18.0 <= lat <= 72.0 and -170.0 <= lon <= -64.0):
+        return {}
+
+    try:
+        tz_obj = ZoneInfo(tz_name)
+    except Exception:
+        tz_obj = dt.timezone.utc
+
+    now_utc = dt.datetime.now(dt.timezone.utc)
+    today_local = now_utc.astimezone(tz_obj).date()
+    if req_date != today_local:
+        return {}
+
+    cache_key = f"nws_today_hr:{lat:.2f}:{lon:.2f}:{req_date.isoformat()}"
+    now_mono = time.monotonic()
+    cached_mem = _mem_cache_get(cache_key, now_mono)
+    if cached_mem is not None:
+        return {int(k): v for k, v in cached_mem.items()}
+
+    OBS_CACHE_DIR.mkdir(parents=True, exist_ok=True)
+    disk_file = OBS_CACHE_DIR / f"obs_today_hr_{lat:.2f}_{lon:.2f}_{req_date.isoformat()}.json"
+    if disk_file.exists():
+        age_s = time.time() - disk_file.stat().st_mtime
+        if age_s < _MEM_TTL_SECONDS:
+            try:
+                cached = json.loads(disk_file.read_text(encoding="utf-8"))
+                _mem_cache_put(cache_key, now_mono, cached)
+                return {int(k): v for k, v in cached.items()}
+            except Exception:
+                pass
+
+    day_start_local = dt.datetime(req_date.year, req_date.month, req_date.day, 0, 0, tzinfo=tz_obj)
+    start_utc = (day_start_local - dt.timedelta(minutes=45)).astimezone(dt.timezone.utc)
+    start_iso = start_utc.strftime("%Y-%m-%dT%H:%M:%SZ")
+
+    try:
+        pts = _get_json(f"https://api.weather.gov/points/{lat:.4f},{lon:.4f}", timeout=5.0)
+        stations_url = pts.get("properties", {}).get("observationStations")
+        if not stations_url:
+            return {}
+
+        st_collection = _get_json(stations_url, timeout=5.0)
+        features = st_collection.get("features") or []
+
+        best_hourly: dict[int, dict[str, Any]] = {}
+        best_rank: tuple[int, int, float] = (-1, -1, -1e9)
+
+        for feat in features[:4]:
+            props = feat.get("properties") or {}
+            sid = props.get("stationIdentifier")
+            if not sid:
+                continue
+            coords = (feat.get("geometry") or {}).get("coordinates") or [lon, lat]
+            st_lon, st_lat = float(coords[0]), float(coords[1])
+            dist_km = _haversine_km(lat, lon, st_lat, st_lon)
+            if dist_km > max_distance_km:
+                continue
+            st_elev_m = _extract_val(props.get("elevation")) or 0.0
+
+            try:
+                obs_col = _get_json(
+                    f"https://api.weather.gov/stations/{sid}/observations?start={start_iso}&limit=160",
+                    timeout=5.5,
+                )
+            except Exception:
+                continue
+
+            obs_feats = obs_col.get("features") or []
+            if not obs_feats:
+                continue
+
+            # Bucket observations by local hour, preferring entries with sky/ceilometer layers closest to :30
+            hr_picks: dict[int, tuple[float, dict[str, Any]]] = {}
+            for of in obs_feats:
+                op = of.get("properties") or {}
+                rec = _build_nws_obs_record(
+                    op, props, sid, st_lat, st_lon, st_elev_m, dist_km, now_utc, max_age_min=None
+                )
+                if rec is None:
+                    continue
+                try:
+                    odt = dt.datetime.fromisoformat(rec["timestamp_utc"].replace("Z", "+00:00"))
+                except ValueError:
+                    continue
+                loc_dt = odt.astimezone(tz_obj)
+                if loc_dt.date() != req_date:
+                    continue
+                hr = loc_dt.hour
+                # Score closeness to hr:30, strongly favoring records with explicit sky/ceilometer tokens
+                dist_min = abs((loc_dt.minute + loc_dt.second / 60.0) - 30.0)
+                has_sky = bool(rec.get("cloud_layers"))
+                has_vis = rec.get("visibility_m") is not None
+                score = dist_min - (120.0 if has_sky else 0.0) - (20.0 if has_vis else 0.0)
+                prev = hr_picks.get(hr)
+                if prev is None or score < prev[0]:
+                    hr_picks[hr] = (score, rec)
+
+            if not hr_picks:
+                continue
+
+            hourly_map = {h: v[1] for h, v in hr_picks.items()}
+            sky_hrs = sum(1 for v in hourly_map.values() if v.get("cloud_layers"))
+            total_hrs = len(hourly_map)
+            cand_rank = (sky_hrs, total_hrs, -dist_km)
+            if cand_rank > best_rank:
+                best_rank = cand_rank
+                best_hourly = hourly_map
+            # Stop early if a close station (<= 25 km) has strong ceilometer coverage across elapsed hours
+            if dist_km <= 25.0 and sky_hrs >= max(3, now_utc.astimezone(tz_obj).hour - 2):
+                break
+
+        if best_hourly:
+            wire_cache = {str(k): v for k, v in best_hourly.items()}
+            _mem_cache_put(cache_key, now_mono, wire_cache)
+            try:
+                _atomic_write_text(disk_file, json.dumps(wire_cache))
+            except Exception:
+                pass
+            return best_hourly
+    except Exception:
+        return {}
+
+    return {}
+
